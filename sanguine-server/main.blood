@@ -2654,6 +2654,62 @@ pub layer SanguineWorker(h_box: std.sync.Shared<std.sync.Mutex<RaftHandle>>): ht
     }
 }
 
+/// Waits before initializing `std.tasks.PoolTasks` if Linux cgroup v2 `pids.max` is transiently
+/// exhausted (e.g. a container restart during `pids_exhaust`), so `PoolTasks` does not freeze
+/// its process-wide carrier cap at `1` and run long-lived service tasks inline on the main thread.
+/// Polls `signals` every 10ms so `SIGTERM` exits cleanly within <10ms if received while waiting.
+/// Returns `false` if a shutdown signal arrived; `true` when thread headroom is available.
+priv fn wait_for_cgroup_thread_budget(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Signals } {
+    for _ in 0u64..200u64 {
+        let max_raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text("/sys/fs/cgroup/pids.max")?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let .Some(max_raw) = max_raw_opt else {
+            return true
+        }
+        let max_s: str = max_raw.trim()
+        if max_s.is_empty() || max_s == "max" {
+            return true
+        }
+        let max_v: u64 = try {
+            std.num.parse_u64(max_s)?
+        } catch {
+            std.Malformed { .. } => return true,
+            std.Overflow { .. } => return true,
+        }
+        let cur_raw_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text("/sys/fs/cgroup/pids.current")?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let cur_v: u64 = match cur_raw_opt {
+            .Some(cr) => try {
+                std.num.parse_u64(cr.trim())?
+            } catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            },
+            .None => 0u64,
+        }
+        if max_v >= cur_v + 16u64 {
+            return true
+        }
+        let sig_opt: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(signals, .Some(10_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if sig_opt.is_some() {
+            return false
+        }
+    }
+    true
+}
+
 priv fn run_server() -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
@@ -2710,6 +2766,12 @@ priv fn run_server() -> u8 needs {
         },
     }
     defer { std.sys.Signals.close(move signals) ?? () }
+
+    let shutdown_msg: str = "sanguine: graceful shutdown complete node_id=${cfg.node_id}"
+    if !wait_for_cgroup_thread_budget(signals) {
+        std.sys.Stdio.eprintln(shutdown_msg)
+        return 0u8
+    }
 
     let srv_cfg: http.ServerConfig = http.ServerConfig {
         addr: http.ANY_ADDR,
@@ -2914,7 +2976,6 @@ priv fn run_server() -> u8 needs {
         })
     }
 
-    let shutdown_msg: str = "sanguine: graceful shutdown complete node_id=${cfg.node_id}"
     let bound_box: std.sync.Shared<std.sync.Mutex<Option<http.BoundServer>>> =
         std.sync.Shared.new_mutex<Option<http.BoundServer>>(.Some(move bound))
     defer {
@@ -2941,10 +3002,14 @@ priv fn run_server() -> u8 needs {
         std.sync.Shared.new_atomic<bool>(false)
     let srv_failed: std.sync.Shared<std.sync.Atomic<bool>> =
         std.sync.Shared.new_atomic<bool>(false)
+    let inline_fallback: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
+    let main_tid: u64 = std.perf.thread_id()
     defer {
         std.sync.Shared.release_atomic<u64>(move tasks_remaining)
         std.sync.Shared.release_atomic<bool>(move srv_exited)
         std.sync.Shared.release_atomic<bool>(move srv_failed)
+        std.sync.Shared.release_atomic<bool>(move inline_fallback)
     }
 
     let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
@@ -2962,41 +3027,57 @@ priv fn run_server() -> u8 needs {
         scope {
             let worker_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
+                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
                 defer {
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
                         let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     })
+                    std.sync.Shared.release_atomic<bool>(move fb)
                     std.sync.Shared.release_atomic<u64>(move rem)
                 }
-                let pool_for_run: http.WorkerPool = pool.share()
-                defer { pool_for_run.release() }
-                http.WorkerPool.run(pool_for_run)
+                if std.perf.thread_id() == main_tid {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
+                        a.store(true, std.sync.Ordering.Release)
+                    })
+                } else {
+                    let pool_for_run: http.WorkerPool = pool.share()
+                    defer { pool_for_run.release() }
+                    http.WorkerPool.run(pool_for_run)
+                }
             }
 
             let raft_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
+                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
                 defer {
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
                         let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     })
+                    std.sync.Shared.release_atomic<bool>(move fb)
                     std.sync.Shared.release_atomic<u64>(move rem)
                 }
-                let rb: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> = raft_start_box.share()
-                defer {
-                    std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move rb, { move opt =>
-                        match move opt {
-                            .Some(s) => release_raft_engine_start(move s),
-                            .None => (),
-                        }
+                if std.perf.thread_id() == main_tid {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
+                        a.store(true, std.sync.Ordering.Release)
                     })
-                }
-                let start_opt: Option<RaftEngineStart> =
-                    std.sync.Shared.with_mutex<Option<RaftEngineStart>, Option<RaftEngineStart>>(rb, { mut slot =>
-                        std.mem.replace<Option<RaftEngineStart>>(mut slot, .None)
-                    })
-                match move start_opt {
-                    .Some(start) => run_raft_engine(move start),
-                    .None => (),
+                } else {
+                    let rb: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> = raft_start_box.share()
+                    defer {
+                        std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move rb, { move opt =>
+                            match move opt {
+                                .Some(s) => release_raft_engine_start(move s),
+                                .None => (),
+                            }
+                        })
+                    }
+                    let start_opt: Option<RaftEngineStart> =
+                        std.sync.Shared.with_mutex<Option<RaftEngineStart>, Option<RaftEngineStart>>(rb, { mut slot =>
+                            std.mem.replace<Option<RaftEngineStart>>(mut slot, .None)
+                        })
+                    match move start_opt {
+                        .Some(start) => run_raft_engine(move start),
+                        .None => (),
+                    }
                 }
             }
 
@@ -3005,26 +3086,34 @@ priv fn run_server() -> u8 needs {
             for _ in 0..sender_count {
                 let st: std.tasks.Task<(), std.tasks.NoError> = fork {
                     let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
+                    let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
                     defer {
                         std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
                             let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                         })
+                        std.sync.Shared.release_atomic<bool>(move fb)
                         std.sync.Shared.release_atomic<u64>(move rem)
                     }
-                    let sb: std.sync.Shared<std.sync.Mutex<Vec<PeerSenderStart>>> = sender_box.share()
-                    defer {
-                        std.sync.Shared.release_mutex_with<Vec<PeerSenderStart>>(move sb, { move v =>
-                            v.drain_with { move s => release_peer_sender_start(move s) }
+                    if std.perf.thread_id() == main_tid {
+                        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
+                            a.store(true, std.sync.Ordering.Release)
                         })
-                    }
-                    let one_opt: Option<PeerSenderStart> =
-                        std.sync.Shared.with_mutex<Vec<PeerSenderStart>, Option<PeerSenderStart>>(sb, { mut q =>
-                            try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
-                        })
-                    match move one_opt {
-                        .Some(PeerSenderStart { host, cached_ip, port, rx, shutdown }) =>
-                            run_peer_raft_sender(host, cached_ip, port, move rx, move shutdown),
-                        .None => (),
+                    } else {
+                        let sb: std.sync.Shared<std.sync.Mutex<Vec<PeerSenderStart>>> = sender_box.share()
+                        defer {
+                            std.sync.Shared.release_mutex_with<Vec<PeerSenderStart>>(move sb, { move v =>
+                                v.drain_with { move s => release_peer_sender_start(move s) }
+                            })
+                        }
+                        let one_opt: Option<PeerSenderStart> =
+                            std.sync.Shared.with_mutex<Vec<PeerSenderStart>, Option<PeerSenderStart>>(sb, { mut q =>
+                                try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
+                            })
+                        match move one_opt {
+                            .Some(PeerSenderStart { host, cached_ip, port, rx, shutdown }) =>
+                                run_peer_raft_sender(host, cached_ip, port, move rx, move shutdown),
+                            .None => (),
+                        }
                     }
                 }
                 sender_tasks.push_linear(move st)
@@ -3032,55 +3121,71 @@ priv fn run_server() -> u8 needs {
 
             let dyn_sender_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
+                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
                 defer {
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
                         let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     })
+                    std.sync.Shared.release_atomic<bool>(move fb)
                     std.sync.Shared.release_atomic<u64>(move rem)
                 }
-                let db: std.sync.Shared<std.sync.Mutex<Option<DynamicSenderStart>>> = dyn_start_box.share()
-                defer {
-                    std.sync.Shared.release_mutex_with<Option<DynamicSenderStart>>(move db, { move opt =>
-                        match move opt {
-                            .Some(ds) => release_dynamic_sender_start(move ds),
-                            .None => (),
-                        }
+                if std.perf.thread_id() == main_tid {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
+                        a.store(true, std.sync.Ordering.Release)
                     })
-                }
-                let ds_opt: Option<DynamicSenderStart> =
-                    std.sync.Shared.with_mutex<Option<DynamicSenderStart>, Option<DynamicSenderStart>>(db, { mut slot =>
-                        std.mem.replace<Option<DynamicSenderStart>>(mut slot, .None)
-                    })
-                match move ds_opt {
-                    .Some(DynamicSenderStart { rx, shutdown }) => run_dynamic_peer_sender(move rx, move shutdown),
-                    .None => (),
+                } else {
+                    let db: std.sync.Shared<std.sync.Mutex<Option<DynamicSenderStart>>> = dyn_start_box.share()
+                    defer {
+                        std.sync.Shared.release_mutex_with<Option<DynamicSenderStart>>(move db, { move opt =>
+                            match move opt {
+                                .Some(ds) => release_dynamic_sender_start(move ds),
+                                .None => (),
+                            }
+                        })
+                    }
+                    let ds_opt: Option<DynamicSenderStart> =
+                        std.sync.Shared.with_mutex<Option<DynamicSenderStart>, Option<DynamicSenderStart>>(db, { mut slot =>
+                            std.mem.replace<Option<DynamicSenderStart>>(mut slot, .None)
+                        })
+                    match move ds_opt {
+                        .Some(DynamicSenderStart { rx, shutdown }) => run_dynamic_peer_sender(move rx, move shutdown),
+                        .None => (),
+                    }
                 }
             }
 
             let maint_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
+                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
                 defer {
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
                         let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     })
+                    std.sync.Shared.release_atomic<bool>(move fb)
                     std.sync.Shared.release_atomic<u64>(move rem)
                 }
-                let mb: std.sync.Shared<std.sync.Mutex<Option<MaintenanceStart>>> = maint_start_box.share()
-                defer {
-                    std.sync.Shared.release_mutex_with<Option<MaintenanceStart>>(move mb, { move opt =>
-                        match move opt {
-                            .Some(ms) => release_maintenance_start(move ms),
-                            .None => (),
-                        }
+                if std.perf.thread_id() == main_tid {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
+                        a.store(true, std.sync.Ordering.Release)
                     })
-                }
-                let ms_opt: Option<MaintenanceStart> =
-                    std.sync.Shared.with_mutex<Option<MaintenanceStart>, Option<MaintenanceStart>>(mb, { mut slot =>
-                        std.mem.replace<Option<MaintenanceStart>>(mut slot, .None)
-                    })
-                match move ms_opt {
-                    .Some(ms) => run_maintenance_loop(move ms),
-                    .None => (),
+                } else {
+                    let mb: std.sync.Shared<std.sync.Mutex<Option<MaintenanceStart>>> = maint_start_box.share()
+                    defer {
+                        std.sync.Shared.release_mutex_with<Option<MaintenanceStart>>(move mb, { move opt =>
+                            match move opt {
+                                .Some(ms) => release_maintenance_start(move ms),
+                                .None => (),
+                            }
+                        })
+                    }
+                    let ms_opt: Option<MaintenanceStart> =
+                        std.sync.Shared.with_mutex<Option<MaintenanceStart>, Option<MaintenanceStart>>(mb, { mut slot =>
+                            std.mem.replace<Option<MaintenanceStart>>(mut slot, .None)
+                        })
+                    match move ms_opt {
+                        .Some(ms) => run_maintenance_loop(move ms),
+                        .None => (),
+                    }
                 }
             }
 
@@ -3088,6 +3193,7 @@ priv fn run_server() -> u8 needs {
                 let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
                 let ex: std.sync.Shared<std.sync.Atomic<bool>> = srv_exited.share()
                 let fl: std.sync.Shared<std.sync.Atomic<bool>> = srv_failed.share()
+                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
                 defer {
                     std.sync.Shared.with<std.sync.Atomic<bool>, ()>(ex, { a =>
                         a.store(true, std.sync.Ordering.Release)
@@ -3095,44 +3201,51 @@ priv fn run_server() -> u8 needs {
                     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
                         let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
                     })
+                    std.sync.Shared.release_atomic<bool>(move fb)
                     std.sync.Shared.release_atomic<bool>(move fl)
                     std.sync.Shared.release_atomic<bool>(move ex)
                     std.sync.Shared.release_atomic<u64>(move rem)
                 }
-                let bb: std.sync.Shared<std.sync.Mutex<Option<http.BoundServer>>> = bound_box.share()
-                defer {
-                    std.sync.Shared.release_mutex_with<Option<http.BoundServer>>(move bb, { move opt =>
-                        match move opt {
-                            .Some(b) => b.close(),
-                            .None => (),
-                        }
+                if std.perf.thread_id() == main_tid {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
+                        a.store(true, std.sync.Ordering.Release)
                     })
-                }
-                let b_opt: Option<http.BoundServer> =
-                    std.sync.Shared.with_mutex<Option<http.BoundServer>, Option<http.BoundServer>>(bb, { mut slot =>
-                        std.mem.replace<Option<http.BoundServer>>(mut slot, .None)
-                    })
-                match move b_opt {
-                    .Some(b) => {
-                        let run_ok: bool = try {
-                            b.run()?
-                            true
-                        } catch {
-                            std.sys.IoError { .. } => false,
-                            http.RouteConflict.Duplicate { .. } => false,
-                            http.RouteConflict.AmbiguousParam { .. } => false,
-                            http.RouteConflict.AmbiguousAffix { .. } => false,
-                            http.RouteConflict.DuplicateRouteId { .. } => false,
-                            http.RouteConflict.InvalidPattern { .. } => false,
-                            http.RouteConflict.BacktrackLimitExceeded { .. } => false,
-                        }
-                        if !run_ok {
-                            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fl, { a =>
-                                a.store(true, std.sync.Ordering.Release)
-                            })
-                        }
-                    },
-                    .None => (),
+                } else {
+                    let bb: std.sync.Shared<std.sync.Mutex<Option<http.BoundServer>>> = bound_box.share()
+                    defer {
+                        std.sync.Shared.release_mutex_with<Option<http.BoundServer>>(move bb, { move opt =>
+                            match move opt {
+                                .Some(b) => b.close(),
+                                .None => (),
+                            }
+                        })
+                    }
+                    let b_opt: Option<http.BoundServer> =
+                        std.sync.Shared.with_mutex<Option<http.BoundServer>, Option<http.BoundServer>>(bb, { mut slot =>
+                            std.mem.replace<Option<http.BoundServer>>(mut slot, .None)
+                        })
+                    match move b_opt {
+                        .Some(b) => {
+                            let run_ok: bool = try {
+                                b.run()?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                                http.RouteConflict.Duplicate { .. } => false,
+                                http.RouteConflict.AmbiguousParam { .. } => false,
+                                http.RouteConflict.AmbiguousAffix { .. } => false,
+                                http.RouteConflict.DuplicateRouteId { .. } => false,
+                                http.RouteConflict.InvalidPattern { .. } => false,
+                                http.RouteConflict.BacktrackLimitExceeded { .. } => false,
+                            }
+                            if !run_ok {
+                                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fl, { a =>
+                                    a.store(true, std.sync.Ordering.Release)
+                                })
+                            }
+                        },
+                        .None => (),
+                    }
                 }
             }
 
@@ -3141,6 +3254,15 @@ priv fn run_server() -> u8 needs {
             // `SIGTERM` reception on this thread even if a worker or reactor thread enters `D` state.
             let got_signal: bool = false
             loop {
+                let fell_back: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(inline_fallback, { a =>
+                    a.load(std.sync.Ordering.Acquire)
+                })
+                if fell_back {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(srv_failed, { a =>
+                        a.store(true, std.sync.Ordering.Release)
+                    })
+                    break
+                }
                 let sig_opt: Option<std.sys.Signal> = try {
                     std.sys.Signals.wait(signals, .Some(50_000_000u64))?
                 } catch {

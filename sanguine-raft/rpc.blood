@@ -1,0 +1,535 @@
+namespace sanguine_raft
+
+priv fn advance_leader_commit(mut n: RaftNode) -> bool {
+    let last_idx: u64 = n.last_log_index()
+    if last_idx <= n.commit_index {
+        return false
+    }
+    let cand: u64 = last_idx
+    while cand > n.commit_index {
+        let term_ok: bool = n.cfg.bugs.commit_prior_term_directly || n.term_at(cand) == n.current_term
+        if term_ok {
+            let acks: Set<u64> = self_acks_set(n)
+            for peer in n.peers {
+                if (n.match_index.lookup(peer) ?? 0u64) >= cand {
+                    let _ = acks.insert(peer)
+                }
+            }
+            if n.config.has_quorum(acks, n.cfg.bugs) {
+                n.commit_index = cand
+                return true
+            }
+        }
+        cand -= 1u64
+    }
+    false
+}
+
+priv fn record_read_ack(mut n: RaftNode, from: u64, read_seq: u64) {
+    for pr in mut n.pending_reads {
+        if read_seq >= pr.seq {
+            let _ = pr.acks.insert(from)
+        }
+    }
+}
+
+priv fn record_replication_success(mut n: RaftNode, from: u64, match_idx: u64, mut out: StepOutput) {
+    let prev_match: u64 = n.match_index.lookup(from) ?? 0u64
+    let new_match: u64 = std.num.max<u64>(prev_match, match_idx)
+    n.match_index.insert(from, new_match)
+    let prev_next: u64 = n.next_index.lookup(from) ?? 1u64
+    let new_next: u64 = std.num.max<u64>(prev_next, new_match + 1u64)
+    n.next_index.insert(from, new_next)
+
+    if advance_leader_commit(mut n) {
+        check_committed_config_transitions(mut n, mut out)
+        if n.role == .Leader {
+            broadcast_append_entries(n, mut out)
+        }
+    } else if new_next <= n.last_log_index() {
+        out.messages.push(build_append_entries(n, from))
+    }
+}
+
+priv fn handle_request_vote(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    candidate_id: u64,
+    last_log_index: u64,
+    last_log_term: u64,
+    mut out: StepOutput,
+) {
+    // Ongaro §4.2.3: ignore RequestVote from removed servers while a leader is active.
+    if !n.config.contains_voter(candidate_id)
+        && (n.role == .Leader || (n.leader_id.is_some() && n.election_elapsed < n.cfg.election_timeout_min))
+    {
+        return
+    }
+    if term > n.current_term {
+        become_follower(mut n, term, .None, mut out)
+    }
+    if term < n.current_term {
+        out.messages.push(Envelope {
+            from: n.cfg.id,
+            to: from,
+            msg: .RequestVoteResponse {
+                term: n.current_term,
+                vote_granted: false,
+            },
+        })
+        return
+    }
+
+    let my_last_term: u64 = n.last_log_term()
+    let my_last_idx: u64 = n.last_log_index()
+    let up_to_date: bool = last_log_term > my_last_term
+        || (last_log_term == my_last_term && last_log_index >= my_last_idx)
+
+    let can_vote: bool = if n.cfg.bugs.skip_term_check_on_vote {
+        true
+    } else {
+        let vote_free: bool = n.voted_for.is_none() || n.voted_for == .Some(candidate_id)
+        vote_free && up_to_date
+    }
+
+    if can_vote {
+        n.voted_for = .Some(candidate_id)
+        n.election_elapsed = 0u64
+        out.persist_hard_state = .Some(n.hard_state())
+    }
+
+    out.messages.push(Envelope {
+        from: n.cfg.id,
+        to: from,
+        msg: .RequestVoteResponse {
+            term: n.current_term,
+            vote_granted: can_vote,
+        },
+    })
+}
+
+priv fn handle_request_vote_response(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    vote_granted: bool,
+    mut out: StepOutput,
+) {
+    if term > n.current_term {
+        become_follower(mut n, term, .None, mut out)
+        return
+    }
+    if term < n.current_term || n.role != .Candidate {
+        return
+    }
+    if vote_granted {
+        let _ = n.votes_granted.insert(from)
+        if n.config.has_quorum(n.votes_granted, n.cfg.bugs) {
+            become_leader(mut n, mut out)
+        }
+    }
+}
+
+priv fn handle_append_entries(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    leader_id: u64,
+    prev_log_index: u64,
+    prev_log_term: u64,
+    move entries: Vec<LogEntry>,
+    leader_commit: u64,
+    read_seq: u64,
+    mut out: StepOutput,
+) {
+    if term < n.current_term {
+        out.messages.push(Envelope {
+            from: n.cfg.id,
+            to: from,
+            msg: .AppendEntriesResponse {
+                term: n.current_term,
+                success: false,
+                match_index: 0u64,
+                conflict_index: 0u64,
+                conflict_term: 0u64,
+                read_seq,
+            },
+        })
+        return
+    }
+
+    if term > n.current_term || n.role != .Follower {
+        become_follower(mut n, term, .Some(leader_id), mut out)
+    } else {
+        n.leader_id = .Some(leader_id)
+    }
+    n.election_elapsed = 0u64
+
+    if prev_log_index > n.last_log_index() {
+        out.messages.push(Envelope {
+            from: n.cfg.id,
+            to: from,
+            msg: .AppendEntriesResponse {
+                term: n.current_term,
+                success: false,
+                match_index: 0u64,
+                conflict_index: n.last_log_index() + 1u64,
+                conflict_term: 0u64,
+                read_seq,
+            },
+        })
+        return
+    }
+
+    let match_end: u64 = prev_log_index + entries.len()
+    if prev_log_index < n.snapshot_index {
+        // Already compacted past prev_log_index: ack snapshot_index if fully covered,
+        // otherwise verify the entry at snapshot_index matches snapshot_term.
+        if match_end <= n.snapshot_index {
+            let safe_c: u64 = std.num.min<u64>(leader_commit, n.snapshot_index)
+            if safe_c > n.commit_index {
+                n.commit_index = safe_c
+            }
+            out.messages.push(Envelope {
+                from: n.cfg.id,
+                to: from,
+                msg: .AppendEntriesResponse {
+                    term: n.current_term,
+                    success: true,
+                    match_index: n.snapshot_index,
+                    conflict_index: 0u64,
+                    conflict_term: 0u64,
+                    read_seq,
+                },
+            })
+            return
+        }
+        let snap_offset: u64 = n.snapshot_index - prev_log_index - 1u64
+        if snap_offset >= entries.len() || entries[snap_offset].term != n.snapshot_term {
+            out.messages.push(Envelope {
+                from: n.cfg.id,
+                to: from,
+                msg: .AppendEntriesResponse {
+                    term: n.current_term,
+                    success: false,
+                    match_index: 0u64,
+                    conflict_index: n.snapshot_index + 1u64,
+                    conflict_term: 0u64,
+                    read_seq,
+                },
+            })
+            return
+        }
+    } else if prev_log_index > 0u64 && n.term_at(prev_log_index) != prev_log_term {
+        let c_term: u64 = n.term_at(prev_log_index)
+        let c_idx: u64 = prev_log_index
+        let min_idx: u64 = n.snapshot_index + 1u64
+        while c_idx > min_idx && n.term_at(c_idx - 1u64) == c_term {
+            c_idx -= 1u64
+        }
+        out.messages.push(Envelope {
+            from: n.cfg.id,
+            to: from,
+            msg: .AppendEntriesResponse {
+                term: n.current_term,
+                success: false,
+                match_index: 0u64,
+                conflict_index: c_idx,
+                conflict_term: c_term,
+                read_seq,
+            },
+        })
+        return
+    }
+
+    // Raft §5.3: only truncate when an existing entry has a conflicting term.
+    let log_mutated: bool = false
+    for entry in entries {
+        let e_idx: u64 = entry.index
+        if e_idx <= n.snapshot_index {
+            continue
+        }
+        if e_idx <= n.last_log_index() {
+            let offset: u64 = e_idx - n.snapshot_index - 1u64
+            if n.log[offset].term != entry.term {
+                let truncated: Vec<LogEntry> = n.log.slice(0u64, offset)
+                n.log = move truncated
+                n.log.push(entry.clone())
+                mark_log_dirty(mut out, e_idx)
+                log_mutated = true
+            }
+        } else if e_idx == n.last_log_index() + 1u64 {
+            n.log.push(entry.clone())
+            mark_log_dirty(mut out, e_idx)
+            log_mutated = true
+        }
+    }
+    if log_mutated {
+        recompute_active_config(mut n)
+    }
+
+    let safe_commit: u64 = std.num.min<u64>(leader_commit, match_end)
+    if safe_commit > n.commit_index {
+        n.commit_index = safe_commit
+        check_committed_config_transitions(mut n, mut out)
+    }
+
+    out.messages.push(Envelope {
+        from: n.cfg.id,
+        to: from,
+        msg: .AppendEntriesResponse {
+            term: n.current_term,
+            success: true,
+            match_index: match_end,
+            conflict_index: 0u64,
+            conflict_term: 0u64,
+            read_seq,
+        },
+    })
+}
+
+priv fn handle_append_entries_response(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    success: bool,
+    match_idx: u64,
+    conflict_index: u64,
+    conflict_term: u64,
+    read_seq: u64,
+    mut out: StepOutput,
+) {
+    if term > n.current_term {
+        become_follower(mut n, term, .None, mut out)
+        return
+    }
+    if term < n.current_term || n.role != .Leader {
+        return
+    }
+
+    record_read_ack(mut n, from, read_seq)
+
+    if success {
+        record_replication_success(mut n, from, match_idx, mut out)
+    } else {
+        let new_next: u64 = 1u64
+        if conflict_term > 0u64 {
+            let found_last: u64 = 0u64
+            let i: u64 = n.log.len()
+            while i > 0u64 {
+                if n.log[i - 1u64].term == conflict_term {
+                    found_last = n.log[i - 1u64].index
+                    break
+                }
+                i -= 1u64
+            }
+            if found_last == 0u64 && n.snapshot_index > 0u64 && n.snapshot_term == conflict_term {
+                found_last = n.snapshot_index
+            }
+            if found_last > 0u64 {
+                new_next = found_last + 1u64
+            } else if conflict_index > 0u64 {
+                new_next = conflict_index
+            }
+        } else if conflict_index > 0u64 {
+            new_next = conflict_index
+        }
+        let max_next: u64 = n.last_log_index() + 1u64
+        let clamped: u64 = std.num.clamp<u64>(new_next, 1u64, max_next)
+        n.next_index.insert(from, clamped)
+        out.messages.push(build_append_entries(n, from))
+    }
+}
+
+priv fn handle_install_snapshot(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    leader_id: u64,
+    last_included_index: u64,
+    last_included_term: u64,
+    move data: Vec<u8>,
+    move config_opt: Option<ClusterConfig>,
+    read_seq: u64,
+    mut out: StepOutput,
+) {
+    if term < n.current_term {
+        out.messages.push(Envelope {
+            from: n.cfg.id,
+            to: from,
+            msg: .InstallSnapshotResponse {
+                term: n.current_term,
+                success: false,
+                match_index: 0u64,
+                read_seq,
+            },
+        })
+        return
+    }
+
+    if term > n.current_term || n.role != .Follower {
+        become_follower(mut n, term, .Some(leader_id), mut out)
+    } else {
+        n.leader_id = .Some(leader_id)
+    }
+    n.election_elapsed = 0u64
+
+    if last_included_index == 0u64 || last_included_index <= n.commit_index || last_included_index <= n.snapshot_index {
+        let ack_idx: u64 = std.num.max<u64>(n.commit_index, n.snapshot_index)
+        out.messages.push(Envelope {
+            from: n.cfg.id,
+            to: from,
+            msg: .InstallSnapshotResponse {
+                term: n.current_term,
+                success: true,
+                match_index: ack_idx,
+                read_seq,
+            },
+        })
+        return
+    }
+
+    let keep_suffix: Vec<LogEntry> = []
+    if n.entry_at(last_included_index) is .Some(existing) {
+        if existing.term == last_included_term {
+            let drop_n: u64 = last_included_index - n.snapshot_index
+            if drop_n < n.log.len() {
+                keep_suffix = n.log.slice(drop_n, n.log.len())
+            }
+        }
+    }
+
+    n.log = move keep_suffix
+    n.snapshot_index = last_included_index
+    n.snapshot_term = last_included_term
+    n.snapshot_data = data.clone()
+    if config_opt is .Some(scfg) {
+        n.snapshot_config = scfg
+    }
+    if last_included_index > n.commit_index {
+        n.commit_index = last_included_index
+    }
+    if last_included_index > n.emitted_index {
+        n.emitted_index = last_included_index
+    }
+    if last_included_index > n.applied_index {
+        n.applied_index = last_included_index
+    }
+    recompute_active_config(mut n)
+    out.config_changed = .Some(n.committed_config.clone())
+
+    out.install_snapshot = .Some(Snapshot {
+        last_included_index,
+        last_included_term,
+        data: move data,
+        config: .Some(n.snapshot_config.clone()),
+    })
+    mark_log_dirty(mut out, last_included_index + 1u64)
+
+    out.messages.push(Envelope {
+        from: n.cfg.id,
+        to: from,
+        msg: .InstallSnapshotResponse {
+            term: n.current_term,
+            success: true,
+            match_index: last_included_index,
+            read_seq,
+        },
+    })
+}
+
+priv fn handle_install_snapshot_response(
+    mut n: RaftNode,
+    from: u64,
+    term: u64,
+    success: bool,
+    match_idx: u64,
+    read_seq: u64,
+    mut out: StepOutput,
+) {
+    if term > n.current_term {
+        become_follower(mut n, term, .None, mut out)
+        return
+    }
+    if term < n.current_term || n.role != .Leader {
+        return
+    }
+
+    record_read_ack(mut n, from, read_seq)
+
+    if success {
+        record_replication_success(mut n, from, match_idx, mut out)
+    }
+}
+
+pub fn RaftNode.step(mut n: RaftNode, move env: Envelope) -> StepOutput {
+    let out: StepOutput = StepOutput.empty()
+    if env.to != n.cfg.id {
+        return out
+    }
+    let from: u64 = env.from
+    match env.msg {
+        .RequestVote { term, candidate_id, last_log_index, last_log_term } => {
+            handle_request_vote(mut n, from, term, candidate_id, last_log_index, last_log_term, mut out)
+        },
+        .RequestVoteResponse { term, vote_granted } => {
+            handle_request_vote_response(mut n, from, term, vote_granted, mut out)
+        },
+        .AppendEntries { term, leader_id, prev_log_index, prev_log_term, entries, leader_commit, read_seq } => {
+            handle_append_entries(
+                mut n,
+                from,
+                term,
+                leader_id,
+                prev_log_index,
+                prev_log_term,
+                move entries,
+                leader_commit,
+                read_seq,
+                mut out,
+            )
+        },
+        .AppendEntriesResponse { term, success, match_index, conflict_index, conflict_term, read_seq } => {
+            handle_append_entries_response(
+                mut n,
+                from,
+                term,
+                success,
+                match_index,
+                conflict_index,
+                conflict_term,
+                read_seq,
+                mut out,
+            )
+        },
+        .InstallSnapshot { term, leader_id, last_included_index, last_included_term, data, config, read_seq } => {
+            handle_install_snapshot(
+                mut n,
+                from,
+                term,
+                leader_id,
+                last_included_index,
+                last_included_term,
+                move data,
+                move config,
+                read_seq,
+                mut out,
+            )
+        },
+        .InstallSnapshotResponse { term, success, match_index, read_seq } => {
+            handle_install_snapshot_response(
+                mut n,
+                from,
+                term,
+                success,
+                match_index,
+                read_seq,
+                mut out,
+            )
+        },
+    }
+    flush_committed(mut n, mut out)
+    flush_ready_reads(mut n, mut out.ready_reads)
+    out
+}

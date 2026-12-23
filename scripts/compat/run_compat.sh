@@ -168,6 +168,71 @@ EOF
     "$TMPDIR_WORK/aws-ov.txt")"
   echo "$OV_GET" | grep -q 'custom.txt'
 
+  # M8: End-to-end flexible checksums (CRC32C, SHA256), HeadObject --checksum-mode ENABLED,
+  #     multipart composite checksums, GetObjectAttributes & BadDigest rejection!
+  printf "123456789" > "$TMPDIR_WORK/ck9.txt"
+  PUT_CRC32C="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-object \
+    --bucket "$AWS_BKT" --key "ck/crc32c.txt" --body "$TMPDIR_WORK/ck9.txt" \
+    --checksum-algorithm CRC32C)"
+  echo "$PUT_CRC32C" | grep -q '"ChecksumCRC32C": "4waSgw=="'
+
+  HEAD_CRC32C="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api head-object \
+    --bucket "$AWS_BKT" --key "ck/crc32c.txt" --checksum-mode ENABLED)"
+  echo "$HEAD_CRC32C" | grep -q '"ChecksumCRC32C": "4waSgw=="'
+
+  PUT_SHA256="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-object \
+    --bucket "$AWS_BKT" --key "ck/sha256.txt" --body "$TMPDIR_WORK/ck9.txt" \
+    --checksum-algorithm SHA256)"
+  echo "$PUT_SHA256" | grep -q '"ChecksumSHA256":'
+
+  ATTR_SINGLE="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api get-object-attributes \
+    --bucket "$AWS_BKT" --key "ck/crc32c.txt" \
+    --object-attributes ETag Checksum StorageClass ObjectSize)"
+  echo "$ATTR_SINGLE" | grep -q '"ChecksumCRC32C": "4waSgw=="'
+  echo "$ATTR_SINGLE" | grep -q '"ObjectSize": 9'
+  echo "$ATTR_SINGLE" | grep -q '"StorageClass": "STANDARD"'
+
+  # Bad checksum mismatch MUST fail with BadDigest
+  if aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-object \
+      --bucket "$AWS_BKT" --key "ck/bad.txt" --body "$TMPDIR_WORK/ck9.txt" \
+      --checksum-crc32-c "AAAAAA==" >/dev/null 2>"$TMPDIR_WORK/baddigest.err"; then
+    echo "ERROR: Expected BadDigest error on mismatched checksum!" >&2
+    exit 1
+  fi
+  grep -q "BadDigest" "$TMPDIR_WORK/baddigest.err"
+
+  # Multipart upload with CRC32C composite checksum + GetObjectAttributes ObjectParts!
+  CK_UID="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api create-multipart-upload \
+    --bucket "$AWS_BKT" --key "ck/mpu-crc32c.bin" --checksum-algorithm CRC32C \
+    --query UploadId --output text)"
+  P1_JSON="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api upload-part \
+    --bucket "$AWS_BKT" --key "ck/mpu-crc32c.bin" --upload-id "$CK_UID" --part-number 1 \
+    --body "$TMPDIR_WORK/ck9.txt" --checksum-algorithm CRC32C)"
+  P2_JSON="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api upload-part \
+    --bucket "$AWS_BKT" --key "ck/mpu-crc32c.bin" --upload-id "$CK_UID" --part-number 2 \
+    --body "$TMPDIR_WORK/aws-src/hello.txt" --checksum-algorithm CRC32C)"
+  PARTS_JSON="$(python3 - "$P1_JSON" "$P2_JSON" <<'PY'
+import json, sys
+p1, p2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+print(json.dumps({"Parts": [
+    {"PartNumber": 1, "ETag": p1["ETag"], "ChecksumCRC32C": p1["ChecksumCRC32C"]},
+    {"PartNumber": 2, "ETag": p2["ETag"], "ChecksumCRC32C": p2["ChecksumCRC32C"]},
+]}))
+PY
+  )"
+  COMP_CK="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api complete-multipart-upload \
+    --bucket "$AWS_BKT" --key "ck/mpu-crc32c.bin" --upload-id "$CK_UID" \
+    --multipart-upload "$PARTS_JSON")"
+  echo "$COMP_CK" | grep -q '"ChecksumCRC32C":'
+  echo "$COMP_CK" | grep -q -- '-2"'
+
+  ATTR_MPU="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api get-object-attributes \
+    --bucket "$AWS_BKT" --key "ck/mpu-crc32c.bin" \
+    --object-attributes ETag Checksum ObjectParts ObjectSize)"
+  echo "$ATTR_MPU" | grep -q '"TotalPartsCount": 2'
+  echo "$ATTR_MPU" | grep -q '"ChecksumType": "COMPOSITE"'
+  echo "$ATTR_MPU" | grep -q '"ChecksumCRC32C": "4waSgw=="'
+
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 sync "$TMPDIR_WORK/aws-src" "s3://$AWS_BKT/synced"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 ls "s3://$AWS_BKT/" --recursive
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 sync "s3://$AWS_BKT/synced" "$TMPDIR_WORK/aws-dst"

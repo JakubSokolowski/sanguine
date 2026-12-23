@@ -21,10 +21,12 @@ import hashlib
 import hmac
 import http.client
 import os
+import struct
 import sys
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
+import zlib
 
 S3_NS = "http://s3.amazonaws.com/doc/2006-03-01/"
 NS = {"s3": S3_NS}
@@ -36,6 +38,54 @@ def sha256_hex(data: bytes) -> str:
 
 def md5_b64(data: bytes) -> str:
     return base64.b64encode(hashlib.md5(data).digest()).decode("ascii")
+
+
+def crc32_raw(data: bytes) -> bytes:
+    return struct.pack(">I", zlib.crc32(data) & 0xFFFFFFFF)
+
+
+def crc32_b64(data: bytes) -> str:
+    return base64.b64encode(crc32_raw(data)).decode("ascii")
+
+
+_CRC32C_TABLE = []
+for _i in range(256):
+    _c = _i
+    for _ in range(8):
+        _c = (_c >> 1) ^ 0x82F63B78 if (_c & 1) else (_c >> 1)
+    _CRC32C_TABLE.append(_c)
+
+
+def crc32c_raw(data: bytes) -> bytes:
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc = (crc >> 8) ^ _CRC32C_TABLE[(crc ^ b) & 0xFF]
+    return struct.pack(">I", (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF)
+
+
+def crc32c_b64(data: bytes) -> str:
+    return base64.b64encode(crc32c_raw(data)).decode("ascii")
+
+
+def sha1_raw(data: bytes) -> bytes:
+    return hashlib.sha1(data).digest()
+
+
+def sha1_b64(data: bytes) -> str:
+    return base64.b64encode(sha1_raw(data)).decode("ascii")
+
+
+def sha256_raw(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+def sha256_b64(data: bytes) -> str:
+    return base64.b64encode(sha256_raw(data)).decode("ascii")
+
+
+def composite_ck_b64(raw_fn, parts: list[bytes]) -> str:
+    concat = b"".join(raw_fn(p) for p in parts)
+    return f"{base64.b64encode(raw_fn(concat)).decode('ascii')}-{len(parts)}"
 
 
 def sigv4_encode(raw: str, encode_slash: bool = True) -> str:
@@ -633,6 +683,315 @@ def run_all(endpoints: list[str], ak: str, sk: str) -> None:
         m7_del_xml = ("<Delete>" + "".join(f"<Object><Key>{k}</Key><VersionId>{vid}</VersionId></Object>" for k, vid in m7_del) + "</Delete>").encode()
         assert_eq(c0.request("POST", f"/{meta_bkt}", query="delete=", body=m7_del_xml)[0], 200, "Batch delete M7 bucket")
     assert_eq(c0.request("DELETE", f"/{meta_bkt}")[0], 204, "Delete M7 bucket")
+
+    # 6. M8: End-to-End S3 Checksums (CRC32, CRC32C, SHA1, SHA256), aws-chunked Trailers,
+    #    Multipart Composite Checksums & GetObjectAttributes (?attributes)
+    m8_bkt = f"compat-m8-{int(time.time())}"
+    assert_eq(c0.request("PUT", f"/{m8_bkt}")[0], 200, "Create M8 bucket")
+    ver_m8_xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
+    assert_eq(c0.request("PUT", f"/{m8_bkt}", query="versioning", body=ver_m8_xml)[0], 200, "Enable versioning on M8 bucket")
+
+    ck_data = b"123456789"
+    # 6a. All 4 algorithms on PutObject (via follower!) + HeadObject/GetObject checksum-mode=ENABLED
+    for algo, hdr, fn in [
+        ("CRC32", "x-amz-checksum-crc32", crc32_b64),
+        ("CRC32C", "x-amz-checksum-crc32c", crc32c_b64),
+        ("SHA1", "x-amz-checksum-sha1", sha1_b64),
+        ("SHA256", "x-amz-checksum-sha256", sha256_b64),
+    ]:
+        want_ck = fn(ck_data)
+        st, h_put, _ = c_alt.request(
+            "PUT",
+            f"/{m8_bkt}/algo/{algo.lower()}.txt",
+            body=ck_data,
+            headers={"x-amz-sdk-checksum-algorithm": algo, hdr: want_ck},
+        )
+        assert_eq(st, 200, f"M8 PutObject {algo} via follower")
+        assert_eq(h_put.get(hdr), want_ck, f"M8 PutObject {algo} response header")
+        assert_eq(h_put.get("x-amz-checksum-type"), "FULL_OBJECT", f"M8 PutObject {algo} checksum type")
+
+        # Without checksum-mode, HeadObject/GetObject MUST NOT return x-amz-checksum-*
+        st, h_nomode, _ = c0.request("HEAD", f"/{m8_bkt}/algo/{algo.lower()}.txt")
+        assert_eq(st, 200, f"M8 HeadObject {algo} no mode")
+        assert hdr not in h_nomode, f"Expected no {hdr} without x-amz-checksum-mode"
+
+        # With x-amz-checksum-mode: ENABLED (via follower!), HeadObject & GetObject return exact checksum
+        st, h_mode, _ = c_alt.request(
+            "HEAD",
+            f"/{m8_bkt}/algo/{algo.lower()}.txt",
+            headers={"x-amz-checksum-mode": "ENABLED"},
+        )
+        assert_eq(st, 200, f"M8 HeadObject {algo} ENABLED via follower")
+        assert_eq(h_mode.get(hdr), want_ck, f"M8 HeadObject {algo} value")
+        st, h_gmode, b_gmode = c_alt.request(
+            "GET",
+            f"/{m8_bkt}/algo/{algo.lower()}.txt",
+            headers={"x-amz-checksum-mode": "ENABLED"},
+        )
+        assert_eq(st, 200, f"M8 GetObject {algo} ENABLED")
+        assert_eq(b_gmode, ck_data, f"M8 GetObject {algo} body")
+        assert_eq(h_gmode.get(hdr), want_ck, f"M8 GetObject {algo} value")
+
+    # Server-computed checksum when only x-amz-sdk-checksum-algorithm is sent
+    st, h_auto, _ = c0.request(
+        "PUT",
+        f"/{m8_bkt}/algo/auto-crc32c.txt",
+        body=ck_data,
+        headers={"x-amz-sdk-checksum-algorithm": "CRC32C"},
+    )
+    assert_eq(st, 200, "M8 PutObject server-computed CRC32C")
+    assert_eq(h_auto.get("x-amz-checksum-crc32c"), "4waSgw==", "M8 server-computed CRC32C value")
+    auto_vid = h_auto["x-amz-version-id"]
+
+    # Negative checksum cases: BadDigest (400), unsupported algo (400), conflicting algos (400)
+    st, _, b_bad = c_alt.request(
+        "PUT",
+        f"/{m8_bkt}/algo/bad.txt",
+        body=ck_data,
+        headers={"x-amz-checksum-crc32c": "AAAAAA=="},
+    )
+    assert_eq(st, 400, "M8 BadDigest status")
+    assert_eq(parse_xml(b_bad).findtext("Code"), "BadDigest", "M8 BadDigest XML code")
+
+    st, _, _ = c0.request(
+        "PUT",
+        f"/{m8_bkt}/algo/unsup.txt",
+        body=ck_data,
+        headers={"x-amz-sdk-checksum-algorithm": "BOGUS99"},
+    )
+    assert_eq(st, 400, "M8 unsupported algorithm -> 400")
+
+    st, _, _ = c0.request(
+        "PUT",
+        f"/{m8_bkt}/algo/conflict.txt",
+        body=ck_data,
+        headers={"x-amz-sdk-checksum-algorithm": "CRC32", "x-amz-checksum-crc32c": "4waSgw=="},
+    )
+    assert_eq(st, 400, "M8 conflicting checksum headers -> 400")
+
+    # 6b. aws-chunked STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER & STREAMING-UNSIGNED-PAYLOAD-TRAILER (via follower!)
+    def send_aws_chunked_trailer(client: S3Client, path: str, data: bytes, algo_hdr: str, ck_val: str, signed_chunks: bool, tamper_trailer_sig: bool = False):
+        now = datetime.datetime.now(datetime.timezone.utc)
+        amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now.strftime("%Y%m%d")
+        scope = f"{date_stamp}/us-east-1/s3/aws4_request"
+        mode_hdr = "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER" if signed_chunks else "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+        hdrs_map = {
+            "content-encoding": "aws-chunked",
+            "host": client.host_port,
+            "x-amz-content-sha256": mode_hdr,
+            "x-amz-date": amz_date,
+            "x-amz-decoded-content-length": str(len(data)),
+            "x-amz-trailer": algo_hdr,
+        }
+        sorted_k = sorted(hdrs_map.keys())
+        canon_hdrs = "".join(f"{k}:{hdrs_map[k]}\n" for k in sorted_k)
+        sh = ";".join(sorted_k)
+        canon_req = f"PUT\n{sigv4_encode(path, False)}\n\n{canon_hdrs}\n{sh}\n{mode_hdr}"
+        sts = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{sha256_hex(canon_req.encode())}"
+
+        def _h(k: bytes, m: str) -> bytes:
+            return hmac.new(k, m.encode("utf-8"), hashlib.sha256).digest()
+
+        skey = _h(_h(_h(_h(("AWS4" + client.sk).encode("utf-8"), date_stamp), "us-east-1"), "s3"), "aws4_request")
+        seed_sig = hmac.new(skey, sts.encode("utf-8"), hashlib.sha256).hexdigest()
+
+        if signed_chunks:
+            empty_h = sha256_hex(b"")
+            c1_sts = f"AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{seed_sig}\n{empty_h}\n{sha256_hex(data)}"
+            c1_sig = hmac.new(skey, c1_sts.encode("utf-8"), hashlib.sha256).hexdigest()
+            c0_sts = f"AWS4-HMAC-SHA256-PAYLOAD\n{amz_date}\n{scope}\n{c1_sig}\n{empty_h}\n{empty_h}"
+            c0_sig = hmac.new(skey, c0_sts.encode("utf-8"), hashlib.sha256).hexdigest()
+            canon_tr = f"{algo_hdr}:{ck_val}\n"
+            tr_sts = f"AWS4-HMAC-SHA256-TRAILER\n{amz_date}\n{scope}\n{c0_sig}\n{sha256_hex(canon_tr.encode())}"
+            tr_sig = hmac.new(skey, tr_sts.encode("utf-8"), hashlib.sha256).hexdigest()
+            if tamper_trailer_sig:
+                tr_sig = ("0" if tr_sig[0] != "0" else "1") + tr_sig[1:]
+            wire_body = (
+                f"{len(data):x};chunk-signature={c1_sig}\r\n".encode()
+                + data
+                + f"\r\n0;chunk-signature={c0_sig}\r\n{algo_hdr}:{ck_val}\r\nx-amz-trailer-signature:{tr_sig}\r\n\r\n".encode()
+            )
+        else:
+            wire_body = f"{len(data):x}\r\n".encode() + data + f"\r\n0\r\n{algo_hdr}:{ck_val}\r\n\r\n".encode()
+
+        send_hdrs = {
+            "Host": client.host_port,
+            "Content-Encoding": "aws-chunked",
+            "X-Amz-Date": amz_date,
+            "X-Amz-Content-Sha256": mode_hdr,
+            "X-Amz-Decoded-Content-Length": str(len(data)),
+            "X-Amz-Trailer": algo_hdr,
+            "Authorization": f"AWS4-HMAC-SHA256 Credential={client.ak}/{scope}, SignedHeaders={sh}, Signature={seed_sig}",
+        }
+        return client.request("PUT", path, body=wire_body, headers=send_hdrs, sign=False)
+
+    tr_payload = b"streaming-aws-chunked-trailer-payload"
+    tr_crc32c = crc32c_b64(tr_payload)
+    st, h_str_ok, _ = send_aws_chunked_trailer(c_alt, f"/{m8_bkt}/stream/signed.txt", tr_payload, "x-amz-checksum-crc32c", tr_crc32c, True)
+    assert_eq(st, 200, "M8 signed aws-chunked trailer PUT via follower")
+    assert_eq(h_str_ok.get("x-amz-checksum-crc32c"), tr_crc32c, "M8 signed trailer returned checksum")
+    st, h_str_get, b_str_get = c0.request("GET", f"/{m8_bkt}/stream/signed.txt", headers={"x-amz-checksum-mode": "ENABLED"})
+    assert_eq(st, 200, "M8 GET signed trailer object")
+    assert_eq(b_str_get, tr_payload, "M8 signed trailer decoded bytes exact")
+    assert_eq(h_str_get.get("x-amz-checksum-crc32c"), tr_crc32c, "M8 signed trailer stored checksum")
+
+    # Tampered trailer signature -> 403 SignatureDoesNotMatch
+    st, _, b_tsig = send_aws_chunked_trailer(c0, f"/{m8_bkt}/stream/tampered.txt", tr_payload, "x-amz-checksum-crc32c", tr_crc32c, True, tamper_trailer_sig=True)
+    assert_eq(st, 403, "M8 tampered x-amz-trailer-signature -> 403")
+    assert_eq(parse_xml(b_tsig).findtext("Code"), "SignatureDoesNotMatch", "M8 tampered trailer sig code")
+
+    # Unsigned trailer valid + bad digest rejection
+    st, _, _ = send_aws_chunked_trailer(c_alt, f"/{m8_bkt}/stream/unsigned.txt", tr_payload, "x-amz-checksum-crc32c", tr_crc32c, False)
+    assert_eq(st, 200, "M8 unsigned aws-chunked trailer PUT via follower")
+    st, _, b_ubad = send_aws_chunked_trailer(c0, f"/{m8_bkt}/stream/unsigned-bad.txt", tr_payload, "x-amz-checksum-crc32c", "AAAAAA==", False)
+    assert_eq(st, 400, "M8 unsigned trailer bad checksum -> 400")
+    assert_eq(parse_xml(b_ubad).findtext("Code"), "BadDigest", "M8 unsigned trailer BadDigest")
+
+    # 6c. Multipart Upload with SHA256 Composite Checksum + CopyObject recompute + GetObjectAttributes
+    st, h_m8_init, b_m8_init = c_alt.request(
+        "POST",
+        f"/{m8_bkt}/mpu/ck-sha256.bin",
+        query="uploads=",
+        headers={"x-amz-checksum-algorithm": "SHA256"},
+    )
+    assert_eq(st, 200, "M8 CreateMultipartUpload SHA256")
+    assert_eq(h_m8_init.get("x-amz-checksum-algorithm"), "SHA256", "M8 CreateMultipartUpload checksum-algorithm header")
+    m8_uid = parse_xml(b_m8_init).findtext("s3:UploadId", namespaces=NS)
+
+    mp1 = b"M8-PART-1-" * 200
+    mp2 = b"M8-PART-2-" * 250
+    mp1_sha = sha256_b64(mp1)
+    mp2_sha = sha256_b64(mp2)
+    want_comp_sha = composite_ck_b64(sha256_raw, [mp1, mp2])
+
+    # Bad part checksum -> 400 BadDigest
+    st, _, b_mpbad = c0.request(
+        "PUT",
+        f"/{m8_bkt}/mpu/ck-sha256.bin",
+        query=f"partNumber=1&uploadId={m8_uid}",
+        body=mp1,
+        headers={"x-amz-checksum-sha256": sha256_b64(b"wrong")},
+    )
+    assert_eq(st, 400, "M8 UploadPart bad SHA256 -> 400")
+    assert_eq(parse_xml(b_mpbad).findtext("Code"), "BadDigest", "M8 UploadPart BadDigest")
+
+    st, h_up1, _ = c_alt.request(
+        "PUT",
+        f"/{m8_bkt}/mpu/ck-sha256.bin",
+        query=f"partNumber=1&uploadId={m8_uid}",
+        body=mp1,
+        headers={"x-amz-checksum-sha256": mp1_sha},
+    )
+    assert_eq(st, 200, "M8 UploadPart 1 SHA256 via follower")
+    assert_eq(h_up1.get("x-amz-checksum-sha256"), mp1_sha, "M8 UploadPart 1 response checksum")
+    mp1_et = h_up1["etag"]
+
+    st, h_up2, _ = c0.request(
+        "PUT",
+        f"/{m8_bkt}/mpu/ck-sha256.bin",
+        query=f"partNumber=2&uploadId={m8_uid}",
+        body=mp2,
+        headers={"x-amz-checksum-sha256": mp2_sha},
+    )
+    assert_eq(st, 200, "M8 UploadPart 2 SHA256")
+    mp2_et = h_up2["etag"]
+
+    # ListParts exposes ChecksumAlgorithm and per-part ChecksumSHA256
+    st, _, b_lp8 = c0.request("GET", f"/{m8_bkt}/mpu/ck-sha256.bin", query=f"uploadId={m8_uid}")
+    assert_eq(st, 200, "M8 ListParts")
+    lp8_xml = parse_xml(b_lp8)
+    assert_eq(lp8_xml.findtext("s3:ChecksumAlgorithm", namespaces=NS), "SHA256", "M8 ListParts ChecksumAlgorithm")
+    assert_eq(lp8_xml.findall("s3:Part", NS)[0].findtext("s3:ChecksumSHA256", namespaces=NS), mp1_sha, "M8 ListParts part 1 checksum")
+
+    # CompleteMultipartUpload with bad per-part checksum -> 400 BadDigest
+    bad_comp_xml = (
+        f"<CompleteMultipartUpload>"
+        f"<Part><PartNumber>1</PartNumber><ETag>{mp1_et}</ETag><ChecksumSHA256>{sha256_b64(b'bad')}</ChecksumSHA256></Part>"
+        f"<Part><PartNumber>2</PartNumber><ETag>{mp2_et}</ETag><ChecksumSHA256>{mp2_sha}</ChecksumSHA256></Part>"
+        f"</CompleteMultipartUpload>"
+    ).encode()
+    st, _, b_bc = c0.request("POST", f"/{m8_bkt}/mpu/ck-sha256.bin", query=f"uploadId={m8_uid}", body=bad_comp_xml)
+    assert_eq(st, 400, "M8 CompleteMultipartUpload bad part checksum -> 400")
+    assert_eq(parse_xml(b_bc).findtext("Code"), "BadDigest", "M8 CompleteMultipartUpload BadDigest")
+
+    good_comp_xml = (
+        f"<CompleteMultipartUpload>"
+        f"<Part><PartNumber>1</PartNumber><ETag>{mp1_et}</ETag><ChecksumSHA256>{mp1_sha}</ChecksumSHA256></Part>"
+        f"<Part><PartNumber>2</PartNumber><ETag>{mp2_et}</ETag><ChecksumSHA256>{mp2_sha}</ChecksumSHA256></Part>"
+        f"</CompleteMultipartUpload>"
+    ).encode()
+    st, h_comp8, b_comp8 = c_alt.request(
+        "POST",
+        f"/{m8_bkt}/mpu/ck-sha256.bin",
+        query=f"uploadId={m8_uid}",
+        body=good_comp_xml,
+        headers={"x-amz-checksum-sha256": want_comp_sha},
+    )
+    assert_eq(st, 200, "M8 CompleteMultipartUpload valid composite SHA256 via follower")
+    assert_eq(h_comp8.get("x-amz-checksum-sha256"), want_comp_sha, "M8 Complete composite header")
+    assert_eq(h_comp8.get("x-amz-checksum-type"), "COMPOSITE", "M8 Complete checksum type header")
+    comp8_xml = parse_xml(b_comp8)
+    assert_eq(comp8_xml.findtext("s3:ChecksumSHA256", namespaces=NS), want_comp_sha, "M8 Complete XML ChecksumSHA256")
+    comp8_etag = comp8_xml.findtext("s3:ETag", namespaces=NS)
+
+    # 6d. GetObjectAttributes (?attributes) via follower on single-part AND paginated multipart!
+    st, _, _ = c0.request("GET", f"/{m8_bkt}/algo/auto-crc32c.txt", query="attributes=")
+    assert_eq(st, 400, "M8 GetObjectAttributes missing x-amz-object-attributes -> 400")
+
+    st, h_attr1, b_attr1 = c_alt.request(
+        "GET",
+        f"/{m8_bkt}/algo/auto-crc32c.txt",
+        query=f"attributes=&versionId={auto_vid}",
+        headers={"x-amz-object-attributes": "ETag,Checksum,StorageClass,ObjectSize"},
+    )
+    assert_eq(st, 200, "M8 GetObjectAttributes single-part via follower")
+    assert_eq(h_attr1.get("x-amz-version-id"), auto_vid, "M8 GetObjectAttributes version-id header")
+    assert "last-modified" in h_attr1, "M8 GetObjectAttributes Last-Modified header"
+    a1 = parse_xml(b_attr1)
+    assert not a1.findtext("s3:ETag", namespaces=NS).startswith('"'), "M8 GetObjectAttributes ETag MUST be unquoted"
+    assert_eq(a1.findtext("s3:Checksum/s3:ChecksumCRC32C", namespaces=NS), "4waSgw==", "M8 GetObjectAttributes ChecksumCRC32C")
+    assert_eq(a1.findtext("s3:Checksum/s3:ChecksumType", namespaces=NS), "FULL_OBJECT", "M8 GetObjectAttributes ChecksumType")
+    assert_eq(a1.findtext("s3:StorageClass", namespaces=NS), "STANDARD", "M8 GetObjectAttributes StorageClass")
+    assert_eq(a1.findtext("s3:ObjectSize", namespaces=NS), str(len(ck_data)), "M8 GetObjectAttributes ObjectSize")
+
+    st, _, b_attr_p1 = c_alt.request(
+        "GET",
+        f"/{m8_bkt}/mpu/ck-sha256.bin",
+        query="attributes=",
+        headers={"x-amz-object-attributes": "ETag,Checksum,ObjectParts,ObjectSize", "x-amz-max-parts": "1"},
+    )
+    assert_eq(st, 200, "M8 GetObjectAttributes multipart page 1 via follower")
+    ap1 = parse_xml(b_attr_p1)
+    assert_eq(ap1.findtext("s3:ETag", namespaces=NS), comp8_etag.strip('"'), "M8 GetObjectAttributes multipart unquoted ETag")
+    assert_eq(ap1.findtext("s3:Checksum/s3:ChecksumSHA256", namespaces=NS), want_comp_sha.rsplit("-", 1)[0], "M8 GetObjectAttributes composite base64")
+    assert_eq(ap1.findtext("s3:Checksum/s3:ChecksumType", namespaces=NS), "COMPOSITE", "M8 GetObjectAttributes COMPOSITE")
+    assert_eq(ap1.findtext("s3:ObjectParts/s3:PartsCount", namespaces=NS), "2", "M8 ObjectParts PartsCount")
+    assert_eq(ap1.findtext("s3:ObjectParts/s3:IsTruncated", namespaces=NS), "true", "M8 ObjectParts page 1 truncated")
+    assert_eq(ap1.findtext("s3:ObjectParts/s3:NextPartNumberMarker", namespaces=NS), "1", "M8 ObjectParts NextPartNumberMarker")
+    assert_eq(len(ap1.findall("s3:ObjectParts/s3:Part", NS)), 1, "M8 ObjectParts page 1 count")
+    assert_eq(ap1.findtext("s3:ObjectParts/s3:Part/s3:ChecksumSHA256", namespaces=NS), mp1_sha, "M8 ObjectParts part 1 checksum")
+
+    st, _, b_attr_p2 = c0.request(
+        "GET",
+        f"/{m8_bkt}/mpu/ck-sha256.bin",
+        query="attributes=",
+        headers={"x-amz-object-attributes": "ObjectParts", "x-amz-max-parts": "1", "x-amz-part-number-marker": "1"},
+    )
+    assert_eq(st, 200, "M8 GetObjectAttributes multipart page 2")
+    ap2 = parse_xml(b_attr_p2)
+    assert_eq(ap2.findtext("s3:ObjectParts/s3:IsTruncated", namespaces=NS), "false", "M8 ObjectParts page 2 not truncated")
+    assert_eq(ap2.findtext("s3:ObjectParts/s3:Part/s3:PartNumber", namespaces=NS), "2", "M8 ObjectParts part 2 number")
+    assert_eq(ap2.findtext("s3:ObjectParts/s3:Part/s3:ChecksumSHA256", namespaces=NS), mp2_sha, "M8 ObjectParts part 2 checksum")
+
+    # Cleanup M8 bucket
+    st, _, b_m8_all = c0.request("GET", f"/{m8_bkt}", query="versions=")
+    m8_all = parse_xml(b_m8_all)
+    m8_del = [(v.findtext("s3:Key", namespaces=NS), v.findtext("s3:VersionId", namespaces=NS)) for v in m8_all.findall("s3:Version", NS)]
+    if m8_del:
+        m8_del_xml = ("<Delete>" + "".join(f"<Object><Key>{k}</Key><VersionId>{vid}</VersionId></Object>" for k, vid in m8_del) + "</Delete>").encode()
+        assert_eq(c0.request("POST", f"/{m8_bkt}", query="delete=", body=m8_del_xml)[0], 200, "Batch delete M8 bucket")
+    assert_eq(c0.request("DELETE", f"/{m8_bkt}")[0], 204, "Delete M8 bucket")
 
     # Cleanup all test buckets cleanly (including batch versioned DeleteObjects!)
     st, _, b_lv_all = c0.request("GET", f"/{ver_bkt}", query="versions=")

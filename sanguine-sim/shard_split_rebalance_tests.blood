@@ -1,0 +1,1384 @@
+namespace sanguine_sim
+
+// Tier-1 Multi-Raft Deterministic Simulation Proofs:
+//   - Online Hash-Range Splitting (`ShardMap` + `S3State.split_by_hash_range`)
+//   - Raft `TimeoutNow` Leadership Transfer
+//   - Shard Replica-Set Rebalancing via Raft §6 Joint Consensus
+//   - Cross-Shard Linearizability & Union-Set Blob GC Under Crashes & Asymmetric Partitions
+
+priv struct ShardSimNode {
+    id: u64,
+    alive: bool,
+    base_cfg: sanguine_raft.RaftConfig,
+    data_dir: str,
+    mr: sanguine_raft.MultiRaftNode,
+    stores: Map<u64, sanguine_store.LocalStore>,
+    s3_groups: Map<u64, sanguine_core.S3State>,
+    snapshots_taken: u64,
+    snapshots_installed: u64,
+}
+
+priv struct ShardNetPolicy {
+    // Directed edges `(from, to)` encoded as `from * 100 + to` that are dropped (asymmetric partitions!).
+    dropped_edges: Set<u64>,
+}
+
+priv fn ShardNetPolicy.open() -> ShardNetPolicy {
+    ShardNetPolicy { dropped_edges: Set.new() }
+}
+
+priv fn ShardNetPolicy.drop_edge(mut p: ShardNetPolicy, from: u64, to: u64) {
+    let _ = p.dropped_edges.insert(from * 100u64 + to)
+}
+
+priv fn ShardNetPolicy.heal_all(mut p: ShardNetPolicy) {
+    p.dropped_edges = Set.new()
+}
+
+priv fn ShardNetPolicy.allows(p: ShardNetPolicy, from: u64, to: u64) -> bool {
+    !p.dropped_edges.contains(from * 100u64 + to)
+}
+
+@overflow(wrap)
+priv fn shard_sim_prng_next(mut state: u64) -> u64 {
+    let x: u64 = if state == 0u64 { 0x9e3779b97f4a7c15u64 } else { state }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn shard_sim_decode_s3_snap(data: [u8]) -> Option<sanguine_core.S3State> {
+    try {
+        .Some(sanguine_core.decode_s3_state_snapshot(data)?)
+    } catch {
+        sanguine_core.SnapshotCodecError.Truncated => .None,
+        sanguine_core.SnapshotCodecError.BadMagic => .None,
+        sanguine_core.SnapshotCodecError.UnsupportedVersion => .None,
+        sanguine_core.SnapshotCodecError.ChecksumMismatch => .None,
+        sanguine_core.SnapshotCodecError.InvalidUtf8 => .None,
+    }
+}
+
+priv fn shard_sim_open_node(
+    id: u64,
+    data_dir: str,
+    init_cfg: sanguine_raft.ClusterConfig,
+    default_sm: sanguine_raft.ShardMap,
+    seed: u64,
+) -> ShardSimNode needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    let base_cfg: sanguine_raft.RaftConfig = sanguine_raft.RaftConfig {
+        id,
+        election_timeout_min: 6u64,
+        election_timeout_max: 8u64,
+        heartbeat_interval: 1u64,
+        max_entries_per_append: 64u64,
+        bugs: sanguine_raft.RaftBugs.none(),
+    }
+    let sm: sanguine_raft.ShardMap = match sanguine_store.load_shard_map(data_dir)? {
+        .Some(loaded) => move loaded,
+        .None => default_sm.clone(),
+    }
+    let groups: Map<u64, sanguine_raft.RaftNode> = Map.new()
+    let stores: Map<u64, sanguine_store.LocalStore> = Map.new()
+    let s3_groups: Map<u64, sanguine_core.S3State> = Map.new()
+    let voters: Vec<u64> = init_cfg.all_voters()
+
+    for gid in sm.group_ids() {
+        let (st, rec) = sanguine_store.LocalStore.open_group(data_dir, gid)?
+        let s3_init: sanguine_core.S3State = match rec.snapshot {
+            .Some(sn) => match shard_sim_decode_s3_snap(sn.data.view_of()) {
+                .Some(s) => move s,
+                .None => sanguine_core.S3State.new(),
+            },
+            .None => sanguine_core.S3State.new(),
+        }
+        let gcfg: sanguine_raft.RaftConfig = sanguine_raft.make_group_raft_config(base_cfg, voters, gid)
+        let rn: sanguine_raft.RaftNode = sanguine_raft.RaftNode.recover_with_config(
+            gcfg,
+            init_cfg,
+            rec.hard_state,
+            move rec.snapshot,
+            move rec.log,
+            seed + gid * 37u64,
+        )
+        groups.insert(gid, move rn)
+        stores.insert(gid, move st)
+        s3_groups.insert(gid, move s3_init)
+    }
+
+    ShardSimNode {
+        id,
+        alive: true,
+        base_cfg,
+        data_dir: data_dir.clone(),
+        mr: sanguine_raft.MultiRaftNode {
+            self_id: id,
+            shard_map: move sm,
+            groups: move groups,
+        },
+        stores: move stores,
+        s3_groups: move s3_groups,
+        snapshots_taken: 0u64,
+        snapshots_installed: 0u64,
+    }
+}
+
+// Applies a single group's `StepOutput` durably to `SimDisk` + `S3State`, executing deterministic
+// `SplitShard` markers atomically and rejecting stale-epoch out-of-range key commands.
+priv fn shard_sim_persist_and_apply(
+    mut node: ShardSimNode,
+    gid: u64,
+    out: sanguine_raft.StepOutput,
+    mut net: Vec<sanguine_raft.Envelope>,
+    snapshot_threshold: u64,
+    mut rejected_stale_count: u64,
+) needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    if node.stores.remove(gid) is .Some(st) {
+        if out.persist_hard_state is .Some(hs) {
+            st.save_hard_state(hs)?
+        }
+        if out.install_snapshot is .Some(snap) {
+            if node.mr.groups.get_view(gid) is .Some(rn) {
+                st.save_snapshot_and_compact(snap.clone(), rn.log)?
+            }
+            if shard_sim_decode_s3_snap(snap.data.view_of()) is .Some(new_s3) {
+                node.s3_groups.insert(gid, move new_s3)
+                node.snapshots_installed += 1u64
+            }
+        } else if out.persist_log_from is .Some(from_idx) {
+            if node.mr.groups.get_view(gid) is .Some(rn) {
+                st.persist_log(rn.log, from_idx)?
+            }
+        }
+        node.stores.insert(gid, move st)
+    }
+
+    if !out.committed_entries.is_empty() {
+        let max_idx: u64 = 0u64
+        for e in out.committed_entries {
+            if e.index > max_idx {
+                max_idx = e.index
+            }
+            if e.kind != .Normal || e.data.is_empty() {
+                continue
+            }
+            let cmd_opt: Option<sanguine_core.S3Command> = try {
+                .Some(sanguine_core.decode_s3_command(e.data.view_of())?)
+            } catch {
+                sanguine_core.CommandCodecError.Truncated => .None,
+                sanguine_core.CommandCodecError.InvalidTag => .None,
+                sanguine_core.CommandCodecError.InvalidUtf8 => .None,
+            }
+            let .Some(cmd) = move cmd_opt else {
+                continue
+            }
+            match move cmd {
+                .SplitShard {
+                    expected_epoch,
+                    new_epoch,
+                    source_group_id,
+                    new_group_id,
+                    start_hash,
+                    split_hash,
+                    end_hash,
+                } => {
+                    if source_group_id == gid {
+                        let (left_s3, right_s3): (sanguine_core.S3State, sanguine_core.S3State) =
+                            if node.s3_groups.remove(gid) is .Some(src_s3) {
+                                src_s3.split_by_hash_range(start_hash, split_hash, end_hash)
+                            } else {
+                                (sanguine_core.S3State.new(), sanguine_core.S3State.new())
+                            }
+                        let right_snap_bytes: Vec<u8> = sanguine_core.encode_s3_state_snapshot(right_s3)
+                        let src_cfg: sanguine_raft.ClusterConfig = match node.mr.groups.get_view(gid) {
+                            .Some(rn) => rn.committed_config.clone(),
+                            .None => sanguine_raft.ClusterConfig.single([1u64, 2u64, 3u64]),
+                        }
+
+                        if !node.mr.groups.contains(new_group_id) {
+                            let (child_store, child_rec) = sanguine_store.LocalStore.open_group(node.data_dir, new_group_id)?
+                            let child_snap_opt: Option<sanguine_raft.Snapshot> =
+                                if child_rec.snapshot.is_none() && child_rec.log.is_empty() {
+                                    let init_hs: sanguine_raft.HardState = sanguine_raft.HardState {
+                                        current_term: 1u64,
+                                        voted_for: .None,
+                                    }
+                                    let init_snap: sanguine_raft.Snapshot = sanguine_raft.Snapshot {
+                                        last_included_index: 1u64,
+                                        last_included_term: 1u64,
+                                        data: move right_snap_bytes,
+                                        config: .Some(src_cfg.clone()),
+                                    }
+                                    child_store.save_hard_state(init_hs)?
+                                    child_store.save_snapshot_and_compact(init_snap.clone(), [])?
+                                    .Some(move init_snap)
+                                } else {
+                                    move child_rec.snapshot
+                                }
+                            let spec: sanguine_raft.ShardSplitSpec = sanguine_raft.ShardSplitSpec {
+                                expected_epoch,
+                                new_epoch,
+                                source_group_id,
+                                new_group_id,
+                                start_hash,
+                                split_hash,
+                                end_hash,
+                            }
+                            if node.mr.shard_map.epoch < new_epoch {
+                                let _ = node.mr.apply_shard_split(
+                                    node.base_cfg,
+                                    src_cfg,
+                                    spec,
+                                    move child_snap_opt,
+                                    node.id * 997u64 + new_group_id,
+                                )
+                            } else {
+                                let _ = node.mr.spawn_group(
+                                    node.base_cfg,
+                                    src_cfg,
+                                    new_group_id,
+                                    move child_snap_opt,
+                                    node.id * 997u64 + new_group_id,
+                                )
+                            }
+                            node.stores.insert(new_group_id, move child_store)
+                            node.s3_groups.insert(new_group_id, move right_s3)
+                            sanguine_store.save_shard_map(node.data_dir, node.mr.shard_map.clone())?
+                        }
+                        node.s3_groups.insert(gid, move left_s3)
+                    }
+                },
+                other_cmd => {
+                    let in_range: bool = match node.mr.shard_map.find_range(gid) {
+                        .Some(rng) => sanguine_core.s3_command_in_hash_range(other_cmd, rng.start_hash, rng.end_hash),
+                        .None => true,
+                    }
+                    if !in_range {
+                        rejected_stale_count += 1u64
+                    } else if node.s3_groups.remove(gid) is .Some(s3) {
+                        let _ = s3.apply(move other_cmd)
+                        node.s3_groups.insert(gid, move s3)
+                    }
+                },
+            }
+        }
+        if max_idx > 0u64 {
+            let _ = node.mr.mark_applied(gid, max_idx)
+        }
+    }
+
+    // Optional log compaction into snapshot when threshold exceeded.
+    if snapshot_threshold > 0u64 {
+        let should_compact: bool = match node.mr.groups.get_view(gid) {
+            .Some(rn) => rn.log.len() >= snapshot_threshold
+                && rn.applied_index > rn.snapshot_index
+                && (rn.applied_index - rn.snapshot_index) >= snapshot_threshold,
+            .None => false,
+        }
+        if should_compact {
+            let snap_bytes_opt: Option<Vec<u8>> = match node.s3_groups.get_view(gid) {
+                .Some(s3) => .Some(sanguine_core.encode_s3_state_snapshot(s3)),
+                .None => .None,
+            }
+            if move snap_bytes_opt is .Some(sbytes) {
+                if node.mr.groups.remove(gid) is .Some(rn) {
+                    let target_idx: u64 = rn.applied_index
+                    if rn.compact_to(target_idx, move sbytes) is .Some(snap) {
+                        if node.stores.remove(gid) is .Some(st) {
+                            st.save_snapshot_and_compact(snap, rn.log)?
+                            node.stores.insert(gid, move st)
+                        }
+                        node.snapshots_taken += 1u64
+                    }
+                    node.mr.groups.insert(gid, move rn)
+                }
+            }
+        }
+    }
+
+    for env in out.messages {
+        let wire: Vec<u8> = sanguine_raft.encode_envelope(env)
+        let decoded_opt: Option<sanguine_raft.Envelope> = try {
+            .Some(sanguine_raft.decode_envelope(wire.view_of())?)
+        } catch {
+            sanguine_raft.CodecError.Truncated => .None,
+            sanguine_raft.CodecError.BadMagic => .None,
+            sanguine_raft.CodecError.ChecksumMismatch => .None,
+            sanguine_raft.CodecError.InvalidTag => .None,
+        }
+        if move decoded_opt is .Some(dec) {
+            net.push(move dec)
+        }
+    }
+}
+
+priv fn shard_sim_drain_net(
+    mut nodes: Map<u64, ShardSimNode>,
+    mut net: Vec<sanguine_raft.Envelope>,
+    policy: ShardNetPolicy,
+    snapshot_threshold: u64,
+    mut rejected_stale: u64,
+) needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    let rounds: u64 = 0u64
+    while !net.is_empty() && rounds < 48u64 {
+        rounds += 1u64
+        let batch: Vec<sanguine_raft.Envelope> = std.mem.replace<Vec<sanguine_raft.Envelope>>(mut net, [])
+        for env in move batch {
+            if !policy.allows(env.from, env.to) {
+                continue
+            }
+            let target: u64 = env.to
+            if nodes.remove(target) is .Some(node) {
+                if node.alive {
+                    let (gid, out) = node.mr.step(move env)
+                    shard_sim_persist_and_apply(mut node, gid, out, mut net, snapshot_threshold, mut rejected_stale)?
+                }
+                nodes.insert(target, move node)
+            }
+        }
+    }
+}
+
+priv fn shard_sim_tick_cluster(
+    mut nodes: Map<u64, ShardSimNode>,
+    mut net: Vec<sanguine_raft.Envelope>,
+    policy: ShardNetPolicy,
+    node_count: u64,
+    ticks: u64,
+    seed_base: u64,
+    snapshot_threshold: u64,
+    mut rejected_stale: u64,
+) needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    for t in 0u64..ticks {
+        for id in 1u64..=node_count {
+            if nodes.remove(id) is .Some(node) {
+                if node.alive {
+                    let outs: Vec<(u64, sanguine_raft.StepOutput)> = node.mr.tick_all(seed_base + t * 29u64 + id)
+                    for (gid, out) in move outs {
+                        shard_sim_persist_and_apply(mut node, gid, out, mut net, snapshot_threshold, mut rejected_stale)?
+                    }
+                }
+                nodes.insert(id, move node)
+            }
+        }
+        shard_sim_drain_net(mut nodes, mut net, policy, snapshot_threshold, mut rejected_stale)?
+    }
+}
+
+priv fn shard_sim_find_leader(nodes: Map<u64, ShardSimNode>, node_count: u64, gid: u64) -> Option<u64> {
+    let best_term: u64 = 0u64
+    let best_id: Option<u64> = .None
+    for id in 1u64..=node_count {
+        if nodes.get_view(id) is .Some(n) {
+            if n.alive && n.mr.role_of(gid) == .Some(.Leader) {
+                let term: u64 = match n.mr.groups.get_view(gid) {
+                    .Some(rn) => rn.current_term,
+                    .None => 0u64,
+                }
+                if best_id.is_none() || term > best_term {
+                    best_term = term
+                    best_id = .Some(id)
+                }
+            }
+        }
+    }
+    best_id
+}
+
+priv fn shard_sim_propose_group(
+    mut nodes: Map<u64, ShardSimNode>,
+    mut net: Vec<sanguine_raft.Envelope>,
+    policy: ShardNetPolicy,
+    node_count: u64,
+    gid: u64,
+    move cmd: sanguine_core.S3Command,
+    snapshot_threshold: u64,
+    mut rejected_stale: u64,
+) -> bool needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    let .Some(lid) = shard_sim_find_leader(nodes, node_count, gid) else {
+        return false
+    }
+    let before_commit: u64 = match nodes.get_view(lid) {
+        .Some(n) => match n.mr.groups.get_view(gid) {
+            .Some(rn) => rn.commit_index,
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    let bytes: Vec<u8> = sanguine_core.encode_s3_command(cmd)
+    let proposed_idx: u64 = 0u64
+    if nodes.remove(lid) is .Some(leader) {
+        match leader.mr.propose(gid, move bytes) {
+            .Ok((idx, out)) => {
+                proposed_idx = idx
+                shard_sim_persist_and_apply(mut leader, gid, out, mut net, snapshot_threshold, mut rejected_stale)?
+            },
+            .Err(_) => (),
+        }
+        nodes.insert(lid, move leader)
+    }
+    if proposed_idx == 0u64 {
+        return false
+    }
+    shard_sim_drain_net(mut nodes, mut net, policy, snapshot_threshold, mut rejected_stale)?
+    shard_sim_tick_cluster(mut nodes, mut net, policy, node_count, 3u64, 7000u64 + proposed_idx, snapshot_threshold, mut rejected_stale)?
+    let after_commit: u64 = match nodes.get_view(lid) {
+        .Some(n) => match n.mr.groups.get_view(gid) {
+            .Some(rn) => rn.commit_index,
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+    after_commit >= proposed_idx && after_commit > before_commit
+}
+
+priv fn shard_sim_sync_shard_map_to_non_voters(
+    mut nodes: Map<u64, ShardSimNode>,
+    node_count: u64,
+    sm: sanguine_raft.ShardMap,
+    voters_hint: Vec<u64>,
+) needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    let init_cfg: sanguine_raft.ClusterConfig = sanguine_raft.ClusterConfig.single(voters_hint)
+    for id in 1u64..=node_count {
+        if nodes.remove(id) is .Some(n) {
+            if n.alive && n.mr.shard_map.epoch < sm.epoch {
+                n.mr.shard_map = sm.clone()
+                for gid in sm.group_ids() {
+                    if !n.mr.groups.contains(gid) {
+                        let (st, rec) = sanguine_store.LocalStore.open_group(n.data_dir, gid)?
+                        let _ = n.mr.spawn_group(n.base_cfg, init_cfg, gid, move rec.snapshot, n.id * 401u64 + gid)
+                        n.stores.insert(gid, move st)
+                        n.s3_groups.insert(gid, sanguine_core.S3State.new())
+                    }
+                }
+                sanguine_store.save_shard_map(n.data_dir, sm)?
+            }
+            nodes.insert(id, move n)
+        }
+    }
+}
+
+priv fn shard_sim_union_referenced_digests(node: ShardSimNode) -> Set<str> {
+    let u: Set<str> = Set.new()
+    for gid in node.mr.shard_map.group_ids() {
+        if node.s3_groups.get_view(gid) is .Some(s3) {
+            let refs: Set<str> = s3.referenced_blob_digests()
+            for d in refs.items_view() {
+                let _ = u.insert(d.clone())
+            }
+        }
+    }
+    u
+}
+
+// Test 1: Hash parity & pure S3State.split_by_hash_range exact partition proof
+
+test "multi-raft: hash_object_key parity and S3State.split_by_hash_range exact partition invariants" {
+    for i in 0u64..500u64 {
+        let b: str = "bucket-${i % 7u64}"
+        let k: str = "dir/${i % 13u64}/obj-$i.bin"
+        assert sanguine_core.hash_object_key(b, k) == sanguine_raft.hash_object_key(b, k)
+    }
+
+    let s: sanguine_core.S3State = sanguine_core.S3State.new()
+    assert s.create_bucket("ver-bucket", "sanguine").is_ok()
+    assert s.put_bucket_versioning("ver-bucket", .Enabled).is_ok()
+    assert s.put_bucket_lifecycle("ver-bucket", [
+        sanguine_core.LifecycleRule {
+            id: "expire-old",
+            status: .Enabled,
+            filter: sanguine_core.LifecycleFilter { prefix: "logs/" },
+            expiration: .Some(sanguine_core.LifecycleExpiration { days: .Some(7u64) }),
+        },
+    ]).is_ok()
+    assert s.create_bucket("plain-bucket", "sanguine").is_ok()
+
+    for i in 0u64..60u64 {
+        let k: str = "logs/item-$i/data"
+        let b1: Vec<u8> = std.bytes.of_str("v1-$i")
+        let d1: str = sanguine_core.sha256_hex(b1.view_of())
+        let e1: str = sanguine_core.etag_from_bytes(b1.view_of())
+        assert s.put_object_ref_full(
+            "ver-bucket",
+            k,
+            d1,
+            b1.len(),
+            e1,
+            "text/plain",
+            1000u64 + i,
+            sanguine_core.WritePreconditions {},
+            [sanguine_core.ObjectTag { key: "env", value: "sim" }],
+        ).is_ok()
+        let b2: Vec<u8> = std.bytes.of_str("v2-$i")
+        let d2: str = sanguine_core.sha256_hex(b2.view_of())
+        let e2: str = sanguine_core.etag_from_bytes(b2.view_of())
+        assert s.put_object_ref_full(
+            "ver-bucket",
+            k,
+            d2,
+            b2.len(),
+            e2,
+            "text/plain",
+            2000u64 + i,
+            sanguine_core.WritePreconditions {},
+            [],
+        ).is_ok()
+        if i % 5u64 == 0u64 {
+            assert s.delete_object("ver-bucket", k).is_ok()
+        }
+        assert s.put_object("plain-bucket", "p-$i", std.bytes.of_str("plain-$i"), "application/octet-stream").is_ok()
+    }
+
+    // Add 16 in-flight multipart uploads with uploaded parts.
+    for i in 0u64..16u64 {
+        let uk: str = "mp/upload-$i"
+        let uid: str = "uid-$i"
+        assert s.create_multipart_upload("plain-bucket", uk, uid, "application/octet-stream", 1500u64).is_ok()
+        let pbody: Vec<u8> = std.bytes.of_str("part1-$i")
+        let pdig: str = sanguine_core.sha256_hex(pbody.view_of())
+        let petag: str = sanguine_core.etag_from_bytes(pbody.view_of())
+        assert s.upload_part_ref("plain-bucket", uk, uid, 1u32, pdig, pbody.len(), petag, 1501u64).is_ok()
+    }
+
+    let orig_refs: Set<str> = s.referenced_blob_digests()
+    let orig_seq: u64 = s.next_version_seq
+    let sm1: sanguine_raft.ShardMap = sanguine_raft.ShardMap.single()
+    let spec: sanguine_raft.ShardSplitSpec = match sm1.plan_split(0u64) {
+        .Ok(sp) => sp,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    let (left, right) = s.split_by_hash_range(spec.start_hash, spec.split_hash, spec.end_hash)
+    assert left.check_invariants()
+    assert right.check_invariants()
+    assert left.next_version_seq == orig_seq
+    assert right.next_version_seq == orig_seq
+
+    // Bucket catalog (versioning & lifecycle) preserved identically on both halves.
+    assert left.get_bucket_versioning("ver-bucket") == .Ok(.Enabled)
+    assert right.get_bucket_versioning("ver-bucket") == .Ok(.Enabled)
+    assert left.get_bucket_lifecycle("ver-bucket").is_ok()
+    assert right.get_bucket_lifecycle("ver-bucket").is_ok()
+    assert left.head_bucket("plain-bucket").is_ok()
+    assert right.head_bucket("plain-bucket").is_ok()
+
+    // Exact disjoint key partition + preserved versions/delete markers.
+    let left_cnt: u64 = 0u64
+    let right_cnt: u64 = 0u64
+    for i in 0u64..60u64 {
+        let k: str = "logs/item-$i/data"
+        let h: u64 = sanguine_core.hash_object_key("ver-bucket", k)
+        let in_left: bool = h <= spec.split_hash
+        if in_left {
+            left_cnt += 1u64
+            let lv = left.list_object_versions("ver-bucket", sanguine_core.ListObjectVersionsOptions { prefix: k.clone() })
+            let rv = right.list_object_versions("ver-bucket", sanguine_core.ListObjectVersionsOptions { prefix: k.clone() })
+            match (lv, rv) {
+                (.Ok(lr), .Ok(rr)) => {
+                    assert lr.versions.len() >= 2u64
+                    assert rr.versions.is_empty() && rr.delete_markers.is_empty()
+                },
+                _ => assert false,
+            }
+        } else {
+            right_cnt += 1u64
+            let lv = left.list_object_versions("ver-bucket", sanguine_core.ListObjectVersionsOptions { prefix: k.clone() })
+            let rv = right.list_object_versions("ver-bucket", sanguine_core.ListObjectVersionsOptions { prefix: k.clone() })
+            match (lv, rv) {
+                (.Ok(lr), .Ok(rr)) => {
+                    assert rr.versions.len() >= 2u64
+                    assert lr.versions.is_empty() && lr.delete_markers.is_empty()
+                },
+                _ => assert false,
+            }
+        }
+    }
+    assert left_cnt > 10u64 && right_cnt > 10u64
+
+    // In-flight multipart uploads partitioned cleanly and remain completable on their owning half.
+    for i in 0u64..16u64 {
+        let uk: str = "mp/upload-$i"
+        let uid: str = "uid-$i"
+        let h: u64 = sanguine_core.hash_object_key("plain-bucket", uk)
+        if h <= spec.split_hash {
+            assert left.list_parts("plain-bucket", uk, uid, sanguine_core.ListPartsOptions {}).is_ok()
+            assert right.list_parts("plain-bucket", uk, uid, sanguine_core.ListPartsOptions {}) is .Err(.NoSuchUpload)
+        } else {
+            assert right.list_parts("plain-bucket", uk, uid, sanguine_core.ListPartsOptions {}).is_ok()
+            assert left.list_parts("plain-bucket", uk, uid, sanguine_core.ListPartsOptions {}) is .Err(.NoSuchUpload)
+        }
+    }
+
+    // Union of referenced blob digests across left & right equals exact original set (zero GC loss).
+    let union_refs: Set<str> = left.referenced_blob_digests()
+    for d in right.referenced_blob_digests().items_view() {
+        let _ = union_refs.insert(d.clone())
+    }
+    assert union_refs.len() == orig_refs.len()
+    for d in orig_refs.items_view() {
+        assert union_refs.contains(d)
+    }
+}
+
+// Test 2: Online Range Split, Unrelated Shard Non-Blocking, Stale Epoch Retry,
+//         In-Flight Multipart Completion & Recursive Split
+
+test "multi-raft: online range split with unrelated shard writes, stale-epoch rejection, and multipart completion" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let init_cfg: sanguine_raft.ClusterConfig = sanguine_raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let sm0: sanguine_raft.ShardMap = sanguine_raft.ShardMap.uniform(3u64)
+        let nodes: Map<u64, ShardSimNode> = Map.new()
+        let net: Vec<sanguine_raft.Envelope> = []
+        let policy: ShardNetPolicy = ShardNetPolicy.open()
+        let rejected_stale: u64 = 0u64
+
+        for id in 1u64..=3u64 {
+            nodes.insert(id, shard_sim_open_node(id, "/split-n$id", init_cfg, sm0, id * 131u64)?)
+        }
+
+        shard_sim_tick_cluster(mut nodes, mut net, policy, 3u64, 25u64, 100u64, 0u64, mut rejected_stale)?
+        for gid in 0u64..3u64 {
+            assert shard_sim_find_leader(nodes, 3u64, gid).is_some()
+            assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, gid, .CreateBucket { bucket: "bucket1", owner: "sanguine" }, 0u64, mut rejected_stale)?
+        }
+
+        // Write 45 keys and track expected values + find keys belonging to Group 1.
+        let oracle: Map<str, Vec<u8>> = Map.new()
+        let g1_keys: Vec<str> = []
+        for i in 0u64..45u64 {
+            let k: str = "obj-$i"
+            let v: Vec<u8> = std.bytes.of_str("val-$i")
+            let gid: u64 = sm0.route_key("bucket1", k)
+            if gid == 1u64 {
+                g1_keys.push(k.clone())
+            }
+            assert shard_sim_propose_group(
+                mut nodes,
+                mut net,
+                policy,
+                3u64,
+                gid,
+                .PutObject { bucket: "bucket1", key: k.clone(), body: v.clone(), content_type: "text/plain" },
+                0u64,
+                mut rejected_stale,
+            )?
+            oracle.insert(k, move v)
+        }
+        assert g1_keys.len() >= 6u64
+
+        // Initiate in-flight multipart uploads on Group 1 keys (half will land on Group 1, half on Group 3 after split).
+        let mp_uploads: Vec<(str, str, str)> = []
+        for i in 0u64..12u64 {
+            let mk: str = "mp-g1-$i"
+            if sm0.route_key("bucket1", mk) != 1u64 {
+                continue
+            }
+            let uid: str = "up-$i"
+            let p1: Vec<u8> = std.bytes.of_str("part1-$i-")
+            let p1_etag: str = sanguine_core.etag_from_bytes(p1.view_of())
+            assert shard_sim_propose_group(
+                mut nodes,
+                mut net,
+                policy,
+                3u64,
+                1u64,
+                .CreateMultipartUpload { bucket: "bucket1", key: mk.clone(), upload_id: uid.clone(), content_type: "text/plain" },
+                0u64,
+                mut rejected_stale,
+            )?
+            assert shard_sim_propose_group(
+                mut nodes,
+                mut net,
+                policy,
+                3u64,
+                1u64,
+                .UploadPart { bucket: "bucket1", key: mk.clone(), upload_id: uid.clone(), part_number: 1u32, body: move p1 },
+                0u64,
+                mut rejected_stale,
+            )?
+            mp_uploads.push((mk, uid, p1_etag))
+        }
+
+        // Plan & commit SplitShard on Group 1 (epoch 1 -> 2, spawning Group 3) WITHOUT blocking Groups 0 or 2!
+        let spec1: sanguine_raft.ShardSplitSpec = match sm0.plan_split(1u64) {
+            .Ok(sp) => sp,
+            .Err(_) => { assert false; return },
+        }
+        assert shard_sim_propose_group(
+            mut nodes,
+            mut net,
+            policy,
+            3u64,
+            1u64,
+            .SplitShard {
+                expected_epoch: spec1.expected_epoch,
+                new_epoch: spec1.new_epoch,
+                source_group_id: spec1.source_group_id,
+                new_group_id: spec1.new_group_id,
+                start_hash: spec1.start_hash,
+                split_hash: spec1.split_hash,
+                end_hash: spec1.end_hash,
+            },
+            0u64,
+            mut rejected_stale,
+        )?
+
+        // Unrelated shards (Group 0 & Group 2) continue serving writes immediately during/after Group 1 split.
+        for u_i in 0u64..10u64 {
+            let uk: str = "unrelated-$u_i"
+            let ugid: u64 = sm0.route_key("bucket1", uk)
+            if ugid == 0u64 || ugid == 2u64 {
+                let uv: Vec<u8> = std.bytes.of_str("unblocked-$u_i")
+                assert shard_sim_propose_group(
+                    mut nodes,
+                    mut net,
+                    policy,
+                    3u64,
+                    ugid,
+                    .PutObject { bucket: "bucket1", key: uk.clone(), body: uv.clone(), content_type: "text/plain" },
+                    0u64,
+                    mut rejected_stale,
+                )?
+                oracle.insert(uk, move uv)
+            }
+        }
+
+        // Tick until newly spawned Group 3 elects a leader.
+        shard_sim_tick_cluster(mut nodes, mut net, policy, 3u64, 25u64, 2000u64, 0u64, mut rejected_stale)?
+        assert shard_sim_find_leader(nodes, 3u64, 3u64).is_some()
+
+        let sm2: sanguine_raft.ShardMap = match nodes.get_view(1u64) {
+            .Some(n) => n.mr.shard_map.clone(),
+            .None => { assert false; return },
+        }
+        assert sm2.epoch == 2u64
+        assert sm2.shards.len() == 4u64
+        assert sm2.validate_invariants()
+
+        // Prove stale-epoch routing protection: send a key belonging to Group 3 into Group 1;
+        // every replica MUST reject it deterministically without mutating Group 1, then reroute to Group 3!
+        let moved_key: str = ""
+        for k in g1_keys {
+            if sm2.route_key("bucket1", k) == 3u64 {
+                moved_key = k.clone()
+                break
+            }
+        }
+        assert !moved_key.is_empty()
+        let before_rej: u64 = rejected_stale
+        let new_val: Vec<u8> = std.bytes.of_str("post-split-moved-val")
+        assert shard_sim_propose_group(
+            mut nodes,
+            mut net,
+            policy,
+            3u64,
+            1u64,
+            .PutObject { bucket: "bucket1", key: moved_key.clone(), body: new_val.clone(), content_type: "text/plain" },
+            0u64,
+            mut rejected_stale,
+        )?
+        assert rejected_stale > before_rej
+        // Group 1 must NOT hold `moved_key`!
+        for id in 1u64..=3u64 {
+            let .Some(n) = nodes.get_view(id) else { assert false; return }
+            let .Some(s1) = n.s3_groups.get_view(1u64) else { assert false; return }
+            assert s1.head_object("bucket1", moved_key) is .Err(.NoSuchKey)
+        }
+        // Reroute to Group 3 (epoch 2) and commit cleanly.
+        assert shard_sim_propose_group(
+            mut nodes,
+            mut net,
+            policy,
+            3u64,
+            3u64,
+            .PutObject { bucket: "bucket1", key: moved_key.clone(), body: new_val.clone(), content_type: "text/plain" },
+            0u64,
+            mut rejected_stale,
+        )?
+        oracle.insert(moved_key, move new_val)
+
+        // Complete all pre-split in-flight multipart uploads on their post-split owning shard (Group 1 or Group 3).
+        for (mk, uid, p1_etag) in mp_uploads {
+            let owner_gid: u64 = sm2.route_key("bucket1", mk)
+            assert owner_gid == 1u64 || owner_gid == 3u64
+            let p2: Vec<u8> = std.bytes.of_str("part2-done")
+            let p2_etag: str = sanguine_core.etag_from_bytes(p2.view_of())
+            assert shard_sim_propose_group(
+                mut nodes,
+                mut net,
+                policy,
+                3u64,
+                owner_gid,
+                .UploadPart { bucket: "bucket1", key: mk.clone(), upload_id: uid.clone(), part_number: 2u32, body: move p2 },
+                0u64,
+                mut rejected_stale,
+            )?
+            assert shard_sim_propose_group(
+                mut nodes,
+                mut net,
+                policy,
+                3u64,
+                owner_gid,
+                .CompleteMultipartUpload {
+                    bucket: "bucket1",
+                    key: mk.clone(),
+                    upload_id: uid.clone(),
+                    parts: [
+                        sanguine_core.CompletePartInput { part_number: 1u32, etag: p1_etag.clone() },
+                        sanguine_core.CompletePartInput { part_number: 2u32, etag: p2_etag },
+                    ],
+                },
+                0u64,
+                mut rejected_stale,
+            )?
+            // Verify completed object exists on owner_gid.
+            let .Some(n1) = nodes.get_view(1u64) else { assert false; return }
+            let .Some(sg) = n1.s3_groups.get_view(owner_gid) else { assert false; return }
+            assert sg.head_object("bucket1", mk).is_ok()
+        }
+
+        // Recursive second split: split Group 3 -> Group 3 + Group 4 (epoch 3).
+        let spec2: sanguine_raft.ShardSplitSpec = match sm2.plan_split(3u64) {
+            .Ok(sp) => sp,
+            .Err(_) => { assert false; return },
+        }
+        assert shard_sim_propose_group(
+            mut nodes,
+            mut net,
+            policy,
+            3u64,
+            3u64,
+            .SplitShard {
+                expected_epoch: spec2.expected_epoch,
+                new_epoch: spec2.new_epoch,
+                source_group_id: spec2.source_group_id,
+                new_group_id: spec2.new_group_id,
+                start_hash: spec2.start_hash,
+                split_hash: spec2.split_hash,
+                end_hash: spec2.end_hash,
+            },
+            0u64,
+            mut rejected_stale,
+        )?
+        shard_sim_tick_cluster(mut nodes, mut net, policy, 3u64, 25u64, 3000u64, 0u64, mut rejected_stale)?
+        assert shard_sim_find_leader(nodes, 3u64, 4u64).is_some()
+
+        let sm3: sanguine_raft.ShardMap = match nodes.get_view(1u64) {
+            .Some(n) => n.mr.shard_map.clone(),
+            .None => { assert false; return },
+        }
+        assert sm3.epoch == 3u64 && sm3.shards.len() == 5u64 && sm3.validate_invariants()
+
+        // Verify EVERY oracle key matches exact value on its owning shard and is absent from all other shards across all 3 nodes.
+        for id in 1u64..=3u64 {
+            let .Some(n) = nodes.get_view(id) else { assert false; return }
+            assert n.mr.shard_map == sm3
+            for k in oracle.keys_view() {
+                let .Some(want) = oracle.get_view(k) else { continue }
+                let owner: u64 = sm3.route_key("bucket1", k)
+                for gid in sm3.group_ids() {
+                    let .Some(sg) = n.s3_groups.get_view(gid) else { assert false; return }
+                    if gid == owner {
+                        match sg.get_object("bucket1", k) {
+                            .Ok(obj) => assert obj.body.view_of() == want.view_of(),
+                            .Err(_) => assert false,
+                        }
+                    } else {
+                        assert sg.head_object("bucket1", k) is .Err(.NoSuchKey)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Test 3: Raft TimeoutNow Leadership Transfer (Caught-up, Lagging, Dead Target)
+
+test "multi-raft: TimeoutNow leader transfer handles caught-up, lagging, and crashed targets safely" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let init_cfg: sanguine_raft.ClusterConfig = sanguine_raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let sm: sanguine_raft.ShardMap = sanguine_raft.ShardMap.uniform(3u64)
+        let nodes: Map<u64, ShardSimNode> = Map.new()
+        let net: Vec<sanguine_raft.Envelope> = []
+        let policy: ShardNetPolicy = ShardNetPolicy.open()
+        let rejected_stale: u64 = 0u64
+
+        for id in 1u64..=3u64 {
+            nodes.insert(id, shard_sim_open_node(id, "/xfer-n$id", init_cfg, sm, id * 71u64)?)
+        }
+        shard_sim_tick_cluster(mut nodes, mut net, policy, 3u64, 25u64, 100u64, 0u64, mut rejected_stale)?
+        assert shard_sim_find_leader(nodes, 3u64, 0u64) == .Some(1u64)
+        assert shard_sim_find_leader(nodes, 3u64, 1u64) == .Some(2u64)
+        assert shard_sim_find_leader(nodes, 3u64, 2u64) == .Some(3u64)
+        for gid in 0u64..3u64 {
+            assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, gid, .CreateBucket { bucket: "xfer-bkt", owner: "sanguine" }, 0u64, mut rejected_stale)?
+        }
+
+        // 1. Caught-up transfer on Group 0: Node 1 -> Node 2.
+        if nodes.remove(1u64) is .Some(n1) {
+            match n1.mr.transfer_leader(0u64, 2u64) {
+                .Ok(out) => shard_sim_persist_and_apply(mut n1, 0u64, out, mut net, 0u64, mut rejected_stale)?,
+                .Err(_) => assert false,
+            }
+            nodes.insert(1u64, move n1)
+        }
+        shard_sim_drain_net(mut nodes, mut net, policy, 0u64, mut rejected_stale)?
+        assert shard_sim_find_leader(nodes, 3u64, 0u64) == .Some(2u64)
+        let g0_key: str = ""
+        for i in 0u64..20u64 {
+            let ck: str = "after-xfer-$i"
+            if sm.route_key("xfer-bkt", ck) == 0u64 {
+                g0_key = ck
+                break
+            }
+        }
+        assert !g0_key.is_empty()
+        assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, 0u64, .PutObject { bucket: "xfer-bkt", key: g0_key, body: std.bytes.of_str("after-xfer-0"), content_type: "text/plain" }, 0u64, mut rejected_stale)?
+
+        // 2. Lagging-follower transfer on Group 1: pause Node 3 while Node 2 commits 8 entries on Group 1,
+        //    resume Node 3 (lagging by 8 entries), then immediately transfer leadership Node 2 -> Node 3.
+        if nodes.remove(3u64) is .Some(n3) {
+            n3.alive = false
+            nodes.insert(3u64, move n3)
+        }
+        let last_lag_key: str = ""
+        let lag_written: u64 = 0u64
+        for i in 0u64..40u64 {
+            let lk: str = "lag-$i"
+            if sm.route_key("xfer-bkt", lk) == 1u64 {
+                assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, 1u64, .PutObject { bucket: "xfer-bkt", key: lk.clone(), body: std.bytes.of_str("v-$i"), content_type: "text/plain" }, 0u64, mut rejected_stale)?
+                last_lag_key = lk
+                lag_written += 1u64
+                if lag_written >= 8u64 {
+                    break
+                }
+            }
+        }
+        assert lag_written >= 8u64
+        if nodes.remove(3u64) is .Some(n3) {
+            n3.alive = true
+            nodes.insert(3u64, move n3)
+        }
+        if nodes.remove(2u64) is .Some(n2) {
+            match n2.mr.transfer_leader(1u64, 3u64) {
+                .Ok(out) => shard_sim_persist_and_apply(mut n2, 1u64, out, mut net, 0u64, mut rejected_stale)?,
+                .Err(_) => assert false,
+            }
+            nodes.insert(2u64, move n2)
+        }
+        shard_sim_drain_net(mut nodes, mut net, policy, 0u64, mut rejected_stale)?
+        shard_sim_tick_cluster(mut nodes, mut net, policy, 3u64, 5u64, 500u64, 0u64, mut rejected_stale)?
+        assert shard_sim_find_leader(nodes, 3u64, 1u64) == .Some(3u64)
+        let .Some(n3_view) = nodes.get_view(3u64) else { assert false; return }
+        let .Some(s1_on_3) = n3_view.s3_groups.get_view(1u64) else { assert false; return }
+        assert s1_on_3.head_object("xfer-bkt", last_lag_key).is_ok()
+
+        // 3. Dead-target transfer timeout recovery on Group 2:
+        //    Leader MUST abort transfer after election_timeout_max ticks and resume accepting writes!
+        let .Some(g2_lid) = shard_sim_find_leader(nodes, 3u64, 2u64) else { assert false; return }
+        let dead_id: u64 = if g2_lid == 1u64 { 2u64 } else { 1u64 }
+        if nodes.remove(dead_id) is .Some(nd) {
+            nd.alive = false
+            nodes.insert(dead_id, move nd)
+        }
+        if nodes.remove(g2_lid) is .Some(nl) {
+            match nl.mr.transfer_leader(2u64, dead_id) {
+                .Ok(out) => shard_sim_persist_and_apply(mut nl, 2u64, out, mut net, 0u64, mut rejected_stale)?,
+                .Err(_) => assert false,
+            }
+            // While transfer is in-flight, new proposals are paused.
+            assert nl.mr.propose(2u64, [1u8]) is .Err(.NotLeader { .. })
+            nodes.insert(g2_lid, move nl)
+        }
+        shard_sim_tick_cluster(mut nodes, mut net, policy, 3u64, 20u64, 900u64, 0u64, mut rejected_stale)?
+        assert shard_sim_find_leader(nodes, 3u64, 2u64) == .Some(g2_lid)
+        let g2_key: str = ""
+        for i in 0u64..20u64 {
+            let ck: str = "after-aborted-xfer-$i"
+            if sm.route_key("xfer-bkt", ck) == 2u64 {
+                g2_key = ck
+                break
+            }
+        }
+        assert !g2_key.is_empty()
+        assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, 2u64, .PutObject { bucket: "xfer-bkt", key: g2_key, body: std.bytes.of_str("resumed"), content_type: "text/plain" }, 0u64, mut rejected_stale)?
+    }
+}
+
+// Test 4: Shard Replica-Set Rebalancing via Raft §6 Joint Consensus + Snapshot
+
+test "multi-raft: shard replica-set rebalancing via Raft §6 Joint Consensus with InstallSnapshot catch-up" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let init_cfg: sanguine_raft.ClusterConfig = sanguine_raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let sm: sanguine_raft.ShardMap = sanguine_raft.ShardMap.uniform(3u64)
+        let nodes: Map<u64, ShardSimNode> = Map.new()
+        let net: Vec<sanguine_raft.Envelope> = []
+        let policy: ShardNetPolicy = ShardNetPolicy.open()
+        let rejected_stale: u64 = 0u64
+
+        for id in 1u64..=4u64 {
+            nodes.insert(id, shard_sim_open_node(id, "/rebal-n$id", init_cfg, sm, id * 89u64)?)
+        }
+        shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 25u64, 100u64, 10u64, mut rejected_stale)?
+        for gid in 0u64..3u64 {
+            assert shard_sim_propose_group(mut nodes, mut net, policy, 4u64, gid, .CreateBucket { bucket: "rebal-bkt", owner: "sanguine" }, 10u64, mut rejected_stale)?
+        }
+
+        // Write 18+ keys belonging to Group 1 so compaction triggers (snapshot_threshold = 10) BEFORE adding Node 4.
+        let g1_verified_keys: Vec<str> = []
+        for i in 0u64..80u64 {
+            let k: str = "rebal-obj-$i"
+            if sm.route_key("rebal-bkt", k) == 1u64 {
+                assert shard_sim_propose_group(
+                    mut nodes,
+                    mut net,
+                    policy,
+                    4u64,
+                    1u64,
+                    .PutObject { bucket: "rebal-bkt", key: k.clone(), body: std.bytes.of_str("rb-val-$i"), content_type: "text/plain" },
+                    10u64,
+                    mut rejected_stale,
+                )?
+                g1_verified_keys.push(k)
+            }
+        }
+        assert g1_verified_keys.len() >= 18u64
+
+        // Rebalance Group 1 replica set from [1, 2, 3] -> [2, 3, 4] via §6 Joint Consensus!
+        let .Some(g1_lid) = shard_sim_find_leader(nodes, 4u64, 1u64) else { assert false; return }
+        if nodes.remove(g1_lid) is .Some(leader) {
+            match leader.mr.propose_config_change(1u64, [2u64, 3u64, 4u64]) {
+                .Ok((_, out)) => shard_sim_persist_and_apply(mut leader, 1u64, out, mut net, 10u64, mut rejected_stale)?,
+                .Err(_) => assert false,
+            }
+            nodes.insert(g1_lid, move leader)
+        }
+        shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 20u64, 2000u64, 10u64, mut rejected_stale)?
+
+        // Node 4 MUST have installed a snapshot and converged to voters [2, 3, 4] on Group 1,
+        // while Group 0 remains on [1, 2, 3] (independent per-shard replica sets!).
+        let .Some(n4) = nodes.get_view(4u64) else { assert false; return }
+        assert n4.snapshots_installed >= 1u64
+        assert n4.mr.voters_of(1u64) == [2u64, 3u64, 4u64]
+        assert n4.mr.voters_of(0u64) == [1u64, 2u64, 3u64]
+        let .Some(n4_s1) = n4.s3_groups.get_view(1u64) else { assert false; return }
+        for k in g1_verified_keys {
+            assert n4_s1.head_object("rebal-bkt", k).is_ok()
+        }
+
+        // Transfer Group 1 leadership to newly joined Node 4 via TimeoutNow and commit new writes!
+        let .Some(cur_g1_lid) = shard_sim_find_leader(nodes, 4u64, 1u64) else { assert false; return }
+        if cur_g1_lid != 4u64 {
+            if nodes.remove(cur_g1_lid) is .Some(leader) {
+                match leader.mr.transfer_leader(1u64, 4u64) {
+                    .Ok(out) => shard_sim_persist_and_apply(mut leader, 1u64, out, mut net, 10u64, mut rejected_stale)?,
+                    .Err(_) => assert false,
+                }
+                nodes.insert(cur_g1_lid, move leader)
+            }
+            shard_sim_drain_net(mut nodes, mut net, policy, 10u64, mut rejected_stale)?
+            shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 5u64, 3000u64, 10u64, mut rejected_stale)?
+        }
+        assert shard_sim_find_leader(nodes, 4u64, 1u64) == .Some(4u64)
+
+        let post_key: str = g1_verified_keys[0u64]
+        assert shard_sim_propose_group(
+            mut nodes,
+            mut net,
+            policy,
+            4u64,
+            1u64,
+            .PutObject { bucket: "rebal-bkt", key: post_key.clone(), body: std.bytes.of_str("written-by-node-4"), content_type: "text/plain" },
+            10u64,
+            mut rejected_stale,
+        )?
+
+        for id in [2u64, 3u64, 4u64] {
+            let .Some(nv) = nodes.get_view(id) else { assert false; return }
+            let .Some(sg) = nv.s3_groups.get_view(1u64) else { assert false; return }
+            match sg.get_object("rebal-bkt", post_key) {
+                .Ok(obj) => assert obj.body == std.bytes.of_str("written-by-node-4"),
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+// Test 5: Multi-Seed Chaos DST — Concurrent Splits, Rebalances, Leader
+//         Transfers, Crashes, Asymmetric Partitions, Durable Restart & GC
+
+priv fn run_shard_chaos_seed(seed: u64) needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    let prng: u64 = seed | 1u64
+    let init_cfg: sanguine_raft.ClusterConfig = sanguine_raft.ClusterConfig.single([1u64, 2u64, 3u64])
+    let sm_init: sanguine_raft.ShardMap = sanguine_raft.ShardMap.uniform(3u64)
+    let nodes: Map<u64, ShardSimNode> = Map.new()
+    let net: Vec<sanguine_raft.Envelope> = []
+    let policy: ShardNetPolicy = ShardNetPolicy.open()
+    let rejected_stale: u64 = 0u64
+
+    for id in 1u64..=4u64 {
+        nodes.insert(id, shard_sim_open_node(id, "/chaos-$seed-n$id", init_cfg, sm_init, seed + id * 97u64)?)
+    }
+
+    shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 25u64, seed + 100u64, 12u64, mut rejected_stale)?
+    for gid in 0u64..3u64 {
+        assert shard_sim_propose_group(mut nodes, mut net, policy, 4u64, gid, .CreateBucket { bucket: "chaos", owner: "sanguine" }, 12u64, mut rejected_stale)?
+    }
+
+    let oracle_digest: Map<str, str> = Map.new()
+    let ambiguous_keys: Set<str> = Set.new()
+    let current_sm: sanguine_raft.ShardMap = sm_init.clone()
+    let splits_done: u64 = 0u64
+    let rebalanced_g2: bool = false
+    let transfers_done: u64 = 0u64
+
+    for step in 0u64..36u64 {
+        let r: u64 = shard_sim_prng_next(mut prng)
+
+        // Periodically inject & heal asymmetric partitions or single-node crash + durable restart.
+        if step == 8u64 || step == 20u64 {
+            let a: u64 = 1u64 + (r % 3u64)
+            let b: u64 = 1u64 + ((r / 3u64) % 3u64)
+            if a != b {
+                // Asymmetric partition: drop a -> b while b -> a still flows!
+                policy.drop_edge(a, b)
+            }
+        } else if step == 12u64 || step == 24u64 {
+            policy.heal_all()
+            shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 15u64, seed + step * 47u64, 12u64, mut rejected_stale)?
+        } else if step == 15u64 {
+            // Crash node 1 and recover from SimDisk on step 18.
+            if nodes.remove(1u64) is .Some(n1) {
+                n1.alive = false
+                nodes.insert(1u64, move n1)
+            }
+            shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 18u64, seed + step * 53u64, 12u64, mut rejected_stale)?
+        } else if step == 18u64 {
+            let recovered_n1: ShardSimNode = shard_sim_open_node(1u64, "/chaos-$seed-n1", init_cfg, current_sm, seed + 888u64)?
+            nodes.insert(1u64, move recovered_n1)
+            shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 18u64, seed + step * 59u64, 12u64, mut rejected_stale)?
+        }
+
+        // Trigger up to 2 online splits across different shards when cluster is healed.
+        if splits_done < 2u64 && (step == 6u64 || step == 26u64) {
+            policy.heal_all()
+            shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 10u64, seed + step * 71u64, 12u64, mut rejected_stale)?
+            let split_gid: u64 = if splits_done == 0u64 { r % 3u64 } else { 3u64 }
+            if current_sm.plan_split(split_gid) is .Ok(spec) {
+                let ok: bool = shard_sim_propose_group(
+                    mut nodes,
+                    mut net,
+                    policy,
+                    4u64,
+                    split_gid,
+                    .SplitShard {
+                        expected_epoch: spec.expected_epoch,
+                        new_epoch: spec.new_epoch,
+                        source_group_id: spec.source_group_id,
+                        new_group_id: spec.new_group_id,
+                        start_hash: spec.start_hash,
+                        split_hash: spec.split_hash,
+                        end_hash: spec.end_hash,
+                    },
+                    12u64,
+                    mut rejected_stale,
+                )?
+                if ok {
+                    if current_sm.apply_split(spec) is .Ok(next_sm) {
+                        current_sm = move next_sm
+                        splits_done += 1u64
+                        shard_sim_sync_shard_map_to_non_voters(mut nodes, 4u64, current_sm, [1u64, 2u64, 3u64])?
+                        shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 22u64, seed + step * 83u64, 12u64, mut rejected_stale)?
+                    }
+                }
+            }
+        }
+
+        // Trigger a TimeoutNow leader transfer on a live shard.
+        if step == 13u64 || step == 29u64 {
+            let gids: Vec<u64> = current_sm.group_ids()
+            let tgid: u64 = gids[r % gids.len()]
+            if shard_sim_find_leader(nodes, 4u64, tgid) is .Some(lid) {
+                let target_opt: Option<u64> = match nodes.get_view(lid) {
+                    .Some(ln) => {
+                        let vs: Vec<u64> = ln.mr.voters_of(tgid)
+                        let found: Option<u64> = .None
+                        for v in vs {
+                            if v != lid {
+                                if nodes.get_view(v) is .Some(vn) {
+                                    if vn.alive {
+                                        found = .Some(v)
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        found
+                    },
+                    .None => .None,
+                }
+                if target_opt is .Some(tid) {
+                    if nodes.remove(lid) is .Some(ln) {
+                        if ln.mr.transfer_leader(tgid, tid) is .Ok(out) {
+                            shard_sim_persist_and_apply(mut ln, tgid, out, mut net, 12u64, mut rejected_stale)?
+                            transfers_done += 1u64
+                        }
+                        nodes.insert(lid, move ln)
+                    }
+                    shard_sim_drain_net(mut nodes, mut net, policy, 12u64, mut rejected_stale)?
+                    shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 6u64, seed + step * 91u64, 12u64, mut rejected_stale)?
+                }
+            }
+        }
+
+        // Rebalance Group 2 to [2, 3, 4] via §6 Joint Consensus once healed.
+        if !rebalanced_g2 && step == 25u64 {
+            if shard_sim_find_leader(nodes, 4u64, 2u64) is .Some(lid2) {
+                if nodes.remove(lid2) is .Some(ln2) {
+                    if ln2.mr.propose_config_change(2u64, [2u64, 3u64, 4u64]) is .Ok((_, out)) {
+                        shard_sim_persist_and_apply(mut ln2, 2u64, out, mut net, 12u64, mut rejected_stale)?
+                        rebalanced_g2 = true
+                    }
+                    nodes.insert(lid2, move ln2)
+                }
+                shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 18u64, seed + step * 101u64, 12u64, mut rejected_stale)?
+            }
+        }
+
+        // Perform linearizable S3 PutObjectRef / DeleteObject against the current ShardMap.
+        let key: str = "k-${r % 24u64}"
+        let owner_gid: u64 = current_sm.route_key("chaos", key)
+        if r % 5u64 == 0u64 && oracle_digest.contains(key) {
+            if shard_sim_propose_group(
+                mut nodes,
+                mut net,
+                policy,
+                4u64,
+                owner_gid,
+                .DeleteObject { bucket: "chaos", key: key.clone() },
+                12u64,
+                mut rejected_stale,
+            )? {
+                let _ = oracle_digest.remove(key)
+                let _ = ambiguous_keys.remove(key)
+            } else {
+                let _ = ambiguous_keys.insert(key.clone())
+            }
+        } else {
+            let payload: Vec<u8> = std.bytes.of_str("seed-$seed-step-$step-key-$key")
+            let dig: str = sanguine_core.sha256_hex(payload.view_of())
+            let etag: str = sanguine_core.etag_from_bytes(payload.view_of())
+            if shard_sim_propose_group(
+                mut nodes,
+                mut net,
+                policy,
+                4u64,
+                owner_gid,
+                .PutObjectRef {
+                    bucket: "chaos",
+                    key: key.clone(),
+                    digest: dig.clone(),
+                    size: payload.len(),
+                    etag,
+                    content_type: "application/octet-stream",
+                },
+                12u64,
+                mut rejected_stale,
+            )? {
+                oracle_digest.insert(key.clone(), dig)
+                let _ = ambiguous_keys.remove(key)
+            } else {
+                let _ = ambiguous_keys.insert(key.clone())
+            }
+        }
+    }
+
+    // Heal everything, converge all groups across all nodes, and prove complete linearizability & union-set GC safety!
+    policy.heal_all()
+    shard_sim_sync_shard_map_to_non_voters(mut nodes, 4u64, current_sm, [1u64, 2u64, 3u64])?
+    shard_sim_tick_cluster(mut nodes, mut net, policy, 4u64, 35u64, seed + 99999u64, 12u64, mut rejected_stale)?
+
+    assert splits_done == 2u64
+    assert rebalanced_g2
+    assert transfers_done >= 1u64
+    assert current_sm.shards.len() == 5u64
+    assert current_sm.validate_invariants()
+    assert oracle_digest.len() >= 5u64
+
+    // Check every key in the linearizable oracle exists with exact digest on every active voter of its owning shard
+    // and is NOT duplicated on any non-owning shard!
+    for k in oracle_digest.keys_view() {
+        if ambiguous_keys.contains(k) {
+            continue
+        }
+        let .Some(want_dig) = oracle_digest.get_view(k) else { continue }
+        let owner_gid: u64 = current_sm.route_key("chaos", k)
+        let .Some(lid) = shard_sim_find_leader(nodes, 4u64, owner_gid) else { assert false; return }
+        let voters: Vec<u64> = match nodes.get_view(lid) {
+            .Some(ln) => ln.mr.voters_of(owner_gid),
+            .None => [],
+        }
+        assert !voters.is_empty()
+        for vid in voters {
+            let .Some(vn) = nodes.get_view(vid) else { assert false; return }
+            let .Some(sg) = vn.s3_groups.get_view(owner_gid) else { assert false; return }
+            match sg.get_object("chaos", k) {
+                .Ok(obj) => assert obj.digest == want_dig.to_owned(),
+                .Err(_) => assert false,
+            }
+            for other_gid in current_sm.group_ids() {
+                if other_gid == owner_gid {
+                    continue
+                }
+                if vn.s3_groups.get_view(other_gid) is .Some(osg) {
+                    let oh = osg.head_object("chaos", k)
+                    assert oh is .Err(.NoSuchKey) || oh is .Err(.NoSuchBucket)
+                }
+            }
+        }
+    }
+
+    // Union-set blob GC invariant: on every voter node (Nodes 2 & 3 are voters of all 5 shards),
+    // every live digest in the oracle MUST be present in the union across all active shards!
+    for check_id in [2u64, 3u64] {
+        let .Some(cn) = nodes.get_view(check_id) else { assert false; return }
+        let union_refs: Set<str> = shard_sim_union_referenced_digests(cn)
+        for k in oracle_digest.keys_view() {
+            if ambiguous_keys.contains(k) {
+                continue
+            }
+            if oracle_digest.get_view(k) is .Some(dig) {
+                assert union_refs.contains(dig)
+            }
+        }
+    }
+}
+
+test "multi-raft: multi-seed chaos DST under splits, rebalances, transfers, crashes, and asymmetric partitions" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        run_shard_chaos_seed(14021u64)?
+        run_shard_chaos_seed(14022u64)?
+        run_shard_chaos_seed(14023u64)?
+    }
+}

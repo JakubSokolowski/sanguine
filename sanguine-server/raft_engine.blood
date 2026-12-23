@@ -421,11 +421,279 @@ priv fn close_wal_fd(mut wal_fd: Option<std.os.Fd>) needs { std.sys.Fs } {
     }
 }
 
+priv fn spawn_dynamic_group_inner(
+    data_dir: str,
+    raft_id: u64,
+    new_group_id: u64,
+    init_cfg: sanguine_raft.ClusterConfig,
+    move seed_snap_opt: Option<(Vec<u8>, sanguine_core.S3State)>,
+    split_spec_opt: Option<sanguine_raft.ShardSplitSpec>,
+    meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
+    pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    obs: SanguineObs,
+    shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
+) -> Option<sanguine_raft.ShardMap> needs { std.sys.Fs } {
+    let already_exists: Option<sanguine_raft.ShardMap> =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, Option<sanguine_raft.ShardMap>>(dyn_shards, { mut reg =>
+            let found: bool = for g in reg.groups {
+                if g.group_id == new_group_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if found {
+                if split_spec_opt is .Some(spec) {
+                    if reg.shard_map.epoch < spec.new_epoch {
+                        if reg.shard_map.apply_split(spec) is .Ok(next_sm) {
+                            reg.shard_map = next_sm.clone()
+                        }
+                    }
+                }
+                .Some(reg.shard_map.clone())
+            } else {
+                .None
+            }
+        })
+    if already_exists is .Some(sm_existing) {
+        return .Some(move sm_existing)
+    }
+
+    let open_res: Option<(sanguine_store.LocalStore, sanguine_store.RecoveredRaftState)> = try {
+        .Some(sanguine_store.LocalStore.open_group(data_dir, new_group_id)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some((gstore, grecov)) = move open_res else {
+        return .None
+    }
+
+    let seed_s3: sanguine_core.S3State = sanguine_core.S3State.new()
+    if grecov.snapshot.is_none() && grecov.log.is_empty() {
+        if move seed_snap_opt is .Some((snap_bytes, right_s3)) {
+            let init_hs: sanguine_raft.HardState = sanguine_raft.HardState {
+                current_term: 1u64,
+                voted_for: .None,
+            }
+            let init_snap: sanguine_raft.Snapshot = sanguine_raft.Snapshot {
+                last_included_index: 1u64,
+                last_included_term: 1u64,
+                data: move snap_bytes,
+                config: .Some(init_cfg.clone()),
+            }
+            let persisted_ok: bool = try {
+                gstore.save_hard_state(init_hs)?
+                gstore.save_snapshot_and_compact(init_snap.clone(), [])?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+            if !persisted_ok {
+                return .None
+            }
+            grecov.hard_state = init_hs
+            grecov.snapshot = .Some(move init_snap)
+            seed_s3 = move right_s3
+        }
+    } else if restore_s3_from_snapshot(grecov.snapshot) is .Some(restored) {
+        seed_s3 = move restored
+    }
+
+    let g_snap_idx: u64 = match grecov.snapshot {
+        .Some(sn) => sn.last_included_index,
+        .None => 0u64,
+    }
+    let g_snap_term: u64 = match grecov.snapshot {
+        .Some(sn) => sn.last_included_term,
+        .None => 0u64,
+    }
+    let g_init_status: RaftStatus = RaftStatus {
+        raft_id,
+        role: .Follower,
+        term: grecov.hard_state.current_term,
+        commit_index: g_snap_idx,
+        applied_index: g_snap_idx,
+        leader_id: .None,
+        snapshot_index: g_snap_idx,
+        snapshot_term: g_snap_term,
+        snapshots_taken: 0u64,
+        snapshots_installed: 0u64,
+        log_len: grecov.log.len(),
+        voter_count: init_cfg.all_voters().len(),
+        is_joint: init_cfg.is_joint(),
+        joint_configs_committed: 0u64,
+    }
+
+    let g_status: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
+        std.sync.Shared.new_mutex<RaftStatus>(g_init_status)
+    let g_voters: std.sync.Shared<std.sync.Mutex<Vec<u64>>> =
+        std.sync.Shared.new_mutex<Vec<u64>>(init_cfg.all_voters())
+    let g_s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>> =
+        std.sync.Shared.new_mutex<sanguine_core.S3State>(move seed_s3)
+    let g_fast_ns: std.sync.Shared<std.sync.Atomic<u64>> =
+        std.sync.Shared.new_atomic<u64>(0u64)
+
+    let updated_sm_opt: Option<sanguine_raft.ShardMap> =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, Option<sanguine_raft.ShardMap>>(dyn_shards, { mut reg =>
+            for g in reg.groups {
+                if g.group_id == new_group_id {
+                    return .Some(reg.shard_map.clone())
+                }
+            }
+            let .Some(stx) = reg.spawn_tx else {
+                return .None
+            }
+            let .Some(dout) = reg.dyn_out else {
+                return .None
+            }
+            // Update `reg.shard_map` BEFORE sending `start` so the spawned group thread
+            // immediately observes its own `ShardRange` on startup.
+            if split_spec_opt is .Some(spec) {
+                if reg.shard_map.epoch < spec.new_epoch {
+                    if reg.shard_map.apply_split(spec) is .Ok(next_sm) {
+                        reg.shard_map = next_sm.clone()
+                    }
+                }
+            }
+            let ginbox: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(512u64)
+            let gtx: std.sync.Sink<RaftEvent> = ginbox.sink()
+            let g_peers_out: Vec<PeerOutbound> = Vec.new_linear<PeerOutbound>()
+            for po in reg.peers_out {
+                g_peers_out.push_linear(PeerOutbound { peer_id: po.peer_id, sink: po.sink.share() })
+            }
+            let gh: GroupHandle = GroupHandle {
+                group_id: new_group_id,
+                tx: move gtx,
+                status: g_status.share(),
+                active_voters_box: g_voters.share(),
+                s3: g_s3.share(),
+                fast_read_until_ns: g_fast_ns.share(),
+            }
+            let start: RaftEngineStart = RaftEngineStart {
+                group_id: new_group_id,
+                raft_id,
+                initial_config: init_cfg.clone(),
+                snapshot_threshold: reg.snapshot_threshold,
+                store: move gstore,
+                recovered: move grecov,
+                inbox: move ginbox,
+                peers_out: move g_peers_out,
+                dyn_out: dout.share(),
+                meta: meta.share(),
+                status: g_status.share(),
+                active_voters_box: g_voters.share(),
+                pins: pins.share(),
+                obs: obs.share(),
+                s3: g_s3.share(),
+                fast_read_until_ns: g_fast_ns.share(),
+                shard_epoch: shard_epoch.share(),
+                dyn_shards: dyn_shards.share(),
+            }
+            match stx.try_send(move start) {
+                .Ok(_) => {
+                    reg.groups.push_linear(move gh)
+                    .Some(reg.shard_map.clone())
+                },
+                .Err(.Full { item }) => {
+                    release_raft_engine_start(move item)
+                    gh.release()
+                    .None
+                },
+                .Err(.Closed { item }) => {
+                    release_raft_engine_start(move item)
+                    gh.release()
+                    .None
+                },
+            }
+        })
+
+    std.sync.Shared.release_mutex<RaftStatus>(move g_status)
+    std.sync.Shared.release_mutex<Vec<u64>>(move g_voters)
+    std.sync.Shared.release_mutex<sanguine_core.S3State>(move g_s3)
+    std.sync.Shared.release_atomic<u64>(move g_fast_ns)
+    updated_sm_opt
+}
+
+pub fn apply_synced_shard_map(
+    h: RaftHandle,
+    incoming_sm: sanguine_raft.ShardMap,
+    custom_groups: Vec<u64>,
+    voters_hint: Vec<u64>,
+) -> bool needs { std.sys.Fs } {
+    if !incoming_sm.validate_invariants() {
+        return false
+    }
+    let cur_meta: NodeMeta = h.node_meta()
+    let eff_voters: Vec<u64> = if !voters_hint.is_empty() {
+        sanguine_raft.normalize_voters(voters_hint)
+    } else {
+        let av: Vec<u64> = h.active_voters()
+        if !av.is_empty() { av } else { [cur_meta.raft_id] }
+    }
+    let init_cfg: sanguine_raft.ClusterConfig = sanguine_raft.ClusterConfig.single(eff_voters)
+
+    let saved_sm_opt: Option<sanguine_raft.ShardMap> =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, Option<sanguine_raft.ShardMap>>(h.dyn_shards, { mut reg =>
+            for cg in custom_groups {
+                let _ = reg.custom_voter_groups.insert(cg)
+            }
+            if incoming_sm.epoch > reg.shard_map.epoch {
+                reg.shard_map = incoming_sm.clone()
+                .Some(reg.shard_map.clone())
+            } else {
+                .None
+            }
+        })
+
+    if saved_sm_opt is .Some(new_sm) {
+        for gid in new_sm.group_ids() {
+            if !h.has_group(gid) {
+                let _ = spawn_dynamic_group_inner(
+                    cur_meta.cfg.data_dir,
+                    cur_meta.raft_id,
+                    gid,
+                    init_cfg,
+                    .None,
+                    .None,
+                    h.meta,
+                    h.pins,
+                    h.obs,
+                    h.shard_epoch,
+                    h.dyn_shards,
+                )
+            }
+        }
+        let _ = try {
+            sanguine_store.save_shard_map(cur_meta.cfg.data_dir, new_sm)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.shard_epoch, { a =>
+            a.store(new_sm.epoch, std.sync.Ordering.Release)
+        })
+    }
+    true
+}
+
 priv fn process_step_output(
     group_id: u64,
+    mut owned_range: Option<sanguine_raft.ShardRange>,
     mut raft: sanguine_raft.RaftNode,
     shared_s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
     fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     mut lease: LeaderLeaseTracker,
     mut store: sanguine_store.LocalStore,
     mut wal_fd: Option<std.os.Fd>,
@@ -584,25 +852,109 @@ priv fn process_step_output(
         }
 
         if !decoded_batch.is_empty() {
-            let applied_results: Vec<(u64, u64, Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>)> =
-                std.sync.Shared.with_mutex<
-                    sanguine_core.S3State,
-                    Vec<(u64, u64, Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>)>,
-                >(shared_s3, { mut s3_ref =>
-                    let out_res: Vec<(u64, u64, Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>)> =
-                        Vec.with_capacity<(u64, u64, Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>)>(decoded_batch.len())
-                    for (e_idx, e_term, cmd_opt) in move decoded_batch {
-                        let res_opt: Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>> =
-                            match move cmd_opt {
-                                .Some(cmd) => .Some(s3_ref.apply(move cmd)),
-                                .None => .None,
-                            }
-                        out_res.push((e_idx, e_term, move res_opt))
-                    }
-                    out_res
-                })
+            let applied_results: Vec<(u64, u64, Option<ProposeOutcome>)> =
+                Vec.with_capacity<(u64, u64, Option<ProposeOutcome>)>(decoded_batch.len())
+            for (e_idx, e_term, cmd_opt) in move decoded_batch {
+                let outcome_opt: Option<ProposeOutcome> = match move cmd_opt {
+                    .Some(.SplitShard {
+                        expected_epoch,
+                        new_epoch,
+                        source_group_id,
+                        new_group_id,
+                        start_hash,
+                        split_hash,
+                        end_hash,
+                    }) => {
+                        if source_group_id == group_id && start_hash <= split_hash && split_hash < end_hash {
+                            let (left_s3, right_s3, right_snap_bytes): (
+                                sanguine_core.S3State,
+                                sanguine_core.S3State,
+                                Vec<u8>,
+                            ) = std.sync.Shared.with_mutex<
+                                sanguine_core.S3State,
+                                (sanguine_core.S3State, sanguine_core.S3State, Vec<u8>),
+                            >(shared_s3, { mut s3_ref =>
+                                let (l, r) = s3_ref.split_by_hash_range(start_hash, split_hash, end_hash)
+                                let snap_b: Vec<u8> = sanguine_core.encode_s3_state_snapshot(r)
+                                (move l, move r, move snap_b)
+                            })
 
-            for (e_idx, e_term, apply_res_opt) in move applied_results {
+                            let spec: sanguine_raft.ShardSplitSpec = sanguine_raft.ShardSplitSpec {
+                                expected_epoch,
+                                new_epoch,
+                                source_group_id,
+                                new_group_id,
+                                start_hash,
+                                split_hash,
+                                end_hash,
+                            }
+                            let updated_sm_opt: Option<sanguine_raft.ShardMap> = spawn_dynamic_group_inner(
+                                store.data_dir,
+                                raft.cfg.id,
+                                new_group_id,
+                                raft.committed_config,
+                                .Some((move right_snap_bytes, move right_s3)),
+                                .Some(spec),
+                                meta,
+                                pins,
+                                obs,
+                                shard_epoch,
+                                dyn_shards,
+                            )
+                            if updated_sm_opt is .Some(new_sm) {
+                                let _ = try {
+                                    sanguine_store.save_shard_map(store.data_dir, new_sm)?
+                                    true
+                                } catch {
+                                    err => {
+                                        std.sys.Stdio.eprintln("sanguine: failed to persist shard_map after split: $err")
+                                        false
+                                    },
+                                }
+                                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(shard_epoch, { a =>
+                                    a.store(new_sm.epoch, std.sync.Ordering.Release)
+                                })
+                            }
+
+                            std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(shared_s3, { mut s3_slot =>
+                                s3_slot = move left_s3
+                            })
+                            owned_range = .Some(sanguine_raft.ShardRange {
+                                group_id,
+                                start_hash,
+                                end_hash: split_hash,
+                            })
+                            lease.invalidate()
+                            set_fast_read_until(fast_read_until_ns, 0u64)
+                            .Some(.Applied(.Ok(.SplitCommitted { new_group_id, new_epoch })))
+                        } else {
+                            .Some(.Applied(.Err(.InvalidRequest)))
+                        }
+                    },
+                    .Some(cmd) => {
+                        let in_range: bool = match owned_range {
+                            .Some(rng) => sanguine_core.s3_command_in_hash_range(cmd, rng.start_hash, rng.end_hash),
+                            .None => true,
+                        }
+                        if !in_range {
+                            .Some(.EpochMismatch { current_epoch: load_shard_epoch(shard_epoch) })
+                        } else {
+                            let ares: Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error> =
+                                std.sync.Shared.with_mutex<
+                                    sanguine_core.S3State,
+                                    Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>,
+                                >(shared_s3, { mut s3_ref =>
+                                    s3_ref.apply(move cmd)
+                                })
+                            .Some(.Applied(move ares))
+                        }
+                    },
+                    .None => .None,
+                }
+                applied_results.push((e_idx, e_term, move outcome_opt))
+            }
+
+            for (e_idx, e_term, apply_out_opt) in move applied_results {
                 let kept_w: Vec<PendingWrite> = Vec.new_linear<PendingWrite>()
                 let old_w: Vec<PendingWrite> =
                     std.mem.replace<Vec<PendingWrite>>(mut pending_writes, Vec.new_linear<PendingWrite>())
@@ -610,8 +962,8 @@ priv fn process_step_output(
                     let PendingWrite { log_index, term, reply } = move w
                     if log_index == e_idx {
                         let outcome: ProposeOutcome = if term == e_term {
-                            match apply_res_opt {
-                                .Some(r) => .Applied(r.clone()),
+                            match apply_out_opt {
+                                .Some(o) => o.clone(),
                                 .None => .Unavailable,
                             }
                         } else {
@@ -664,32 +1016,41 @@ priv fn process_step_output(
         for pr in move old_r {
             let PendingRead { read_id, op, reply } = move pr
             if read_id == rs.read_id {
-                let (res, pinned): (S3ReadOutcome, Vec<str>) =
-                    std.sync.Shared.with_mutex<sanguine_core.S3State, (S3ReadOutcome, Vec<str>)>(shared_s3, { mut s3_ref =>
-                        let r_out: S3ReadOutcome = eval_read_op(s3_ref, op)
-                        let digs: Vec<str> = match r_out {
-                            .ObjMeta(entry) => {
-                                let d: Vec<str> = extract_entry_digests(entry)
-                                pin_read_digests(pins, d)
-                                d
-                            },
-                            .ObjMetaVersion { entry, .. } => {
-                                let d: Vec<str> = extract_entry_digests(entry)
-                                pin_read_digests(pins, d)
-                                d
-                            },
-                            _ => [],
-                        }
-                        (move r_out, move digs)
-                    })
-                let sent_ok: bool = match reply.try_send(move res) {
-                    .Ok(_) => true,
-                    .Err(_) => false,
+                let in_range: bool = match owned_range {
+                    .Some(rng) => read_op_in_hash_range(op, rng.start_hash, rng.end_hash),
+                    .None => true,
                 }
-                if !sent_ok && !pinned.is_empty() {
-                    unpin_read_digests(pins, pinned)
+                if !in_range {
+                    let _ = reply.try_send(.EpochMismatch { current_epoch: load_shard_epoch(shard_epoch) })
+                    std.sync.Sink.release<S3ReadOutcome>(move reply)
+                } else {
+                    let (res, pinned): (S3ReadOutcome, Vec<str>) =
+                        std.sync.Shared.with_mutex<sanguine_core.S3State, (S3ReadOutcome, Vec<str>)>(shared_s3, { mut s3_ref =>
+                            let r_out: S3ReadOutcome = eval_read_op(s3_ref, op)
+                            let digs: Vec<str> = match r_out {
+                                .ObjMeta(entry) => {
+                                    let d: Vec<str> = extract_entry_digests(entry)
+                                    pin_read_digests(pins, d)
+                                    d
+                                },
+                                .ObjMetaVersion { entry, .. } => {
+                                    let d: Vec<str> = extract_entry_digests(entry)
+                                    pin_read_digests(pins, d)
+                                    d
+                                },
+                                _ => [],
+                            }
+                            (move r_out, move digs)
+                        })
+                    let sent_ok: bool = match reply.try_send(move res) {
+                        .Ok(_) => true,
+                        .Err(_) => false,
+                    }
+                    if !sent_ok && !pinned.is_empty() {
+                        unpin_read_digests(pins, pinned)
+                    }
+                    std.sync.Sink.release<S3ReadOutcome>(move reply)
                 }
-                std.sync.Sink.release<S3ReadOutcome>(move reply)
             } else {
                 kept_r.push_linear(PendingRead { read_id, op: move op, reply: move reply })
             }
@@ -774,6 +1135,8 @@ pub linear struct RaftEngineStart {
     pub obs: SanguineObs,
     pub s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
     pub fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
 }
 
 pub linear struct DynamicSenderStart {
@@ -816,6 +1179,8 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
         obs,
         s3,
         fast_read_until_ns,
+        shard_epoch,
+        dyn_shards,
     } = move s
     std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
     peers_out.drain_with { move po =>
@@ -832,6 +1197,8 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
     obs.release()
     std.sync.Shared.release_mutex<sanguine_core.S3State>(move s3)
     std.sync.Shared.release_atomic<u64>(move fast_read_until_ns)
+    std.sync.Shared.release_atomic<u64>(move shard_epoch)
+    std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move dyn_shards, { move reg => reg.release() })
 }
 
 pub fn release_peer_sender_start(move s: PeerSenderStart) needs { std.sys.Net } {
@@ -859,6 +1226,8 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         obs,
         s3: shared_s3,
         fast_read_until_ns,
+        shard_epoch,
+        dyn_shards,
     } = move start
     let deferred: Vec<RaftEvent> = Vec.new_linear<RaftEvent>()
     let wal_fd: Option<std.os.Fd> = .None
@@ -883,7 +1252,14 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         obs.release()
         std.sync.Shared.release_mutex<sanguine_core.S3State>(move shared_s3)
         std.sync.Shared.release_atomic<u64>(move fast_read_until_ns)
+        std.sync.Shared.release_atomic<u64>(move shard_epoch)
+        std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move dyn_shards, { move reg => reg.release() })
     }
+
+    let owned_range: Option<sanguine_raft.ShardRange> =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, Option<sanguine_raft.ShardRange>>(dyn_shards, { mut reg =>
+            reg.shard_map.find_range(group_id)
+        })
 
     let rng_state: u64 = seed_rng(std.sys.Clock.now(), raft_id ^ ((group_id + 1u64) * 1000003u64))
     let init_rand: u64 = xorshift64(mut rng_state)
@@ -1041,9 +1417,12 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                         }
                         needs_reopen = process_step_output(
                             group_id,
+                            mut owned_range,
                             mut raft,
                             shared_s3,
                             fast_read_until_ns,
+                            shard_epoch,
+                            dyn_shards,
                             mut lease,
                             mut store,
                             mut wal_fd,
@@ -1104,9 +1483,12 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                 }
                                 needs_reopen = process_step_output(
                                     group_id,
+                                    mut owned_range,
                                     mut raft,
                                     shared_s3,
                                     fast_read_until_ns,
+                                    shard_epoch,
+                                    dyn_shards,
                                     mut lease,
                                     mut store,
                                     mut wal_fd,
@@ -1152,9 +1534,12 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                 })
                                 needs_reopen = process_step_output(
                                     group_id,
+                                    mut owned_range,
                                     mut raft,
                                     shared_s3,
                                     fast_read_until_ns,
+                                    shard_epoch,
+                                    dyn_shards,
                                     mut lease,
                                     mut store,
                                     mut wal_fd,
@@ -1186,6 +1571,64 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                             .Err(.EmptyVoters) => {
                                 let _ = reply.try_send(.InvalidConfig)
                                 std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+                            },
+                        }
+                    }
+                },
+                .TransferLeader { target_id, reply } => {
+                    if needs_reopen {
+                        let _ = reply.try_send(.Unavailable)
+                        std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+                    } else {
+                        lease.invalidate()
+                        set_fast_read_until(fast_read_until_ns, 0u64)
+                        match raft.transfer_leader(target_id) {
+                            .Ok(out) => {
+                                needs_reopen = process_step_output(
+                                    group_id,
+                                    mut owned_range,
+                                    mut raft,
+                                    shared_s3,
+                                    fast_read_until_ns,
+                                    shard_epoch,
+                                    dyn_shards,
+                                    mut lease,
+                                    mut store,
+                                    mut wal_fd,
+                                    initial_config,
+                                    peers_out,
+                                    meta,
+                                    dyn_out,
+                                    pins,
+                                    obs,
+                                    snapshot_threshold,
+                                    mut snapshots_taken,
+                                    mut snapshots_installed,
+                                    mut prev_joint_committed,
+                                    mut pending_writes,
+                                    mut pending_configs,
+                                    mut pending_reads,
+                                    mut rng_state,
+                                    out.clone(),
+                                )
+                                let _ = reply.try_send(.Initiated)
+                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+                            },
+                            .Err(.TargetIsSelf) => {
+                                let _ = reply.try_send(.AlreadyLeader)
+                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+                            },
+                            .Err(.NotLeader { leader_hint }) => {
+                                let _ = reply.try_send(.NotLeader { leader_hint })
+                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+                            },
+                            .Err(.TargetNotVoter) => {
+                                let _ = reply.try_send(.TargetNotVoter)
+                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+                            },
+                            .Err(.JointConfigInProgress) => {
+                                let _ = reply.try_send(.JointInProgress)
+                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
                             },
                         }
                     }
@@ -1232,9 +1675,12 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                 }
                                 needs_reopen = process_step_output(
                                     group_id,
+                                    mut owned_range,
                                     mut raft,
                                     shared_s3,
                                     fast_read_until_ns,
+                                    shard_epoch,
+                                    dyn_shards,
                                     mut lease,
                                     mut store,
                                     mut wal_fd,
@@ -1299,9 +1745,12 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                 let out: sanguine_raft.StepOutput = raft.tick(r_tick)
                 needs_reopen = process_step_output(
                     group_id,
+                    mut owned_range,
                     mut raft,
                     shared_s3,
                     fast_read_until_ns,
+                    shard_epoch,
+                    dyn_shards,
                     mut lease,
                     mut store,
                     mut wal_fd,

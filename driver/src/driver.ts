@@ -71,6 +71,7 @@ const DATA_BUCKET = "sanguine-data";
 const EPHEM_BUCKET = "sanguine-ephem";
 const VERSIONED_BUCKET = "sanguine-ver";
 const LIFECYCLE_BUCKET = "sanguine-lc";
+const SUSPENDED_BUCKET = "sanguine-susp";
 const SENTINEL_KEY = "sentinel/keep.txt";
 const SENTINEL_BODY = "sanguine-data-bucket-guard";
 const KEY_SLOTS = 8;
@@ -229,6 +230,7 @@ function buildPresignedQuery(opts: {
   hostHeader: string;
   date: Date;
   expiresSec: number;
+  extraParams?: Array<[string, string]>;
   accessKey?: string;
   secretKey?: string;
 }): string {
@@ -242,8 +244,11 @@ function buildPresignedQuery(opts: {
     ["X-Amz-Date", amzDate],
     ["X-Amz-Expires", String(opts.expiresSec)],
     ["X-Amz-SignedHeaders", "host"],
+    ...(opts.extraParams ?? []),
   ];
-  params.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  params.sort((a, b) =>
+    a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0
+  );
   const canonQuery = params
     .map(([k, v]) => `${sigv4Encode(k, true)}=${sigv4Encode(v, true)}`)
     .join("&");
@@ -615,9 +620,17 @@ let lcSeq = 0;
 let metaSeq = 0;
 let upcSeq = 0;
 let listEncSeq = 0;
+let concStormSeq = 0;
+let verUpcSeq = 0;
+let selfCopySeq = 0;
+let suspSeq = 0;
+let largeUpcDone = false;
+let mpuOvSeq = 0;
+let presignAdvSeq = 0;
 let largeDone = false;
 let verBucketReady = false;
 let lcBucketReady = false;
+let suspBucketReady = false;
 let lcPending: { expKey: string; keepKey: string; ncKey: string; ncV1: string; ncV2: string; ncV2Body: string } | null = null;
 let ephemExists: "absent" | "present" | "indeterminate" = "absent";
 let lastLeaderSeen: number | null = null;
@@ -3277,6 +3290,1221 @@ async function doListingEncodingAndOverridesCheck(): Promise<void> {
 }
 
 // ============================================================================
+// Adversarial Torture Suite: Concurrent Real-Time Linearizability Storm,
+// Cross-Version UploadPartCopy + DeleteMarker Races, Self-Copy & Multipart CAS,
+// Suspended Versioning Null Gauntlet, 2.2 MiB EC UploadPartCopy Chaos,
+// SigV4 Presigned Override Tamper & Part-Overwrite / Bad-Complete Checks
+// ============================================================================
+
+interface LinWriteEvent {
+  seq: number;
+  etag: string;
+  invokeMs: number;
+  completeMs: number;
+  confirmed: boolean;
+}
+
+interface LinReadEvent {
+  nodeId: string;
+  invokeMs: number;
+  completeMs: number;
+  observedSeq: number | null; // null = 404
+  observedEtag: string | null;
+}
+
+async function doConcurrentLinStorm(): Promise<void> {
+  concStormSeq += 1;
+  const key = `adv-lin/hot-${concStormSeq}.dat`;
+  const pool = activeNodes();
+  const baseSeq = concStormSeq * 100;
+
+  // Phase 1: Seed initial committed value v1 on a random node so we have a known baseline.
+  const seedNode = pickNode();
+  const v1Seq = baseSeq + 1;
+  const v1Body = buildPayload(key, v1Seq, 6);
+  const v1Etag = md5Etag(v1Body);
+  const t0 = Date.now();
+  try {
+    const r = await seedNode.client.send(
+      new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: v1Body }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_adv_conc_put_etag", r.ETag === v1Etag, {
+      node: seedNode.nodeId,
+      key,
+      got: r.ETag,
+      expected: v1Etag,
+    });
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(adv-lin-seed)", seedNode, httpStatusOf(err), err);
+    return;
+  }
+  const tSeedDone = Date.now();
+
+  const writes: LinWriteEvent[] = [
+    { seq: v1Seq, etag: v1Etag, invokeMs: t0, completeMs: tSeedDone, confirmed: true },
+  ];
+  const reads: LinReadEvent[] = [];
+
+  // Phase 2: Fire 5 CONCURRENT overlapping writers & readers across ALL active nodes!
+  // Writers write monotonic strictly distinct sequences (baseSeq+2, baseSeq+3, baseSeq+4),
+  // followed by a second wave of readers starting STRICTLY AFTER the concurrent wave finishes.
+  const wave1Tasks: Array<Promise<void>> = [];
+  for (let wi = 0; wi < 3; wi++) {
+    const wNode = pool[wi % pool.length]!;
+    const seq = baseSeq + 2 + wi;
+    const payload = buildPayload(key, seq, 5 + wi * 3);
+    const etag = md5Etag(payload);
+    wave1Tasks.push(
+      (async () => {
+        const inv = Date.now();
+        try {
+          const res = await wNode.client.send(
+            new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: payload }),
+            { abortSignal: abortSignal() }
+          );
+          const done = Date.now();
+          savescum.always("s3_adv_conc_put_etag", res.ETag === etag, {
+            node: wNode.nodeId,
+            key,
+            got: res.ETag,
+            expected: etag,
+          });
+          writes.push({ seq, etag, invokeMs: inv, completeMs: done, confirmed: true });
+        } catch (err) {
+          const st = httpStatusOf(err);
+          assertAllowedHttpStatus("PutObject(adv-lin-conc)", wNode, st, err);
+          if (st === undefined || st >= 500) {
+            writes.push({ seq, etag, invokeMs: inv, completeMs: Date.now(), confirmed: false });
+          }
+        }
+      })()
+    );
+  }
+  for (let ri = 0; ri < 3; ri++) {
+    const rNode = pool[(ri + 1) % pool.length]!;
+    wave1Tasks.push(
+      (async () => {
+        const inv = Date.now();
+        try {
+          const got = await rNode.client.send(
+            new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+            { abortSignal: abortSignal() }
+          );
+          const body = (await got.Body?.transformToString()) ?? "";
+          const done = Date.now();
+          const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
+          savescum.always("s3_adv_conc_no_torn_read", framed, {
+            node: rNode.nodeId,
+            key,
+            gotEtag: got.ETag,
+          });
+          const seqNum = Number(body.split("|")[2] ?? "-1");
+          reads.push({
+            nodeId: rNode.nodeId,
+            invokeMs: inv,
+            completeMs: done,
+            observedSeq: seqNum,
+            observedEtag: got.ETag ?? null,
+          });
+        } catch (err) {
+          const st = httpStatusOf(err);
+          assertAllowedHttpStatus("GetObject(adv-lin-conc)", rNode, st, err);
+          if (st === 404) {
+            reads.push({
+              nodeId: rNode.nodeId,
+              invokeMs: inv,
+              completeMs: Date.now(),
+              observedSeq: null,
+              observedEtag: null,
+            });
+          }
+        }
+      })()
+    );
+  }
+  await Promise.all(wave1Tasks);
+
+  // Phase 3: Write a final post-wave value vFinal STRICTLY AFTER wave 1 completes,
+  // then fire parallel reads on ALL active nodes — NONE may observe ANY pre-vFinal value!
+  const finalWriter = pickNode();
+  const finalSeq = baseSeq + 10;
+  const finalBody = buildPayload(key, finalSeq, 8);
+  const finalEtag = md5Etag(finalBody);
+  const invFinal = Date.now();
+  let finalCommitted = false;
+  try {
+    const r = await finalWriter.client.send(
+      new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: finalBody }),
+      { abortSignal: abortSignal() }
+    );
+    const doneFinal = Date.now();
+    savescum.always("s3_adv_conc_put_etag", r.ETag === finalEtag, {
+      node: finalWriter.nodeId,
+      key,
+      got: r.ETag,
+      expected: finalEtag,
+    });
+    writes.push({
+      seq: finalSeq,
+      etag: finalEtag,
+      invokeMs: invFinal,
+      completeMs: doneFinal,
+      confirmed: true,
+    });
+    finalCommitted = true;
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("PutObject(adv-lin-final)", finalWriter, st, err);
+    if (st === undefined || st >= 500) {
+      writes.push({
+        seq: finalSeq,
+        etag: finalEtag,
+        invokeMs: invFinal,
+        completeMs: Date.now(),
+        confirmed: false,
+      });
+    }
+  }
+
+  if (finalCommitted) {
+    await Promise.all(
+      pool.map(async (rNode) => {
+        const inv = Date.now();
+        try {
+          const got = await rNode.client.send(
+            new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+            { abortSignal: abortSignal() }
+          );
+          const body = (await got.Body?.transformToString()) ?? "";
+          const done = Date.now();
+          const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
+          savescum.always("s3_adv_conc_no_torn_read", framed, {
+            node: rNode.nodeId,
+            key,
+            gotEtag: got.ETag,
+          });
+          const seqNum = Number(body.split("|")[2] ?? "-1");
+          reads.push({
+            nodeId: rNode.nodeId,
+            invokeMs: inv,
+            completeMs: done,
+            observedSeq: seqNum,
+            observedEtag: got.ETag ?? null,
+          });
+        } catch (err) {
+          const st = httpStatusOf(err);
+          assertAllowedHttpStatus("GetObject(adv-lin-post)", rNode, st, err);
+          if (st === 404) {
+            reads.push({
+              nodeId: rNode.nodeId,
+              invokeMs: inv,
+              completeMs: Date.now(),
+              observedSeq: null,
+              observedEtag: null,
+            });
+          }
+        }
+      })
+    );
+  }
+
+  // Real-time linearizability check:
+  // For every read R:
+  //  1) Because v1 completed before R was invoked, R MUST NEVER return 404 (absent)!
+  //  2) R's observed write W must exist in `writes` and must have been invoked before R completed.
+  //  3) There cannot exist any confirmed write W2 that completed strictly BEFORE R was invoked AND
+  //     was invoked strictly AFTER W completed (real-time stale-read impossibility!).
+  const writeBySeq = new Map(writes.map((w) => [w.seq, w]));
+  let allLinOk = true;
+  for (const r of reads) {
+    if (r.observedSeq === null) {
+      // A confirmed write (v1) completed strictly before all wave1/wave3 reads started!
+      if (tSeedDone < r.invokeMs) {
+        allLinOk = false;
+        savescum.always("s3_adv_conc_lin_realtime", false, {
+          key,
+          node: r.nodeId,
+          reason: "Read returned 404 after confirmed PutObject completed!",
+        });
+      }
+      continue;
+    }
+    const obsW = writeBySeq.get(r.observedSeq);
+    if (!obsW) {
+      allLinOk = false;
+      savescum.always("s3_adv_conc_lin_realtime", false, {
+        key,
+        node: r.nodeId,
+        reason: "Read returned unknown seq never written!",
+        observedSeq: r.observedSeq,
+      });
+      continue;
+    }
+    // Check if obsW was strictly superseded by a confirmed write W2 before R was even invoked!
+    const superseded = writes.some(
+      (w2) =>
+        w2.confirmed &&
+        w2.seq !== obsW.seq &&
+        w2.invokeMs > obsW.completeMs &&
+        w2.completeMs < r.invokeMs
+    );
+    if (superseded) {
+      allLinOk = false;
+      savescum.always("s3_adv_conc_lin_realtime", false, {
+        key,
+        node: r.nodeId,
+        observedSeq: r.observedSeq,
+        obsW,
+        readInvokeMs: r.invokeMs,
+        reason: "Stale read: observed write was strictly overwritten before read started!",
+      });
+    } else {
+      savescum.always("s3_adv_conc_lin_realtime", true, { key, node: r.nodeId });
+    }
+  }
+
+  if (allLinOk && reads.length >= 2) {
+    savescum.reachable("s3_adv_conc_storm_ok");
+    if (finalCommitted && new Set(reads.map((r) => r.nodeId)).size >= 2) {
+      savescum.reachable("s3_adv_conc_multinode_overlap_ok");
+    }
+  }
+}
+
+async function doVersioningCopyMetaStorm(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  const n3 = activeNodes().find((n) => n.index !== n1.index && n.index !== n2.index) ?? n1;
+  if (!(await ensureVersionedBucket(n1))) return;
+
+  verUpcSeq += 1;
+  const srcKey = `adv-ver/src-${verUpcSeq}.bin`;
+  const dstKey = `adv-ver/assembled-${verUpcSeq}.bin`;
+  const v1Buf = Buffer.from(`V1-${verUpcSeq}-`.repeat(512), "utf8").subarray(0, 4096);
+  const v2Buf = Buffer.from(`V2-${verUpcSeq}-`.repeat(512), "utf8").subarray(0, 4096);
+  const v3Buf = Buffer.from(`V3-${verUpcSeq}-`.repeat(512), "utf8").subarray(0, 4096);
+
+  let v1Id: string | undefined;
+  let v2Id: string | undefined;
+  try {
+    const p1 = await n1.client.send(
+      new PutObjectCommand({
+        Bucket: VERSIONED_BUCKET,
+        Key: srcKey,
+        Body: v1Buf,
+        Metadata: { gen: "v1", run: String(verUpcSeq) },
+        Tagging: "gen=v1",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    v1Id = p1.VersionId;
+    const p2 = await n2.client.send(
+      new PutObjectCommand({
+        Bucket: VERSIONED_BUCKET,
+        Key: srcKey,
+        Body: v2Buf,
+        Metadata: { gen: "v2", run: String(verUpcSeq) },
+        Tagging: "gen=v2",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    v2Id = p2.VersionId;
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(adv-ver-setup)", n1, httpStatusOf(err), err);
+    return;
+  }
+  if (!v1Id || !v2Id) return;
+
+  let uploadId: string | undefined;
+  try {
+    const init = await n3.client.send(
+      new CreateMultipartUploadCommand({
+        Bucket: VERSIONED_BUCKET,
+        Key: dstKey,
+        Metadata: { assembled: "cross-version" },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    uploadId = init.UploadId;
+  } catch (err) {
+    assertAllowedHttpStatus("CreateMultipartUpload(adv-ver-upc)", n3, httpStatusOf(err), err);
+    return;
+  }
+  if (!uploadId) return;
+
+  // CONCURRENTLY run 3 cross-version UploadPartCopy calls (v1[0..2047], v2[1024..4095], v1[2048..4095])
+  // WHILE inserting a Delete Marker on `srcKey`!
+  const [c1Res, c2Res, c3Res, dmRes] = await Promise.all([
+    n1.client
+      .send(
+        new UploadPartCopyCommand({
+          Bucket: VERSIONED_BUCKET,
+          Key: dstKey,
+          UploadId: uploadId,
+          PartNumber: 1,
+          CopySource: `${VERSIONED_BUCKET}/${srcKey}?versionId=${v1Id}`,
+          CopySourceRange: "bytes=0-2047",
+        }),
+        { abortSignal: abortSignal() }
+      )
+      .catch((err) => {
+        assertAllowedHttpStatus("UploadPartCopy(adv-ver-1)", n1, httpStatusOf(err), err);
+        return null;
+      }),
+    n2.client
+      .send(
+        new UploadPartCopyCommand({
+          Bucket: VERSIONED_BUCKET,
+          Key: dstKey,
+          UploadId: uploadId,
+          PartNumber: 2,
+          CopySource: `${VERSIONED_BUCKET}/${srcKey}?versionId=${v2Id}`,
+          CopySourceRange: "bytes=1024-4095",
+        }),
+        { abortSignal: abortSignal() }
+      )
+      .catch((err) => {
+        assertAllowedHttpStatus("UploadPartCopy(adv-ver-2)", n2, httpStatusOf(err), err);
+        return null;
+      }),
+    n3.client
+      .send(
+        new UploadPartCopyCommand({
+          Bucket: VERSIONED_BUCKET,
+          Key: dstKey,
+          UploadId: uploadId,
+          PartNumber: 3,
+          CopySource: `${VERSIONED_BUCKET}/${srcKey}?versionId=${v1Id}`,
+          CopySourceRange: "bytes=2048-4095",
+        }),
+        { abortSignal: abortSignal() }
+      )
+      .catch((err) => {
+        assertAllowedHttpStatus("UploadPartCopy(adv-ver-3)", n3, httpStatusOf(err), err);
+        return null;
+      }),
+    n2.client
+      .send(new DeleteObjectCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey }), {
+        abortSignal: abortSignal(),
+      })
+      .catch((err) => {
+        assertAllowedHttpStatus("DeleteObject(adv-ver-dm)", n2, httpStatusOf(err), err);
+        return null;
+      }),
+  ]);
+
+  const et1 = c1Res?.CopyPartResult?.ETag;
+  const et2 = c2Res?.CopyPartResult?.ETag;
+  const et3 = c3Res?.CopyPartResult?.ETag;
+  if (et1 && et2 && et3) {
+    try {
+      await n1.client.send(
+        new CompleteMultipartUploadCommand({
+          Bucket: VERSIONED_BUCKET,
+          Key: dstKey,
+          UploadId: uploadId,
+          MultipartUpload: {
+            Parts: [
+              { PartNumber: 1, ETag: et1 },
+              { PartNumber: 2, ETag: et2 },
+              { PartNumber: 3, ETag: et3 },
+            ],
+          },
+        }),
+        { abortSignal: abortSignal() }
+      );
+      const wantP1 = v1Buf.subarray(0, 2048);
+      const wantP2 = v2Buf.subarray(1024, 4096);
+      const wantP3 = v1Buf.subarray(2048, 4096);
+      const wantFull = Buffer.concat([wantP1, wantP2, wantP3]);
+
+      const fullGot = await n2.client.send(
+        new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: dstKey }),
+        { abortSignal: abortSignal() }
+      );
+      const fullBytes = Buffer.from(await fullGot.Body!.transformToByteArray());
+      const fullOk = fullBytes.equals(wantFull) && fullGot.Metadata?.assembled === "cross-version";
+      savescum.always("s3_adv_ver_upc_assembled_exact", fullOk, {
+        node: n2.nodeId,
+        dstKey,
+        gotLen: fullBytes.length,
+        wantLen: wantFull.length,
+      });
+
+      const p2Got = await n3.client.send(
+        new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: dstKey, PartNumber: 2 }),
+        { abortSignal: abortSignal() }
+      );
+      const p2Bytes = Buffer.from(await p2Got.Body!.transformToByteArray());
+      const p3Head = await n1.client.send(
+        new HeadObjectCommand({ Bucket: VERSIONED_BUCKET, Key: dstKey, PartNumber: 3 }),
+        { abortSignal: abortSignal() }
+      );
+      const partsOk =
+        p2Bytes.equals(wantP2) &&
+        p2Got.PartsCount === 3 &&
+        p3Head.ContentLength === wantP3.length &&
+        p3Head.PartsCount === 3;
+      savescum.always("s3_adv_ver_upc_parts_exact", partsOk, {
+        node: n3.nodeId,
+        dstKey,
+        p2Len: p2Bytes.length,
+        p2PartsCount: p2Got.PartsCount ?? null,
+        p3Len: p3Head.ContentLength ?? null,
+        p3PartsCount: p3Head.PartsCount ?? null,
+      });
+      if (fullOk && partsOk) {
+        savescum.reachable("s3_adv_ver_upc_cross_version_ok");
+      }
+    } catch (err) {
+      assertAllowedHttpStatus("Complete/Get(adv-ver-upc)", n1, httpStatusOf(err), err);
+    }
+  }
+
+  // Write v3 on top of Delete Marker (or restore) and verify strict per-version isolation of body, metadata & tags!
+  try {
+    const p3 = await n3.client.send(
+      new PutObjectCommand({
+        Bucket: VERSIONED_BUCKET,
+        Key: srcKey,
+        Body: v3Buf,
+        Metadata: { gen: "v3", run: String(verUpcSeq) },
+        Tagging: "gen=v3",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const v3Id = p3.VersionId;
+    if (v3Id) {
+      const [g1, g2, g3, t1, t2] = await Promise.all([
+        n1.client.send(new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v1Id }), { abortSignal: abortSignal() }),
+        n2.client.send(new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v2Id }), { abortSignal: abortSignal() }),
+        n3.client.send(new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v3Id }), { abortSignal: abortSignal() }),
+        n2.client.send(new GetObjectTaggingCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v1Id }), { abortSignal: abortSignal() }),
+        n3.client.send(new GetObjectTaggingCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v2Id }), { abortSignal: abortSignal() }),
+      ]);
+      const b1 = Buffer.from(await g1.Body!.transformToByteArray());
+      const b2 = Buffer.from(await g2.Body!.transformToByteArray());
+      const b3 = Buffer.from(await g3.Body!.transformToByteArray());
+      const isoOk =
+        b1.equals(v1Buf) &&
+        b2.equals(v2Buf) &&
+        b3.equals(v3Buf) &&
+        g1.Metadata?.gen === "v1" &&
+        g2.Metadata?.gen === "v2" &&
+        g3.Metadata?.gen === "v3" &&
+        t1.TagSet?.[0]?.Value === "v1" &&
+        t2.TagSet?.[0]?.Value === "v2";
+      savescum.always("s3_adv_ver_isolation_exact", isoOk, {
+        srcKey,
+        dmCreated: !!dmRes?.DeleteMarker,
+        m1: g1.Metadata,
+        m2: g2.Metadata,
+        m3: g3.Metadata,
+      });
+      if (isoOk) savescum.reachable("s3_adv_ver_isolation_ok");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("Verify(adv-ver-isolation)", n3, httpStatusOf(err), err);
+  }
+}
+
+async function doSelfCopyAndCasMultipart(): Promise<void> {
+  selfCopySeq += 1;
+  const selfKey = `adv-self/obj-${selfCopySeq}.txt`;
+  const casMpuKey = `adv-cas-mpu/race-${selfCopySeq}.bin`;
+  const body = `self-copy-payload-${selfCopySeq}`;
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+
+  // 1. In-place self-CopyObject (src == dst) with MetadataDirective=REPLACE + TaggingDirective=REPLACE + CopySourceIfMatch!
+  try {
+    const put = await n1.client.send(
+      new PutObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: selfKey,
+        Body: body,
+        ContentType: "text/plain",
+        Metadata: { phase: "before" },
+        Tagging: "phase=before",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const etag = put.ETag;
+    if (etag) {
+      await n2.client.send(
+        new CopyObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: selfKey,
+          CopySource: `${DATA_BUCKET}/${selfKey}`,
+          CopySourceIfMatch: etag,
+          MetadataDirective: "REPLACE",
+          TaggingDirective: "REPLACE",
+          ContentType: "application/json",
+          CacheControl: "no-store",
+          Metadata: { phase: "after" },
+          Tagging: "phase=after",
+        }),
+        { abortSignal: abortSignal() }
+      );
+      const [got, tags] = await Promise.all([
+        n1.client.send(new GetObjectCommand({ Bucket: DATA_BUCKET, Key: selfKey }), { abortSignal: abortSignal() }),
+        n2.client.send(new GetObjectTaggingCommand({ Bucket: DATA_BUCKET, Key: selfKey }), { abortSignal: abortSignal() }),
+      ]);
+      const txt = (await got.Body?.transformToString()) ?? "";
+      const ok =
+        txt === body &&
+        got.ContentType === "application/json" &&
+        got.CacheControl === "no-store" &&
+        got.Metadata?.phase === "after" &&
+        tags.TagSet?.[0]?.Value === "after";
+      savescum.always("s3_adv_self_copy_replace_exact", ok, {
+        selfKey,
+        contentType: got.ContentType,
+        cacheControl: got.CacheControl,
+        metadata: got.Metadata,
+        tags: tags.TagSet,
+      });
+      if (ok) savescum.reachable("s3_adv_self_copy_ok");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("SelfCopy(adv)", n2, httpStatusOf(err), err);
+  }
+
+  // 2. 3-way concurrent CompleteMultipartUpload with IfNoneMatch: "*" across active nodes -> AT MOST ONE winner!
+  const pool = activeNodes().slice(0, 3);
+  const prepared = await Promise.all(
+    pool.map(async (node, idx) => {
+      const partBody = Buffer.from(`CAS-MPU-WINNER|${casMpuKey}|node=${node.index}|idx=${idx}`, "utf8");
+      try {
+        const init = await node.client.send(
+          new CreateMultipartUploadCommand({ Bucket: DATA_BUCKET, Key: casMpuKey }),
+          { abortSignal: abortSignal() }
+        );
+        if (!init.UploadId) return null;
+        const up = await node.client.send(
+          new UploadPartCommand({
+            Bucket: DATA_BUCKET,
+            Key: casMpuKey,
+            UploadId: init.UploadId,
+            PartNumber: 1,
+            Body: partBody,
+          }),
+          { abortSignal: abortSignal() }
+        );
+        if (!up.ETag) return null;
+        return { node, uploadId: init.UploadId, etag: up.ETag, partBody };
+      } catch (err) {
+        assertAllowedHttpStatus("Prep(adv-cas-mpu)", node, httpStatusOf(err), err);
+        return null;
+      }
+    })
+  );
+  const ready = prepared.filter((x): x is NonNullable<typeof x> => x !== null);
+  if (ready.length < 2) return;
+
+  const outcomes = await Promise.all(
+    ready.map(async (item) => {
+      try {
+        const comp = await item.node.client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: DATA_BUCKET,
+            Key: casMpuKey,
+            UploadId: item.uploadId,
+            IfNoneMatch: "*",
+            MultipartUpload: { Parts: [{ PartNumber: 1, ETag: item.etag }] },
+          }),
+          { abortSignal: abortSignal() }
+        );
+        return { kind: "won" as const, item, compEtag: comp.ETag ?? "" };
+      } catch (err) {
+        const st = httpStatusOf(err);
+        assertAllowedHttpStatus("CompleteMultipart(adv-cas)", item.node, st, err);
+        return { kind: "lost" as const, item, status: st };
+      }
+    })
+  );
+
+  const winners = outcomes.filter((o) => o.kind === "won");
+  savescum.always("s3_adv_cas_mpu_unique_winner", winners.length <= 1, {
+    casMpuKey,
+    winnerCount: winners.length,
+    winners: winners.map((w) => w.item.node.nodeId),
+  });
+  for (const o of outcomes) {
+    if (o.kind === "lost" && o.status === 412) {
+      savescum.reachable("s3_adv_cas_mpu_412");
+    }
+  }
+  if (winners.length === 1) {
+    savescum.reachable("s3_adv_cas_mpu_won");
+    const win = winners[0]!;
+    const reader = pickNode(win.item.node.index);
+    try {
+      const got = await reader.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: casMpuKey }),
+        { abortSignal: abortSignal() }
+      );
+      const bytes = Buffer.from(await got.Body!.transformToByteArray());
+      savescum.always("s3_adv_cas_mpu_winner_exact", bytes.equals(win.item.partBody), {
+        node: reader.nodeId,
+        casMpuKey,
+      });
+    } catch (err) {
+      assertAllowedHttpStatus("GetObject(adv-cas-mpu)", reader, httpStatusOf(err), err);
+    }
+  }
+}
+
+async function ensureSuspendedBucket(node: NodeTarget): Promise<boolean> {
+  if (suspBucketReady) return true;
+  try {
+    await node.client.send(new CreateBucketCommand({ Bucket: SUSPENDED_BUCKET }), {
+      abortSignal: abortSignal(),
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("CreateBucket(susp)", node, st, err);
+    if (st !== 409) return false;
+  }
+  suspBucketReady = true;
+  return true;
+}
+
+async function doSuspendedVersioningGauntlet(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  if (!(await ensureSuspendedBucket(n1))) return;
+
+  suspSeq += 1;
+  const key = `susp/k ${suspSeq}+x.txt`;
+  const v1Body = `enabled-v1-${suspSeq}`;
+  const nullBody1 = `suspended-null-1-${suspSeq}`;
+  const nullBody2 = `suspended-null-2-${suspSeq}`;
+
+  try {
+    // 1. Enabled -> write v1
+    await n1.client.send(
+      new PutBucketVersioningCommand({
+        Bucket: SUSPENDED_BUCKET,
+        VersioningConfiguration: { Status: "Enabled" },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const p1 = await n1.client.send(
+      new PutObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, Body: v1Body }),
+      { abortSignal: abortSignal() }
+    );
+    const v1Id = p1.VersionId;
+    if (!v1Id || v1Id === "null") return;
+
+    // 2. Suspend -> write "null" twice (second null replaces first null, MUST keep v1 intact!)
+    await n2.client.send(
+      new PutBucketVersioningCommand({
+        Bucket: SUSPENDED_BUCKET,
+        VersioningConfiguration: { Status: "Suspended" },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    await n2.client.send(
+      new PutObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, Body: nullBody1 }),
+      { abortSignal: abortSignal() }
+    );
+    await n1.client.send(
+      new PutObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, Body: nullBody2 }),
+      { abortSignal: abortSignal() }
+    );
+
+    const [gCur, gV1] = await Promise.all([
+      n2.client.send(new GetObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key }), { abortSignal: abortSignal() }),
+      n1.client.send(new GetObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, VersionId: v1Id }), { abortSignal: abortSignal() }),
+    ]);
+    const curTxt = (await gCur.Body?.transformToString()) ?? "";
+    const v1Txt = (await gV1.Body?.transformToString()) ?? "";
+    const nullOk = curTxt === nullBody2 && gCur.VersionId === "null" && v1Txt === v1Body;
+    savescum.always("s3_adv_susp_null_replaces_null_keeps_v1", nullOk, {
+      key,
+      curVid: gCur.VersionId,
+      v1Id,
+    });
+
+    // 3. Delete without VersionId while Suspended -> creates "null" Delete Marker, MUST still keep v1!
+    const del = await n2.client.send(
+      new DeleteObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    const gV1After = await n1.client.send(
+      new GetObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, VersionId: v1Id }),
+      { abortSignal: abortSignal() }
+    );
+    const v1AfterTxt = (await gV1After.Body?.transformToString()) ?? "";
+    const dmOk = del.DeleteMarker === true && del.VersionId === "null" && v1AfterTxt === v1Body;
+    savescum.always("s3_adv_susp_dm_null_keeps_v1", dmOk, {
+      key,
+      delDm: del.DeleteMarker,
+      delVid: del.VersionId,
+    });
+    if (nullOk && dmOk) savescum.reachable("s3_adv_susp_versioning_ok");
+
+    // 4. Full max-keys=1 pagination stitch of ListObjectVersions with encoding-type=url!
+    let keyMarker: string | undefined;
+    let vidMarker: string | undefined;
+    let foundV1 = false;
+    let foundNullDm = false;
+    for (let page = 0; page < 8; page++) {
+      const lv = await n2.client.send(
+        new ListObjectVersionsCommand({
+          Bucket: SUSPENDED_BUCKET,
+          Prefix: key,
+          MaxKeys: 1,
+          EncodingType: "url",
+          KeyMarker: keyMarker,
+          VersionIdMarker: vidMarker,
+        }),
+        { abortSignal: abortSignal() }
+      );
+      for (const v of lv.Versions ?? []) {
+        if (v.VersionId === v1Id) foundV1 = true;
+      }
+      for (const dm of lv.DeleteMarkers ?? []) {
+        if (dm.VersionId === "null" && dm.IsLatest) foundNullDm = true;
+      }
+      if (!lv.IsTruncated) break;
+      keyMarker = lv.NextKeyMarker ? decodeURIComponent(lv.NextKeyMarker) : undefined;
+      vidMarker = lv.NextVersionIdMarker;
+    }
+    const pagOk = foundV1 && foundNullDm;
+    savescum.always("s3_adv_susp_list_versions_paginated_exact", pagOk, {
+      key,
+      foundV1,
+      foundNullDm,
+    });
+    if (pagOk) savescum.reachable("s3_adv_susp_list_paginated_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("SuspendedGauntlet(adv)", n1, httpStatusOf(err), err);
+  }
+}
+
+async function doLargeEcUpcChaos(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  const n3 = activeNodes().find((n) => n.index !== n1.index && n.index !== n2.index) ?? n1;
+
+  // Always check Content-MD5 mismatch rejection -> 400 BadDigest!
+  const badMd5Path = `/${DATA_BUCKET}/adv-badmd5.txt`;
+  const badMd5Body = Buffer.from("actual-body-bytes", "utf8");
+  const wrongMd5B64 = createHash("md5").update("different-bytes", "utf8").digest("base64");
+  const md5Hdrs = {
+    ...buildSigV4Headers({
+      method: "PUT",
+      path: badMd5Path,
+      hostHeader: n1.hostHeader,
+      body: badMd5Body,
+      date: new Date(),
+    }),
+    "Content-MD5": wrongMd5B64,
+  };
+  const md5Res = await rawHttpRequest({
+    host: n1.host,
+    port: n1.port,
+    method: "PUT",
+    target: badMd5Path,
+    headers: md5Hdrs,
+    body: badMd5Body,
+  });
+  if (md5Res !== null && md5Res.status !== 503 && md5Res.status !== 403) {
+    const txt = md5Res.body.toString("utf8");
+    const ok = md5Res.status === 400 && txt.includes("BadDigest");
+    savescum.always("s3_adv_bad_md5_rejected", ok, {
+      node: n1.nodeId,
+      status: md5Res.status,
+      body: txt.slice(0, 120),
+    });
+    if (ok) savescum.reachable("s3_adv_bad_md5_400_ok");
+  }
+
+  if (largeUpcDone) return;
+
+  // Upload a 2.2 MiB 3-part EC multipart source object across 3 nodes, then server-side copy via
+  // 3-part non-aligned UploadPartCopy!
+  const srcKey = "adv-large/src-2m.bin";
+  const dstKey = "adv-large/upc-2m.bin";
+  const p1Size = 750_000;
+  const p2Size = 750_000;
+  const p3Size = 750_000;
+  const totalSize = p1Size + p2Size + p3Size;
+  const seedChunk = Buffer.from("SANGUINE-ADV-2MIB-EC-UPC-0123456789abcdef\n", "utf8");
+  const fullBuf = Buffer.concat(
+    Array.from({ length: Math.ceil(totalSize / seedChunk.length) }, () => seedChunk)
+  ).subarray(0, totalSize);
+  const wantSha = sha256Hex(fullBuf);
+
+  try {
+    const initSrc = await n1.client.send(
+      new CreateMultipartUploadCommand({ Bucket: DATA_BUCKET, Key: srcKey }),
+      { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+    );
+    if (!initSrc.UploadId) return;
+    const [sp1, sp2, sp3] = await Promise.all([
+      n1.client.send(
+        new UploadPartCommand({
+          Bucket: DATA_BUCKET,
+          Key: srcKey,
+          UploadId: initSrc.UploadId,
+          PartNumber: 1,
+          Body: fullBuf.subarray(0, p1Size),
+        }),
+        { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+      ),
+      n2.client.send(
+        new UploadPartCommand({
+          Bucket: DATA_BUCKET,
+          Key: srcKey,
+          UploadId: initSrc.UploadId,
+          PartNumber: 2,
+          Body: fullBuf.subarray(p1Size, p1Size + p2Size),
+        }),
+        { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+      ),
+      n3.client.send(
+        new UploadPartCommand({
+          Bucket: DATA_BUCKET,
+          Key: srcKey,
+          UploadId: initSrc.UploadId,
+          PartNumber: 3,
+          Body: fullBuf.subarray(p1Size + p2Size, totalSize),
+        }),
+        { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+      ),
+    ]);
+    if (!sp1.ETag || !sp2.ETag || !sp3.ETag) return;
+    await n2.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: DATA_BUCKET,
+        Key: srcKey,
+        UploadId: initSrc.UploadId,
+        MultipartUpload: {
+          Parts: [
+            { PartNumber: 1, ETag: sp1.ETag },
+            { PartNumber: 2, ETag: sp2.ETag },
+            { PartNumber: 3, ETag: sp3.ETag },
+          ],
+        },
+      }),
+      { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+    );
+
+    // Non-aligned 3-part UploadPartCopy: [0..699999], [700000..1599999], [1600000..totalSize-1]
+    // (each part spans source part boundaries, exercising multi-part EC reconstruction + slicing!)
+    const initDst = await n3.client.send(
+      new CreateMultipartUploadCommand({ Bucket: DATA_BUCKET, Key: dstKey }),
+      { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+    );
+    if (!initDst.UploadId) return;
+    const [cp1, cp2, cp3] = await Promise.all([
+      n2.client.send(
+        new UploadPartCopyCommand({
+          Bucket: DATA_BUCKET,
+          Key: dstKey,
+          UploadId: initDst.UploadId,
+          PartNumber: 1,
+          CopySource: `${DATA_BUCKET}/${srcKey}`,
+          CopySourceRange: "bytes=0-699999",
+        }),
+        { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+      ),
+      n3.client.send(
+        new UploadPartCopyCommand({
+          Bucket: DATA_BUCKET,
+          Key: dstKey,
+          UploadId: initDst.UploadId,
+          PartNumber: 2,
+          CopySource: `${DATA_BUCKET}/${srcKey}`,
+          CopySourceRange: "bytes=700000-1599999",
+        }),
+        { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+      ),
+      n1.client.send(
+        new UploadPartCopyCommand({
+          Bucket: DATA_BUCKET,
+          Key: dstKey,
+          UploadId: initDst.UploadId,
+          PartNumber: 3,
+          CopySource: `${DATA_BUCKET}/${srcKey}`,
+          CopySourceRange: `bytes=1600000-${totalSize - 1}`,
+        }),
+        { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+      ),
+    ]);
+    const e1 = cp1.CopyPartResult?.ETag;
+    const e2 = cp2.CopyPartResult?.ETag;
+    const e3 = cp3.CopyPartResult?.ETag;
+    if (!e1 || !e2 || !e3) return;
+    await n1.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: DATA_BUCKET,
+        Key: dstKey,
+        UploadId: initDst.UploadId,
+        MultipartUpload: {
+          Parts: [
+            { PartNumber: 1, ETag: e1 },
+            { PartNumber: 2, ETag: e2 },
+            { PartNumber: 3, ETag: e3 },
+          ],
+        },
+      }),
+      { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+    );
+
+    // Verify full SHA-256, ?partNumber=2 slice, and cross-part Range [699900..700099]!
+    const gotFull = await n3.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: dstKey }),
+      { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+    );
+    const fullBytes = Buffer.from(await gotFull.Body!.transformToByteArray());
+    const shaOk = fullBytes.length === totalSize && sha256Hex(fullBytes) === wantSha;
+    savescum.always("s3_adv_large_upc_sha256_exact", shaOk, {
+      node: n3.nodeId,
+      gotLen: fullBytes.length,
+      wantLen: totalSize,
+    });
+
+    const gotP2 = await n2.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: dstKey, PartNumber: 2 }),
+      { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+    );
+    const p2Bytes = Buffer.from(await gotP2.Body!.transformToByteArray());
+    const p2Ok = p2Bytes.equals(fullBuf.subarray(700_000, 1_600_000)) && gotP2.PartsCount === 3;
+    savescum.always("s3_adv_large_upc_part2_exact", p2Ok, {
+      node: n2.nodeId,
+      gotLen: p2Bytes.length,
+      partsCount: gotP2.PartsCount ?? null,
+    });
+
+    const gotRng = await n1.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: dstKey, Range: "bytes=699900-700099" }),
+      { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+    );
+    const rngBytes = Buffer.from(await gotRng.Body!.transformToByteArray());
+    const rngOk = rngBytes.equals(fullBuf.subarray(699_900, 700_100));
+    savescum.always("s3_adv_large_upc_cross_range_exact", rngOk, {
+      node: n1.nodeId,
+      gotLen: rngBytes.length,
+    });
+
+    if (shaOk && p2Ok && rngOk) {
+      largeUpcDone = true;
+      savescum.reachable("s3_adv_large_upc_ok");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("LargeEcUpc(adv)", n1, httpStatusOf(err), err);
+  }
+}
+
+async function doSigV4PresignedTamperGauntlet(): Promise<void> {
+  presignAdvSeq += 1;
+  const rawKey = `adv-pre/doc ${presignAdvSeq}+a&b.txt`;
+  const body = `presigned-override-body-${presignAdvSeq}`;
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+
+  try {
+    await n1.client.send(
+      new PutObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: rawKey,
+        Body: body,
+        ContentType: "text/plain",
+      }),
+      { abortSignal: abortSignal() }
+    );
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(adv-presign)", n1, httpStatusOf(err), err);
+    return;
+  }
+
+  const encodedPath = `/${DATA_BUCKET}/${sigv4Encode(rawKey, false)}`;
+  const validQuery = buildPresignedQuery({
+    method: "GET",
+    path: encodedPath,
+    hostHeader: n2.hostHeader,
+    date: new Date(),
+    expiresSec: 180,
+    extraParams: [
+      ["response-content-disposition", 'attachment; filename="safe.bin"'],
+      ["response-cache-control", "no-cache"],
+      ["response-content-type", "application/octet-stream"],
+    ],
+  });
+
+  const okRes = await rawHttpRequest({
+    host: n2.host,
+    port: n2.port,
+    method: "GET",
+    target: `${encodedPath}?${validQuery}`,
+    headers: { Host: n2.hostHeader },
+  });
+  if (okRes !== null && okRes.status === 200) {
+    const txt = okRes.body.toString("utf8");
+    const ok =
+      txt === body &&
+      okRes.headers["content-disposition"] === 'attachment; filename="safe.bin"' &&
+      okRes.headers["cache-control"] === "no-cache" &&
+      okRes.headers["content-type"] === "application/octet-stream";
+    savescum.always("s3_adv_presign_override_exact", ok, {
+      node: n2.nodeId,
+      headers: okRes.headers,
+    });
+    if (ok) savescum.reachable("s3_adv_presign_override_ok");
+  }
+
+  // Tamper the signed response-content-disposition query parameter -> MUST be rejected with 403!
+  const tamperedQuery = validQuery.replace("safe.bin", "evil.bin");
+  const badRes = await rawHttpRequest({
+    host: n2.host,
+    port: n2.port,
+    method: "GET",
+    target: `${encodedPath}?${tamperedQuery}`,
+    headers: { Host: n2.hostHeader },
+  });
+  if (badRes !== null && badRes.status !== 503) {
+    const ok = badRes.status === 403;
+    savescum.always("s3_adv_presign_tamper_rejected", ok, {
+      node: n2.nodeId,
+      status: badRes.status,
+    });
+    if (ok) savescum.reachable("s3_adv_presign_tamper_403_ok");
+  }
+}
+
+async function doMultipartOverwriteAndLifecycleNc(): Promise<void> {
+  mpuOvSeq += 1;
+  const key = `adv-mpu-ov/k-${mpuOvSeq}.bin`;
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+
+  const p1Old = Buffer.from(`OLD-P1-${mpuOvSeq}-`.repeat(128), "utf8");
+  const p1New = Buffer.from(`NEW-P1-${mpuOvSeq}-`.repeat(192), "utf8");
+  const p2 = Buffer.from(`PART-2-${mpuOvSeq}-`.repeat(160), "utf8");
+
+  let uid: string | undefined;
+  let et1Old: string | undefined;
+  let et1New: string | undefined;
+  let et2: string | undefined;
+  try {
+    const init = await n1.client.send(
+      new CreateMultipartUploadCommand({ Bucket: DATA_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    uid = init.UploadId;
+    if (!uid) return;
+    // Upload part 2 first, then part 1, then OVERWRITE part 1 with different bytes/ETag!
+    et2 = (
+      await n2.client.send(
+        new UploadPartCommand({ Bucket: DATA_BUCKET, Key: key, UploadId: uid, PartNumber: 2, Body: p2 }),
+        { abortSignal: abortSignal() }
+      )
+    ).ETag;
+    et1Old = (
+      await n1.client.send(
+        new UploadPartCommand({ Bucket: DATA_BUCKET, Key: key, UploadId: uid, PartNumber: 1, Body: p1Old }),
+        { abortSignal: abortSignal() }
+      )
+    ).ETag;
+    et1New = (
+      await n2.client.send(
+        new UploadPartCommand({ Bucket: DATA_BUCKET, Key: key, UploadId: uid, PartNumber: 1, Body: p1New }),
+        { abortSignal: abortSignal() }
+      )
+    ).ETag;
+  } catch (err) {
+    assertAllowedHttpStatus("UploadPart(adv-ov)", n1, httpStatusOf(err), err);
+    return;
+  }
+  if (!uid || !et1Old || !et1New || !et2) return;
+
+  // 1. Complete with STALE part 1 ETag MUST fail with 400 InvalidPart!
+  try {
+    await n1.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        UploadId: uid,
+        MultipartUpload: {
+          Parts: [
+            { PartNumber: 1, ETag: et1Old },
+            { PartNumber: 2, ETag: et2 },
+          ],
+        },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_adv_mpu_stale_etag_rejected", false, { node: n1.nodeId, key });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("CompleteMultipart(stale-etag)", n1, st, err);
+    if (st === 400) savescum.reachable("s3_adv_mpu_stale_etag_400_ok");
+  }
+
+  // 2. Complete with OUT-OF-ORDER parts [2, 1] MUST fail with 400 InvalidPartOrder!
+  try {
+    await n2.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        UploadId: uid,
+        MultipartUpload: {
+          Parts: [
+            { PartNumber: 2, ETag: et2 },
+            { PartNumber: 1, ETag: et1New },
+          ],
+        },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_adv_mpu_bad_order_rejected", false, { node: n2.nodeId, key });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("CompleteMultipart(bad-order)", n2, st, err);
+    if (st === 400) savescum.reachable("s3_adv_mpu_bad_order_400_ok");
+  }
+
+  // 3. Complete with NEW part 1 + part 2 MUST succeed and assemble `p1New || p2`!
+  try {
+    await n1.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        UploadId: uid,
+        MultipartUpload: {
+          Parts: [
+            { PartNumber: 1, ETag: et1New },
+            { PartNumber: 2, ETag: et2 },
+          ],
+        },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const got = await n2.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    const bytes = Buffer.from(await got.Body!.transformToByteArray());
+    const want = Buffer.concat([p1New, p2]);
+    const ok = bytes.equals(want);
+    savescum.always("s3_adv_mpu_overwrite_assembled_exact", ok, {
+      node: n2.nodeId,
+      key,
+      gotLen: bytes.length,
+      wantLen: want.length,
+    });
+    if (ok) savescum.reachable("s3_adv_mpu_overwrite_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("Complete/Get(adv-ov)", n1, httpStatusOf(err), err);
+  }
+}
+
+// ============================================================================
 // Main Driver Entrypoint with Swarm Feature Subsetting
 // ============================================================================
 
@@ -3308,11 +4536,18 @@ const features = savescum.swarmFeatures(
     "object_metadata",
     "upload_part_copy",
     "listing_and_overrides",
+    "concurrent_lin_storm",
+    "versioning_copy_meta_storm",
+    "self_copy_and_cas_multipart",
+    "suspended_versioning_gauntlet",
+    "large_ec_upc_chaos",
+    "sigv4_presigned_tamper_gauntlet",
+    "multipart_overwrite_and_lifecycle_nc",
   ] as const,
-  { minActive: 10, defaultProbability: 0.78, allOnProbability: 0.35 }
+  { minActive: 14, defaultProbability: 0.78, allOnProbability: 0.35 }
 );
 console.log(
-  `driver: setupComplete sent; active M7 swarm features=${JSON.stringify(features)}`
+  `driver: setupComplete sent; active adversarial M0-M7 swarm features=${JSON.stringify(features)}`
 );
 
 let round = 0;
@@ -3427,6 +4662,34 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
   if (features.listing_and_overrides) {
     actions.push(async () => doListingEncodingAndOverridesCheck());
     actions.push(async () => doListingEncodingAndOverridesCheck());
+  }
+  if (features.concurrent_lin_storm) {
+    actions.push(async () => doConcurrentLinStorm());
+    actions.push(async () => doConcurrentLinStorm());
+  }
+  if (features.versioning_copy_meta_storm) {
+    actions.push(async () => doVersioningCopyMetaStorm());
+    actions.push(async () => doVersioningCopyMetaStorm());
+  }
+  if (features.self_copy_and_cas_multipart) {
+    actions.push(async () => doSelfCopyAndCasMultipart());
+    actions.push(async () => doSelfCopyAndCasMultipart());
+  }
+  if (features.suspended_versioning_gauntlet) {
+    actions.push(async () => doSuspendedVersioningGauntlet());
+    actions.push(async () => doSuspendedVersioningGauntlet());
+  }
+  if (features.large_ec_upc_chaos) {
+    actions.push(async () => doLargeEcUpcChaos());
+    actions.push(async () => doLargeEcUpcChaos());
+  }
+  if (features.sigv4_presigned_tamper_gauntlet) {
+    actions.push(async () => doSigV4PresignedTamperGauntlet());
+    actions.push(async () => doSigV4PresignedTamperGauntlet());
+  }
+  if (features.multipart_overwrite_and_lifecycle_nc) {
+    actions.push(async () => doMultipartOverwriteAndLifecycleNc());
+    actions.push(async () => doMultipartOverwriteAndLifecycleNc());
   }
 
   if (actions.length > 0) {

@@ -103,19 +103,70 @@ if command -v aws >/dev/null 2>&1; then
   export AWS_SECRET_ACCESS_KEY="$SK"
   export AWS_DEFAULT_REGION="us-east-1"
   export AWS_EC2_METADATA_DISABLED="true"
+  # Force AWS CLI multipart threshold/chunksize = 5MB so 6 MiB server-side `s3 cp` exercises real UploadPartCopy!
+  cat > "$TMPDIR_WORK/aws-config" <<'EOF'
+[default]
+s3 =
+    multipart_threshold = 5MB
+    multipart_chunksize = 5MB
+EOF
+  export AWS_CONFIG_FILE="$TMPDIR_WORK/aws-config"
 
   AWS_BKT="aws-compat-${RUN_ID}"
   mkdir -p "$TMPDIR_WORK/aws-src/sub" "$TMPDIR_WORK/aws-dst"
   printf "hello from aws cli\n" > "$TMPDIR_WORK/aws-src/hello.txt"
   printf "nested file\n" > "$TMPDIR_WORK/aws-src/sub/nested.txt"
-  # 6 MiB payload to force real AWS CLI multipart upload (>5 MiB)
+  # 6 MiB payload to force real AWS CLI multipart upload & UploadPartCopy (>5 MiB)
   dd if=/dev/urandom of="$TMPDIR_WORK/aws-big.bin" bs=1048576 count=6 2>/dev/null
 
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 mb "s3://$AWS_BKT"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 cp "$TMPDIR_WORK/aws-src/hello.txt" "s3://$AWS_BKT/hello.txt"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 cp "$TMPDIR_WORK/aws-big.bin" "s3://$AWS_BKT/big.bin"
-  aws --endpoint-url "$SANGUINE_ENDPOINT" s3 cp "s3://$AWS_BKT/big.bin" "$TMPDIR_WORK/aws-big-dl.bin"
+  # M7: >5 MiB server-side copy via UploadPartCopy!
+  aws --endpoint-url "$SANGUINE_ENDPOINT" s3 cp "s3://$AWS_BKT/big.bin" "s3://$AWS_BKT/big-copy.bin"
+  aws --endpoint-url "$SANGUINE_ENDPOINT" s3 cp "s3://$AWS_BKT/big-copy.bin" "$TMPDIR_WORK/aws-big-dl.bin"
   cmp -s "$TMPDIR_WORK/aws-big.bin" "$TMPDIR_WORK/aws-big-dl.bin"
+
+  # M7: get-object --part-number 1 on 6 MiB multipart object (2 parts: 5 MiB + 1 MiB)
+  PART1_JSON="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api get-object \
+    --bucket "$AWS_BKT" --key big.bin --part-number 1 "$TMPDIR_WORK/aws-big-p1.bin")"
+  echo "$PART1_JSON" | grep -q '"PartsCount": 2'
+  dd if="$TMPDIR_WORK/aws-big.bin" of="$TMPDIR_WORK/aws-big-p1-want.bin" bs=1048576 count=5 2>/dev/null
+  cmp -s "$TMPDIR_WORK/aws-big-p1.bin" "$TMPDIR_WORK/aws-big-p1-want.bin"
+
+  # M7: Custom user metadata (x-amz-meta-*), standard HTTP headers, CopyObject REPLACE,
+  #     encoding-type=url + fetch-owner, and response-content-disposition override!
+  aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-object \
+    --bucket "$AWS_BKT" --key "meta/hello world+1.txt" --body "$TMPDIR_WORK/aws-src/hello.txt" \
+    --content-type "text/plain" --cache-control "max-age=600" \
+    --content-disposition 'inline; filename="orig.txt"' \
+    --metadata "author=sanguine,stage=m7" >/dev/null
+  META_HEAD="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api head-object \
+    --bucket "$AWS_BKT" --key "meta/hello world+1.txt")"
+  echo "$META_HEAD" | grep -q '"author": "sanguine"'
+  echo "$META_HEAD" | grep -q '"CacheControl": "max-age=600"'
+
+  aws --endpoint-url "$SANGUINE_ENDPOINT" s3api copy-object \
+    --bucket "$AWS_BKT" --key "meta/replaced.txt" \
+    --copy-source "$AWS_BKT/meta/hello world+1.txt" \
+    --metadata-directive REPLACE --content-type "application/json" \
+    --cache-control "no-cache" --metadata "author=replaced" >/dev/null
+  REPL_HEAD="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api head-object \
+    --bucket "$AWS_BKT" --key "meta/replaced.txt")"
+  echo "$REPL_HEAD" | grep -q '"author": "replaced"'
+  echo "$REPL_HEAD" | grep -q '"CacheControl": "no-cache"'
+
+  LIST_URL="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api list-objects-v2 \
+    --no-paginate --bucket "$AWS_BKT" --prefix "meta/" --encoding-type url --fetch-owner)"
+  echo "$LIST_URL" | grep -q '"EncodingType": "url"'
+  echo "$LIST_URL" | grep -q 'meta/hello%20world%2B1.txt'
+  echo "$LIST_URL" | grep -q '"Owner"'
+
+  OV_GET="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api get-object \
+    --bucket "$AWS_BKT" --key "meta/hello world+1.txt" \
+    --response-content-disposition 'attachment; filename="custom.txt"' \
+    "$TMPDIR_WORK/aws-ov.txt")"
+  echo "$OV_GET" | grep -q 'custom.txt'
 
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 sync "$TMPDIR_WORK/aws-src" "s3://$AWS_BKT/synced"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 ls "s3://$AWS_BKT/" --recursive
@@ -226,6 +277,7 @@ run_rclone() {
     RCLONE_CONFIG_SANG_REGION=us-east-1 \
     RCLONE_CONFIG_SANG_FORCE_PATH_STYLE=true \
     RCLONE_CONFIG_SANG_UPLOAD_CUTOFF=5M \
+    RCLONE_CONFIG_SANG_COPY_CUTOFF=5M \
     RCLONE_CONFIG_SANG_CHUNK_SIZE=5M \
       rclone "$@"
   else
@@ -242,6 +294,7 @@ run_rclone() {
       -e RCLONE_CONFIG_SANG_REGION=us-east-1 \
       -e RCLONE_CONFIG_SANG_FORCE_PATH_STYLE=true \
       -e RCLONE_CONFIG_SANG_UPLOAD_CUTOFF=5M \
+      -e RCLONE_CONFIG_SANG_COPY_CUTOFF=5M \
       -e RCLONE_CONFIG_SANG_CHUNK_SIZE=5M \
       rclone/rclone:latest "$@"
   fi
@@ -264,12 +317,23 @@ if [[ "$HAS_RCLONE" == "1" ]]; then
   run_rclone lsd "sang:" | grep -q "$RCLONE_BKT"
   run_rclone copy "$RC_SRC" "sang:$RCLONE_BKT/tree"
   run_rclone ls "sang:$RCLONE_BKT/tree"
-  run_rclone check "$RC_SRC" "sang:$RCLONE_BKT/tree"
-  # Server-side copy
+  # M7: rclone check MUST verify 100% of hashes (including 6 MiB multipart via x-amz-meta-md5chksum!)
+  RC_CHECK_OUT="$(run_rclone check "$RC_SRC" "sang:$RCLONE_BKT/tree" -v 2>&1)"
+  echo "$RC_CHECK_OUT"
+  if echo "$RC_CHECK_OUT" | grep -q "hashes could not be checked"; then
+    echo "ERROR: rclone check had unchecked multipart hashes!" >&2
+    exit 1
+  fi
+  echo "$RC_CHECK_OUT" | grep -q "0 differences found"
+  # Server-side CopyObject (<5 MiB) AND server-side UploadPartCopy (>5 MiB)!
   run_rclone copyto "sang:$RCLONE_BKT/tree/alpha.txt" "sang:$RCLONE_BKT/copied-alpha.txt"
+  run_rclone copyto "sang:$RCLONE_BKT/tree/multipart-6m.bin" "sang:$RCLONE_BKT/copied-6m.bin"
+  run_rclone copyto "sang:$RCLONE_BKT/copied-6m.bin" "$RC_DST/copied-6m.bin"
+  cmp -s "$TMPDIR_WORK/rc-src/multipart-6m.bin" "$TMPDIR_WORK/rc-dst/copied-6m.bin"
   run_rclone sync "sang:$RCLONE_BKT/tree" "$RC_DST"
   cmp -s "$TMPDIR_WORK/rc-src/multipart-6m.bin" "$TMPDIR_WORK/rc-dst/multipart-6m.bin"
   run_rclone delete "sang:$RCLONE_BKT/copied-alpha.txt"
+  run_rclone delete "sang:$RCLONE_BKT/copied-6m.bin"
   run_rclone purge "sang:$RCLONE_BKT"
   echo "PASS: rclone compatibility suite"
 else

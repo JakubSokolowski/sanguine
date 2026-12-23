@@ -410,6 +410,230 @@ def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     st, _, _ = c0.request("GET", f"/{lc_bkt}", query="lifecycle=")
     assert_eq(st, 404, "Lifecycle gone after delete")
 
+    # 5. M7: Custom User Metadata (x-amz-meta-*), Standard HTTP Headers, MetadataTooLarge,
+    #    CopyObject COPY/REPLACE, UploadPartCopy (with range & versionId), encoding-type=url,
+    #    fetch-owner, Response Header Overrides & ?partNumber=N reads!
+    meta_bkt = f"compat-m7-{int(time.time())}"
+    assert_eq(c0.request("PUT", f"/{meta_bkt}")[0], 200, "Create M7 bucket")
+    ver_m7_xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
+    assert_eq(c0.request("PUT", f"/{meta_bkt}", query="versioning", body=ver_m7_xml)[0], 200, "Enable versioning on M7 bucket")
+
+    # 5a. PutObject with custom x-amz-meta-* + standard HTTP object headers, verified on BOTH leader and follower!
+    m7_payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    st, h_mput, _ = c_alt.request(
+        "PUT",
+        f"/{meta_bkt}/meta/file%20one%2B1.txt",
+        body=m7_payload,
+        headers={
+            "Content-Type": "text/plain",
+            "Cache-Control": "public, max-age=1800",
+            "Content-Disposition": 'inline; filename="orig.txt"',
+            "Content-Encoding": "identity",
+            "Content-Language": "en-US",
+            "Expires": "Wed, 21 Oct 2026 07:28:00 GMT",
+            "x-amz-meta-mtime": "1767225600.25",
+            "X-Amz-Meta-Author": "sanguine-m7",
+        },
+    )
+    assert_eq(st, 200, "M7 PutObject with metadata via follower")
+    m7_src_vid = h_mput["x-amz-version-id"]
+
+    # HEAD & GET via follower preserve all x-amz-meta-* & HTTP headers
+    st, h_mhead, _ = c_alt.request("HEAD", f"/{meta_bkt}/meta/file%20one%2B1.txt")
+    assert_eq(st, 200, "M7 HeadObject via follower")
+    assert_eq(h_mhead.get("cache-control"), "public, max-age=1800", "Head Cache-Control")
+    assert_eq(h_mhead.get("content-disposition"), 'inline; filename="orig.txt"', "Head Content-Disposition")
+    assert_eq(h_mhead.get("content-encoding"), "identity", "Head Content-Encoding")
+    assert_eq(h_mhead.get("content-language"), "en-US", "Head Content-Language")
+    assert_eq(h_mhead.get("expires"), "Wed, 21 Oct 2026 07:28:00 GMT", "Head Expires")
+    assert_eq(h_mhead.get("x-amz-meta-mtime"), "1767225600.25", "Head x-amz-meta-mtime")
+    assert_eq(h_mhead.get("x-amz-meta-author"), "sanguine-m7", "Head x-amz-meta-author")
+
+    # 2 KiB user metadata limit -> 400 MetadataTooLarge
+    st, _, b_mtl = c0.request(
+        "PUT",
+        f"/{meta_bkt}/meta/too-big.txt",
+        body=b"x",
+        headers={"x-amz-meta-huge": "A" * 2045},
+    )
+    assert_eq(st, 400, "M7 >2KiB user metadata -> 400")
+    assert_eq(parse_xml(b_mtl).findtext("Code"), "MetadataTooLarge", "MetadataTooLarge code")
+
+    # CopyObject COPY preserves metadata; REPLACE replaces metadata & HTTP headers
+    st, _, _ = c_alt.request(
+        "PUT",
+        f"/{meta_bkt}/meta/copy-keep.txt",
+        headers={"x-amz-copy-source": f"/{meta_bkt}/meta/file%20one%2B1.txt"},
+    )
+    assert_eq(st, 200, "M7 CopyObject COPY")
+    st, h_ck, _ = c0.request("HEAD", f"/{meta_bkt}/meta/copy-keep.txt")
+    assert_eq(h_ck.get("x-amz-meta-author"), "sanguine-m7", "CopyObject COPY preserves x-amz-meta-author")
+    assert_eq(h_ck.get("cache-control"), "public, max-age=1800", "CopyObject COPY preserves Cache-Control")
+
+    st, _, _ = c_alt.request(
+        "PUT",
+        f"/{meta_bkt}/meta/copy-repl.txt",
+        headers={
+            "x-amz-copy-source": f"/{meta_bkt}/meta/file%20one%2B1.txt",
+            "x-amz-metadata-directive": "REPLACE",
+            "Content-Type": "application/json",
+            "Cache-Control": "no-cache",
+            "x-amz-meta-replaced": "true",
+        },
+    )
+    assert_eq(st, 200, "M7 CopyObject REPLACE")
+    st, h_cr, _ = c0.request("HEAD", f"/{meta_bkt}/meta/copy-repl.txt")
+    assert_eq(h_cr.get("content-type"), "application/json", "CopyObject REPLACE Content-Type")
+    assert_eq(h_cr.get("cache-control"), "no-cache", "CopyObject REPLACE Cache-Control")
+    assert_eq(h_cr.get("x-amz-meta-replaced"), "true", "CopyObject REPLACE new meta")
+    assert "x-amz-meta-author" not in h_cr, "CopyObject REPLACE cleared old meta"
+
+    # 5b. Response Header Overrides on GetObject (via follower!)
+    st, h_ov, b_ov = c_alt.request(
+        "GET",
+        f"/{meta_bkt}/meta/file%20one%2B1.txt",
+        query="response-content-type=application%2Fpdf&response-content-disposition=attachment%3B%20filename%3D%22dl.pdf%22&response-cache-control=no-store&response-content-language=pl",
+    )
+    assert_eq(st, 200, "M7 GetObject response header overrides")
+    assert_eq(b_ov, m7_payload, "M7 override body intact")
+    assert_eq(h_ov.get("content-type"), "application/pdf", "response-content-type override")
+    assert_eq(h_ov.get("content-disposition"), 'attachment; filename="dl.pdf"', "response-content-disposition override")
+    assert_eq(h_ov.get("cache-control"), "no-store", "response-cache-control override")
+    assert_eq(h_ov.get("content-language"), "pl", "response-content-language override")
+
+    # 5c. UploadPartCopy (2 parts sliced via x-amz-copy-source-range with versionId + follower routing!)
+    st, _, b_init_upc = c_alt.request(
+        "POST",
+        f"/{meta_bkt}/upc/assembled.bin",
+        query="uploads=",
+        headers={"Content-Type": "application/octet-stream", "x-amz-meta-via": "upload-part-copy"},
+    )
+    assert_eq(st, 200, "M7 CreateMultipartUpload for UploadPartCopy")
+    upc_uid = parse_xml(b_init_upc).findtext("s3:UploadId", namespaces=NS)
+
+    # Invalid copy-source-range -> 400/416
+    st, _, _ = c0.request(
+        "PUT",
+        f"/{meta_bkt}/upc/assembled.bin",
+        query=f"partNumber=1&uploadId={upc_uid}",
+        headers={
+            "x-amz-copy-source": f"/{meta_bkt}/meta/file%20one%2B1.txt",
+            "x-amz-copy-source-range": "bytes=0-9999",
+        },
+    )
+    assert st in (400, 416), f"Expected 400/416 for OOB copy-source-range, got {st}"
+
+    # Unmet copy-source precondition -> 412
+    st, _, _ = c0.request(
+        "PUT",
+        f"/{meta_bkt}/upc/assembled.bin",
+        query=f"partNumber=1&uploadId={upc_uid}",
+        headers={
+            "x-amz-copy-source": f"/{meta_bkt}/meta/file%20one%2B1.txt",
+            "x-amz-copy-source-if-match": '"00000000000000000000000000000000"',
+        },
+    )
+    assert_eq(st, 412, "UploadPartCopy unmet precondition -> 412")
+
+    # Part 1: bytes=0-25 (26 bytes), Part 2: bytes=26-61 (36 bytes) via follower
+    st, h_upc1, b_upc1 = c_alt.request(
+        "PUT",
+        f"/{meta_bkt}/upc/assembled.bin",
+        query=f"partNumber=1&uploadId={upc_uid}",
+        headers={
+            "x-amz-copy-source": f"/{meta_bkt}/meta/file%20one%2B1.txt?versionId={m7_src_vid}",
+            "x-amz-copy-source-range": "bytes=0-25",
+        },
+    )
+    assert_eq(st, 200, "UploadPartCopy part 1 via follower")
+    assert_eq(h_upc1.get("x-amz-copy-source-version-id"), m7_src_vid, "UploadPartCopy copy-source-version-id")
+    upc_et1 = parse_xml(b_upc1).findtext("s3:ETag", namespaces=NS)
+
+    st, _, b_upc2 = c0.request(
+        "PUT",
+        f"/{meta_bkt}/upc/assembled.bin",
+        query=f"partNumber=2&uploadId={upc_uid}",
+        headers={
+            "x-amz-copy-source": f"/{meta_bkt}/meta/file%20one%2B1.txt?versionId={m7_src_vid}",
+            "x-amz-copy-source-range": f"bytes=26-{len(m7_payload) - 1}",
+        },
+    )
+    assert_eq(st, 200, "UploadPartCopy part 2")
+    upc_et2 = parse_xml(b_upc2).findtext("s3:ETag", namespaces=NS)
+
+    comp_xml = (
+        f"<CompleteMultipartUpload>"
+        f"<Part><PartNumber>1</PartNumber><ETag>{upc_et1}</ETag></Part>"
+        f"<Part><PartNumber>2</PartNumber><ETag>{upc_et2}</ETag></Part>"
+        f"</CompleteMultipartUpload>"
+    ).encode()
+    st, _, _ = c_alt.request("POST", f"/{meta_bkt}/upc/assembled.bin", query=f"uploadId={upc_uid}", body=comp_xml)
+    assert_eq(st, 200, "CompleteMultipartUpload after UploadPartCopy")
+
+    st, h_asm, b_asm = c0.request("GET", f"/{meta_bkt}/upc/assembled.bin")
+    assert_eq(st, 200, "Get assembled UploadPartCopy object")
+    assert_eq(b_asm, m7_payload, "Assembled UploadPartCopy bytes exact")
+    assert_eq(h_asm.get("x-amz-meta-via"), "upload-part-copy", "Multipart CreateMultipartUpload metadata persisted")
+
+    # 5d. ?partNumber=N reads on GET & HEAD (including via follower!)
+    st, h_p1, b_p1 = c_alt.request("GET", f"/{meta_bkt}/upc/assembled.bin", query="partNumber=1")
+    assert_eq(st, 206, "GET ?partNumber=1 returns 206")
+    assert_eq(b_p1, m7_payload[:26], "GET ?partNumber=1 exact bytes")
+    assert_eq(h_p1.get("content-range"), f"bytes 0-25/{len(m7_payload)}", "GET ?partNumber=1 Content-Range")
+    assert_eq(h_p1.get("x-amz-mp-parts-count"), "2", "GET ?partNumber=1 x-amz-mp-parts-count")
+
+    st, h_hp2, _ = c_alt.request("HEAD", f"/{meta_bkt}/upc/assembled.bin", query="partNumber=2")
+    assert_eq(st, 206, "HEAD ?partNumber=2 returns 206 via follower")
+    assert_eq(h_hp2.get("content-length"), str(len(m7_payload) - 26), "HEAD ?partNumber=2 Content-Length")
+    assert_eq(h_hp2.get("x-amz-mp-parts-count"), "2", "HEAD ?partNumber=2 x-amz-mp-parts-count")
+
+    # Out-of-bounds ?partNumber=3 -> 416 InvalidRange; ?partNumber=0 -> 400 InvalidPartNumber
+    st, _, b_p3 = c0.request("GET", f"/{meta_bkt}/upc/assembled.bin", query="partNumber=3")
+    assert_eq(st, 416, "GET ?partNumber=3 OOB -> 416")
+    assert_eq(parse_xml(b_p3).findtext("Code"), "InvalidRange", "OOB partNumber InvalidRange")
+    st, _, b_p0 = c0.request("GET", f"/{meta_bkt}/upc/assembled.bin", query="partNumber=0")
+    assert_eq(st, 400, "GET ?partNumber=0 -> 400")
+    assert_eq(parse_xml(b_p0).findtext("Code"), "InvalidPartNumber", "partNumber=0 InvalidPartNumber")
+
+    # Single-part object ?partNumber=1 -> 200
+    st, _, b_sp1 = c0.request("GET", f"/{meta_bkt}/meta/file%20one%2B1.txt", query="partNumber=1")
+    assert_eq(st, 200, "Single-part GET ?partNumber=1 -> 200")
+    assert_eq(b_sp1, m7_payload, "Single-part ?partNumber=1 body")
+
+    # 5e. Listing encoding-type=url + fetch-owner=true across v1, v2, versions, uploads + invalid encoding-type -> 400
+    st, _, b_bad_et = c0.request("GET", f"/{meta_bkt}", query="list-type=2&encoding-type=base64")
+    assert_eq(st, 400, "Invalid encoding-type -> 400")
+    assert_eq(parse_xml(b_bad_et).findtext("Code"), "InvalidArgument", "Invalid encoding-type code")
+
+    st, _, b_v2u = c_alt.request("GET", f"/{meta_bkt}", query="list-type=2&prefix=meta/&encoding-type=url&fetch-owner=true")
+    assert_eq(st, 200, "ListObjectsV2 encoding-type=url fetch-owner=true")
+    v2u = parse_xml(b_v2u)
+    assert_eq(v2u.findtext("s3:EncodingType", namespaces=NS), "url", "V2 EncodingType=url")
+    v2u_keys = [el.text for el in v2u.findall("s3:Contents/s3:Key", NS)]
+    assert "meta/file%20one%2B1.txt" in v2u_keys, f"Expected URL-encoded key in {v2u_keys}"
+    assert v2u.findtext("s3:Contents/s3:Owner/s3:ID", namespaces=NS) == "sanguine", "fetch-owner Owner ID"
+
+    st, _, b_v1u = c0.request("GET", f"/{meta_bkt}", query="prefix=meta/&encoding-type=url")
+    assert_eq(st, 200, "ListObjects v1 encoding-type=url")
+    v1u = parse_xml(b_v1u)
+    assert_eq(v1u.findtext("s3:EncodingType", namespaces=NS), "url", "V1 EncodingType=url")
+    assert "meta/file%20one%2B1.txt" in [el.text for el in v1u.findall("s3:Contents/s3:Key", NS)]
+
+    st, _, b_lvu = c0.request("GET", f"/{meta_bkt}", query="versions=&prefix=meta/&encoding-type=url")
+    assert_eq(st, 200, "ListObjectVersions encoding-type=url")
+    lvu = parse_xml(b_lvu)
+    assert_eq(lvu.findtext("s3:EncodingType", namespaces=NS), "url", "ListObjectVersions EncodingType=url")
+    assert "meta/file%20one%2B1.txt" in [el.text for el in lvu.findall("s3:Version/s3:Key", NS)]
+
+    # Cleanup M7 bucket (batch delete all versions)
+    st, _, b_m7_all = c0.request("GET", f"/{meta_bkt}", query="versions=")
+    m7_all = parse_xml(b_m7_all)
+    m7_del = [(v.findtext("s3:Key", namespaces=NS), v.findtext("s3:VersionId", namespaces=NS)) for v in m7_all.findall("s3:Version", NS)]
+    if m7_del:
+        m7_del_xml = ("<Delete>" + "".join(f"<Object><Key>{k}</Key><VersionId>{vid}</VersionId></Object>" for k, vid in m7_del) + "</Delete>").encode()
+        assert_eq(c0.request("POST", f"/{meta_bkt}", query="delete=", body=m7_del_xml)[0], 200, "Batch delete M7 bucket")
+    assert_eq(c0.request("DELETE", f"/{meta_bkt}")[0], 204, "Delete M7 bucket")
+
     # Cleanup all test buckets cleanly (including batch versioned DeleteObjects!)
     st, _, b_lv_all = c0.request("GET", f"/{ver_bkt}", query="versions=")
     lv_all = parse_xml(b_lv_all)

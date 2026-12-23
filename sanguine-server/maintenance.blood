@@ -10,13 +10,16 @@ pub struct MaintenanceConfig {
     pub upload_ttl_secs: u64 = 30u64,
 }
 
-/// Live background maintenance metrics exposed on `/healthz`.
+/// Live background maintenance & EC telemetry exposed on `/healthz` and `/metrics`.
 @derive(Copy, Eq, Show)
 pub struct BgStats {
     pub blob_count: u64 = 0u64,
     pub live_blob_count: u64 = 0u64,
     pub gc_reclaimed: u64 = 0u64,
     pub repaired_blobs: u64 = 0u64,
+    pub ec_encoded: u64 = 0u64,
+    pub ec_reconstructed: u64 = 0u64,
+    pub ec_shards_repaired: u64 = 0u64,
 }
 
 /// In-flight read/write pin and sweep-exclusion registry preventing two-phase GC from ever
@@ -38,15 +41,29 @@ pub fn BlobPinRegistry.new() -> BlobPinRegistry {
     }
 }
 
-/// Extracts all content-addressed blob digests referenced by a committed `ObjectEntry`.
+/// Extracts all content-addressed blob and EC shard digests referenced by a committed `ObjectEntry`.
 pub fn extract_entry_digests(entry: sanguine_core.ObjectEntry) -> Vec<str> {
     let out: Vec<str> = []
     if !entry.digest.is_empty() {
         out.push(entry.digest.clone())
     }
+    if entry.ec is .Some(m) {
+        for sd in m.shard_digests {
+            if !sd.is_empty() {
+                out.push(sd.clone())
+            }
+        }
+    }
     for p in entry.parts {
         if !p.digest.is_empty() {
             out.push(p.digest.clone())
+        }
+        if p.ec is .Some(pm) {
+            for sd in pm.shard_digests {
+                if !sd.is_empty() {
+                    out.push(sd.clone())
+                }
+            }
         }
     }
     out
@@ -254,7 +271,6 @@ pub fn run_maintenance_loop(
     let MaintenanceStart { handle: h, cfg } = move start
     defer { h.release() }
 
-    let meta: NodeMeta = h.node_meta()
     let grace_ns: u64 = cfg.gc_grace_ms * 1_000_000u64
     let gc_tracker: sanguine_core.BlobGcTracker = sanguine_core.BlobGcTracker.new(sanguine_core.GcConfig {
         grace_ns,
@@ -271,6 +287,7 @@ pub fn run_maintenance_loop(
         if cfg.repair_interval_ms == 0u64 { 250u64 } else { cfg.repair_interval_ms },
     )
     let repair_cursor: u64 = 0u64
+    let ec_cursor: u64 = 0u64
     let cycle: u64 = 0u64
 
     while !is_shutdown(h.shutdown) {
@@ -279,6 +296,8 @@ pub fn run_maintenance_loop(
             break
         }
         cycle += 1u64
+        // Refresh NodeMeta each cycle so dynamic membership peer updates take effect online!
+        let cur_meta: NodeMeta = h.node_meta()
 
         let wall_ns: i64 = std.time.wall_ns()
         let wall_s: u64 = if wall_ns <= 0i64 { 0u64 } else { (wall_ns / 1_000_000_000i64).to_u64() }
@@ -301,20 +320,79 @@ pub fn run_maintenance_loop(
         let refs: Vec<str> = msnap.referenced_digests
         let ref_len: u64 = refs.len()
 
-        // 2a. Anti-entropy PULL repair: heal any missing local blobs from healthy peers.
-        if ref_len > 0u64 && !meta.peers.is_empty() {
-            let pull_budget: u64 = std.num.min<u64>(ref_len, 16u64)
+        // 2a. EC Shard Anti-Entropy Healing: reconstruct missing/corrupt assigned shards on-the-fly
+        //     from any `k` healthy peer shards via Reed-Solomon and persist durably!
+        let ec_manifests: Vec<sanguine_core.EcShardManifest> = msnap.ec_manifests
+        let ec_len: u64 = ec_manifests.len()
+        let ec_shard_set: Set<str> = Set.new()
+        for em in ec_manifests {
+            for sd in em.shard_digests {
+                let _ = ec_shard_set.insert(sd.clone())
+            }
+        }
+        if ec_len > 0u64 && !cur_meta.peers.is_empty() && !is_shutdown(h.shutdown) {
+            let ec_budget: u64 = std.num.min<u64>(ec_len, 8u64)
+            let ec_healed_now: u64 = 0u64
+            let node_ids: Vec<u64> = sorted_cluster_ids(cur_meta.raft_id, cur_meta.peers)
+            let my_pos: u64 = find_node_pos(node_ids, cur_meta.raft_id)
+            for step in 0..ec_budget {
+                if is_shutdown(h.shutdown) {
+                    break
+                }
+                let m: sanguine_core.EcShardManifest = ec_manifests[(ec_cursor + step) % ec_len]
+                let total_sh: u64 = m.total_shards()
+                // Heal our assigned shard index (if missing or corrupt on local disk).
+                if my_pos < total_sh {
+                    let my_digest: str = m.shard_digests[my_pos]
+                    if !sanguine_store.has_blob_at(cur_meta.blobs_dir, my_digest) {
+                        let t_now: u64 = std.sys.Clock.now()
+                        pin_write_digest(h.pins, my_digest, t_now)
+                        let healed: bool = heal_ec_shard_local(
+                            cur_meta.blobs_dir,
+                            cur_meta.peers,
+                            m,
+                            my_pos,
+                            h.shutdown,
+                        )
+                        unpin_write_digest(h.pins, my_digest, std.sys.Clock.now())
+                        if healed {
+                            ec_healed_now += 1u64
+                        }
+                    }
+                }
+            }
+            ec_cursor = (ec_cursor + ec_budget) % ec_len
+            if ec_healed_now > 0u64 {
+                h.obs.ec_shards_repaired.add(ec_healed_now)
+                h.obs.blobs_repaired.add(ec_healed_now)
+                std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
+                    bs.ec_shards_repaired += ec_healed_now
+                    bs.repaired_blobs += ec_healed_now
+                })
+            }
+        }
+
+        // 2b. Replicated Blob Anti-Entropy PULL repair (non-EC blobs only so EC stays storage-efficient!).
+        let rep_refs: Vec<str> = []
+        for d in refs {
+            if !ec_shard_set.contains(d) {
+                rep_refs.push(d.clone())
+            }
+        }
+        let rep_len: u64 = rep_refs.len()
+        if rep_len > 0u64 && !cur_meta.peers.is_empty() {
+            let pull_budget: u64 = std.num.min<u64>(rep_len, 16u64)
             let repaired_now: u64 = 0u64
             for step in 0..pull_budget {
                 if is_shutdown(h.shutdown) {
                     break
                 }
-                let idx: u64 = (repair_cursor + step) % ref_len
-                let digest: str = refs[idx]
-                if !sanguine_store.has_blob_at(meta.blobs_dir, digest) {
+                let idx: u64 = (repair_cursor + step) % rep_len
+                let digest: str = rep_refs[idx]
+                if !sanguine_store.has_blob_at(cur_meta.blobs_dir, digest) {
                     let t_now: u64 = std.sys.Clock.now()
                     pin_write_digest(h.pins, digest, t_now)
-                    let fetch_ok: bool = match fetch_blob_with_read_repair(meta.blobs_dir, meta.peers, digest, h.shutdown) {
+                    let fetch_ok: bool = match fetch_blob_with_read_repair(cur_meta.blobs_dir, cur_meta.peers, digest, h.shutdown) {
                         .Ok(_) => true,
                         .Err(_) => false,
                     }
@@ -325,29 +403,29 @@ pub fn run_maintenance_loop(
                 }
             }
             if repaired_now > 0u64 {
+                h.obs.blobs_repaired.add(repaired_now)
                 std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
                     bs.repaired_blobs += repaired_now
                 })
             }
         }
 
-        // 2b. Anti-entropy PUSH repair: query each peer in a single batch RPC for missing blobs
-        //     and push local verified copies to peers recovering from disk loss or InstallSnapshot.
-        if ref_len > 0u64 && !meta.peers.is_empty() && !is_shutdown(h.shutdown) {
+        // 2c. Replicated Blob Anti-Entropy PUSH repair: push missing non-EC blobs to recovering peers.
+        if rep_len > 0u64 && !cur_meta.peers.is_empty() && !is_shutdown(h.shutdown) {
             let batch: Vec<str> = []
-            let scan_limit: u64 = std.num.min<u64>(ref_len, 32u64)
+            let scan_limit: u64 = std.num.min<u64>(rep_len, 32u64)
             for step in 0..scan_limit {
-                let idx: u64 = (repair_cursor + step) % ref_len
-                let digest: str = refs[idx]
-                if sanguine_store.has_blob_at(meta.blobs_dir, digest) {
+                let idx: u64 = (repair_cursor + step) % rep_len
+                let digest: str = rep_refs[idx]
+                if sanguine_store.has_blob_at(cur_meta.blobs_dir, digest) {
                     batch.push(digest.clone())
                 }
             }
-            repair_cursor = (repair_cursor + scan_limit) % ref_len
+            repair_cursor = (repair_cursor + scan_limit) % rep_len
 
             if !batch.is_empty() {
                 let pushed_now: u64 = 0u64
-                for peer in meta.peers {
+                for peer in cur_meta.peers {
                     if is_shutdown(h.shutdown) {
                         break
                     }
@@ -360,7 +438,7 @@ pub fn run_maintenance_loop(
                         let md: str = missing[mi]
                         pin_read_digests(h.pins, [md.clone()])
                         let bytes_res: Result<Vec<u8>, sanguine_store.StoreError> = try {
-                            .Ok(sanguine_store.get_blob_at(meta.blobs_dir, md)?)
+                            .Ok(sanguine_store.get_blob_at(cur_meta.blobs_dir, md)?)
                         } catch {
                             err => .Err(err),
                         }
@@ -373,6 +451,7 @@ pub fn run_maintenance_loop(
                     }
                 }
                 if pushed_now > 0u64 {
+                    h.obs.blobs_repaired.add(pushed_now)
                     std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
                         bs.repaired_blobs += pushed_now
                     })
@@ -382,7 +461,7 @@ pub fn run_maintenance_loop(
 
         // 3. Two-phase mark-and-sweep local blob GC (only when caught up with known cluster commit).
         let disk_blobs_res: Result<Vec<str>, sanguine_store.StoreError> = try {
-            .Ok(sanguine_store.list_blobs_at(meta.blobs_dir)?)
+            .Ok(sanguine_store.list_blobs_at(cur_meta.blobs_dir)?)
         } catch {
             err => .Err(err),
         }
@@ -418,7 +497,7 @@ pub fn run_maintenance_loop(
                     let sweep_ts: u64 = std.sys.Clock.now()
                     if try_begin_sweep_digest(h.pins, d, sweep_ts, grace_ns) {
                         let del_res: Result<bool, sanguine_store.StoreError> = try {
-                            .Ok(sanguine_store.delete_blob_at(meta.blobs_dir, d)?)
+                            .Ok(sanguine_store.delete_blob_at(cur_meta.blobs_dir, d)?)
                         } catch {
                             err => .Err(err),
                         }
@@ -431,6 +510,7 @@ pub fn run_maintenance_loop(
                 }
 
                 if swept_now > 0u64 {
+                    h.obs.blob_gc_reclaimed.add(swept_now)
                     std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
                         bs.gc_reclaimed += swept_now
                         if bs.blob_count >= swept_now {

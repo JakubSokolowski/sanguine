@@ -4,7 +4,7 @@ priv const RAFT_TICK_NS: u64 = 50_000_000u64 // 50 ms logical Raft tick
 priv const RAFT_PROPOSE_TIMEOUT_NS: u64 = 3_000_000_000u64
 priv const RAFT_READ_TIMEOUT_NS: u64 = 2_500_000_000u64
 
-/// Snapshot of live Raft consensus state exposed lock-free to `/healthz` and forwarding checks.
+/// Snapshot of live Raft consensus state exposed lock-free to `/healthz`, `/metrics`, and forwarding checks.
 @derive(Copy, Eq, Show)
 pub struct RaftStatus {
     pub raft_id: u64,
@@ -18,6 +18,30 @@ pub struct RaftStatus {
     pub snapshots_taken: u64 = 0u64,
     pub snapshots_installed: u64 = 0u64,
     pub log_len: u64 = 0u64,
+    pub voter_count: u64 = 0u64,
+    pub is_joint: bool = false,
+    pub joint_configs_committed: u64 = 0u64,
+}
+
+/// Live cluster membership snapshot returned by `GET /_admin/cluster`.
+@derive(Eq, Show)
+pub struct ClusterInfo {
+    pub raft_id: u64,
+    pub role: sanguine_raft.Role,
+    pub term: u64,
+    pub leader_id: Option<u64>,
+    pub config: sanguine_raft.ClusterConfig,
+    pub committed_config: sanguine_raft.ClusterConfig,
+    pub joint_configs_committed: u64,
+}
+
+/// Outcome returned from a Raft §6 joint-consensus membership reconfiguration.
+pub enum ConfigChangeOutcome {
+    Committed(sanguine_raft.ClusterConfig),
+    NotLeader { leader_hint: Option<u64> },
+    JointInProgress,
+    InvalidConfig,
+    Unavailable,
 }
 
 /// Lightweight local state snapshot returned to the background maintenance loop.
@@ -28,6 +52,7 @@ pub struct MaintenanceSnapshot {
     pub applied_index: u64,
     pub has_stale_uploads: bool,
     pub referenced_digests: Vec<str>,
+    pub ec_manifests: Vec<sanguine_core.EcShardManifest>,
 }
 
 pub fn role_to_str(role: sanguine_raft.Role) -> str {
@@ -74,8 +99,10 @@ pub enum ProposeOutcome {
 pub linear enum RaftEvent {
     RecvEnvelope(sanguine_raft.Envelope),
     Propose { cmd_bytes: Vec<u8>, reply: std.sync.Sink<ProposeOutcome> },
+    ProposeConfigChange { new_voters: Vec<u64>, reply: std.sync.Sink<ConfigChangeOutcome> },
     Read { op: S3ReadOp, reply: std.sync.Sink<S3ReadOutcome> },
     GetMaintenanceState { stale_cutoff_s: u64, reply: std.sync.Sink<MaintenanceSnapshot> },
+    GetClusterInfo { reply: std.sync.Sink<ClusterInfo> },
     Shutdown,
 }
 
@@ -86,12 +113,19 @@ pub fn release_raft_event(move ev: RaftEvent) {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<ProposeOutcome>(move reply)
         },
+        .ProposeConfigChange { new_voters: _, reply } => {
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+        },
         .Read { op: _, reply } => {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<S3ReadOutcome>(move reply)
         },
         .GetMaintenanceState { stale_cutoff_s: _, reply } => {
             std.sync.Sink.release<MaintenanceSnapshot>(move reply)
+        },
+        .GetClusterInfo { reply } => {
+            std.sync.Sink.release<ClusterInfo>(move reply)
         },
         .Shutdown => (),
     }
@@ -103,10 +137,22 @@ priv linear struct PendingWrite {
     reply: std.sync.Sink<ProposeOutcome>,
 }
 
+priv linear struct PendingConfigChange {
+    joint_index: u64,
+    term: u64,
+    reply: std.sync.Sink<ConfigChangeOutcome>,
+}
+
 priv linear struct PendingRead {
     read_id: u64,
     op: S3ReadOp,
     reply: std.sync.Sink<S3ReadOutcome>,
+}
+
+/// Outbound dynamic-peer envelope sent via the single reusable dynamic peer sender task.
+pub struct DynamicEnvelope {
+    pub peer: PeerInfo,
+    pub env: sanguine_raft.Envelope,
 }
 
 /// Outbound per-peer Raft RPC sender channel handle owned by the Raft engine loop.
@@ -115,12 +161,13 @@ pub linear struct PeerOutbound {
     pub sink: std.sync.Sink<sanguine_raft.Envelope>,
 }
 
-/// Immutable node cluster metadata held inside a `Shared<Mutex<NodeMeta>>` for `Shareable` workers.
+/// Dynamic node cluster metadata held inside a `Shared<Mutex<NodeMeta>>` for `Shareable` workers.
 pub struct NodeMeta {
     pub raft_id: u64,
     pub cfg: sanguine_core.NodeConfig,
     pub blobs_dir: str,
     pub peers: Vec<PeerInfo>,
+    pub storage_mode: StorageMode = .Replicated,
     pub creds: sanguine_core.SigV4Credentials = sanguine_core.SigV4Credentials {
         access_key: "sanguine-dev",
         secret_key: "sanguine-dev-secret",
@@ -136,6 +183,7 @@ pub linear struct RaftHandle {
     pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
     pub bg_stats: std.sync.Shared<std.sync.Mutex<BgStats>>,
     pub pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    pub obs: SanguineObs,
     pub req_seq: std.sync.Shared<std.sync.Atomic<u64>>,
     pub shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
 }
@@ -147,20 +195,100 @@ pub fn RaftHandle.share(h: RaftHandle) -> RaftHandle {
         status: h.status.share(),
         bg_stats: h.bg_stats.share(),
         pins: h.pins.share(),
+        obs: h.obs.share(),
         req_seq: h.req_seq.share(),
         shutdown: h.shutdown.share(),
     }
 }
 
 pub fn RaftHandle.release(move h: RaftHandle) {
-    let RaftHandle { meta, tx, status, bg_stats, pins, req_seq, shutdown } = move h
+    let RaftHandle { meta, tx, status, bg_stats, pins, obs, req_seq, shutdown } = move h
     std.sync.Shared.release_mutex<NodeMeta>(move meta)
     std.sync.Sink.release<RaftEvent>(move tx)
     std.sync.Shared.release_mutex<RaftStatus>(move status)
     std.sync.Shared.release_mutex<BgStats>(move bg_stats)
     std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
+    obs.release()
     std.sync.Shared.release_atomic<u64>(move req_seq)
     std.sync.Shared.release_atomic<bool>(move shutdown)
+}
+
+/// Registers or updates a peer endpoint online inside `NodeMeta.peers` (used for dynamic membership).
+pub fn RaftHandle.upsert_peer(h: RaftHandle, peer: PeerInfo) {
+    std.sync.Shared.with_mutex<NodeMeta, ()>(h.meta, { mut m =>
+        if peer.id == m.raft_id {
+            return
+        }
+        let replaced: bool = false
+        for i in 0u64..m.peers.len() {
+            if m.peers[i].id == peer.id {
+                m.peers[i] = peer.clone()
+                replaced = true
+                break
+            }
+        }
+        if !replaced {
+            m.peers.push(peer.clone())
+        }
+    })
+}
+
+/// Removes a peer ID from `NodeMeta.peers` online after membership removal commits.
+pub fn RaftHandle.remove_peer(h: RaftHandle, peer_id: u64) {
+    std.sync.Shared.with_mutex<NodeMeta, ()>(h.meta, { mut m =>
+        let kept: Vec<PeerInfo> = []
+        for p in m.peers {
+            if p.id != peer_id {
+                kept.push(p.clone())
+            }
+        }
+        m.peers = move kept
+    })
+}
+
+/// Queries live Raft cluster membership & joint-consensus status from the single-owner Raft engine.
+pub fn RaftHandle.get_cluster_info(h: RaftHandle) -> Option<ClusterInfo> {
+    let ch: std.sync.Channel<ClusterInfo> = std.sync.Channel.new<ClusterInfo>(1u64)
+    defer { std.sync.Channel.release<ClusterInfo>(move ch) }
+    let sink: std.sync.Sink<ClusterInfo> = ch.sink()
+    match h.tx.try_send(.GetClusterInfo { reply: move sink }) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => {
+            release_raft_event(move item)
+            return .None
+        },
+        .Err(.Closed { item }) => {
+            release_raft_event(move item)
+            return .None
+        },
+    }
+    match ch.recv_timeout(1_000_000_000u64) {
+        .Ok(info) => .Some(move info),
+        .Err(_) => .None,
+    }
+}
+
+/// Proposes a Raft §6 Joint Consensus membership change (`C_old -> C_old,new -> C_new`) and waits
+/// for both phases to commit (up to `RAFT_PROPOSE_TIMEOUT_NS`).
+pub fn RaftHandle.propose_config_change(h: RaftHandle, new_voters: Vec<u64>) -> ConfigChangeOutcome {
+    let ch: std.sync.Channel<ConfigChangeOutcome> = std.sync.Channel.new<ConfigChangeOutcome>(1u64)
+    defer { std.sync.Channel.release<ConfigChangeOutcome>(move ch) }
+    let sink: std.sync.Sink<ConfigChangeOutcome> = ch.sink()
+    match h.tx.try_send(.ProposeConfigChange { new_voters: new_voters.clone(), reply: move sink }) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => {
+            release_raft_event(move item)
+            return .Unavailable
+        },
+        .Err(.Closed { item }) => {
+            release_raft_event(move item)
+            return .Unavailable
+        },
+    }
+    match ch.recv_timeout(RAFT_PROPOSE_TIMEOUT_NS) {
+        .Ok(outcome) => outcome,
+        .Err(_) => .Unavailable,
+    }
 }
 
 pub fn RaftHandle.bg_stats_snapshot(h: RaftHandle) -> BgStats {
@@ -376,16 +504,56 @@ priv fn abort_all_pending_reads(
     }
 }
 
+priv fn abort_all_pending_configs(
+    mut pending: Vec<PendingConfigChange>,
+    outcome_kind: u8,
+    leader_hint: Option<u64>,
+) {
+    let old: Vec<PendingConfigChange> =
+        std.mem.replace<Vec<PendingConfigChange>>(mut pending, Vec.new_linear<PendingConfigChange>())
+    for c in move old {
+        let PendingConfigChange { joint_index: _, term: _, reply } = move c
+        let res: ConfigChangeOutcome = if outcome_kind == 1u8 {
+            .NotLeader { leader_hint }
+        } else {
+            .Unavailable
+        }
+        let _ = reply.try_send(move res)
+        std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+    }
+}
+
+priv fn replace_pending_configs(mut dst: Vec<PendingConfigChange>, move src: Vec<PendingConfigChange>) {
+    let old: Vec<PendingConfigChange> = std.mem.replace<Vec<PendingConfigChange>>(mut dst, move src)
+    old.drain_with { move c =>
+        let PendingConfigChange { joint_index: _, term: _, reply } = move c
+        let _ = reply.try_send(.Unavailable)
+        std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+    }
+}
+
 priv fn send_envelopes_to_peers(
     peers_out: Vec<PeerOutbound>,
+    meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
+    dyn_out: std.sync.Sink<DynamicEnvelope>,
     move messages: Vec<sanguine_raft.Envelope>,
 ) {
     for env in move messages {
         let target_id: u64 = env.to
+        let sent_static: bool = false
         for p in peers_out {
             if p.peer_id == target_id {
                 let _ = p.sink.try_send(env.clone())
+                sent_static = true
                 break
+            }
+        }
+        if !sent_static {
+            let dyn_peer_opt: Option<PeerInfo> = std.sync.Shared.with_mutex<NodeMeta, Option<PeerInfo>>(meta, { mut m =>
+                find_peer_info(m.peers, target_id)
+            })
+            if dyn_peer_opt is .Some(peer) {
+                let _ = dyn_out.try_send(DynamicEnvelope { peer, env: move env })
             }
         }
     }
@@ -409,6 +577,9 @@ priv fn update_status_snapshot(
         snapshots_taken,
         snapshots_installed,
         log_len: raft.log.len(),
+        voter_count: raft.config.all_voters().len(),
+        is_joint: raft.config.is_joint(),
+        joint_configs_committed: raft.joint_configs_committed,
     }
     std.sync.Shared.with_mutex<RaftStatus, ()>(status, { mut st =>
         st = snap
@@ -465,11 +636,16 @@ priv fn process_step_output(
     mut store: sanguine_store.LocalStore,
     peer_ids: Vec<u64>,
     peers_out: Vec<PeerOutbound>,
+    meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
+    dyn_out: std.sync.Sink<DynamicEnvelope>,
     pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    obs: SanguineObs,
     snapshot_threshold: u64,
     mut snapshots_taken: u64,
     mut snapshots_installed: u64,
+    mut prev_joint_committed: u64,
     mut pending_writes: Vec<PendingWrite>,
+    mut pending_configs: Vec<PendingConfigChange>,
     mut pending_reads: Vec<PendingRead>,
     mut rng_state: u64,
     move out: sanguine_raft.StepOutput,
@@ -532,6 +708,7 @@ priv fn process_step_output(
 
     if !persist_ok {
         abort_all_pending_writes(mut pending_writes, 0u8, .None)
+        abort_all_pending_configs(mut pending_configs, 0u8, .None)
         abort_all_pending_reads(mut pending_reads, 0u8, .None)
         let reopened: Option<(sanguine_store.LocalStore, sanguine_store.RecoveredRaftState)> = try {
             .Some(sanguine_store.LocalStore.open(store.data_dir)?)
@@ -564,7 +741,13 @@ priv fn process_step_output(
         s3 = move new_s3
     }
 
-    send_envelopes_to_peers(peers_out, move out.messages)
+    send_envelopes_to_peers(peers_out, meta, dyn_out, move out.messages)
+
+    if raft.joint_configs_committed > prev_joint_committed {
+        let delta: u64 = raft.joint_configs_committed - prev_joint_committed
+        obs.raft_joint_configs.add(delta)
+        prev_joint_committed = raft.joint_configs_committed
+    }
 
     let max_applied: u64 = raft.applied_index
     for entry in out.committed_entries {
@@ -575,7 +758,7 @@ priv fn process_step_output(
             max_applied = entry.index
         }
         let apply_res_opt: Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>> =
-            if entry.data.len() > 0u64 {
+            if entry.kind == .Normal && entry.data.len() > 0u64 {
                 let cmd_opt: Option<sanguine_core.S3Command> = try {
                     .Some(sanguine_core.decode_s3_command(entry.data.view_of())?)
                 } catch {
@@ -613,6 +796,26 @@ priv fn process_step_output(
             }
         }
         replace_pending_writes(mut pending_writes, move kept_w)
+    }
+
+    // Wake any pending joint-consensus config changes once Phase 2 (C_new) has committed!
+    if !pending_configs.is_empty() {
+        let kept_c: Vec<PendingConfigChange> = Vec.new_linear<PendingConfigChange>()
+        let old_c: Vec<PendingConfigChange> =
+            std.mem.replace<Vec<PendingConfigChange>>(mut pending_configs, Vec.new_linear<PendingConfigChange>())
+        for c in move old_c {
+            let PendingConfigChange { joint_index, term, reply } = move c
+            if !raft.committed_config.is_joint() && raft.committed_config_index > joint_index {
+                let _ = reply.try_send(.Committed(raft.committed_config.clone()))
+                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+            } else if raft.role != .Leader || raft.current_term != term {
+                let _ = reply.try_send(.NotLeader { leader_hint: raft.leader_id })
+                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+            } else {
+                kept_c.push_linear(PendingConfigChange { joint_index, term, reply: move reply })
+            }
+        }
+        replace_pending_configs(mut pending_configs, move kept_c)
     }
 
     if raft.role != .Leader && !pending_writes.is_empty() {
@@ -687,10 +890,12 @@ priv fn process_step_output(
         } else {
             []
         }
+        let snap_cfg: sanguine_raft.ClusterConfig = raft.config_at(snap_idx)
         let candidate_snap: sanguine_raft.Snapshot = sanguine_raft.Snapshot {
             last_included_index: snap_idx,
             last_included_term: snap_term,
             data: snap_bytes.clone(),
+            config: .Some(snap_cfg),
         }
         let compact_persisted: bool = try {
             store.save_snapshot_and_compact(candidate_snap, next_tail)?
@@ -719,8 +924,23 @@ pub linear struct RaftEngineStart {
     pub recovered: sanguine_store.RecoveredRaftState,
     pub inbox: std.sync.Channel<RaftEvent>,
     pub peers_out: Vec<PeerOutbound>,
+    pub dyn_out: std.sync.Sink<DynamicEnvelope>,
+    pub meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
     pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
     pub pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    pub obs: SanguineObs,
+}
+
+/// Owned startup bundle transferred into the single reusable dynamic-peer Raft RPC sender task.
+pub linear struct DynamicSenderStart {
+    pub rx: std.sync.Channel<DynamicEnvelope>,
+    pub shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub fn release_dynamic_sender_start(move s: DynamicSenderStart) {
+    let DynamicSenderStart { rx, shutdown } = move s
+    std.sync.Channel.release<DynamicEnvelope>(move rx)
+    std.sync.Shared.release_atomic<bool>(move shutdown)
 }
 
 /// Owned startup bundle transferred into a peer Raft RPC sender task.
@@ -741,8 +961,11 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
         recovered: _,
         inbox,
         peers_out,
+        dyn_out,
+        meta,
         status,
         pins,
+        obs,
     } = move s
     std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
     peers_out.drain_with { move po =>
@@ -750,8 +973,12 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
         std.sync.Sink.close<sanguine_raft.Envelope>(sink)
         std.sync.Sink.release<sanguine_raft.Envelope>(move sink)
     }
+    std.sync.Sink.close<DynamicEnvelope>(dyn_out)
+    std.sync.Sink.release<DynamicEnvelope>(move dyn_out)
+    std.sync.Shared.release_mutex<NodeMeta>(move meta)
     std.sync.Shared.release_mutex<RaftStatus>(move status)
     std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
+    obs.release()
 }
 
 pub fn release_peer_sender_start(move s: PeerSenderStart) {
@@ -770,8 +997,11 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         recovered,
         inbox,
         peers_out,
+        dyn_out,
+        meta,
         status,
         pins,
+        obs,
     } = move start
     defer {
         std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
@@ -780,8 +1010,12 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
             std.sync.Sink.close<sanguine_raft.Envelope>(sink)
             std.sync.Sink.release<sanguine_raft.Envelope>(move sink)
         }
+        std.sync.Sink.close<DynamicEnvelope>(dyn_out)
+        std.sync.Sink.release<DynamicEnvelope>(move dyn_out)
+        std.sync.Shared.release_mutex<NodeMeta>(move meta)
         std.sync.Shared.release_mutex<RaftStatus>(move status)
         std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
+        obs.release()
     }
 
     let rng_state: u64 = seed_rng(std.sys.Clock.now(), raft_id)
@@ -799,12 +1033,18 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         init_rand,
     )
     let pending_writes: Vec<PendingWrite> = Vec.new_linear<PendingWrite>()
+    let pending_configs: Vec<PendingConfigChange> = Vec.new_linear<PendingConfigChange>()
     let pending_reads: Vec<PendingRead> = Vec.new_linear<PendingRead>()
     defer {
         pending_writes.drain_with { move w =>
             let PendingWrite { log_index: _, term: _, reply } = move w
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<ProposeOutcome>(move reply)
+        }
+        pending_configs.drain_with { move c =>
+            let PendingConfigChange { joint_index: _, term: _, reply } = move c
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
         }
         pending_reads.drain_with { move r =>
             let PendingRead { read_id: _, op: _, reply } = move r
@@ -816,6 +1056,7 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
     let next_read_id: u64 = 1u64
     let snapshots_taken: u64 = 0u64
     let snapshots_installed: u64 = 0u64
+    let prev_joint_committed: u64 = 0u64
     let last_tick_ns: u64 = std.sys.Clock.now()
     let needs_reopen: bool = false
     update_status_snapshot(status, raft, snapshots_taken, snapshots_installed)
@@ -832,12 +1073,26 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                     .Shutdown => {
                         running = false
                     },
+                    .GetClusterInfo { reply } => {
+                        let cinfo: ClusterInfo = ClusterInfo {
+                            raft_id: raft.cfg.id,
+                            role: raft.role,
+                            term: raft.current_term,
+                            leader_id: raft.leader_id,
+                            config: raft.config.clone(),
+                            committed_config: raft.committed_config.clone(),
+                            joint_configs_committed: raft.joint_configs_committed,
+                        }
+                        let _ = reply.try_send(move cinfo)
+                        std.sync.Sink.release<ClusterInfo>(move reply)
+                    },
                     .GetMaintenanceState { stale_cutoff_s, reply } => {
                         let ref_set: Set<str> = s3.referenced_blob_digests()
                         let ref_vec: Vec<str> = Vec.with_capacity<str>(ref_set.len())
                         for d in ref_set.items_view() {
                             ref_vec.push(d.clone())
                         }
+                        let ec_manifests: Vec<sanguine_core.EcShardManifest> = s3.referenced_ec_manifests()
                         let has_stale: bool = stale_cutoff_s > 0u64 && s3.has_stale_multipart_uploads(stale_cutoff_s)
                         let msnap: MaintenanceSnapshot = MaintenanceSnapshot {
                             role: raft.role,
@@ -846,6 +1101,7 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                             applied_index: raft.applied_index,
                             has_stale_uploads: has_stale,
                             referenced_digests: move ref_vec,
+                            ec_manifests: move ec_manifests,
                         }
                         let _ = reply.try_send(move msnap)
                         std.sync.Sink.release<MaintenanceSnapshot>(move reply)
@@ -859,11 +1115,16 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                 mut store,
                                 peer_ids,
                                 peers_out,
+                                meta,
+                                dyn_out,
                                 pins,
+                                obs,
                                 snapshot_threshold,
                                 mut snapshots_taken,
                                 mut snapshots_installed,
+                                mut prev_joint_committed,
                                 mut pending_writes,
+                                mut pending_configs,
                                 mut pending_reads,
                                 mut rng_state,
                                 move out,
@@ -888,11 +1149,16 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                         mut store,
                                         peer_ids,
                                         peers_out,
+                                        meta,
+                                        dyn_out,
                                         pins,
+                                        obs,
                                         snapshot_threshold,
                                         mut snapshots_taken,
                                         mut snapshots_installed,
+                                        mut prev_joint_committed,
                                         mut pending_writes,
+                                        mut pending_configs,
                                         mut pending_reads,
                                         mut rng_state,
                                         out.clone(),
@@ -901,6 +1167,54 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                 .Err(.NotLeader { leader_hint }) => {
                                     let _ = reply.try_send(.NotLeader { leader_hint })
                                     std.sync.Sink.release<ProposeOutcome>(move reply)
+                                },
+                            }
+                        }
+                    },
+                    .ProposeConfigChange { new_voters, reply } => {
+                        if needs_reopen {
+                            let _ = reply.try_send(.Unavailable)
+                            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+                        } else {
+                            match raft.propose_config_change(new_voters) {
+                                .Ok((idx, out)) => {
+                                    pending_configs.push_linear(PendingConfigChange {
+                                        joint_index: idx,
+                                        term: raft.current_term,
+                                        reply: move reply,
+                                    })
+                                    needs_reopen = process_step_output(
+                                        mut raft,
+                                        mut s3,
+                                        mut store,
+                                        peer_ids,
+                                        peers_out,
+                                        meta,
+                                        dyn_out,
+                                        pins,
+                                        obs,
+                                        snapshot_threshold,
+                                        mut snapshots_taken,
+                                        mut snapshots_installed,
+                                        mut prev_joint_committed,
+                                        mut pending_writes,
+                                        mut pending_configs,
+                                        mut pending_reads,
+                                        mut rng_state,
+                                        out.clone(),
+                                    )
+                                },
+                                .Err(.NotLeader { leader_hint }) => {
+                                    let _ = reply.try_send(.NotLeader { leader_hint })
+                                    std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+                                },
+                                .Err(.JointConfigInProgress) => {
+                                    let _ = reply.try_send(.JointInProgress)
+                                    std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+                                },
+                                .Err(.EmptyVoters) => {
+                                    let _ = reply.try_send(.InvalidConfig)
+                                    std.sync.Sink.release<ConfigChangeOutcome>(move reply)
                                 },
                             }
                         }
@@ -926,11 +1240,16 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                         mut store,
                                         peer_ids,
                                         peers_out,
+                                        meta,
+                                        dyn_out,
                                         pins,
+                                        obs,
                                         snapshot_threshold,
                                         mut snapshots_taken,
                                         mut snapshots_installed,
+                                        mut prev_joint_committed,
                                         mut pending_writes,
+                                        mut pending_configs,
                                         mut pending_reads,
                                         mut rng_state,
                                         out.clone(),
@@ -989,11 +1308,16 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                     mut store,
                     peer_ids,
                     peers_out,
+                    meta,
+                    dyn_out,
                     pins,
+                    obs,
                     snapshot_threshold,
                     mut snapshots_taken,
                     mut snapshots_installed,
+                    mut prev_joint_committed,
                     mut pending_writes,
+                    mut pending_configs,
                     mut pending_reads,
                     mut rng_state,
                     move out,
@@ -1008,6 +1332,35 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
             })
         } else {
             update_status_snapshot(status, raft, snapshots_taken, snapshots_installed)
+        }
+    }
+}
+
+/// Reusable dynamic-peer Raft RPC sender task loop (handles envelopes for peers added online
+/// via Raft §6 dynamic membership without spawning additional threads under `pids_exhaust`).
+pub fn run_dynamic_peer_sender(
+    move rx: std.sync.Channel<DynamicEnvelope>,
+    move shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    defer {
+        std.sync.Channel.release<DynamicEnvelope>(move rx)
+        std.sync.Shared.release_atomic<bool>(move shutdown)
+    }
+    loop {
+        if is_shutdown(shutdown) {
+            break
+        }
+        match rx.recv_timeout(3_000_000u64) {
+            .Ok(DynamicEnvelope { peer, env }) => {
+                let ip: Option<std.sys.Ipv4Addr> = if peer.cached_ip.is_some() {
+                    peer.cached_ip
+                } else {
+                    resolve_ipv4(peer.host)
+                }
+                let _ = send_raft_envelope_http(peer.host, ip, peer.port, env, shutdown)
+            },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => { break },
         }
     }
 }

@@ -1,0 +1,612 @@
+namespace sanguine_store
+
+pub const PACK_MAX_BLOB_BYTES: u64 = 524_288u64 // 512 KiB small-blob & EC-shard pack threshold
+pub const PACK_SEGMENT_MAX_BYTES: u64 = 134_217_728u64 // 128 MiB per pack segment
+
+priv const MAGIC_PACK_HDR: u32 = 0x53504b48u32 // "SPKH"
+priv const MAGIC_PACK_REC: u32 = 0x53504b52u32 // "SPKR"
+priv const PACK_REC_PUT: u8 = 1u8
+priv const PACK_REC_DEL: u8 = 2u8
+priv const PACK_HDR_LEN: u64 = 20u64
+priv const PACK_REC_HDR_LEN: u64 = 73u64 // magic(4) + kind(1) + len(4) + digest_ascii(64)
+priv const PACK_REC_OVERHEAD: u64 = 81u64 // PACK_REC_HDR_LEN + crc64(8)
+
+@derive(Copy, Eq, Show)
+pub struct PackLoc {
+    pub seg_id: u64,
+    pub data_offset: u64,
+    pub data_len: u64,
+}
+
+pub struct PackBatchOp {
+    pub is_delete: bool,
+    pub digest: str,
+    pub data: Vec<u8>,
+}
+
+priv linear struct PackReaderEntry {
+    seg_id: u64,
+    fd: std.sync.Shared<std.os.Fd>,
+}
+
+pub linear struct PackIndex {
+    pub packs_dir: str,
+    pub entries: Map<str, PackLoc>,
+    pub seg_live: Map<u64, u64>,
+    readers: Vec<PackReaderEntry>,
+}
+
+pub linear struct PackWriterState {
+    pub packs_dir: str,
+    pub active_seg_id: u64,
+    pub active_offset: u64,
+    pub max_segment_bytes: u64,
+    active_fd: Option<std.os.Fd>,
+}
+
+priv fn pack_dir_path(blobs_dir: str) -> str {
+    std.path.join(blobs_dir, "packs")
+}
+
+priv fn pack_segment_path(packs_dir: str, seg_id: u64) -> str {
+    std.path.join(packs_dir, "pack_$seg_id.bin")
+}
+
+priv fn parse_pack_seg_id(name: str) -> Option<u64> {
+    if !name.starts_with("pack_") || !name.ends_with(".bin") {
+        return .None
+    }
+    let mid: str = name[5u64..name.len() - 4u64].clone()
+    if mid.is_empty() {
+        return .None
+    }
+    try {
+        let id: u64 = std.num.parse_u64(mid)?
+        if id > 0u64 { .Some(id) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn encode_pack_header(seg_id: u64) -> Vec<u8> {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    body.push_u32_le(MAGIC_PACK_HDR)
+    body.push_u64_le(seg_id)
+    let crc: u64 = fnv1a_64(body.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PACK_HDR_LEN)
+    out.push_bytes(body.view_of())
+    out.push_u64_le(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_pack_put_frame(mut out: std.bytes.Bytes, digest: str, data: [u8]) {
+    let start: u64 = out.len()
+    out.push_u32_le(MAGIC_PACK_REC)
+    out.push_byte(PACK_REC_PUT)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(std.bytes.of_str(digest).view_of())
+    out.push_bytes(data)
+    let crc: u64 = fnv1a_64(out.view_of()[start + 4u64..out.len()])
+    out.push_u64_le(crc)
+}
+
+priv fn push_pack_del_frame(mut out: std.bytes.Bytes, digest: str) {
+    let start: u64 = out.len()
+    out.push_u32_le(MAGIC_PACK_REC)
+    out.push_byte(PACK_REC_DEL)
+    out.push_u32_le(0u32)
+    out.push_bytes(std.bytes.of_str(digest).view_of())
+    let crc: u64 = fnv1a_64(out.view_of()[start + 4u64..out.len()])
+    out.push_u64_le(crc)
+}
+
+priv fn dec_seg_live(mut seg_live: Map<u64, u64>, seg_id: u64) {
+    if seg_live.lookup(seg_id) is .Some(cur) {
+        if cur <= 1u64 {
+            let _ = seg_live.remove(seg_id)
+        } else {
+            seg_live.insert(seg_id, cur - 1u64)
+        }
+    }
+}
+
+priv fn inc_seg_live(mut seg_live: Map<u64, u64>, seg_id: u64) {
+    let cur: u64 = seg_live.lookup(seg_id) ?? 0u64
+    seg_live.insert(seg_id, cur + 1u64)
+}
+
+priv fn replay_pack_segment(
+    raw: [u8],
+    expected_seg_id: u64,
+    mut entries: Map<str, PackLoc>,
+    mut seg_live: Map<u64, u64>,
+) -> (bool, u64) {
+    if raw.len() < PACK_HDR_LEN {
+        return (raw.len() > 0u64, 0u64)
+    }
+    let magic: u32 = read_u32_le(raw, 0u64)
+    let seg_id: u64 = read_u64_le(raw, 4u64)
+    let hdr_crc: u64 = read_u64_le(raw, 12u64)
+    if magic != MAGIC_PACK_HDR || seg_id != expected_seg_id || hdr_crc != fnv1a_64(raw[0u64..12u64]) {
+        return (true, 0u64)
+    }
+
+    let pos: u64 = PACK_HDR_LEN
+    while pos < raw.len() {
+        if pos + PACK_REC_OVERHEAD > raw.len() {
+            return (true, pos)
+        }
+        let rec_magic: u32 = read_u32_le(raw, pos)
+        if rec_magic != MAGIC_PACK_REC {
+            return (true, pos)
+        }
+        let kind: u8 = raw[pos + 4u64]
+        let dlen: u64 = read_u32_le(raw, pos + 5u64).to_u64()
+        let rec_end: u64 = pos + PACK_REC_HDR_LEN + dlen + 8u64
+        if dlen > PACK_MAX_BLOB_BYTES || rec_end > raw.len() {
+            return (true, pos)
+        }
+        let want_crc: u64 = read_u64_le(raw, pos + PACK_REC_HDR_LEN + dlen)
+        if want_crc != fnv1a_64(raw[pos + 4u64..pos + PACK_REC_HDR_LEN + dlen]) {
+            return (true, pos)
+        }
+        let dig_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(raw[pos + 9u64..pos + PACK_REC_HDR_LEN])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(digest) = dig_opt else {
+            return (true, pos)
+        }
+        if !sanguine_core.is_valid_digest(digest) {
+            return (true, pos)
+        }
+
+        if kind == PACK_REC_PUT {
+            if entries.lookup(digest) is .Some(prev_loc) {
+                dec_seg_live(mut seg_live, prev_loc.seg_id)
+            }
+            entries.insert(
+                move digest,
+                PackLoc {
+                    seg_id: expected_seg_id,
+                    data_offset: pos + PACK_REC_HDR_LEN,
+                    data_len: dlen,
+                },
+            )
+            inc_seg_live(mut seg_live, expected_seg_id)
+        } else if kind == PACK_REC_DEL {
+            if dlen != 0u64 {
+                return (true, pos)
+            }
+            if entries.remove(digest) is .Some(prev_loc) {
+                dec_seg_live(mut seg_live, prev_loc.seg_id)
+            }
+        } else {
+            return (true, pos)
+        }
+        pos = rec_end
+    }
+    (false, pos)
+}
+
+priv fn close_shared_fd(move sh: std.sync.Shared<std.os.Fd>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with<std.os.Fd>(move sh, { move f => std.sys.Fs.close_quiet(move f) })
+}
+
+pub fn PackIndex.close(move idx: PackIndex) needs { std.sys.Fs } {
+    let PackIndex { packs_dir: _, entries: _, seg_live: _, readers } = move idx
+    readers.drain_with { move r =>
+        let PackReaderEntry { seg_id: _, fd } = move r
+        close_shared_fd(move fd)
+    }
+}
+
+pub fn PackWriterState.close(move w: PackWriterState) needs { std.sys.Fs } {
+    let PackWriterState { packs_dir: _, active_seg_id: _, active_offset: _, max_segment_bytes: _, active_fd } = move w
+    if move active_fd is .Some(fd) {
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn PackIndex.add_reader(mut idx: PackIndex, seg_id: u64, move fd: std.os.Fd) needs { std.sys.Fs } {
+    let sh: std.sync.Shared<std.os.Fd> = std.sync.Shared.new<std.os.Fd>(move fd)
+    let old: Vec<PackReaderEntry> =
+        std.mem.replace<Vec<PackReaderEntry>>(mut idx.readers, Vec.new_linear<PackReaderEntry>())
+    let kept: Vec<PackReaderEntry> = Vec.new_linear<PackReaderEntry>()
+    for r in move old {
+        let PackReaderEntry { seg_id: sid, fd: old_fd } = move r
+        if sid == seg_id {
+            close_shared_fd(move old_fd)
+        } else {
+            kept.push_linear(PackReaderEntry { seg_id: sid, fd: move old_fd })
+        }
+    }
+    kept.push_linear(PackReaderEntry { seg_id, fd: move sh })
+    let drop_empty: Vec<PackReaderEntry> = std.mem.replace<Vec<PackReaderEntry>>(mut idx.readers, move kept)
+    drop_empty.drain_with { move r =>
+        let PackReaderEntry { seg_id: _, fd: d_fd } = move r
+        close_shared_fd(move d_fd)
+    }
+}
+
+priv fn PackIndex.remove_reader(mut idx: PackIndex, seg_id: u64) needs { std.sys.Fs } {
+    let old: Vec<PackReaderEntry> =
+        std.mem.replace<Vec<PackReaderEntry>>(mut idx.readers, Vec.new_linear<PackReaderEntry>())
+    let kept: Vec<PackReaderEntry> = Vec.new_linear<PackReaderEntry>()
+    for r in move old {
+        let PackReaderEntry { seg_id: sid, fd: rfd } = move r
+        if sid == seg_id {
+            close_shared_fd(move rfd)
+        } else {
+            kept.push_linear(PackReaderEntry { seg_id: sid, fd: move rfd })
+        }
+    }
+    let drop_empty: Vec<PackReaderEntry> = std.mem.replace<Vec<PackReaderEntry>>(mut idx.readers, move kept)
+    drop_empty.drain_with { move r =>
+        let PackReaderEntry { seg_id: _, fd: d_fd } = move r
+        close_shared_fd(move d_fd)
+    }
+}
+
+pub fn PackIndex.lookup_read_handle(idx: PackIndex, digest: str) -> Option<(PackLoc, std.sync.Shared<std.os.Fd>)> {
+    let .Some(loc) = idx.entries.lookup(digest) else {
+        return .None
+    }
+    for i in 0u64..idx.readers.len() {
+        if idx.readers[i].seg_id == loc.seg_id {
+            return .Some((loc, idx.readers[i].fd.share()))
+        }
+    }
+    .None
+}
+
+pub fn PackIndex.contains(idx: PackIndex, digest: str) -> bool {
+    idx.entries.contains(digest)
+}
+
+pub fn PackIndex.list_digests(idx: PackIndex) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(idx.entries.len())
+    for k in idx.entries.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+pub fn read_packed_blob_with_handle(
+    digest: str,
+    loc: PackLoc,
+    move fd_shared: std.sync.Shared<std.os.Fd>,
+) -> Vec<u8> needs { std.sys.Fs } fails { StoreError } {
+    defer { close_shared_fd(move fd_shared) }
+    if !sanguine_core.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    let read_res: Result<Vec<u8>, std.sys.IoError> =
+        std.sync.Shared.with<std.os.Fd, Result<Vec<u8>, std.sys.IoError>>(fd_shared, { fd =>
+            try {
+                .Ok(std.sys.Fs.read_exact_at(fd, loc.data_offset, loc.data_len)?)
+            } catch {
+                err => .Err(err),
+            }
+        })
+    let bytes: Vec<u8> = match move read_res {
+        .Ok(b) => move b,
+        .Err(err) => {
+            if err.kind == .NotFound {
+                fail .BlobNotFound
+            }
+            fail .Io(err)
+        },
+    }
+    if bytes.len() != loc.data_len || sanguine_core.sha256_hex(bytes.view_of()) != digest {
+        fail .CorruptBlob
+    }
+    bytes
+}
+
+priv fn create_pack_segment(
+    packs_dir: str,
+    seg_id: u64,
+    mut idx: PackIndex,
+) -> (std.os.Fd, u64) needs { std.sys.Fs } fails { StoreError } {
+    let path: str = pack_segment_path(packs_dir, seg_id)
+    let hdr: Vec<u8> = encode_pack_header(seg_id)
+    write_durable_stable(path, hdr.view_of())?
+    let rfd: std.os.Fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        err => fail .Io(err),
+    }
+    idx.add_reader(seg_id, move rfd)
+    let wfd: std.os.Fd = try {
+        std.sys.Fs.open(path, .Append)?
+    } catch {
+        err => fail .Io(err),
+    }
+    (move wfd, PACK_HDR_LEN)
+}
+
+pub fn open_pack_store(
+    blobs_dir: str,
+    max_segment_bytes: u64 = PACK_SEGMENT_MAX_BYTES,
+) -> (PackIndex, PackWriterState) needs { std.sys.Fs } fails { StoreError } {
+    let packs_dir: str = pack_dir_path(blobs_dir)
+    make_dir_durable(packs_dir)?
+
+    let dir_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(packs_dir)?
+    } catch {
+        err => fail .Io(err),
+    }
+    let seg_ids: Vec<u64> = []
+    for e in dir_entries {
+        if !(e.kind is std.sys.FileKind.Dir) {
+            if parse_pack_seg_id(e.name) is .Some(sid) {
+                seg_ids.push(sid)
+            }
+        }
+    }
+    seg_ids.sort()
+
+    let entries: Map<str, PackLoc> = Map.new()
+    let seg_live: Map<u64, u64> = Map.new()
+    let readers: Vec<PackReaderEntry> = Vec.new_linear<PackReaderEntry>()
+    let idx: PackIndex = PackIndex {
+        packs_dir: packs_dir.clone(),
+        entries: move entries,
+        seg_live: move seg_live,
+        readers: move readers,
+    }
+    errdefer { idx.close() }
+
+    let active_seg_id: u64 = 0u64
+    let active_offset: u64 = 0u64
+    let surviving_segs: Vec<u64> = []
+
+    for sid in seg_ids {
+        let path: str = pack_segment_path(packs_dir, sid)
+        let raw: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            err => fail .Io(err),
+        }
+        let (had_torn, valid_end) = replay_pack_segment(raw.view_of(), sid, mut idx.entries, mut idx.seg_live)
+        if had_torn {
+            if valid_end >= PACK_HDR_LEN {
+                write_durable_stable(path, raw.view_of()[0u64..valid_end])?
+            } else {
+                let fresh: Vec<u8> = encode_pack_header(sid)
+                write_durable_stable(path, fresh.view_of())?
+                valid_end = PACK_HDR_LEN
+            }
+        }
+        let rfd: std.os.Fd = try {
+            std.sys.Fs.open(path, .Read)?
+        } catch {
+            err => fail .Io(err),
+        }
+        idx.add_reader(sid, move rfd)
+        surviving_segs.push(sid)
+        active_seg_id = sid
+        active_offset = valid_end
+    }
+
+    // Reclaim any closed segments that have zero live entries after replay.
+    for sid in surviving_segs {
+        if sid != active_seg_id && (idx.seg_live.lookup(sid) ?? 0u64) == 0u64 {
+            idx.remove_reader(sid)
+            let path: str = pack_segment_path(packs_dir, sid)
+            let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+
+    let eff_max: u64 = if max_segment_bytes < 4096u64 { 4096u64 } else { max_segment_bytes }
+    let active_fd: std.os.Fd = if active_seg_id == 0u64 {
+        active_seg_id = 1u64
+        let (wfd, off) = create_pack_segment(packs_dir, active_seg_id, mut idx)?
+        active_offset = off
+        move wfd
+    } else {
+        let apath: str = pack_segment_path(packs_dir, active_seg_id)
+        try {
+            std.sys.Fs.open(apath, .Append)?
+        } catch {
+            err => fail .Io(err),
+        }
+    }
+
+    let writer: PackWriterState = PackWriterState {
+        packs_dir: move packs_dir,
+        active_seg_id,
+        active_offset,
+        max_segment_bytes: eff_max,
+        active_fd: .Some(move active_fd),
+    }
+    (move idx, move writer)
+}
+
+pub fn PackWriterState.commit_batch(
+    mut w: PackWriterState,
+    idx_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+    ops: Vec<PackBatchOp>,
+) -> Vec<bool> needs { std.sys.Fs } fails { StoreError } {
+    let results: Vec<bool> = Vec.with_capacity<bool>(ops.len())
+    for _ in 0u64..ops.len() {
+        results.push(false)
+    }
+    if ops.is_empty() {
+        return results
+    }
+
+    // Pre-filter already-present PUTs and absent DELETEs under the index lock.
+    let plan: Vec<(u64, bool)> = Vec.with_capacity<(u64, bool)>(ops.len()) // (op_idx, is_delete)
+    let est_bytes: u64 = 0u64
+    std.sync.Shared.with_mutex<PackIndex, ()>(idx_shared, { mut idx =>
+        let seen_put: Set<str> = Set.new()
+        let seen_del: Set<str> = Set.new()
+        for i in 0u64..ops.len() {
+            let op: PackBatchOp = ops[i]
+            if !sanguine_core.is_valid_digest(op.digest) {
+                continue
+            }
+            if op.is_delete {
+                if (idx.entries.contains(op.digest) || seen_put.contains(op.digest)) && !seen_del.contains(op.digest) {
+                    let _ = seen_del.insert(op.digest.clone())
+                    plan.push((i, true))
+                    est_bytes += PACK_REC_OVERHEAD
+                }
+                results[i] = idx.entries.contains(op.digest)
+            } else {
+                if op.data.len() > PACK_MAX_BLOB_BYTES {
+                    continue
+                }
+                if idx.entries.contains(op.digest) && !seen_del.contains(op.digest) {
+                    results[i] = true
+                    continue
+                }
+                if seen_put.contains(op.digest) && !seen_del.contains(op.digest) {
+                    results[i] = true
+                    continue
+                }
+                let _ = seen_put.insert(op.digest.clone())
+                let _ = seen_del.remove(op.digest)
+                plan.push((i, false))
+                est_bytes += PACK_REC_OVERHEAD + op.data.len()
+            }
+        }
+    })
+
+    if plan.is_empty() {
+        return results
+    }
+
+    // Rotate active segment if this batch would exceed max_segment_bytes.
+    if w.active_offset > PACK_HDR_LEN && w.active_offset + est_bytes > w.max_segment_bytes {
+        let next_seg: u64 = w.active_seg_id + 1u64
+        let old_fd_opt: Option<std.os.Fd> = std.mem.replace<Option<std.os.Fd>>(mut w.active_fd, .None)
+        if move old_fd_opt is .Some(old_fd) {
+            std.sys.Fs.close_quiet(move old_fd)
+        }
+        let rot_res: Result<(std.os.Fd, u64), StoreError> =
+            std.sync.Shared.with_mutex<PackIndex, Result<(std.os.Fd, u64), StoreError>>(idx_shared, { mut idx =>
+                try {
+                    .Ok(create_pack_segment(w.packs_dir, next_seg, mut idx)?)
+                } catch {
+                    err => .Err(err),
+                }
+            })
+        match move rot_res {
+            .Ok((new_fd, new_off)) => {
+                w.active_seg_id = next_seg
+                w.active_offset = new_off
+                let prev: Option<std.os.Fd> = std.mem.replace<Option<std.os.Fd>>(mut w.active_fd, .Some(move new_fd))
+                if move prev is .Some(f) { std.sys.Fs.close_quiet(move f) }
+            },
+            .Err(err) => fail err,
+        }
+    }
+
+    if w.active_fd.is_none() {
+        let apath: str = pack_segment_path(w.packs_dir, w.active_seg_id)
+        let reopened: std.os.Fd = try {
+            std.sys.Fs.open(apath, .Append)?
+        } catch {
+            err => fail .Io(err),
+        }
+        let prev: Option<std.os.Fd> = std.mem.replace<Option<std.os.Fd>>(mut w.active_fd, .Some(move reopened))
+        if move prev is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    }
+
+    let frame_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_bytes)
+    let planned_locs: Vec<(u64, bool, str, PackLoc)> = Vec.with_capacity<(u64, bool, str, PackLoc)>(plan.len())
+    let cur_off: u64 = w.active_offset
+    for (op_idx, is_del) in plan {
+        let op: PackBatchOp = ops[op_idx]
+        if is_del {
+            push_pack_del_frame(mut frame_buf, op.digest)
+            planned_locs.push((op_idx, true, op.digest.clone(), PackLoc { seg_id: w.active_seg_id, data_offset: 0u64, data_len: 0u64 }))
+            cur_off += PACK_REC_OVERHEAD
+        } else {
+            let data_off: u64 = cur_off + PACK_REC_HDR_LEN
+            let dlen: u64 = op.data.len()
+            push_pack_put_frame(mut frame_buf, op.digest, op.data.view_of())
+            planned_locs.push((op_idx, false, op.digest.clone(), PackLoc { seg_id: w.active_seg_id, data_offset: data_off, data_len: dlen }))
+            cur_off += PACK_REC_OVERHEAD + dlen
+        }
+    }
+
+    let write_res: Result<(), StoreError> = match w.active_fd {
+        .Some(fd) => try {
+            std.sys.Fs.write_all(fd, frame_buf.view_of())?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            .Ok(())
+        } catch {
+            err => .Err(.Io(err)),
+        },
+        .None => .Err(.CorruptLog),
+    }
+    if write_res is .Err(err) {
+        // Close fd and force rotation to a fresh segment on next write so a partial write
+        // cannot leave `active_offset` out of sync with EOF; fail-closed without mutating index.
+        let bad: Option<std.os.Fd> = std.mem.replace<Option<std.os.Fd>>(mut w.active_fd, .None)
+        if move bad is .Some(f) { std.sys.Fs.close_quiet(move f) }
+        w.active_offset = w.max_segment_bytes
+        fail err
+    }
+
+    w.active_offset = cur_off
+
+    let dead_segs: Vec<u64> = []
+    std.sync.Shared.with_mutex<PackIndex, ()>(idx_shared, { mut idx =>
+        for (op_idx, is_del, digest, loc) in move planned_locs {
+            if is_del {
+                if idx.entries.remove(digest) is .Some(prev_loc) {
+                    dec_seg_live(mut idx.seg_live, prev_loc.seg_id)
+                    if prev_loc.seg_id != w.active_seg_id
+                        && (idx.seg_live.lookup(prev_loc.seg_id) ?? 0u64) == 0u64
+                        && !dead_segs.contains(prev_loc.seg_id)
+                    {
+                        dead_segs.push(prev_loc.seg_id)
+                    }
+                    results[op_idx] = true
+                }
+            } else {
+                if idx.entries.lookup(digest) is .Some(prev_loc) {
+                    dec_seg_live(mut idx.seg_live, prev_loc.seg_id)
+                    if prev_loc.seg_id != w.active_seg_id
+                        && (idx.seg_live.lookup(prev_loc.seg_id) ?? 0u64) == 0u64
+                        && !dead_segs.contains(prev_loc.seg_id)
+                    {
+                        dead_segs.push(prev_loc.seg_id)
+                    }
+                }
+                idx.entries.insert(move digest, loc)
+                inc_seg_live(mut idx.seg_live, loc.seg_id)
+                results[op_idx] = true
+            }
+        }
+        for dsid in dead_segs {
+            idx.remove_reader(dsid)
+        }
+    })
+
+    for dsid in dead_segs {
+        let dpath: str = pack_segment_path(w.packs_dir, dsid)
+        let _ = try { std.sys.Fs.remove(dpath)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if !dead_segs.is_empty() {
+        let _ = try { sync_dir(w.packs_dir)?; true } catch {
+            StoreError.Io(_) => false,
+            StoreError.InvalidDigest => false,
+            StoreError.BlobNotFound => false,
+            StoreError.DigestMismatch => false,
+            StoreError.CorruptBlob => false,
+            StoreError.CorruptHardState => false,
+            StoreError.CorruptLog => false,
+        }
+    }
+
+    results
+}

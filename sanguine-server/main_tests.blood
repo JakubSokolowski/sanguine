@@ -48,6 +48,13 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
         let blobs_dir: str = store.blobs_dir.clone()
         let obs: SanguineObs = SanguineObs.new(11u64)?
         defer { obs.release() }
+        let (pack_index, pack_writer_state) = sanguine_store.open_pack_store(blobs_dir)?
+        let shared_pack_index: std.sync.Shared<std.sync.Mutex<sanguine_store.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine_store.PackIndex>(move pack_index)
+        let pack_ch: std.sync.Channel<PackWriterMsg> = std.sync.Channel.new<PackWriterMsg>(64u64)
+        let pack_tx: std.sync.Sink<PackWriterMsg> = pack_ch.sink()
+        let shared_peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>> =
+            std.sync.Shared.new_mutex<PeerConnPool>(PeerConnPool.new())
         let inbox: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(128u64)
         let tx: std.sync.Sink<RaftEvent> = inbox.sink()
         let shared_meta: std.sync.Shared<std.sync.Mutex<NodeMeta>> =
@@ -99,9 +106,27 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
             fast_read_ready: shared_fast_read_ready.share(),
             forward_inflight: shared_forward_inflight.share(),
             max_forwards: 2u64,
+            pack: PackHandle { index: shared_pack_index.share(), tx: pack_tx.share() },
+            peer_pool: shared_peer_pool.share(),
         }
+        let pack_start_box: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> =
+            std.sync.Shared.new_mutex<Option<PackWriterStart>>(.Some(PackWriterStart {
+                writer: move pack_writer_state,
+                index: shared_pack_index.share(),
+                rx: move pack_ch,
+                shutdown: shared_shutdown.share(),
+            }))
         defer {
+            std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pack_start_box, { move opt =>
+                match move opt {
+                    .Some(ps) => release_pack_writer_start(move ps),
+                    .None => (),
+                }
+            })
             handle.release()
+            std.sync.Shared.release_mutex_with<sanguine_store.PackIndex>(move shared_pack_index, { move idx => idx.close() })
+            std.sync.Sink.release<PackWriterMsg>(move pack_tx)
+            std.sync.Shared.release_mutex_with<PeerConnPool>(move shared_peer_pool, { move cp => cp.close() })
             std.sync.Shared.release_mutex<NodeMeta>(move shared_meta)
             std.sync.Sink.release<RaftEvent>(move tx)
             std.sync.Shared.release_mutex<RaftStatus>(move shared_status)
@@ -144,6 +169,25 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
         }
 
         scope {
+            let pack_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let pb: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> = pack_start_box.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pb, { move opt =>
+                        match move opt {
+                            .Some(ps) => release_pack_writer_start(move ps),
+                            .None => (),
+                        }
+                    })
+                }
+                let ps_opt: Option<PackWriterStart> =
+                    std.sync.Shared.with_mutex<Option<PackWriterStart>, Option<PackWriterStart>>(pb, { mut slot =>
+                        std.mem.replace<Option<PackWriterStart>>(mut slot, .None)
+                    })
+                match move ps_opt {
+                    .Some(ps) => run_pack_writer(move ps),
+                    .None => (),
+                }
+            }
             let raft_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let rb: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> = raft_start_box.share()
                 defer {
@@ -182,7 +226,7 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
             let body: Vec<u8> = std.bytes.of_str("distributed-s3-payload-bytes")
             let body_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move body.clone())
             defer { std.sync.Shared.release<Vec<u8>>(move body_shared) }
-            let bmeta: sanguine_store.BlobMeta = match replicate_blob_quorum_shared(blobs_dir, [], body_shared, shared_shutdown) {
+            let bmeta: sanguine_store.BlobMeta = match replicate_blob_quorum_shared(handle.pack, blobs_dir, [], body_shared, shared_shutdown, shared_peer_pool) {
                 .Ok(m) => m,
                 .Err(_) => {
                     assert false
@@ -204,7 +248,7 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
                 .ObjMeta(entry) => {
                     assert entry.digest == bmeta.digest
                     assert entry.size == body.len()
-                    let got: Vec<u8> = match fetch_blob_with_read_repair(blobs_dir, [], entry.digest, shared_shutdown) {
+                    let got: Vec<u8> = match fetch_blob_with_read_repair(handle.pack, blobs_dir, [], entry.digest, shared_shutdown, shared_peer_pool) {
                         .Ok(b) => b,
                         .Err(_) => [],
                     }
@@ -233,7 +277,14 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
                 .Err(.Closed { item }) => release_raft_event(move item),
             }
             std.sync.Sink.close<RaftEvent>(tx)
+            match pack_tx.try_send(.Shutdown) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => release_pack_writer_msg(move item),
+                .Err(.Closed { item }) => release_pack_writer_msg(move item),
+            }
+            std.sync.Sink.close<PackWriterMsg>(pack_tx)
             std.tasks.Task.join_ok<()>(move raft_task)
+            std.tasks.Task.join_ok<()>(move pack_task)
         }
     }
 }
@@ -278,6 +329,14 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
         })?
         defer { pool.release() }
 
+        let (pack_index, pack_writer_state) = sanguine_store.open_pack_store(blobs_dir)?
+        let shared_pack_index: std.sync.Shared<std.sync.Mutex<sanguine_store.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine_store.PackIndex>(move pack_index)
+        let pack_ch: std.sync.Channel<PackWriterMsg> = std.sync.Channel.new<PackWriterMsg>(64u64)
+        let pack_tx: std.sync.Sink<PackWriterMsg> = pack_ch.sink()
+        let shared_peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>> =
+            std.sync.Shared.new_mutex<PeerConnPool>(PeerConnPool.new())
+
         let inbox: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(64u64)
         let tx: std.sync.Sink<RaftEvent> = inbox.sink()
         let shared_meta: std.sync.Shared<std.sync.Mutex<NodeMeta>> =
@@ -315,6 +374,14 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
         let shared_forward_inflight: std.sync.Shared<std.sync.Atomic<u64>> =
             std.sync.Shared.new_atomic<u64>(0u64)
 
+        let reactor_box: std.sync.Shared<std.sync.Mutex<ReactorHandle>> =
+            std.sync.Shared.new_mutex<ReactorHandle>(ReactorHandle {
+                meta: shared_meta.share(),
+                tx: tx.share(),
+                status: shared_status.share(),
+                bg_stats: shared_bg_stats.share(),
+                obs: obs.share(),
+            })
         let handle_box: std.sync.Shared<std.sync.Mutex<RaftHandle>> =
             std.sync.Shared.new_mutex<RaftHandle>(RaftHandle {
                 meta: shared_meta.share(),
@@ -330,9 +397,28 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 fast_read_ready: shared_fast_read_ready.share(),
                 forward_inflight: shared_forward_inflight.share(),
                 max_forwards: 2u64,
+                pack: PackHandle { index: shared_pack_index.share(), tx: pack_tx.share() },
+                peer_pool: shared_peer_pool.share(),
             })
+        let pack_start_box: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> =
+            std.sync.Shared.new_mutex<Option<PackWriterStart>>(.Some(PackWriterStart {
+                writer: move pack_writer_state,
+                index: shared_pack_index.share(),
+                rx: move pack_ch,
+                shutdown: shared_shutdown.share(),
+            }))
         defer {
+            std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pack_start_box, { move opt =>
+                match move opt {
+                    .Some(ps) => release_pack_writer_start(move ps),
+                    .None => (),
+                }
+            })
+            std.sync.Shared.release_mutex_with<ReactorHandle>(move reactor_box, { move r => r.release() })
             std.sync.Shared.release_mutex_with<RaftHandle>(move handle_box, { move h => h.release() })
+            std.sync.Shared.release_mutex_with<sanguine_store.PackIndex>(move shared_pack_index, { move idx => idx.close() })
+            std.sync.Sink.release<PackWriterMsg>(move pack_tx)
+            std.sync.Shared.release_mutex_with<PeerConnPool>(move shared_peer_pool, { move cp => cp.close() })
             std.sync.Shared.release_mutex<NodeMeta>(move shared_meta)
             std.sync.Sink.release<RaftEvent>(move tx)
             std.sync.Shared.release_mutex<RaftStatus>(move shared_status)
@@ -379,10 +465,29 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
             http.Ticker.None,
             http.PipeLane.None,
             SanguineWorker(handle_box),
-            SanguineExchange(handle_box),
+            SanguineExchange(reactor_box),
             http.WorkerLane.FromPool(pool),
         } {
             scope {
+                let pack_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let pb: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> = pack_start_box.share()
+                    defer {
+                        std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pb, { move opt =>
+                            match move opt {
+                                .Some(ps) => release_pack_writer_start(move ps),
+                                .None => (),
+                            }
+                        })
+                    }
+                    let ps_opt: Option<PackWriterStart> =
+                        std.sync.Shared.with_mutex<Option<PackWriterStart>, Option<PackWriterStart>>(pb, { mut slot =>
+                            std.mem.replace<Option<PackWriterStart>>(mut slot, .None)
+                        })
+                    match move ps_opt {
+                        .Some(ps) => run_pack_writer(move ps),
+                        .None => (),
+                    }
+                }
                 let worker_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                     let p: http.WorkerPool = pool.share()
                     defer { p.release() }
@@ -450,7 +555,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 let host_hdr: str = "127.0.0.1:$bound_port"
                 let now_s: u64 = wall_epoch_s()
 
-                let r_met_cold = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/metrics", "", [], 500u64, 2000u64, shared_shutdown)
+                let r_met_cold = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/metrics", "", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_met_cold is .Some(resp) {
                     assert resp.status == 200u16
                     let m_txt: str = std.bytes.to_str(resp.body.view_of()) ?? ""
@@ -462,11 +567,11 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     assert false
                 }
 
-                let r_unauth = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/", "", [], 500u64, 2000u64, shared_shutdown)
+                let r_unauth = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/", "", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert r_unauth is .Some(PeerHttpResponse { status: 403u16, .. })
 
                 let skewed_hdrs: str = build_signed_extra_headers(http.Method.Get, "/", "", host_hdr, "", [], now_s - 1200u64)
-                let r_skew = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/", skewed_hdrs, [], 500u64, 2000u64, shared_shutdown)
+                let r_skew = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/", skewed_hdrs, [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_skew is .Some(resp) {
                     assert resp.status == 403u16
                     let txt: str = std.bytes.to_str(resp.body.view_of()) ?? ""
@@ -476,7 +581,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 }
 
                 let cb_hdrs: str = build_signed_extra_headers(http.Method.Put, "/bt1-bucket", "", host_hdr, "", [], now_s)
-                let r_cb = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket", cb_hdrs, [], 500u64, 2000u64, shared_shutdown)
+                let r_cb = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket", cb_hdrs, [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert r_cb is .Some(PeerHttpResponse { status: 200u16, .. })
 
                 let payload: Vec<u8> = std.bytes.of_str("exact-length-42-bytes-for-head-regression!")
@@ -490,7 +595,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     payload.view_of(),
                     now_s,
                 )
-                let r_put = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket/obj.bin", put_hdrs, payload.view_of(), 500u64, 2000u64, shared_shutdown)
+                let r_put = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket/obj.bin", put_hdrs, payload.view_of(), 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert r_put is .Some(PeerHttpResponse { status: 200u16, .. })
 
                 let put_dup_hdrs: str = build_signed_extra_headers(
@@ -502,11 +607,11 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     payload.view_of(),
                     now_s,
                 )
-                let r_put_dup = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket/obj.bin", put_dup_hdrs, payload.view_of(), 500u64, 2000u64, shared_shutdown)
+                let r_put_dup = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket/obj.bin", put_dup_hdrs, payload.view_of(), 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert r_put_dup is .Some(PeerHttpResponse { status: 412u16, .. })
 
                 let head_hdrs: str = build_signed_extra_headers(http.Method.Head, "/bt1-bucket/obj.bin", "", host_hdr, "", [], now_s)
-                let r_head = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Head, "/bt1-bucket/obj.bin", head_hdrs, [], 500u64, 2000u64, shared_shutdown)
+                let r_head = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Head, "/bt1-bucket/obj.bin", head_hdrs, [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_head is .Some(resp) {
                     assert resp.status == 200u16
                     assert resp.body.is_empty()
@@ -523,7 +628,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     secret_key: DEFAULT_SECRET_KEY,
                 }
                 let pq: str = sanguine_core.presign_sigv4_query("GET", "/bt1-bucket/obj.bin", "", host_hdr, creds, "us-east-1", now_s, 120u64)
-                let r_pre = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/bt1-bucket/obj.bin?$pq", "Host: $host_hdr\r\nRange: bytes=0-4\r\n", [], 500u64, 2000u64, shared_shutdown)
+                let r_pre = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/bt1-bucket/obj.bin?$pq", "Host: $host_hdr\r\nRange: bytes=0-4\r\n", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_pre is .Some(resp) {
                     assert resp.status == 206u16
                     assert resp.body == std.bytes.of_str("exact")
@@ -532,12 +637,12 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     assert false
                 }
 
-                let r_416 = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/bt1-bucket/obj.bin?$pq", "Host: $host_hdr\r\nRange: bytes=100-200\r\n", [], 500u64, 2000u64, shared_shutdown)
+                let r_416 = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/bt1-bucket/obj.bin?$pq", "Host: $host_hdr\r\nRange: bytes=100-200\r\n", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert r_416 is .Some(PeerHttpResponse { status: 416u16, .. })
 
                 let vhost_hdr: str = "bt1-bucket.s3.localhost:$bound_port"
                 let vh_hdrs: str = build_signed_extra_headers(http.Method.Get, "/obj.bin", "", vhost_hdr, "", [], now_s)
-                let r_vh = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/obj.bin", vh_hdrs, [], 500u64, 2000u64, shared_shutdown)
+                let r_vh = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/obj.bin", vh_hdrs, [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_vh is .Some(resp) {
                     assert resp.status == 200u16
                     assert resp.body == payload
@@ -554,12 +659,12 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     [],
                     now_s,
                 )
-                let r_cp = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket/copied.bin", cp_hdrs, [], 500u64, 2000u64, shared_shutdown)
+                let r_cp = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket/copied.bin", cp_hdrs, [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert r_cp is .Some(PeerHttpResponse { status: 200u16, .. })
 
                 let del_body: Vec<u8> = std.bytes.of_str("<Delete><Object><Key>obj.bin</Key></Object><Object><Key>copied.bin</Key></Object></Delete>")
                 let del_hdrs: str = build_signed_extra_headers(http.Method.Post, "/bt1-bucket", "delete", host_hdr, "", del_body.view_of(), now_s)
-                let r_del = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Post, "/bt1-bucket?delete", del_hdrs, del_body.view_of(), 500u64, 2000u64, shared_shutdown)
+                let r_del = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Post, "/bt1-bucket?delete", del_hdrs, del_body.view_of(), 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert r_del is .Some(PeerHttpResponse { status: 200u16, .. })
 
                 // Regression check for Savescum Defect #2 (`memory.high` stall under large PUTs):
@@ -577,10 +682,10 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     big_body.view_of(),
                     now_s,
                 )
-                let r_big_put = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket/large.bin", big_put_hdrs, big_body.view_of(), 500u64, 4000u64, shared_shutdown)
+                let r_big_put = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Put, "/bt1-bucket/large.bin", big_put_hdrs, big_body.view_of(), 500u64, 4000u64, shared_shutdown, shared_peer_pool)
                 assert r_big_put is .Some(PeerHttpResponse { status: 200u16, .. })
                 let big_get_hdrs: str = build_signed_extra_headers(http.Method.Get, "/bt1-bucket/large.bin", "", host_hdr, "", [], now_s)
-                let r_big_get = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/bt1-bucket/large.bin", big_get_hdrs, [], 500u64, 4000u64, shared_shutdown)
+                let r_big_get = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/bt1-bucket/large.bin", big_get_hdrs, [], 500u64, 4000u64, shared_shutdown, shared_peer_pool)
                 if r_big_get is .Some(resp) {
                     assert resp.status == 200u16
                     assert resp.body == big_body
@@ -607,10 +712,11 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     500u64,
                     2000u64,
                     shared_shutdown,
+                    shared_peer_pool,
                 )
                 assert r_cached_dns is .Some(PeerHttpResponse { status: 200u16, .. })
 
-                let r_hz = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/healthz", "", [], 500u64, 2000u64, shared_shutdown)
+                let r_hz = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/healthz", "", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_hz is .Some(resp) {
                     assert resp.status == 200u16
                     let hz_txt: str = std.bytes.to_str(resp.body.view_of()) ?? ""
@@ -623,7 +729,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 let big_dig: str = sanguine_core.sha256_hex(big_body.view_of())
                 let absent_dig: str = sanguine_core.sha256_hex(std.bytes.of_str("definitely-absent-blob").view_of())
                 let probe_body: Vec<u8> = std.bytes.of_str("$big_dig\n$absent_dig\n")
-                let r_miss = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Post, "/_internal/blobs/missing", "Content-Type: text/plain\r\n", probe_body.view_of(), 500u64, 2000u64, shared_shutdown)
+                let r_miss = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Post, "/_internal/blobs/missing", "Content-Type: text/plain\r\n", probe_body.view_of(), 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_miss is .Some(resp) {
                     assert resp.status == 200u16
                     let mtxt: str = std.bytes.to_str(resp.body.view_of()) ?? ""
@@ -633,7 +739,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     assert false
                 }
 
-                let r_met = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/metrics", "", [], 500u64, 2000u64, shared_shutdown)
+                let r_met = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/metrics", "", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_met is .Some(resp) {
                     assert resp.status == 200u16
                     let m_txt: str = std.bytes.to_str(resp.body.view_of()) ?? ""
@@ -647,7 +753,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 }
 
                 let adm_get_hdrs: str = build_signed_extra_headers(http.Method.Get, "/_admin/cluster", "", host_hdr, "", [], now_s)
-                let r_adm = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/_admin/cluster", adm_get_hdrs, [], 500u64, 2000u64, shared_shutdown)
+                let r_adm = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/_admin/cluster", adm_get_hdrs, [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_adm is .Some(resp) {
                     assert resp.status == 200u16
                     assert resp.headers.lookup("traceparent").is_some()
@@ -659,7 +765,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
 
                 let reconf_body: Vec<u8> = std.bytes.of_str("{\"action\":\"reconfigure\",\"voters\":[1]}")
                 let adm_post_hdrs: str = build_signed_extra_headers(http.Method.Post, "/_admin/cluster/members", "", host_hdr, "Content-Type: application/json\r\n", reconf_body.view_of(), now_s)
-                let r_reconf = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Post, "/_admin/cluster/members", adm_post_hdrs, reconf_body.view_of(), 500u64, 2000u64, shared_shutdown)
+                let r_reconf = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Post, "/_admin/cluster/members", adm_post_hdrs, reconf_body.view_of(), 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 if r_reconf is .Some(resp) {
                     assert resp.status == 200u16
                     let c_txt: str = std.bytes.to_str(resp.body.view_of()) ?? ""
@@ -671,7 +777,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 std.sync.Shared.with<std.sync.Atomic<bool>, ()>(shared_shutdown, { a =>
                     a.store(true, std.sync.Ordering.Release)
                 })
-                let aborted = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/healthz", "", [], 500u64, 2000u64, shared_shutdown)
+                let aborted = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/healthz", "", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert aborted.is_none()
 
                 srv_handle.shutdown()
@@ -682,9 +788,16 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     .Err(.Closed { item }) => release_raft_event(move item),
                 }
                 std.sync.Sink.close<RaftEvent>(tx)
+                match pack_tx.try_send(.Shutdown) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) => release_pack_writer_msg(move item),
+                    .Err(.Closed { item }) => release_pack_writer_msg(move item),
+                }
+                std.sync.Sink.close<PackWriterMsg>(pack_tx)
 
                 std.tasks.Task.join_ok<()>(move srv_task)
                 std.tasks.Task.join_ok<()>(move raft_task)
+                std.tasks.Task.join_ok<()>(move pack_task)
                 std.tasks.Task.join_ok<()>(move worker_task)
             }
         }

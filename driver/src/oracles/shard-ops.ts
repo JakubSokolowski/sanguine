@@ -1,7 +1,7 @@
 import { GetObjectCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
-import { getActiveVoterIds, nodes, pickNode, type NodeTarget } from "../cluster";
+import { activeVoterIds, nodes, pickNode, type NodeTarget } from "../cluster";
 import { md5Etag } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildPayload } from "../payload";
@@ -262,10 +262,10 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
   const pick = shards[savescum.randomInt(shards.length)]!;
   const gid = pick.group_id as number;
   const curLeader = typeof pick.leader_id === "number" ? pick.leader_id : null;
-  const shardVoters = Array.isArray(pick.voters)
+  const shardVoters: number[] = Array.isArray(pick.voters)
     ? pick.voters.filter((x): x is number => typeof x === "number")
-    : getActiveVoterIds();
-  const candidates = shardVoters.filter((v) => v !== curLeader);
+    : [...activeVoterIds];
+  const candidates = shardVoters.filter((v: number) => v !== curLeader);
   if (candidates.length === 0) return;
   const targetId = candidates[savescum.randomInt(candidates.length)]!;
 

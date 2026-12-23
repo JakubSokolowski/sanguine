@@ -1,0 +1,477 @@
+namespace sanguine_server
+
+@derive(std.Json)
+priv struct ShardMembersReq {
+    voters: Vec<u64> = [],
+}
+
+priv fn parse_group_id_param(req: http.Request) -> Option<u64> {
+    let raw: str = req.param(0u64) ?? ""
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn sign_shard_rpc_headers(secret_key: str, target: str, body: [u8]) -> str {
+    let mac: str = sanguine_core.compute_forward_request_mac(secret_key, "POST", target, "", [], body)
+    "x-sanguine-shard-auth: $mac\r\n"
+}
+
+priv fn verify_shard_rpc_auth(secret_key: str, target: str, req: http.Request) -> bool {
+    let .Some(tok) = req.header("x-sanguine-shard-auth") else {
+        return false
+    }
+    sanguine_core.verify_forward_request_mac(secret_key, "POST", target, "", [], req.body_bytes(), tok)
+}
+
+priv fn propose_outcome_to_shard_reply(move out: ProposeOutcome) -> sanguine_core.ShardCmdReply {
+    match move out {
+        .Applied(.Ok(.DeleteBatch(res))) => .DeleteBatch(move res),
+        .Applied(.Ok(_)) => .AppliedOk,
+        .Applied(.Err(err)) => .S3Err(err),
+        .NotLeader { leader_hint } => .NotLeader { leader_hint },
+        .Unavailable => .Unavailable,
+    }
+}
+
+priv fn read_outcome_to_shard_reply(move out: S3ReadOutcome) -> sanguine_core.ShardReadReply {
+    match move out {
+        .ListV2(res) => .ListV2(move res),
+        .ListVersions(res) => .ListVersions(move res),
+        .ListMultipartUploads(res) => .ListMultipartUploads(move res),
+        .ObjMetaVersion { entry, bucket_versioned } => .ObjMetaVersion { entry: move entry, bucket_versioned },
+        .DeleteMarkerCurrent { version_id } => .DeleteMarkerCurrent { version_id },
+        .DeleteMarkerVersion { version_id } => .DeleteMarkerVersion { version_id },
+        .BucketEmpty(empty) => .BucketEmpty(empty),
+        .S3Err(err) => .S3Err(err),
+        .NotLeader { leader_hint } => .NotLeader { leader_hint },
+        _ => .Unavailable,
+    }
+}
+
+priv fn shard_read_request_to_op(move req: sanguine_core.ShardReadRequest) -> S3ReadOp {
+    match move req {
+        .ListObjectsV2 { bucket, opts } => .ListObjectsV2 { bucket, opts },
+        .ListObjectVersions { bucket, opts } => .ListObjectVersions { bucket, opts },
+        .ListMultipartUploads { bucket, opts } => .ListMultipartUploads { bucket, opts },
+        .GetObjectVersionMeta { bucket, key, version_id } => .GetObjectVersionMeta { bucket, key, version_id },
+        .IsBucketEmpty { bucket } => .IsBucketEmpty { bucket },
+    }
+}
+
+priv fn handle_internal_shard_route(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    rid: u32,
+    req: http.Request,
+) -> http.Response needs { std.sys.Clock } {
+    let .Some(gid) = parse_group_id_param(req) else {
+        return http.Response.empty(400u16)
+    }
+    if gid >= h.group_count() {
+        return http.Response.empty(404u16)
+    }
+    let path_str: str = std.bytes.to_str(req.path()) ?? ""
+    if !verify_shard_rpc_auth(meta.creds.secret_key, path_str, req) {
+        return http.Response.empty(403u16)
+    }
+
+    if rid == ROUTE_INTERNAL_SHARD_CMD {
+        let cmd_opt: Option<sanguine_core.S3Command> = try {
+            .Some(sanguine_core.decode_s3_command(req.body_bytes())?)
+        } catch {
+            sanguine_core.CommandCodecError.Truncated => .None,
+            sanguine_core.CommandCodecError.InvalidTag => .None,
+            sanguine_core.CommandCodecError.InvalidUtf8 => .None,
+        }
+        let .Some(cmd) = move cmd_opt else {
+            return http.Response.empty(400u16)
+        }
+        let p_out: ProposeOutcome = h.propose_for(gid, move cmd)
+        let rep: sanguine_core.ShardCmdReply = propose_outcome_to_shard_reply(move p_out)
+        return http.Response.bytes(200u16, sanguine_core.encode_shard_cmd_reply(rep))
+            .with_content_type("application/octet-stream")
+    }
+
+    if rid == ROUTE_INTERNAL_SHARD_READ {
+        let rreq_opt: Option<sanguine_core.ShardReadRequest> = try {
+            .Some(sanguine_core.decode_shard_read_request(req.body_bytes())?)
+        } catch {
+            sanguine_core.CommandCodecError.Truncated => .None,
+            sanguine_core.CommandCodecError.InvalidTag => .None,
+            sanguine_core.CommandCodecError.InvalidUtf8 => .None,
+        }
+        let .Some(rreq) = move rreq_opt else {
+            return http.Response.empty(400u16)
+        }
+        let op: S3ReadOp = shard_read_request_to_op(move rreq)
+        let outcome: S3ReadOutcome = h.read_linearizable_for(gid, move op)
+        // Release local read pins immediately since the caller will acquire/fetch blobs itself.
+        match outcome {
+            .ObjMetaVersion { entry, .. } => {
+                unpin_read_digests(h.pins, extract_entry_digests(entry))
+            },
+            _ => (),
+        }
+        let rep: sanguine_core.ShardReadReply = read_outcome_to_shard_reply(move outcome)
+        return http.Response.bytes(200u16, sanguine_core.encode_shard_read_reply(rep))
+            .with_content_type("application/octet-stream")
+    }
+
+    if rid == ROUTE_INTERNAL_SHARD_MEMBERS {
+        let raw_s: str = std.bytes.to_str(req.body_bytes()) ?? ""
+        let parsed_opt: Option<ShardMembersReq> = try {
+            .Some(std.json.decode<ShardMembersReq>(raw_s)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(mreq) = parsed_opt else {
+            return http.Response.empty(400u16)
+        }
+        return match h.propose_config_change_for(gid, mreq.voters) {
+            .Committed(_) => http.Response.empty(200u16),
+            .NotLeader { leader_hint } => {
+                let resp: http.Response = http.Response.empty(409u16)
+                match leader_hint {
+                    .Some(lid) => resp.with_header("x-sanguine-leader-hint", "$lid"),
+                    .None => resp,
+                }
+            },
+            .JointInProgress => http.Response.empty(409u16),
+            .InvalidConfig => http.Response.empty(400u16),
+            .Unavailable => http.Response.empty(503u16),
+        }
+    }
+
+    http.Response.empty(404u16)
+}
+
+priv fn rpc_shard_cmd_peer(
+    peer: PeerInfo,
+    secret_key: str,
+    gid: u64,
+    cmd_bytes: [u8],
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
+) -> sanguine_core.ShardCmdReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let target: str = "/_internal/shard/$gid/cmd"
+    let hdrs: str = sign_shard_rpc_headers(secret_key, target, cmd_bytes)
+    let .Some(resp) = peer_http_exchange_with_ip(
+        peer.host,
+        peer.cached_ip,
+        peer.port,
+        http.Method.Post,
+        target,
+        hdrs,
+        cmd_bytes,
+        500u64,
+        5000u64,
+        shutdown,
+        peer_pool,
+    ) else {
+        return .Unavailable
+    }
+    if resp.status != 200u16 {
+        return .Unavailable
+    }
+    try {
+        sanguine_core.decode_shard_cmd_reply(resp.body.view_of())?
+    } catch {
+        sanguine_core.CommandCodecError.Truncated => .Unavailable,
+        sanguine_core.CommandCodecError.InvalidTag => .Unavailable,
+        sanguine_core.CommandCodecError.InvalidUtf8 => .Unavailable,
+    }
+}
+
+priv fn rpc_shard_read_peer(
+    peer: PeerInfo,
+    secret_key: str,
+    gid: u64,
+    req_bytes: [u8],
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
+) -> sanguine_core.ShardReadReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let target: str = "/_internal/shard/$gid/read"
+    let hdrs: str = sign_shard_rpc_headers(secret_key, target, req_bytes)
+    let .Some(resp) = peer_http_exchange_with_ip(
+        peer.host,
+        peer.cached_ip,
+        peer.port,
+        http.Method.Post,
+        target,
+        hdrs,
+        req_bytes,
+        500u64,
+        5000u64,
+        shutdown,
+        peer_pool,
+    ) else {
+        return .Unavailable
+    }
+    if resp.status != 200u16 {
+        return .Unavailable
+    }
+    try {
+        sanguine_core.decode_shard_read_reply(resp.body.view_of())?
+    } catch {
+        sanguine_core.CommandCodecError.Truncated => .Unavailable,
+        sanguine_core.CommandCodecError.InvalidTag => .Unavailable,
+        sanguine_core.CommandCodecError.InvalidUtf8 => .Unavailable,
+    }
+}
+
+priv fn shard_propose_cmd(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    gid: u64,
+    cmd: sanguine_core.S3Command,
+) -> sanguine_core.ShardCmdReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let snap: RaftStatus = h.snapshot_for(gid)
+    let hint_opt: Option<u64> = if snap.role == .Leader {
+        let local_out: ProposeOutcome = h.propose_for(gid, cmd.clone())
+        let local_rep: sanguine_core.ShardCmdReply = propose_outcome_to_shard_reply(move local_out)
+        match local_rep {
+            .NotLeader { leader_hint } => leader_hint,
+            other => return move other,
+        }
+    } else {
+        snap.leader_id
+    }
+
+    let cmd_bytes: Vec<u8> = sanguine_core.encode_s3_command(cmd)
+    let peers: Vec<PeerInfo> = h.peers_snapshot()
+    let target_id_opt: Option<u64> = hint_opt
+    for _ in 0u64..2u64 {
+        let .Some(lid) = target_id_opt else {
+            return .Unavailable
+        }
+        if lid == meta.raft_id {
+            let local_out2: ProposeOutcome = h.propose_for(gid, cmd.clone())
+            return propose_outcome_to_shard_reply(move local_out2)
+        }
+        let .Some(peer) = find_peer_info(peers, lid) else {
+            return .Unavailable
+        }
+        let rep: sanguine_core.ShardCmdReply =
+            rpc_shard_cmd_peer(peer, meta.creds.secret_key, gid, cmd_bytes.view_of(), h.shutdown, h.peer_pool)
+        match rep {
+            .NotLeader { leader_hint: next_hint } => {
+                target_id_opt = next_hint
+            },
+            other => return move other,
+        }
+    }
+    .Unavailable
+}
+
+priv fn shard_read_op(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    gid: u64,
+    req: sanguine_core.ShardReadRequest,
+) -> sanguine_core.ShardReadReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let can_try_local: bool = h.is_fast_read_ready_for(gid) || h.snapshot_for(gid).role == .Leader
+    let hint_opt: Option<u64> = if can_try_local {
+        let req_copy: sanguine_core.ShardReadRequest = req.clone()
+        let op: S3ReadOp = shard_read_request_to_op(move req_copy)
+        let local_out: S3ReadOutcome = h.read_linearizable_for(gid, move op)
+        match local_out {
+            .ObjMetaVersion { entry, .. } => {
+                unpin_read_digests(h.pins, extract_entry_digests(entry))
+            },
+            _ => (),
+        }
+        let local_rep: sanguine_core.ShardReadReply = read_outcome_to_shard_reply(move local_out)
+        match local_rep {
+            .NotLeader { leader_hint } => leader_hint,
+            other => return move other,
+        }
+    } else {
+        h.snapshot_for(gid).leader_id
+    }
+
+    let req_bytes: Vec<u8> = sanguine_core.encode_shard_read_request(req)
+    let peers: Vec<PeerInfo> = h.peers_snapshot()
+    let target_id_opt: Option<u64> = hint_opt
+    for _ in 0u64..2u64 {
+        let .Some(lid) = target_id_opt else {
+            return .Unavailable
+        }
+        if lid == meta.raft_id {
+            let req_copy2: sanguine_core.ShardReadRequest = req.clone()
+            let op: S3ReadOp = shard_read_request_to_op(move req_copy2)
+            let out: S3ReadOutcome = h.read_linearizable_for(gid, move op)
+            match out {
+                .ObjMetaVersion { entry, .. } => {
+                    unpin_read_digests(h.pins, extract_entry_digests(entry))
+                },
+                _ => (),
+            }
+            return read_outcome_to_shard_reply(move out)
+        }
+        let .Some(peer) = find_peer_info(peers, lid) else {
+            return .Unavailable
+        }
+        let rep: sanguine_core.ShardReadReply =
+            rpc_shard_read_peer(peer, meta.creds.secret_key, gid, req_bytes.view_of(), h.shutdown, h.peer_pool)
+        match rep {
+            .NotLeader { leader_hint: next_hint } => {
+                target_id_opt = next_hint
+            },
+            other => return move other,
+        }
+    }
+    .Unavailable
+}
+
+priv fn shard_propose_members(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    gid: u64,
+    voters: Vec<u64>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let snap: RaftStatus = h.snapshot_for(gid)
+    let hint_opt: Option<u64> = if snap.role == .Leader {
+        match h.propose_config_change_for(gid, voters.clone()) {
+            .Committed(_) => return true,
+            .NotLeader { leader_hint } => leader_hint,
+            _ => return false,
+        }
+    } else {
+        snap.leader_id
+    }
+
+    let payload: str = std.json.encode<ShardMembersReq>(ShardMembersReq { voters: voters.clone() })
+    let body_bytes: Vec<u8> = std.bytes.of_str(payload)
+    let target: str = "/_internal/shard/$gid/members"
+    let hdrs: str = sign_shard_rpc_headers(meta.creds.secret_key, target, body_bytes.view_of())
+    let peers: Vec<PeerInfo> = h.peers_snapshot()
+    let target_id_opt: Option<u64> = hint_opt
+    for _ in 0u64..2u64 {
+        let .Some(lid) = target_id_opt else {
+            return false
+        }
+        if lid == meta.raft_id {
+            return match h.propose_config_change_for(gid, voters.clone()) {
+                .Committed(_) => true,
+                _ => false,
+            }
+        }
+        let .Some(peer) = find_peer_info(peers, lid) else {
+            return false
+        }
+        let .Some(resp) = peer_http_exchange_with_ip(
+            peer.host,
+            peer.cached_ip,
+            peer.port,
+            http.Method.Post,
+            target,
+            hdrs,
+            body_bytes.view_of(),
+            500u64,
+            5000u64,
+            h.shutdown,
+            h.peer_pool,
+        ) else {
+            return false
+        }
+        if resp.status == 200u16 {
+            return true
+        }
+        if resp.status == 409u16 {
+            if resp.headers.lookup("x-sanguine-leader-hint") is .Some(hs) {
+                target_id_opt = try {
+                    .Some(std.num.parse_u64(hs)?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                    std.Overflow { .. } => .None,
+                }
+                continue
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn sync_bucket_cmd_to_data_shards(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    bucket: str,
+    cmd: sanguine_core.S3Command,
+    allow_already_owned: bool,
+) -> Result<(), sanguine_core.S3Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let n_groups: u64 = h.group_count()
+    if n_groups <= 1u64 {
+        return .Ok(())
+    }
+    let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer { wf.close() }
+    for gid in 1u64..n_groups {
+        let synced: bool = false
+        for attempt in 0u64..15u64 {
+            if is_shutdown(h.shutdown) {
+                return .Err(.ServiceUnavailable)
+            }
+            let rep: sanguine_core.ShardCmdReply = shard_propose_cmd(h, meta, gid, cmd)
+            match rep {
+                .AppliedOk => {
+                    synced = true
+                    break
+                },
+                .S3Err(.BucketAlreadyOwnedByYou) if allow_already_owned => {
+                    synced = true
+                    break
+                },
+                .S3Err(.NoSuchBucket) if !allow_already_owned => {
+                    let mk: sanguine_core.ShardCmdReply = shard_propose_cmd(
+                        h,
+                        meta,
+                        gid,
+                        .CreateBucket { bucket: bucket.clone(), owner: CANONICAL_OWNER },
+                    )
+                    let mk_ok: bool = match mk {
+                        .AppliedOk => true,
+                        .S3Err(.BucketAlreadyOwnedByYou) => true,
+                        _ => false,
+                    }
+                    if !mk_ok {
+                        if attempt + 1u64 < 15u64 {
+                            let _ = wf.wait_timeout(100_000_000u64)
+                            continue
+                        }
+                        return .Err(.ServiceUnavailable)
+                    }
+                    match shard_propose_cmd(h, meta, gid, cmd) {
+                        .AppliedOk => {
+                            synced = true
+                            break
+                        },
+                        .S3Err(err) => return .Err(err),
+                        _ => {
+                            if attempt + 1u64 < 15u64 {
+                                let _ = wf.wait_timeout(100_000_000u64)
+                                continue
+                            }
+                            return .Err(.ServiceUnavailable)
+                        },
+                    }
+                },
+                .S3Err(err) => return .Err(err),
+                _ => {
+                    // Shard may still be finishing its initial election right after boot.
+                    if attempt + 1u64 < 15u64 {
+                        let _ = wf.wait_timeout(100_000_000u64)
+                    }
+                },
+            }
+        }
+        if !synced {
+            return .Err(.ServiceUnavailable)
+        }
+    }
+    .Ok(())
+}

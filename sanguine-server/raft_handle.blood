@@ -75,6 +75,7 @@ pub enum S3ReadOp {
     ListParts { bucket: str, key: str, upload_id: str, opts: sanguine_core.ListPartsOptions },
     ListMultipartUploads { bucket: str, opts: sanguine_core.ListMultipartUploadsOptions },
     GetUploadChecksumAlgo { bucket: str, key: str, upload_id: str },
+    IsBucketEmpty { bucket: str },
 }
 
 pub enum S3ReadOutcome {
@@ -94,6 +95,7 @@ pub enum S3ReadOutcome {
     ListParts(sanguine_core.ListPartsResult),
     ListMultipartUploads(sanguine_core.ListMultipartUploadsResult),
     UploadChecksumAlgo(Option<sanguine_core.ChecksumAlgorithm>),
+    BucketEmpty(bool),
     S3Err(sanguine_core.S3Error),
     NotLeader { leader_hint: Option<u64> },
     Unavailable,
@@ -179,6 +181,82 @@ pub struct StaticNodeMeta {
     },
     pub auth_enabled: bool = true,
     pub vhost_domains: Vec<str> = [],
+    pub shard_map: sanguine_raft.ShardMap = sanguine_raft.ShardMap.single(),
+}
+
+pub linear struct GroupTxEntry {
+    pub group_id: u64,
+    pub tx: std.sync.Sink<RaftEvent>,
+}
+
+pub fn GroupTxEntry.share(g: GroupTxEntry) -> GroupTxEntry {
+    GroupTxEntry {
+        group_id: g.group_id,
+        tx: g.tx.share(),
+    }
+}
+
+pub fn GroupTxEntry.release(move g: GroupTxEntry) {
+    let GroupTxEntry { group_id: _, tx } = move g
+    std.sync.Sink.release<RaftEvent>(move tx)
+}
+
+pub linear struct GroupHandle {
+    pub group_id: u64,
+    pub tx: std.sync.Sink<RaftEvent>,
+    pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
+    pub active_voters_box: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    pub s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
+    pub fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn GroupHandle.share(g: GroupHandle) -> GroupHandle {
+    GroupHandle {
+        group_id: g.group_id,
+        tx: g.tx.share(),
+        status: g.status.share(),
+        active_voters_box: g.active_voters_box.share(),
+        s3: g.s3.share(),
+        fast_read_until_ns: g.fast_read_until_ns.share(),
+    }
+}
+
+pub fn GroupHandle.release(move g: GroupHandle) {
+    let GroupHandle { group_id: _, tx, status, active_voters_box, s3, fast_read_until_ns } = move g
+    std.sync.Sink.release<RaftEvent>(move tx)
+    std.sync.Shared.release_mutex<RaftStatus>(move status)
+    std.sync.Shared.release_mutex<Vec<u64>>(move active_voters_box)
+    std.sync.Shared.release_mutex<sanguine_core.S3State>(move s3)
+    std.sync.Shared.release_atomic<u64>(move fast_read_until_ns)
+}
+
+priv fn share_group_txs(xs: Vec<GroupTxEntry>) -> Vec<GroupTxEntry> {
+    let out: Vec<GroupTxEntry> = Vec.new_linear<GroupTxEntry>()
+    for x in xs {
+        out.push_linear(x.share())
+    }
+    out
+}
+
+priv fn share_opt_group_handle(opt: Option<GroupHandle>) -> Option<GroupHandle> {
+    match opt {
+        .Some(g) => .Some(g.share()),
+        .None => .None,
+    }
+}
+
+priv fn release_opt_group_handle(move opt: Option<GroupHandle>) {
+    if move opt is .Some(g) {
+        g.release()
+    }
+}
+
+priv fn share_group_handles(xs: Vec<GroupHandle>) -> Vec<GroupHandle> {
+    let out: Vec<GroupHandle> = Vec.new_linear<GroupHandle>()
+    for x in xs {
+        out.push_linear(x.share())
+    }
+    out
 }
 
 pub struct NodeMeta {
@@ -198,6 +276,7 @@ pub struct NodeMeta {
 pub linear struct ReactorHandle {
     pub meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
     pub tx: std.sync.Sink<RaftEvent>,
+    pub extra_txs: Vec<GroupTxEntry>,
     pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
     pub bg_stats: std.sync.Shared<std.sync.Mutex<BgStats>>,
     pub obs: SanguineObs,
@@ -207,6 +286,7 @@ pub fn ReactorHandle.share(r: ReactorHandle) -> ReactorHandle {
     ReactorHandle {
         meta: r.meta.share(),
         tx: r.tx.share(),
+        extra_txs: share_group_txs(r.extra_txs),
         status: r.status.share(),
         bg_stats: r.bg_stats.share(),
         obs: r.obs.share(),
@@ -214,9 +294,10 @@ pub fn ReactorHandle.share(r: ReactorHandle) -> ReactorHandle {
 }
 
 pub fn ReactorHandle.release(move r: ReactorHandle) {
-    let ReactorHandle { meta, tx, status, bg_stats, obs } = move r
+    let ReactorHandle { meta, tx, extra_txs, status, bg_stats, obs } = move r
     std.sync.Shared.release_mutex<NodeMeta>(move meta)
     std.sync.Sink.release<RaftEvent>(move tx)
+    extra_txs.drain_with { move g => g.release() }
     std.sync.Shared.release_mutex<RaftStatus>(move status)
     std.sync.Shared.release_mutex<BgStats>(move bg_stats)
     obs.release()
@@ -235,17 +316,36 @@ pub fn ReactorHandle.node_meta(r: ReactorHandle) -> NodeMeta {
 }
 
 pub fn ReactorHandle.deliver_envelope(r: ReactorHandle, move env: sanguine_raft.Envelope) -> bool {
-    match r.tx.try_send(.RecvEnvelope(move env)) {
-        .Ok(_) => true,
-        .Err(.Full { item }) => {
-            release_raft_event(move item)
-            false
-        },
-        .Err(.Closed { item }) => {
-            release_raft_event(move item)
-            false
-        },
+    let gid: u64 = env.group_id
+    if gid == 0u64 {
+        return match r.tx.try_send(.RecvEnvelope(move env)) {
+            .Ok(_) => true,
+            .Err(.Full { item }) => {
+                release_raft_event(move item)
+                false
+            },
+            .Err(.Closed { item }) => {
+                release_raft_event(move item)
+                false
+            },
+        }
     }
+    for g in r.extra_txs {
+        if g.group_id == gid {
+            return match g.tx.try_send(.RecvEnvelope(move env)) {
+                .Ok(_) => true,
+                .Err(.Full { item }) => {
+                    release_raft_event(move item)
+                    false
+                },
+                .Err(.Closed { item }) => {
+                    release_raft_event(move item)
+                    false
+                },
+            }
+        }
+    }
+    false
 }
 
 pub linear struct RaftHandle {
@@ -263,6 +363,13 @@ pub linear struct RaftHandle {
     pub shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     pub s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
     pub fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub g1: Option<GroupHandle>,
+    pub g2: Option<GroupHandle>,
+    pub extra_groups: Vec<GroupHandle>,
+    pub direct_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub max_direct_s3: u64,
+    pub total_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub max_total_s3: u64,
     pub forward_inflight: std.sync.Shared<std.sync.Atomic<u64>>,
     pub max_forwards: u64,
     pub pack: PackHandle,
@@ -285,6 +392,13 @@ pub fn RaftHandle.share(h: RaftHandle) -> RaftHandle {
         shutdown: h.shutdown.share(),
         s3: h.s3.share(),
         fast_read_until_ns: h.fast_read_until_ns.share(),
+        g1: share_opt_group_handle(h.g1),
+        g2: share_opt_group_handle(h.g2),
+        extra_groups: share_group_handles(h.extra_groups),
+        direct_s3_inflight: h.direct_s3_inflight.share(),
+        max_direct_s3: h.max_direct_s3,
+        total_s3_inflight: h.total_s3_inflight.share(),
+        max_total_s3: h.max_total_s3,
         forward_inflight: h.forward_inflight.share(),
         max_forwards: h.max_forwards,
         pack: h.pack.share(),
@@ -308,6 +422,13 @@ pub fn RaftHandle.release(move h: RaftHandle) needs { std.sys.Fs, std.sys.Net } 
         shutdown,
         s3,
         fast_read_until_ns,
+        g1,
+        g2,
+        extra_groups,
+        direct_s3_inflight,
+        max_direct_s3: _,
+        total_s3_inflight,
+        max_total_s3: _,
         forward_inflight,
         max_forwards: _,
         pack,
@@ -327,17 +448,25 @@ pub fn RaftHandle.release(move h: RaftHandle) needs { std.sys.Fs, std.sys.Net } 
     std.sync.Shared.release_atomic<bool>(move shutdown)
     std.sync.Shared.release_mutex<sanguine_core.S3State>(move s3)
     std.sync.Shared.release_atomic<u64>(move fast_read_until_ns)
+    release_opt_group_handle(move g1)
+    release_opt_group_handle(move g2)
+    extra_groups.drain_with { move g => g.release() }
+    std.sync.Shared.release_atomic<u64>(move direct_s3_inflight)
+    std.sync.Shared.release_atomic<u64>(move total_s3_inflight)
     std.sync.Shared.release_atomic<u64>(move forward_inflight)
     pack.release()
     std.sync.Shared.release_mutex_with<PeerConnPool>(move peer_pool, { move cp => cp.close() })
 }
 
-pub fn RaftHandle.try_acquire_forward_slot(h: RaftHandle) -> bool {
-    let limit: u64 = if h.max_forwards == 0u64 { 1u64 } else { h.max_forwards }
-    std.sync.Shared.with<std.sync.Atomic<u64>, bool>(h.forward_inflight, { a =>
+priv fn try_acquire_atomic_slot(
+    counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    limit: u64,
+) -> bool {
+    let cap: u64 = if limit == 0u64 { 1u64 } else { limit }
+    std.sync.Shared.with<std.sync.Atomic<u64>, bool>(counter, { a =>
         loop {
             let cur: u64 = a.load(std.sync.Ordering.Acquire)
-            if cur >= limit {
+            if cur >= cap {
                 return false
             }
             let (_, swapped) = a.compare_exchange(
@@ -353,10 +482,43 @@ pub fn RaftHandle.try_acquire_forward_slot(h: RaftHandle) -> bool {
     })
 }
 
-pub fn RaftHandle.release_forward_slot(h: RaftHandle) {
-    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.forward_inflight, { a =>
+priv fn release_atomic_slot(counter: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(counter, { a =>
         let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
     })
+}
+
+// Strict 3-tier DAG admission control prevents Multi-Raft worker-pool deadlocks:
+// Tier 0 (direct S3) <= max_direct_s3 < Tier 0+1 (direct + forwarded S3) <= max_total_s3 < n_workers,
+// guaranteeing free workers for Tier 2 leaf RPCs (/_internal/blob/*, /_internal/shard/*).
+pub fn RaftHandle.try_acquire_s3_slot(h: RaftHandle, is_forwarded: bool) -> bool {
+    if !is_forwarded {
+        if !try_acquire_atomic_slot(h.direct_s3_inflight, h.max_direct_s3) {
+            return false
+        }
+        if !try_acquire_atomic_slot(h.total_s3_inflight, h.max_total_s3) {
+            release_atomic_slot(h.direct_s3_inflight)
+            return false
+        }
+        true
+    } else {
+        try_acquire_atomic_slot(h.total_s3_inflight, h.max_total_s3)
+    }
+}
+
+pub fn RaftHandle.release_s3_slot(h: RaftHandle, is_forwarded: bool) {
+    release_atomic_slot(h.total_s3_inflight)
+    if !is_forwarded {
+        release_atomic_slot(h.direct_s3_inflight)
+    }
+}
+
+pub fn RaftHandle.try_acquire_forward_slot(h: RaftHandle) -> bool {
+    try_acquire_atomic_slot(h.forward_inflight, h.max_forwards)
+}
+
+pub fn RaftHandle.release_forward_slot(h: RaftHandle) {
+    release_atomic_slot(h.forward_inflight)
 }
 
 pub fn RaftHandle.active_voters(h: RaftHandle) -> Vec<u64> {
@@ -433,11 +595,11 @@ pub fn RaftHandle.upsert_peer(h: RaftHandle, peer: PeerInfo) {
     }
 }
 
-pub fn RaftHandle.get_cluster_info(h: RaftHandle) -> Option<ClusterInfo> {
+priv fn get_cluster_info_on_sink(tx: std.sync.Sink<RaftEvent>) -> Option<ClusterInfo> {
     let ch: std.sync.Channel<ClusterInfo> = std.sync.Channel.new<ClusterInfo>(1u64)
     defer { std.sync.Channel.release<ClusterInfo>(move ch) }
     let sink: std.sync.Sink<ClusterInfo> = ch.sink()
-    match h.tx.try_send(.GetClusterInfo { reply: move sink }) {
+    match tx.try_send(.GetClusterInfo { reply: move sink }) {
         .Ok(_) => (),
         .Err(.Full { item }) => {
             release_raft_event(move item)
@@ -454,11 +616,11 @@ pub fn RaftHandle.get_cluster_info(h: RaftHandle) -> Option<ClusterInfo> {
     }
 }
 
-pub fn RaftHandle.propose_config_change(h: RaftHandle, new_voters: Vec<u64>) -> ConfigChangeOutcome {
+priv fn propose_config_change_on_sink(tx: std.sync.Sink<RaftEvent>, new_voters: Vec<u64>) -> ConfigChangeOutcome {
     let ch: std.sync.Channel<ConfigChangeOutcome> = std.sync.Channel.new<ConfigChangeOutcome>(1u64)
     defer { std.sync.Channel.release<ConfigChangeOutcome>(move ch) }
     let sink: std.sync.Sink<ConfigChangeOutcome> = ch.sink()
-    match h.tx.try_send(.ProposeConfigChange { new_voters: new_voters.clone(), reply: move sink }) {
+    match tx.try_send(.ProposeConfigChange { new_voters: new_voters.clone(), reply: move sink }) {
         .Ok(_) => (),
         .Err(.Full { item }) => {
             release_raft_event(move item)
@@ -475,8 +637,8 @@ pub fn RaftHandle.propose_config_change(h: RaftHandle, new_voters: Vec<u64>) -> 
     }
 }
 
-pub fn RaftHandle.get_maintenance_snapshot(
-    h: RaftHandle,
+priv fn get_maint_on_sink(
+    tx: std.sync.Sink<RaftEvent>,
     stale_cutoff_s: u64,
     now_ms: u64,
     lifecycle_day_ms: u64,
@@ -484,7 +646,7 @@ pub fn RaftHandle.get_maintenance_snapshot(
     let ch: std.sync.Channel<MaintenanceSnapshot> = std.sync.Channel.new<MaintenanceSnapshot>(1u64)
     defer { std.sync.Channel.release<MaintenanceSnapshot>(move ch) }
     let sink: std.sync.Sink<MaintenanceSnapshot> = ch.sink()
-    match h.tx.try_send(.GetMaintenanceState { stale_cutoff_s, now_ms, lifecycle_day_ms, reply: move sink }) {
+    match tx.try_send(.GetMaintenanceState { stale_cutoff_s, now_ms, lifecycle_day_ms, reply: move sink }) {
         .Ok(_) => (),
         .Err(.Full { item }) => {
             release_raft_event(move item)
@@ -501,40 +663,19 @@ pub fn RaftHandle.get_maintenance_snapshot(
     }
 }
 
-pub fn RaftHandle.node_meta(h: RaftHandle) -> NodeMeta {
-    std.sync.Shared.with_mutex<NodeMeta, NodeMeta>(h.meta, { mut m => m.clone() })
-}
-
-pub fn RaftHandle.next_req_id_with(h: RaftHandle, node_id: str) -> str {
-    let seq: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.req_seq, { a =>
-        a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
-    })
-    "$node_id-$seq"
-}
-
-pub fn RaftHandle.is_fast_read_ready(h: RaftHandle) -> bool needs { std.sys.Clock } {
-    let until: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.fast_read_until_ns, { a =>
+priv fn is_fast_read_atomic_ready(atom: std.sync.Shared<std.sync.Atomic<u64>>) -> bool needs { std.sys.Clock } {
+    let until: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(atom, { a =>
         a.load(std.sync.Ordering.Acquire)
     })
     until == std.u64.MAX || (until > 0u64 && std.sys.Clock.now() < until)
 }
 
-pub fn RaftHandle.next_seq(h: RaftHandle) -> u64 {
-    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.req_seq, { a =>
-        a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
-    })
-}
-
-pub fn RaftHandle.snapshot(h: RaftHandle) -> RaftStatus {
-    std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(h.status, { mut st => st })
-}
-
-pub fn RaftHandle.propose(h: RaftHandle, move cmd: sanguine_core.S3Command) -> ProposeOutcome {
+priv fn propose_on_sink(tx: std.sync.Sink<RaftEvent>, move cmd: sanguine_core.S3Command) -> ProposeOutcome {
     let cmd_bytes: Vec<u8> = sanguine_core.encode_s3_command(cmd)
     let ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
     defer { std.sync.Channel.release<ProposeOutcome>(move ch) }
     let sink: std.sync.Sink<ProposeOutcome> = ch.sink()
-    match h.tx.try_send(.Propose { cmd_bytes: move cmd_bytes, reply: move sink }) {
+    match tx.try_send(.Propose { cmd_bytes: move cmd_bytes, reply: move sink }) {
         .Ok(_) => (),
         .Err(.Full { item }) => {
             release_raft_event(move item)
@@ -551,23 +692,26 @@ pub fn RaftHandle.propose(h: RaftHandle, move cmd: sanguine_core.S3Command) -> P
     }
 }
 
-pub fn RaftHandle.read_linearizable(h: RaftHandle, move op: S3ReadOp) -> S3ReadOutcome needs { std.sys.Clock } {
-    // Fast path for single-voter leaders (until == u64.MAX) and multi-voter leaders holding
-    // a valid monotonic quorum heartbeat lease (now < until): committed `S3State` is linearizable
-    // without paying a Raft ReadIndex heartbeat RTT or WAL loop round-trip.
-    if h.is_fast_read_ready() {
+priv fn read_linearizable_on_group(
+    tx: std.sync.Sink<RaftEvent>,
+    s3_box: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
+    fast_atom: std.sync.Shared<std.sync.Atomic<u64>>,
+    pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    move op: S3ReadOp,
+) -> S3ReadOutcome needs { std.sys.Clock } {
+    if is_fast_read_atomic_ready(fast_atom) {
         let fast_opt: Option<S3ReadOutcome> =
-            std.sync.Shared.with_mutex<sanguine_core.S3State, Option<S3ReadOutcome>>(h.s3, { mut s3_ref =>
-                if !h.is_fast_read_ready() {
+            std.sync.Shared.with_mutex<sanguine_core.S3State, Option<S3ReadOutcome>>(s3_box, { mut s3_ref =>
+                if !is_fast_read_atomic_ready(fast_atom) {
                     .None
                 } else {
                     let res: S3ReadOutcome = eval_read_op(s3_ref, op)
                     match res {
                         .ObjMeta(entry) => {
-                            pin_read_digests(h.pins, extract_entry_digests(entry))
+                            pin_read_digests(pins, extract_entry_digests(entry))
                         },
                         .ObjMetaVersion { entry, .. } => {
-                            pin_read_digests(h.pins, extract_entry_digests(entry))
+                            pin_read_digests(pins, extract_entry_digests(entry))
                         },
                         _ => (),
                     }
@@ -582,7 +726,7 @@ pub fn RaftHandle.read_linearizable(h: RaftHandle, move op: S3ReadOp) -> S3ReadO
     let ch: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
     defer { std.sync.Channel.release<S3ReadOutcome>(move ch) }
     let sink: std.sync.Sink<S3ReadOutcome> = ch.sink()
-    match h.tx.try_send(.Read { op: move op, reply: move sink }) {
+    match tx.try_send(.Read { op: move op, reply: move sink }) {
         .Ok(_) => (),
         .Err(.Full { item }) => {
             release_raft_event(move item)
@@ -597,4 +741,233 @@ pub fn RaftHandle.read_linearizable(h: RaftHandle, move op: S3ReadOp) -> S3ReadO
         .Ok(outcome) => outcome,
         .Err(_) => .Unavailable,
     }
+}
+
+pub fn RaftHandle.group_count(h: RaftHandle) -> u64 {
+    let n: u64 = 1u64
+    if h.g1.is_some() {
+        n += 1u64
+    }
+    if h.g2.is_some() {
+        n += 1u64
+    }
+    n + h.extra_groups.len()
+}
+
+pub fn RaftHandle.route_key(h: RaftHandle, bucket: str, key: str) -> u64 {
+    if h.g1.is_none() && h.g2.is_none() && h.extra_groups.is_empty() {
+        return 0u64
+    }
+    std.sync.Shared.with<StaticNodeMeta, u64>(h.static_meta, { m =>
+        m.shard_map.route_key(bucket, key)
+    })
+}
+
+pub fn RaftHandle.get_cluster_info_for(h: RaftHandle, group_id: u64) -> Option<ClusterInfo> {
+    if group_id == 0u64 {
+        return get_cluster_info_on_sink(h.tx)
+    }
+    if group_id == 1u64 {
+        if h.g1 is .Some(g) {
+            return get_cluster_info_on_sink(g.tx)
+        }
+    }
+    if group_id == 2u64 {
+        if h.g2 is .Some(g) {
+            return get_cluster_info_on_sink(g.tx)
+        }
+    }
+    for g in h.extra_groups {
+        if g.group_id == group_id {
+            return get_cluster_info_on_sink(g.tx)
+        }
+    }
+    .None
+}
+
+pub fn RaftHandle.get_cluster_info(h: RaftHandle) -> Option<ClusterInfo> {
+    h.get_cluster_info_for(0u64)
+}
+
+pub fn RaftHandle.propose_config_change_for(
+    h: RaftHandle,
+    group_id: u64,
+    new_voters: Vec<u64>,
+) -> ConfigChangeOutcome {
+    if group_id == 0u64 {
+        return propose_config_change_on_sink(h.tx, new_voters)
+    }
+    if group_id == 1u64 {
+        if h.g1 is .Some(g) {
+            return propose_config_change_on_sink(g.tx, new_voters)
+        }
+    }
+    if group_id == 2u64 {
+        if h.g2 is .Some(g) {
+            return propose_config_change_on_sink(g.tx, new_voters)
+        }
+    }
+    for g in h.extra_groups {
+        if g.group_id == group_id {
+            return propose_config_change_on_sink(g.tx, new_voters)
+        }
+    }
+    .Unavailable
+}
+
+pub fn RaftHandle.propose_config_change(h: RaftHandle, new_voters: Vec<u64>) -> ConfigChangeOutcome {
+    h.propose_config_change_for(0u64, new_voters)
+}
+
+pub fn RaftHandle.get_maintenance_snapshot_for(
+    h: RaftHandle,
+    group_id: u64,
+    stale_cutoff_s: u64,
+    now_ms: u64,
+    lifecycle_day_ms: u64,
+) -> Option<MaintenanceSnapshot> {
+    if group_id == 0u64 {
+        return get_maint_on_sink(h.tx, stale_cutoff_s, now_ms, lifecycle_day_ms)
+    }
+    if group_id == 1u64 {
+        if h.g1 is .Some(g) {
+            return get_maint_on_sink(g.tx, stale_cutoff_s, now_ms, lifecycle_day_ms)
+        }
+    }
+    if group_id == 2u64 {
+        if h.g2 is .Some(g) {
+            return get_maint_on_sink(g.tx, stale_cutoff_s, now_ms, lifecycle_day_ms)
+        }
+    }
+    for g in h.extra_groups {
+        if g.group_id == group_id {
+            return get_maint_on_sink(g.tx, stale_cutoff_s, now_ms, lifecycle_day_ms)
+        }
+    }
+    .None
+}
+
+pub fn RaftHandle.node_meta(h: RaftHandle) -> NodeMeta {
+    std.sync.Shared.with_mutex<NodeMeta, NodeMeta>(h.meta, { mut m => m.clone() })
+}
+
+pub fn RaftHandle.next_req_id_with(h: RaftHandle, node_id: str) -> str {
+    let seq: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.req_seq, { a =>
+        a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+    })
+    "$node_id-$seq"
+}
+
+pub fn RaftHandle.is_fast_read_ready_for(h: RaftHandle, group_id: u64) -> bool needs { std.sys.Clock } {
+    if group_id == 0u64 {
+        return is_fast_read_atomic_ready(h.fast_read_until_ns)
+    }
+    if group_id == 1u64 {
+        if h.g1 is .Some(g) {
+            return is_fast_read_atomic_ready(g.fast_read_until_ns)
+        }
+    }
+    if group_id == 2u64 {
+        if h.g2 is .Some(g) {
+            return is_fast_read_atomic_ready(g.fast_read_until_ns)
+        }
+    }
+    for g in h.extra_groups {
+        if g.group_id == group_id {
+            return is_fast_read_atomic_ready(g.fast_read_until_ns)
+        }
+    }
+    false
+}
+
+pub fn RaftHandle.next_seq(h: RaftHandle) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.req_seq, { a =>
+        a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+    })
+}
+
+pub fn RaftHandle.snapshot_for(h: RaftHandle, group_id: u64) -> RaftStatus {
+    if group_id == 0u64 {
+        return std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(h.status, { mut st => st })
+    }
+    if group_id == 1u64 {
+        if h.g1 is .Some(g) {
+            return std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(g.status, { mut st => st })
+        }
+    }
+    if group_id == 2u64 {
+        if h.g2 is .Some(g) {
+            return std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(g.status, { mut st => st })
+        }
+    }
+    for g in h.extra_groups {
+        if g.group_id == group_id {
+            return std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(g.status, { mut st => st })
+        }
+    }
+    std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(h.status, { mut st => st })
+}
+
+pub fn RaftHandle.snapshot(h: RaftHandle) -> RaftStatus {
+    h.snapshot_for(0u64)
+}
+
+pub fn RaftHandle.propose_for(
+    h: RaftHandle,
+    group_id: u64,
+    move cmd: sanguine_core.S3Command,
+) -> ProposeOutcome {
+    if group_id == 0u64 {
+        return propose_on_sink(h.tx, move cmd)
+    }
+    if group_id == 1u64 {
+        if h.g1 is .Some(g) {
+            return propose_on_sink(g.tx, move cmd)
+        }
+    }
+    if group_id == 2u64 {
+        if h.g2 is .Some(g) {
+            return propose_on_sink(g.tx, move cmd)
+        }
+    }
+    for g in h.extra_groups {
+        if g.group_id == group_id {
+            return propose_on_sink(g.tx, move cmd)
+        }
+    }
+    .Unavailable
+}
+
+pub fn RaftHandle.propose(h: RaftHandle, move cmd: sanguine_core.S3Command) -> ProposeOutcome {
+    h.propose_for(0u64, move cmd)
+}
+
+pub fn RaftHandle.read_linearizable_for(
+    h: RaftHandle,
+    group_id: u64,
+    move op: S3ReadOp,
+) -> S3ReadOutcome needs { std.sys.Clock } {
+    if group_id == 0u64 {
+        return read_linearizable_on_group(h.tx, h.s3, h.fast_read_until_ns, h.pins, move op)
+    }
+    if group_id == 1u64 {
+        if h.g1 is .Some(g) {
+            return read_linearizable_on_group(g.tx, g.s3, g.fast_read_until_ns, h.pins, move op)
+        }
+    }
+    if group_id == 2u64 {
+        if h.g2 is .Some(g) {
+            return read_linearizable_on_group(g.tx, g.s3, g.fast_read_until_ns, h.pins, move op)
+        }
+    }
+    for g in h.extra_groups {
+        if g.group_id == group_id {
+            return read_linearizable_on_group(g.tx, g.s3, g.fast_read_until_ns, h.pins, move op)
+        }
+    }
+    .Unavailable
+}
+
+pub fn RaftHandle.read_linearizable(h: RaftHandle, move op: S3ReadOp) -> S3ReadOutcome needs { std.sys.Clock } {
+    h.read_linearizable_for(0u64, move op)
 }

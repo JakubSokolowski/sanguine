@@ -1,0 +1,275 @@
+namespace sanguine_raft
+
+// Inclusive u64 hash interval `[start_hash, end_hash]` owned by Raft group `group_id`.
+// Hashing `(bucket, key)` prevents hot-prefix bottlenecks while preserving clean interval
+// boundaries for future online splits (`[start, mid]` + `[mid + 1, end]`).
+@derive(Copy, Eq, Hash, Show)
+pub struct ShardRange {
+    pub group_id: u64,
+    pub start_hash: u64,
+    pub end_hash: u64,
+}
+
+@derive(Eq, Hash, Show)
+pub struct ShardMap {
+    pub epoch: u64,
+    pub shards: Vec<ShardRange>,
+}
+
+@overflow(wrap)
+priv fn splitmix64_step(x: u64) -> u64 {
+    let z: u64 = x ^ (x >> 30u64)
+    z = z * 0xbf58476d1ce4e5b9u64
+    z = z ^ (z >> 27u64)
+    z = z * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+pub fn hash_object_key(bucket: str, key: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let blen: u64 = bucket.len()
+    for i in 0u64..blen {
+        h = (h ^ bucket.byte(i).to_u64()) * 1099511628211u64
+    }
+    h = (h ^ 0xffu64) * 1099511628211u64
+    let klen: u64 = key.len()
+    for i in 0u64..klen {
+        h = (h ^ key.byte(i).to_u64()) * 1099511628211u64
+    }
+    splitmix64_step(h)
+}
+
+pub fn ShardMap.single() -> ShardMap {
+    ShardMap {
+        epoch: 1u64,
+        shards: [
+            ShardRange {
+                group_id: 0u64,
+                start_hash: 0u64,
+                end_hash: std.u64.MAX,
+            },
+        ],
+    }
+}
+
+pub fn ShardMap.uniform(num_groups: u64) -> ShardMap {
+    if num_groups <= 1u64 {
+        return ShardMap.single()
+    }
+    let shards: Vec<ShardRange> = Vec.with_capacity<ShardRange>(num_groups)
+    let span: u64 = std.u64.MAX / num_groups
+    let start: u64 = 0u64
+    for g in 0u64..num_groups {
+        let end: u64 = if g + 1u64 == num_groups {
+            std.u64.MAX
+        } else {
+            start + span - 1u64
+        }
+        shards.push(ShardRange {
+            group_id: g,
+            start_hash: start,
+            end_hash: end,
+        })
+        if g + 1u64 < num_groups {
+            start = end + 1u64
+        }
+    }
+    ShardMap {
+        epoch: 1u64,
+        shards: move shards,
+    }
+}
+
+pub fn ShardMap.is_multi_group(sm: ShardMap) -> bool {
+    sm.shards.len() > 1u64
+}
+
+pub fn ShardMap.group_ids(sm: ShardMap) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(sm.shards.len())
+    for s in sm.shards {
+        if !out.contains(s.group_id) {
+            out.push(s.group_id)
+        }
+    }
+    out
+}
+
+pub fn ShardMap.route_hash(sm: ShardMap, h: u64) -> u64 {
+    for s in sm.shards {
+        if h >= s.start_hash && h <= s.end_hash {
+            return s.group_id
+        }
+    }
+    0u64
+}
+
+pub fn ShardMap.route_key(sm: ShardMap, bucket: str, key: str) -> u64 {
+    if sm.shards.len() <= 1u64 {
+        return if sm.shards.is_empty() { 0u64 } else { sm.shards[0u64].group_id }
+    }
+    sm.route_hash(hash_object_key(bucket, key))
+}
+
+// Deterministic preferred leader assignment spreads Raft group leaders evenly across nodes
+// without altering Raft election safety. Non-preferred voters use a slightly longer election
+// timeout so the preferred voter usually wins initial elections while failover stays fast.
+pub fn preferred_leader_for_group(voters: Vec<u64>, group_id: u64) -> Option<u64> {
+    let sorted: Vec<u64> = normalize_voters(voters)
+    if sorted.is_empty() {
+        return .None
+    }
+    .Some(sorted[group_id % sorted.len()])
+}
+
+pub fn make_group_raft_config(base: RaftConfig, voters: Vec<u64>, group_id: u64) -> RaftConfig {
+    let is_preferred: bool = match preferred_leader_for_group(voters, group_id) {
+        .Some(pid) => pid == base.id,
+        .None => true,
+    }
+    if is_preferred {
+        base
+    } else {
+        RaftConfig {
+            id: base.id,
+            election_timeout_min: base.election_timeout_min + 4u64,
+            election_timeout_max: base.election_timeout_max + 8u64,
+            heartbeat_interval: base.heartbeat_interval,
+            max_entries_per_append: base.max_entries_per_append,
+            bugs: base.bugs,
+        }
+    }
+}
+
+pub fn stamp_group_output(group_id: u64, mut out: StepOutput) {
+    for env in mut out.messages {
+        env.group_id = group_id
+    }
+}
+
+@overflow(wrap)
+priv fn mix_group_seed(seed: u64, group_id: u64) -> u64 {
+    splitmix64_step(seed ^ ((group_id + 1u64) * 0x9e3779b97f4a7c15u64))
+}
+
+// Pure multiplexed Multi-Raft coordinator over a set of independent `RaftNode` instances.
+pub struct MultiRaftNode {
+    pub self_id: u64,
+    pub shard_map: ShardMap,
+    pub groups: Map<u64, RaftNode>,
+}
+
+pub fn MultiRaftNode.new(
+    base_cfg: RaftConfig,
+    init_cfg: ClusterConfig,
+    shard_map: ShardMap,
+    rand_seed: u64,
+) -> MultiRaftNode {
+    let groups: Map<u64, RaftNode> = Map.new()
+    let voters: Vec<u64> = init_cfg.all_voters()
+    for gid in shard_map.group_ids() {
+        let gcfg: RaftConfig = make_group_raft_config(base_cfg, voters, gid)
+        let gseed: u64 = mix_group_seed(rand_seed, gid)
+        let node: RaftNode = RaftNode.new_with_config(gcfg, init_cfg, gseed)
+        groups.insert(gid, move node)
+    }
+    MultiRaftNode {
+        self_id: base_cfg.id,
+        shard_map: shard_map.clone(),
+        groups: move groups,
+    }
+}
+
+pub fn MultiRaftNode.group_ids(m: MultiRaftNode) -> Vec<u64> {
+    m.shard_map.group_ids()
+}
+
+pub fn MultiRaftNode.role_of(m: MultiRaftNode, group_id: u64) -> Option<Role> {
+    match m.groups.get_view(group_id) {
+        .Some(n) => .Some(n.role),
+        .None => .None,
+    }
+}
+
+pub fn MultiRaftNode.leader_of(m: MultiRaftNode, group_id: u64) -> Option<u64> {
+    match m.groups.get_view(group_id) {
+        .Some(n) => n.leader_id,
+        .None => .None,
+    }
+}
+
+pub fn MultiRaftNode.step(mut m: MultiRaftNode, move env: Envelope) -> (u64, StepOutput) {
+    let gid: u64 = env.group_id
+    let node_opt: Option<RaftNode> = m.groups.remove(gid)
+    match move node_opt {
+        .Some(node) => {
+            let out: StepOutput = node.step(move env)
+            stamp_group_output(gid, mut out)
+            m.groups.insert(gid, move node)
+            (gid, move out)
+        },
+        .None => (gid, StepOutput.empty()),
+    }
+}
+
+pub fn MultiRaftNode.tick_all(mut m: MultiRaftNode, rand_seed: u64) -> Vec<(u64, StepOutput)> {
+    let gids: Vec<u64> = m.group_ids()
+    let outputs: Vec<(u64, StepOutput)> = Vec.with_capacity<(u64, StepOutput)>(gids.len())
+    for gid in gids {
+        if m.groups.remove(gid) is .Some(node) {
+            let gseed: u64 = mix_group_seed(rand_seed, gid)
+            let out: StepOutput = node.tick(gseed)
+            stamp_group_output(gid, mut out)
+            m.groups.insert(gid, move node)
+            outputs.push((gid, move out))
+        }
+    }
+    outputs
+}
+
+pub fn MultiRaftNode.propose(
+    mut m: MultiRaftNode,
+    group_id: u64,
+    move data: Vec<u8>,
+) -> Result<(u64, StepOutput), NotLeaderError> {
+    let .Some(node) = m.groups.remove(group_id) else {
+        return .Err(.NotLeader { leader_hint: .None })
+    }
+    let res: Result<(u64, StepOutput), NotLeaderError> = node.propose(move data)
+    m.groups.insert(group_id, move node)
+    match move res {
+        .Ok((idx, out)) => {
+            stamp_group_output(group_id, mut out)
+            .Ok((idx, move out))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn MultiRaftNode.request_read_batch(
+    mut m: MultiRaftNode,
+    group_id: u64,
+    read_ids: Vec<u64>,
+) -> Result<StepOutput, NotLeaderError> {
+    let .Some(node) = m.groups.remove(group_id) else {
+        return .Err(.NotLeader { leader_hint: .None })
+    }
+    let res: Result<StepOutput, NotLeaderError> = node.request_read_batch(read_ids)
+    m.groups.insert(group_id, move node)
+    match move res {
+        .Ok(out) => {
+            stamp_group_output(group_id, mut out)
+            .Ok(move out)
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn MultiRaftNode.mark_applied(mut m: MultiRaftNode, group_id: u64, index: u64) -> Vec<ReadState> {
+    let .Some(node) = m.groups.remove(group_id) else {
+        return []
+    }
+    let ready: Vec<ReadState> = node.mark_applied(index)
+    m.groups.insert(group_id, move node)
+    ready
+}

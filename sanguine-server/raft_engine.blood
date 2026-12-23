@@ -30,6 +30,8 @@ pub enum S3ReadOp {
     ListObjectsV2 { bucket: str, opts: sanguine_core.ListObjectsV2Options },
     HeadObject { bucket: str, key: str },
     GetObjectMeta { bucket: str, key: str },
+    ListParts { bucket: str, key: str, upload_id: str, opts: sanguine_core.ListPartsOptions },
+    ListMultipartUploads { bucket: str, opts: sanguine_core.ListMultipartUploadsOptions },
 }
 
 /// Outcome returned from a linearizable `ReadIndex` operation.
@@ -39,6 +41,8 @@ pub enum S3ReadOutcome {
     ListV2(sanguine_core.ListObjectsV2Result),
     Head(sanguine_core.ObjectMeta),
     ObjMeta(sanguine_core.ObjectEntry),
+    ListParts(sanguine_core.ListPartsResult),
+    ListMultipartUploads(sanguine_core.ListMultipartUploadsResult),
     S3Err(sanguine_core.S3Error),
     NotLeader { leader_hint: Option<u64> },
     Unavailable,
@@ -98,6 +102,12 @@ pub struct NodeMeta {
     pub cfg: sanguine_core.NodeConfig,
     pub blobs_dir: str,
     pub peers: Vec<PeerInfo>,
+    pub creds: sanguine_core.SigV4Credentials = sanguine_core.SigV4Credentials {
+        access_key: "sanguine-dev",
+        secret_key: "sanguine-dev-secret",
+    },
+    pub auth_enabled: bool = true,
+    pub vhost_domains: Vec<str> = [],
 }
 
 /// Shareable + Portable handle used by HTTP reactor and concurrent worker tasks to talk to the Raft engine.
@@ -138,6 +148,12 @@ pub fn RaftHandle.next_req_id(h: RaftHandle) -> str {
         a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
     })
     "$node_id-$seq"
+}
+
+pub fn RaftHandle.next_seq(h: RaftHandle) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.req_seq, { a =>
+        a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+    })
 }
 
 pub fn RaftHandle.snapshot(h: RaftHandle) -> RaftStatus {
@@ -257,6 +273,18 @@ priv fn eval_read_op(s3: sanguine_core.S3State, op: S3ReadOp) -> S3ReadOutcome {
                 .Err(e) => .S3Err(e),
             }
         },
+        .ListParts { bucket, key, upload_id, opts } => {
+            match s3.list_parts(bucket, key, upload_id, opts) {
+                .Ok(res) => .ListParts(move res),
+                .Err(e) => .S3Err(e),
+            }
+        },
+        .ListMultipartUploads { bucket, opts } => {
+            match s3.list_multipart_uploads(bucket, opts) {
+                .Ok(res) => .ListMultipartUploads(move res),
+                .Err(e) => .S3Err(e),
+            }
+        },
     }
 }
 
@@ -349,9 +377,8 @@ priv fn replace_pending_reads(mut dst: Vec<PendingRead>, move src: Vec<PendingRe
 /// Processes a `StepOutput` fail-closed:
 /// 1. Persists `HardState` and WAL with `SyncMode.Stable` BEFORE sending any Raft RPCs.
 /// 2. On disk failure (`EIO`/`ENOSPC`), emits NO RPCs, aborts client waiters, and attempts
-///    `LocalStore.open` rollback. If `LocalStore.open` ALSO fails (e.g., concurrent read EIO),
-///    returns `true` (`needs_reopen`) so the engine halts all Raft steps until reopen succeeds,
-///    preventing desynchronized `emitted_index` / empty `S3State` from ever serving traffic!
+///    `LocalStore.open` rollback. If `LocalStore.open` ALSO fails, returns `true` (`needs_reopen`)
+///    so the engine stays fenced until reopen succeeds.
 /// 3. On success, dispatches outbound RPCs, applies committed entries, and wakes write/read waiters.
 priv fn process_step_output(
     mut raft: sanguine_raft.RaftNode,
@@ -364,7 +391,6 @@ priv fn process_step_output(
     mut rng_state: u64,
     move out: sanguine_raft.StepOutput,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    // 1. Fail-closed durable persistence before any outbound message or client ACK.
     let persist_ok: bool = true
     if out.persist_hard_state is .Some(hs) {
         let hs_ok: bool = try {
@@ -398,9 +424,6 @@ priv fn process_step_output(
     }
 
     if !persist_ok {
-        // Disk write failed: emit ZERO outbound messages, abort in-flight client waiters,
-        // and attempt immediate rollback from durable disk. If reopen fails too (e.g., read EIO),
-        // stay fenced (`needs_reopen = true`) until LocalStore.open succeeds on a later tick!
         abort_all_pending_writes(mut pending_writes, 0u8, .None)
         abort_all_pending_reads(mut pending_reads, 0u8, .None)
         let reopened: Option<(sanguine_store.LocalStore, sanguine_store.RecoveredRaftState)> = try {
@@ -427,10 +450,8 @@ priv fn process_step_output(
         return true
     }
 
-    // 2. Dispatch outbound Raft RPC envelopes asynchronously via per-peer bounded channels.
     send_envelopes_to_peers(peers_out, move out.messages)
 
-    // 3. Apply committed entries in order and wake matching pending client writes.
     let max_applied: u64 = raft.applied_index
     for entry in out.committed_entries {
         if entry.index <= raft.applied_index {
@@ -480,12 +501,10 @@ priv fn process_step_output(
         replace_pending_writes(mut pending_writes, move kept_w)
     }
 
-    // If we lost leadership, fail remaining uncommitted pending writes promptly so clients retry/forward.
     if raft.role != .Leader && !pending_writes.is_empty() {
         abort_all_pending_writes(mut pending_writes, 1u8, raft.leader_id)
     }
 
-    // 4. Advance applied_index and serve all quorum-confirmed ReadIndex barriers.
     let ready_after_apply: Vec<sanguine_raft.ReadState> = raft.mark_applied(max_applied)
     let all_ready: Vec<sanguine_raft.ReadState> = out.ready_reads
     for r in ready_after_apply {
@@ -707,8 +726,6 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
             },
         }
 
-        // Advance Raft logical tick whenever >= RAFT_TICK_NS has elapsed (clock-jump safe!).
-        // If fenced (`needs_reopen`), retry LocalStore.open until disk heals before stepping Raft.
         let after_ns: u64 = std.sys.Clock.now()
         let since_tick: u64 = if after_ns >= last_tick_ns { after_ns - last_tick_ns } else { RAFT_TICK_NS }
         if running && since_tick >= RAFT_TICK_NS {
@@ -753,7 +770,6 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         }
 
         if needs_reopen {
-            // While fenced awaiting disk recovery, never advertise as Leader.
             std.sync.Shared.with_mutex<RaftStatus, ()>(status, { mut st =>
                 st.role = .Follower
                 st.leader_id = .None

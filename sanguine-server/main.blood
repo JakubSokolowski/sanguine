@@ -141,7 +141,7 @@ priv fn maybe_forward_to_leader(
     resource: str,
     req_id: str,
     is_head: bool,
-) -> http.Response needs { http.Client } {
+) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     // Prevent forwarding loops when a leader steps down mid-flight.
     if req.header("x-sanguine-forwarded") is .Some(_) {
         return if is_head {
@@ -157,12 +157,11 @@ priv fn maybe_forward_to_leader(
     let meta: NodeMeta = h.node_meta()
     if lid_opt is .Some(lid) {
         if lid != meta.raft_id {
-            if find_peer_url(meta.peers, lid) is .Some(leader_url) {
+            if find_peer_info(meta.peers, lid) is .Some(leader_peer) {
                 let path_str: str = std.bytes.to_str(req.path()) ?? "/"
                 let query_str: str = std.bytes.to_str(req.query()) ?? ""
                 let ct: Option<str> = req.header("content-type")
-                let body_vec: Vec<u8> = copy_slice_to_vec(req.body_bytes())
-                if forward_s3_to_leader(leader_url, req.method(), path_str, query_str, ct, move body_vec) is .Some(resp) {
+                if forward_s3_to_leader(leader_peer, req.method(), path_str, query_str, ct, req.body_bytes(), h.shutdown) is .Some(resp) {
                     return resp
                 }
             }
@@ -178,7 +177,7 @@ priv fn maybe_forward_to_leader(
 priv fn handle_worker_request(
     h: RaftHandle,
     req: http.Request,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     if http.unmatched_response(req) is .Some(res) {
         return res
     }
@@ -304,7 +303,7 @@ priv fn handle_worker_request(
         let ct: str = req.header("content-type") ?? "application/octet-stream"
 
         // Phase 1: W=2 of 3 durable blob quorum ACKs BEFORE proposing Raft metadata commit!
-        let blob_meta: sanguine_store.BlobMeta = match replicate_blob_quorum(meta.blobs_dir, meta.peers, body_vec) {
+        let blob_meta: sanguine_store.BlobMeta = match replicate_blob_quorum(meta.blobs_dir, meta.peers, body_vec, h.shutdown) {
             .Ok(bmeta) => bmeta,
             .Err(err) => return s3_err_response(err, "/$bucket/$key", req_id),
         }
@@ -332,11 +331,18 @@ priv fn handle_worker_request(
 
     if rid == ROUTE_HEAD_OBJECT {
         return match h.read_linearizable(.HeadObject { bucket: bucket.clone(), key: key.clone() }) {
-            .Head(meta) => http.Response.empty(200u16)
-                .with_content_type(meta.content_type)
-                .with_header("ETag", meta.etag)
-                .with_header("Content-Length", "${meta.size}")
-                .with_header("x-amz-request-id", req_id),
+            .Head(meta) => {
+                // Blood's HTTP/1.1 serializer derives Content-Length from body.len() and omits the
+                // body bytes on the wire for HEAD requests; supply a placeholder of exact meta.size.
+                let resp: http.Response = if meta.size > 0u64 {
+                    http.Response.bytes(200u16, head_placeholder_bytes(meta.size))
+                } else {
+                    http.Response.empty(200u16)
+                }
+                resp.with_content_type(meta.content_type)
+                    .with_header("ETag", meta.etag)
+                    .with_header("x-amz-request-id", req_id)
+            },
             .S3Err(err) => http.Response.empty(err.http_status()).with_header("x-amz-request-id", req_id),
             .NotLeader { leader_hint } => maybe_forward_to_leader(h, req, leader_hint, "/$bucket/$key", req_id, true),
             _ => http.Response.empty(503u16).with_header("x-amz-request-id", req_id),
@@ -354,7 +360,7 @@ priv fn handle_worker_request(
                         .with_header("x-amz-request-id", req_id)
                 } else {
                     // Read blob locally with SHA-256 verification; peer read-repair on miss/corruption!
-                    match fetch_blob_with_read_repair(meta.blobs_dir, meta.peers, entry.digest) {
+                    match fetch_blob_with_read_repair(meta.blobs_dir, meta.peers, entry.digest, h.shutdown) {
                         .Ok(bytes) => http.Response.bytes(200u16, move bytes)
                             .with_content_type(entry.content_type)
                             .with_header("ETag", entry.etag)
@@ -455,7 +461,7 @@ pub layer SanguineExchange(h_box: std.sync.Shared<std.sync.Mutex<RaftHandle>>): 
 
 /// Shareable concurrent worker handler executing S3 API operations, quorum blob replication,
 /// peer read-repair, and leader forwarding without blocking the HTTP reactor or Raft RPCs.
-pub layer SanguineWorker(h_box: std.sync.Shared<std.sync.Mutex<RaftHandle>>): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } {
+pub layer SanguineWorker(h_box: std.sync.Shared<std.sync.Mutex<RaftHandle>>): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         let h: RaftHandle = std.sync.Shared.with_mutex<RaftHandle, RaftHandle>(h_box, { mut r => r.share() })
         defer { h.release() }
@@ -471,9 +477,7 @@ priv fn run_server() -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Signals,
-    std.sys.Random,
-    std.sys.TlsRoots,
-    http.HostLookup,
+    std.sys.Dns,
     std.tasks.Tasks,
 } fails { std.sys.IoError } {
     let cfg: sanguine_core.NodeConfig = load_config()
@@ -522,9 +526,9 @@ priv fn run_server() -> u8 needs {
             max_body: 16_777_216u64,
             idle_ms: 15_000u64,
             write_ms: 15_000u64,
-            linger_ms: 1_000u64,
+            linger_ms: 5u64,
         },
-        drain_ms: 2_000u64,
+        drain_ms: 15u64,
     }
     let (bound, srv_handle) = http.BoundServer.bind(move srv_cfg)?
     defer { srv_handle.release() }
@@ -571,6 +575,8 @@ priv fn run_server() -> u8 needs {
         std.sync.Shared.new_mutex<RaftStatus>(init_status)
     let shared_req_seq: std.sync.Shared<std.sync.Atomic<u64>> =
         std.sync.Shared.new_atomic<u64>(0u64)
+    let shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
 
     let handle_box: std.sync.Shared<std.sync.Mutex<RaftHandle>> =
         std.sync.Shared.new_mutex<RaftHandle>(RaftHandle {
@@ -578,12 +584,14 @@ priv fn run_server() -> u8 needs {
             tx: raft_tx.share(),
             status: shared_status.share(),
             req_seq: shared_req_seq.share(),
+            shutdown: shared_shutdown.share(),
         })
     defer {
         std.sync.Shared.release_mutex_with<RaftHandle>(move handle_box, { move h => h.release() })
         std.sync.Shared.release_mutex<NodeMeta>(move shared_meta)
         std.sync.Sink.release<RaftEvent>(move raft_tx)
         std.sync.Shared.release_atomic<u64>(move shared_req_seq)
+        std.sync.Shared.release_atomic<bool>(move shared_shutdown)
     }
 
     // Create bounded per-peer outbound Raft RPC channels.
@@ -593,7 +601,12 @@ priv fn run_server() -> u8 needs {
         let pch: std.sync.Channel<sanguine_raft.Envelope> = std.sync.Channel.new<sanguine_raft.Envelope>(64u64)
         let psink: std.sync.Sink<sanguine_raft.Envelope> = pch.sink()
         peers_out.push_linear(PeerOutbound { peer_id: p.id, sink: move psink })
-        sender_starts.push_linear(PeerSenderStart { peer_url: p.base_url.clone(), rx: move pch })
+        sender_starts.push_linear(PeerSenderStart {
+            host: p.host.clone(),
+            port: p.port,
+            rx: move pch,
+            shutdown: shared_shutdown.share(),
+        })
     }
     let sender_count: u64 = sender_starts.len()
 
@@ -625,7 +638,6 @@ priv fn run_server() -> u8 needs {
     }
 
     let serve_ok: bool = provide {
-        http.ClientFetch(internal_client_config()),
         http.SseHub.None,
         http.Ticker.None,
         http.PipeLane.None,
@@ -676,7 +688,8 @@ priv fn run_server() -> u8 needs {
                             try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
                         })
                     match move one_opt {
-                        .Some(PeerSenderStart { peer_url, rx }) => run_peer_raft_sender(peer_url, move rx),
+                        .Some(PeerSenderStart { host, port, rx, shutdown }) =>
+                            run_peer_raft_sender(host, port, move rx, move shutdown),
                         .None => (),
                     }
                 }
@@ -697,7 +710,10 @@ priv fn run_server() -> u8 needs {
                 http.RouteConflict.BacktrackLimitExceeded { .. } => false,
             }
 
-            // Tear down background workers, Raft engine, and peer senders cleanly.
+            // Tear down background workers, Raft engine, and peer senders promptly (< 20ms).
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(shared_shutdown, { a =>
+                a.store(true, std.sync.Ordering.Release)
+            })
             pool.close()
             match raft_tx.try_send(.Shutdown) {
                 .Ok(_) => (),
@@ -706,8 +722,8 @@ priv fn run_server() -> u8 needs {
             }
             std.sync.Sink.close<RaftEvent>(raft_tx)
 
-            std.tasks.Task.join_ok<()>(move worker_task)
             std.tasks.Task.join_ok<()>(move raft_task)
+            std.tasks.Task.join_ok<()>(move worker_task)
             for st in move sender_tasks {
                 std.tasks.Task.join_ok<()>(move st)
             }
@@ -727,7 +743,7 @@ priv fn run_server() -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
             run_server()?
         } catch {

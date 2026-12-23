@@ -1,15 +1,24 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
+import * as http from "node:http";
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  CopyObjectCommand,
   CreateBucketCommand,
+  CreateMultipartUploadCommand,
   DeleteBucketCommand,
   DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
   ListBucketsCommand,
+  ListMultipartUploadsCommand,
   ListObjectsV2Command,
+  ListPartsCommand,
   PutObjectCommand,
   S3Client,
+  UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 
@@ -17,6 +26,9 @@ interface NodeTarget {
   index: number;
   nodeId: string;
   endpoint: string;
+  host: string;
+  port: number;
+  hostHeader: string;
   client: S3Client;
 }
 
@@ -38,11 +50,18 @@ const rawEndpoints =
   process.env.SANGUINE_ENDPOINTS ??
   "http://sanguine-1:9000,http://sanguine-2:9000,http://sanguine-3:9000";
 
+const ACCESS_KEY = process.env.SANGUINE_ACCESS_KEY ?? "sanguine-dev";
+const SECRET_KEY = process.env.SANGUINE_SECRET_KEY ?? "sanguine-dev-secret";
+const REGION = "us-east-1";
+
 const DRIVER_MAX_ROUNDS = Number(process.env.DRIVER_MAX_ROUNDS ?? "0");
 const REQUEST_TIMEOUT_MS = Number(process.env.DRIVER_TIMEOUT_MS ?? "2500");
+const LARGE_TIMEOUT_MS = Number(process.env.DRIVER_LARGE_TIMEOUT_MS ?? "6000");
 
 const DATA_BUCKET = "sanguine-data";
 const EPHEM_BUCKET = "sanguine-ephem";
+const SENTINEL_KEY = "sentinel/keep.txt";
+const SENTINEL_BODY = "sanguine-data-bucket-guard";
 const KEY_SLOTS = 8;
 
 const endpoints = rawEndpoints
@@ -57,24 +76,31 @@ if (endpoints.length === 0) {
 function makeClient(endpoint: string): S3Client {
   return new S3Client({
     endpoint,
-    region: "us-east-1",
+    region: REGION,
     forcePathStyle: true,
     maxAttempts: 1,
     credentials: {
-      accessKeyId: "sanguine-dev",
-      secretAccessKey: "sanguine-dev-secret",
+      accessKeyId: ACCESS_KEY,
+      secretAccessKey: SECRET_KEY,
     },
     requestChecksumCalculation: "WHEN_REQUIRED",
     responseChecksumValidation: "WHEN_REQUIRED",
   });
 }
 
-const nodes: NodeTarget[] = endpoints.map((endpoint, idx) => ({
-  index: idx + 1,
-  nodeId: `sanguine-${idx + 1}`,
-  endpoint,
-  client: makeClient(endpoint),
-}));
+const nodes: NodeTarget[] = endpoints.map((endpoint, idx) => {
+  const u = new URL(endpoint);
+  const port = u.port ? Number(u.port) : 80;
+  return {
+    index: idx + 1,
+    nodeId: `sanguine-${idx + 1}`,
+    endpoint,
+    host: u.hostname,
+    port,
+    hostHeader: u.port ? `${u.hostname}:${u.port}` : u.hostname,
+    client: makeClient(endpoint),
+  };
+});
 
 function abortSignal(timeoutMs = REQUEST_TIMEOUT_MS): AbortSignal {
   return AbortSignal.timeout(timeoutMs);
@@ -89,13 +115,194 @@ function httpStatusOf(err: unknown): number | undefined {
 }
 
 function errorNameOf(err: unknown): string {
+  if (typeof err === "object" && err !== null && "Code" in err) {
+    const code = (err as { Code?: unknown }).Code;
+    if (typeof code === "string" && code.length > 0) return code;
+  }
   if (err instanceof Error) return err.name;
   return String(err);
 }
 
-function md5Etag(payload: string): string {
-  const hex = createHash("md5").update(payload, "utf8").digest("hex");
-  return `"${hex}"`;
+function isClockSkewError(err: unknown): boolean {
+  const st = httpStatusOf(err);
+  if (st !== 403) return false;
+  const name = errorNameOf(err);
+  return name === "RequestTimeTooSkewed" || String(err).includes("RequestTimeTooSkewed");
+}
+
+function md5HexBuf(buf: Buffer): string {
+  return createHash("md5").update(buf).digest("hex");
+}
+
+function md5Etag(payload: string | Buffer): string {
+  const buf = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
+  return `"${md5HexBuf(buf)}"`;
+}
+
+function compositeEtag(partEtags: string[]): string {
+  const raw = Buffer.concat(
+    partEtags.map((et) => Buffer.from(et.replace(/^"|"$/g, ""), "hex"))
+  );
+  return `"${md5HexBuf(raw)}-${partEtags.length}"`;
+}
+
+function sha256Hex(data: string | Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+function hmacSha256(key: string | Buffer, data: string): Buffer {
+  return createHmac("sha256", key).update(data, "utf8").digest();
+}
+
+function formatAmzDate(date: Date): { amzDate: string; dateStamp: string } {
+  const iso = date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  return { amzDate: iso, dateStamp: iso.slice(0, 8) };
+}
+
+function sigv4Encode(s: string, encodeSlash: boolean): string {
+  let out = "";
+  for (const b of Buffer.from(s, "utf8")) {
+    const ch = String.fromCharCode(b);
+    const unreserved =
+      (b >= 0x41 && b <= 0x5a) ||
+      (b >= 0x61 && b <= 0x7a) ||
+      (b >= 0x30 && b <= 0x39) ||
+      ch === "-" ||
+      ch === "_" ||
+      ch === "." ||
+      ch === "~" ||
+      (!encodeSlash && ch === "/");
+    out += unreserved ? ch : `%${b.toString(16).toUpperCase().padStart(2, "0")}`;
+  }
+  return out;
+}
+
+function buildSigV4Headers(opts: {
+  method: string;
+  path: string;
+  query?: string;
+  hostHeader: string;
+  body?: Buffer;
+  date: Date;
+  accessKey?: string;
+  secretKey?: string;
+}): Record<string, string> {
+  const ak = opts.accessKey ?? ACCESS_KEY;
+  const sk = opts.secretKey ?? SECRET_KEY;
+  const body = opts.body ?? Buffer.alloc(0);
+  const { amzDate, dateStamp } = formatAmzDate(opts.date);
+  const payloadHash = sha256Hex(body);
+  const canonUri = sigv4Encode(opts.path, false);
+  const canonQuery = opts.query ?? "";
+  const canonHdrs = `host:${opts.hostHeader}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
+  const signedHdrs = "host;x-amz-content-sha256;x-amz-date";
+  const canonReq = `${opts.method}\n${canonUri}\n${canonQuery}\n${canonHdrs}\n${signedHdrs}\n${payloadHash}`;
+  const scope = `${dateStamp}/${REGION}/s3/aws4_request`;
+  const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonReq)}`;
+  const kDate = hmacSha256(`AWS4${sk}`, dateStamp);
+  const kRegion = hmacSha256(kDate, REGION);
+  const kService = hmacSha256(kRegion, "s3");
+  const kSigning = hmacSha256(kService, "aws4_request");
+  const sig = createHmac("sha256", kSigning).update(sts, "utf8").digest("hex");
+  return {
+    Host: opts.hostHeader,
+    "x-amz-date": amzDate,
+    "x-amz-content-sha256": payloadHash,
+    Authorization: `AWS4-HMAC-SHA256 Credential=${ak}/${scope}, SignedHeaders=${signedHdrs}, Signature=${sig}`,
+  };
+}
+
+function buildPresignedQuery(opts: {
+  method: string;
+  path: string;
+  hostHeader: string;
+  date: Date;
+  expiresSec: number;
+  accessKey?: string;
+  secretKey?: string;
+}): string {
+  const ak = opts.accessKey ?? ACCESS_KEY;
+  const sk = opts.secretKey ?? SECRET_KEY;
+  const { amzDate, dateStamp } = formatAmzDate(opts.date);
+  const scope = `${dateStamp}/${REGION}/s3/aws4_request`;
+  const params: Array<[string, string]> = [
+    ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
+    ["X-Amz-Credential", `${ak}/${scope}`],
+    ["X-Amz-Date", amzDate],
+    ["X-Amz-Expires", String(opts.expiresSec)],
+    ["X-Amz-SignedHeaders", "host"],
+  ];
+  params.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const canonQuery = params
+    .map(([k, v]) => `${sigv4Encode(k, true)}=${sigv4Encode(v, true)}`)
+    .join("&");
+  const canonUri = sigv4Encode(opts.path, false);
+  const canonReq = `${opts.method}\n${canonUri}\n${canonQuery}\nhost:${opts.hostHeader}\n\nhost\nUNSIGNED-PAYLOAD`;
+  const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonReq)}`;
+  const kDate = hmacSha256(`AWS4${sk}`, dateStamp);
+  const kRegion = hmacSha256(kDate, REGION);
+  const kService = hmacSha256(kRegion, "s3");
+  const kSigning = hmacSha256(kService, "aws4_request");
+  const sig = createHmac("sha256", kSigning).update(sts, "utf8").digest("hex");
+  return `${canonQuery}&X-Amz-Signature=${sig}`;
+}
+
+interface RawHttpResult {
+  status: number;
+  headers: Record<string, string>;
+  body: Buffer;
+}
+
+function rawHttpRequest(opts: {
+  host: string;
+  port: number;
+  method: string;
+  target: string;
+  headers: Record<string, string>;
+  body?: Buffer;
+  timeoutMs?: number;
+}): Promise<RawHttpResult | null> {
+  return new Promise((resolve) => {
+    const body = opts.body ?? Buffer.alloc(0);
+    const req = http.request(
+      {
+        hostname: opts.host,
+        port: opts.port,
+        method: opts.method,
+        path: opts.target,
+        headers: {
+          ...opts.headers,
+          Connection: "close",
+          "Content-Length": String(body.length),
+        },
+        timeout: opts.timeoutMs ?? REQUEST_TIMEOUT_MS,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          const outHdrs: Record<string, string> = {};
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === "string") outHdrs[k.toLowerCase()] = v;
+            else if (Array.isArray(v)) outHdrs[k.toLowerCase()] = v.join(",");
+          }
+          resolve({
+            status: res.statusCode ?? 0,
+            headers: outHdrs,
+            body: Buffer.concat(chunks),
+          });
+        });
+        res.on("error", () => resolve(null));
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on("error", () => resolve(null));
+    if (body.length > 0) req.write(body);
+    req.end();
+  });
 }
 
 function buildPayload(key: string, seq: number, repeat: number): string {
@@ -144,8 +351,10 @@ function allowedSummary(tracker: KeyTracker): string[] {
 
 function assertAllowedHttpStatus(op: string, node: NodeTarget, status: number | undefined, err: unknown): void {
   if (status === undefined) return;
-  // 503 ServiceUnavailable is expected during leader elections, minority partitions, or disk faults.
-  // Unexpected 500/502/504 responses from S3 endpoints indicate an internal server bug.
+  if (isClockSkewError(err)) {
+    savescum.reachable("s3_sigv4_clock_skew_403");
+    return;
+  }
   savescum.always("s3_no_unexpected_5xx", status < 500 || status === 503, {
     op,
     node: node.nodeId,
@@ -212,7 +421,6 @@ async function waitForClusterReady(): Promise<void> {
     const allOk = healths.every((h) => h.ok);
     const hasLeader = healths.some((h) => h.role === "Leader");
     if (allOk && hasLeader) {
-      // Ensure primary data bucket exists and ListBuckets succeeds on all 3 nodes (verifying forwarding + ReadIndex).
       let bucketReady = false;
       try {
         await nodes[0]!.client.send(
@@ -226,15 +434,13 @@ async function waitForClusterReady(): Promise<void> {
         }
       }
       if (bucketReady) {
-        // Seed a permanent sentinel object (outside Prefix "obj/") so DATA_BUCKET is provably
-        // non-empty even if a delayed DeleteBucket(DATA_BUCKET) arrives when all obj/* keys are deleted.
         let sentinelReady = false;
         try {
           await nodes[0]!.client.send(
             new PutObjectCommand({
               Bucket: DATA_BUCKET,
-              Key: "sentinel/keep.txt",
-              Body: "sanguine-data-bucket-guard",
+              Key: SENTINEL_KEY,
+              Body: SENTINEL_BODY,
               ContentType: "text/plain",
             }),
             { abortSignal: abortSignal(1500) }
@@ -259,7 +465,7 @@ async function waitForClusterReady(): Promise<void> {
           : [false];
         if (listChecks.every(Boolean)) {
           console.log(
-            `driver: all ${nodes.length} nodes healthy, Raft elected, and ${DATA_BUCKET} replicated after attempt=${attempt}`
+            `driver: all ${nodes.length} nodes healthy, Raft elected, SigV4 verified, and ${DATA_BUCKET} replicated after attempt=${attempt}`
           );
           return;
         }
@@ -284,6 +490,11 @@ for (let i = 0; i < KEY_SLOTS; i++) {
 }
 
 let writeSeq = 0;
+let casSeq = 0;
+let mpuSeq = 0;
+let copySeq = 0;
+let batchSeq = 0;
+let largeDone = false;
 let ephemExists: "absent" | "present" | "indeterminate" = "absent";
 let lastLeaderSeen: number | null = null;
 
@@ -338,12 +549,9 @@ async function doPutObject(node: NodeTarget, key: string): Promise<boolean> {
   } catch (err) {
     const status = httpStatusOf(err);
     assertAllowedHttpStatus("PutObject", node, status, err);
-    // Any 4xx (not 5xx/timeout/reset) was definitively rejected by S3 state machine.
-    // Timeout / network reset / 503 means the write may still commit asynchronously!
     if (status === undefined || status >= 500) {
       tracker.indeterminate.set(stateId(targetState), targetState);
-    } else {
-      // DATA_BUCKET always exists, so PutObject should never receive 404 NoSuchBucket.
+    } else if (!isClockSkewError(err)) {
       savescum.always("s3_put_data_bucket_exists", status !== 404, {
         node: node.nodeId,
         key,
@@ -366,7 +574,6 @@ async function doGetAndVerify(node: NodeTarget, key: string, afterWriterNodeIdx?
     const gotEtag = res.ETag ?? "";
     const computedEtag = md5Etag(body);
 
-    // Atomicity: NEVER a torn/corrupted payload or mismatched ETag.
     const framedOk = verifyPayloadFraming(body, key);
     const etagOk = gotEtag === computedEtag;
     savescum.always("s3_atomic_no_torn_read", framedOk && etagOk, {
@@ -379,7 +586,6 @@ async function doGetAndVerify(node: NodeTarget, key: string, afterWriterNodeIdx?
       bodyPreview: body.slice(0, 120),
     });
 
-    // Extract sequence from verified payload and compare against allowed states.
     const seqNum = Number(body.split("|")[2] ?? "-1");
     const observed: KeyValState = {
       kind: "present",
@@ -390,7 +596,6 @@ async function doGetAndVerify(node: NodeTarget, key: string, afterWriterNodeIdx?
     };
 
     const allowed = isStateAllowed(tracker, observed);
-    // Specifically distinguish delete resurrection vs general stale read for clearer triage.
     if (!allowed && tracker.confirmed.kind === "absent" && tracker.indeterminate.size === 0) {
       savescum.always("s3_no_delete_resurrection", false, {
         node: node.nodeId,
@@ -406,7 +611,6 @@ async function doGetAndVerify(node: NodeTarget, key: string, afterWriterNodeIdx?
       allowed: allowedSummary(tracker),
     });
 
-    // If an indeterminate write materialized, advance confirmed to it and remove it from indeterminate.
     if (allowed && stateId(observed) !== stateId(tracker.confirmed)) {
       tracker.indeterminate.delete(stateId(observed));
       tracker.confirmed = observed;
@@ -424,7 +628,6 @@ async function doGetAndVerify(node: NodeTarget, key: string, afterWriterNodeIdx?
     if (status === 404) {
       const observed: KeyValState = { kind: "absent" };
       const allowed = isStateAllowed(tracker, observed);
-      // Durability check: a committed object with no pending/confirmed delete must NEVER return 404!
       if (!allowed && tracker.confirmed.kind === "present") {
         savescum.always("s3_durable_get", false, {
           node: node.nodeId,
@@ -459,7 +662,6 @@ async function doHeadAndVerify(node: NodeTarget, key: string): Promise<void> {
     );
     const gotEtag = res.ETag ?? "";
     const gotLen = res.ContentLength ?? -1;
-    // Must match either confirmed or one of indeterminate present states.
     const matchesPresent =
       (tracker.confirmed.kind === "present" &&
         tracker.confirmed.etag === gotEtag &&
@@ -521,7 +723,6 @@ async function doListObjectsAndVerify(node: NodeTarget): Promise<void> {
     const items = res.Contents ?? [];
     const keys = items.map((c) => c.Key ?? "");
 
-    // 1. Lexicographical order + bucket name.
     let sorted = true;
     for (let i = 1; i < keys.length; i++) {
       if (keys[i - 1]! >= keys[i]!) {
@@ -537,7 +738,6 @@ async function doListObjectsAndVerify(node: NodeTarget): Promise<void> {
 
     const listedByKey = new Map(items.map((c) => [c.Key ?? "", c]));
 
-    // 2. Check every key with NO indeterminate mutations for exact presence, absence, size, and ETag!
     for (const [k, tracker] of keyTrackers.entries()) {
       if (tracker.indeterminate.size > 0) continue;
       const entry = listedByKey.get(k);
@@ -566,20 +766,20 @@ async function doListObjectsAndVerify(node: NodeTarget): Promise<void> {
   } catch (err) {
     const status = httpStatusOf(err);
     assertAllowedHttpStatus("ListObjectsV2", node, status, err);
-    savescum.always("s3_list_data_bucket_exists", status !== 404, {
-      node: node.nodeId,
-      status,
-    });
+    if (!isClockSkewError(err)) {
+      savescum.always("s3_list_data_bucket_exists", status !== 404, {
+        node: node.nodeId,
+        status,
+      });
+    }
   }
 }
 
 async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promise<void> {
-  // 1. Duplicate CreateBucket on DATA_BUCKET must return 409 BucketAlreadyOwnedByYou (and NOT abort!).
   try {
     await node.client.send(new CreateBucketCommand({ Bucket: DATA_BUCKET }), {
       abortSignal: abortSignal(),
     });
-    // DATA_BUCKET was created during setup and is never deleted — 200 OK here would mean lost bucket metadata!
     savescum.always("s3_create_existing_bucket_returns_409", false, {
       node: node.nodeId,
       bucket: DATA_BUCKET,
@@ -592,7 +792,6 @@ async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promise<void
     }
   }
 
-  // 2. If DATA_BUCKET has at least one clean committed key, DeleteBucket MUST return 409 BucketNotEmpty!
   const hasCleanKey = Array.from(keyTrackers.values()).some(
     (t) => t.confirmed.kind === "present" && t.indeterminate.size === 0
   );
@@ -609,7 +808,7 @@ async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promise<void
     } catch (err) {
       const status = httpStatusOf(err);
       assertAllowedHttpStatus("DeleteBucket(non-empty)", node, status, err);
-      if (status !== undefined && status !== 503) {
+      if (status !== undefined && status !== 503 && !isClockSkewError(err)) {
         savescum.always("s3_bucket_not_empty_enforced", status === 409, {
           node: node.nodeId,
           bucket: DATA_BUCKET,
@@ -623,7 +822,6 @@ async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promise<void
     }
   }
 
-  // 3. Full ephemeral bucket lifecycle: Create -> Put -> DeleteBucket(409) -> DeleteObject -> DeleteBucket(204).
   const b = EPHEM_BUCKET;
   if (ephemExists === "absent") {
     try {
@@ -666,7 +864,6 @@ async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promise<void
     })();
 
     if (putOk) {
-      // Must reject non-empty bucket deletion with 409!
       try {
         await node.client.send(new DeleteBucketCommand({ Bucket: b }), { abortSignal: abortSignal() });
         savescum.always("s3_ephem_bucket_not_empty_enforced", false, {
@@ -681,7 +878,6 @@ async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promise<void
         }
       }
 
-      // Now delete the object and delete the empty bucket.
       try {
         await node.client.send(new DeleteObjectCommand({ Bucket: b, Key: guardKey }), {
           abortSignal: abortSignal(),
@@ -704,12 +900,762 @@ async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promise<void
   }
 }
 
+// ============================================================================
+// Milestone 3 Oracles: Conditional CAS, Multipart, Range, Copy, DeleteObjects,
+// SigV4/Presigned/Vhost, and Large >1 MiB Objects
+// ============================================================================
+
+async function doConditionalCasRace(): Promise<void> {
+  casSeq += 1;
+  const key = `cas/race-${casSeq}.dat`;
+
+  // Fire 3 concurrent If-None-Match: * PUTs across ALL 3 nodes simultaneously!
+  const attempts = await Promise.all(
+    nodes.map(async (node) => {
+      const payload = `CAS-WINNER|${key}|node=${node.index}`;
+      const expectedEtag = md5Etag(payload);
+      try {
+        const res = await node.client.send(
+          new PutObjectCommand({
+            Bucket: DATA_BUCKET,
+            Key: key,
+            Body: payload,
+            ContentType: "text/plain",
+            IfNoneMatch: "*",
+          }),
+          { abortSignal: abortSignal() }
+        );
+        return { kind: "won" as const, node, payload, etag: res.ETag ?? expectedEtag };
+      } catch (err) {
+        const status = httpStatusOf(err);
+        assertAllowedHttpStatus("PutObject(IfNoneMatch)", node, status, err);
+        return { kind: "lost" as const, node, status };
+      }
+    })
+  );
+
+  const winners = attempts.filter((a) => a.kind === "won");
+  // Linearizable CAS invariant: AT MOST ONE concurrent If-None-Match:* writer can ever win!
+  savescum.always("s3_cas_if_none_match_unique_winner", winners.length <= 1, {
+    key,
+    winnerCount: winners.length,
+    winners: winners.map((w) => w.node.nodeId),
+  });
+
+  for (const a of attempts) {
+    if (a.kind === "lost" && a.status === 412) {
+      savescum.reachable("s3_cas_if_none_match_412");
+    }
+  }
+
+  if (winners.length === 1) {
+    const win = winners[0]!;
+    savescum.reachable("s3_cas_if_none_match_won");
+    const reader = pickNode(win.node.index);
+
+    // 1. Verify cross-node GET returns the exact winner payload (never a loser).
+    try {
+      const got = await reader.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+        { abortSignal: abortSignal() }
+      );
+      const body = (await got.Body?.transformToString()) ?? "";
+      savescum.always("s3_cas_winner_read_exact", body === win.payload && got.ETag === win.etag, {
+        key,
+        reader: reader.nodeId,
+        expected: win.payload,
+        got: body,
+      });
+    } catch (err) {
+      assertAllowedHttpStatus("GetObject(cas)", reader, httpStatusOf(err), err);
+    }
+
+    // 2. Conditional GET with matching If-None-Match MUST return 304 NotModified!
+    try {
+      await reader.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key, IfNoneMatch: win.etag }),
+        { abortSignal: abortSignal() }
+      );
+      savescum.always("s3_conditional_get_304", false, {
+        key,
+        reader: reader.nodeId,
+        reason: "GET with matching If-None-Match returned 200 instead of 304",
+      });
+    } catch (err) {
+      const status = httpStatusOf(err);
+      assertAllowedHttpStatus("GetObject(IfNoneMatch)", reader, status, err);
+      if (status === 304) {
+        savescum.reachable("s3_conditional_get_304");
+      } else if (status !== undefined && status !== 503 && !isClockSkewError(err)) {
+        savescum.always("s3_conditional_get_304", false, {
+          key,
+          reader: reader.nodeId,
+          status,
+        });
+      }
+    }
+
+    // 3. Conditional PUT with wrong If-Match MUST return 412 PreconditionFailed!
+    const writer2 = pickNode();
+    try {
+      await writer2.client.send(
+        new PutObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: key,
+          Body: "wrong-etag-overwrite",
+          IfMatch: '"00000000000000000000000000000000"',
+        }),
+        { abortSignal: abortSignal() }
+      );
+      savescum.always("s3_cas_if_match_rejects_mismatch", false, {
+        key,
+        node: writer2.nodeId,
+      });
+    } catch (err) {
+      const status = httpStatusOf(err);
+      assertAllowedHttpStatus("PutObject(IfMatch-bad)", writer2, status, err);
+      if (status === 412) {
+        savescum.reachable("s3_cas_if_match_412");
+      }
+    }
+
+    // 4. Conditional PUT with matching If-Match succeeds!
+    const v2Body = `CAS-V2|${key}|updated`;
+    try {
+      const res2 = await writer2.client.send(
+        new PutObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: key,
+          Body: v2Body,
+          IfMatch: win.etag,
+        }),
+        { abortSignal: abortSignal() }
+      );
+      savescum.always("s3_cas_if_match_update_etag", res2.ETag === md5Etag(v2Body), {
+        key,
+        got: res2.ETag,
+        expected: md5Etag(v2Body),
+      });
+      savescum.reachable("s3_cas_if_match_ok");
+    } catch (err) {
+      assertAllowedHttpStatus("PutObject(IfMatch-good)", writer2, httpStatusOf(err), err);
+    }
+  }
+}
+
+async function doMultipartUploadFlow(): Promise<void> {
+  mpuSeq += 1;
+  const key = `mpu/obj-${mpuSeq}.bin`;
+  const abortKey = `mpu/abort-${mpuSeq}.bin`;
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  const n3 = nodes.find((n) => n.index !== n1.index && n.index !== n2.index) ?? n1;
+
+  // 1. Full Create -> UploadPart x2 (across different nodes) -> ListParts -> ListMultipartUploads -> Complete -> Get + Cross-Part Range.
+  let uploadId: string | undefined;
+  try {
+    const initRes = await n1.client.send(
+      new CreateMultipartUploadCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        ContentType: "application/octet-stream",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    uploadId = initRes.UploadId;
+  } catch (err) {
+    assertAllowedHttpStatus("CreateMultipartUpload", n1, httpStatusOf(err), err);
+    return;
+  }
+  if (!uploadId) return;
+
+  const part1Buf = Buffer.from(`P1-${mpuSeq}-`.repeat(512), "utf8");
+  const part2Buf = Buffer.from(`P2-${mpuSeq}-`.repeat(512), "utf8");
+  let etag1: string | undefined;
+  let etag2: string | undefined;
+
+  try {
+    const r1 = await n2.client.send(
+      new UploadPartCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        UploadId: uploadId,
+        PartNumber: 1,
+        Body: part1Buf,
+      }),
+      { abortSignal: abortSignal() }
+    );
+    etag1 = r1.ETag;
+    savescum.always("s3_multipart_part1_etag", etag1 === md5Etag(part1Buf), {
+      node: n2.nodeId,
+      etag1,
+      expected: md5Etag(part1Buf),
+    });
+  } catch (err) {
+    assertAllowedHttpStatus("UploadPart(1)", n2, httpStatusOf(err), err);
+    return;
+  }
+
+  try {
+    const r2 = await n3.client.send(
+      new UploadPartCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        UploadId: uploadId,
+        PartNumber: 2,
+        Body: part2Buf,
+      }),
+      { abortSignal: abortSignal() }
+    );
+    etag2 = r2.ETag;
+    savescum.always("s3_multipart_part2_etag", etag2 === md5Etag(part2Buf), {
+      node: n3.nodeId,
+      etag2,
+      expected: md5Etag(part2Buf),
+    });
+  } catch (err) {
+    assertAllowedHttpStatus("UploadPart(2)", n3, httpStatusOf(err), err);
+    return;
+  }
+
+  if (!etag1 || !etag2) return;
+
+  // Before CompleteMultipartUpload, key MUST NOT be visible!
+  try {
+    await n1.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_multipart_uncommitted_invisible", false, {
+      node: n1.nodeId,
+      key,
+      reason: "Uncommitted multipart object was visible before CompleteMultipartUpload",
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(mpu-before)", n1, st, err);
+  }
+
+  // ListParts + ListMultipartUploads checks.
+  try {
+    const lp = await n1.client.send(
+      new ListPartsCommand({ Bucket: DATA_BUCKET, Key: key, UploadId: uploadId }),
+      { abortSignal: abortSignal() }
+    );
+    const pnums = (lp.Parts ?? []).map((p) => p.PartNumber);
+    savescum.always("s3_multipart_list_parts_ok", pnums.length === 2 && pnums[0] === 1 && pnums[1] === 2, {
+      node: n1.nodeId,
+      pnums,
+    });
+    savescum.reachable("s3_multipart_list_parts");
+  } catch (err) {
+    assertAllowedHttpStatus("ListParts", n1, httpStatusOf(err), err);
+  }
+
+  try {
+    const lu = await n2.client.send(
+      new ListMultipartUploadsCommand({ Bucket: DATA_BUCKET, Prefix: "mpu/" }),
+      { abortSignal: abortSignal() }
+    );
+    const found = (lu.Uploads ?? []).some((u) => u.UploadId === uploadId && u.Key === key);
+    savescum.always("s3_multipart_list_uploads_contains_active", found, {
+      node: n2.nodeId,
+      uploadId,
+    });
+    if (found) savescum.reachable("s3_multipart_list_uploads");
+  } catch (err) {
+    assertAllowedHttpStatus("ListMultipartUploads", n2, httpStatusOf(err), err);
+  }
+
+  // CompleteMultipartUpload on n3.
+  const expectedComposite = compositeEtag([etag1, etag2]);
+  try {
+    const comp = await n3.client.send(
+      new CompleteMultipartUploadCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        UploadId: uploadId,
+        MultipartUpload: {
+          Parts: [
+            { PartNumber: 1, ETag: etag1 },
+            { PartNumber: 2, ETag: etag2 },
+          ],
+        },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_multipart_composite_etag_valid", comp.ETag === expectedComposite, {
+      node: n3.nodeId,
+      got: comp.ETag,
+      expected: expectedComposite,
+    });
+    savescum.reachable("s3_multipart_completed");
+  } catch (err) {
+    assertAllowedHttpStatus("CompleteMultipartUpload", n3, httpStatusOf(err), err);
+    return;
+  }
+
+  // Verify full GET and cross-part Range GET on other nodes!
+  const fullExpected = Buffer.concat([part1Buf, part2Buf]);
+  try {
+    const got = await n1.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    const gotBytes = Buffer.from(await got.Body!.transformToByteArray());
+    savescum.always(
+      "s3_multipart_get_exact",
+      gotBytes.equals(fullExpected) && got.ETag === expectedComposite,
+      { node: n1.nodeId, key, gotLen: gotBytes.length, expectedLen: fullExpected.length }
+    );
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(mpu-after)", n1, st, err);
+    if (st === 404) {
+      savescum.always("s3_multipart_durable_after_complete", false, { node: n1.nodeId, key });
+    }
+  }
+
+  const boundaryStart = Math.max(0, part1Buf.length - 64);
+  const boundaryEnd = Math.min(fullExpected.length - 1, part1Buf.length + 63);
+  try {
+    const rngRes = await n2.client.send(
+      new GetObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        Range: `bytes=${boundaryStart}-${boundaryEnd}`,
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const slice = Buffer.from(await rngRes.Body!.transformToByteArray());
+    const wantSlice = fullExpected.subarray(boundaryStart, boundaryEnd + 1);
+    savescum.always("s3_multipart_range_cross_part", slice.equals(wantSlice), {
+      node: n2.nodeId,
+      key,
+      gotLen: slice.length,
+      wantLen: wantSlice.length,
+    });
+    if (slice.equals(wantSlice)) savescum.reachable("s3_multipart_range_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("GetObject(mpu-range)", n2, httpStatusOf(err), err);
+  }
+
+  // 2. AbortMultipartUpload flow.
+  try {
+    const abInit = await n2.client.send(
+      new CreateMultipartUploadCommand({ Bucket: DATA_BUCKET, Key: abortKey }),
+      { abortSignal: abortSignal() }
+    );
+    if (abInit.UploadId) {
+      await n1.client.send(
+        new UploadPartCommand({
+          Bucket: DATA_BUCKET,
+          Key: abortKey,
+          UploadId: abInit.UploadId,
+          PartNumber: 1,
+          Body: Buffer.from("aborted-part-bytes"),
+        }),
+        { abortSignal: abortSignal() }
+      );
+      await n3.client.send(
+        new AbortMultipartUploadCommand({
+          Bucket: DATA_BUCKET,
+          Key: abortKey,
+          UploadId: abInit.UploadId,
+        }),
+        { abortSignal: abortSignal() }
+      );
+      savescum.reachable("s3_multipart_aborted");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("AbortMultipartUpload", n3, httpStatusOf(err), err);
+  }
+}
+
+async function doRangeReadChecks(node: NodeTarget): Promise<void> {
+  // Pick any clean confirmed present key (no indeterminate mutations), or fall back to sentinel.
+  let targetKey = SENTINEL_KEY;
+  let targetPayload = SENTINEL_BODY;
+  for (const [k, t] of keyTrackers.entries()) {
+    if (t.confirmed.kind === "present" && t.indeterminate.size === 0) {
+      targetKey = k;
+      targetPayload = t.confirmed.payload;
+      break;
+    }
+  }
+  const buf = Buffer.from(targetPayload, "utf8");
+  const endPos = Math.min(15, buf.length - 1);
+
+  try {
+    const res = await node.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: targetKey, Range: `bytes=0-${endPos}` }),
+      { abortSignal: abortSignal() }
+    );
+    const got = Buffer.from(await res.Body!.transformToByteArray());
+    const expected = buf.subarray(0, endPos + 1);
+    const expectedCr = `bytes 0-${endPos}/${buf.length}`;
+    savescum.always(
+      "s3_range_206_exact",
+      got.equals(expected) && res.ContentRange === expectedCr,
+      { node: node.nodeId, key: targetKey, gotCr: res.ContentRange, expectedCr }
+    );
+    savescum.reachable("s3_range_206_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("GetObject(Range-206)", node, httpStatusOf(err), err);
+  }
+
+  // Unsatisfiable range MUST return 416 InvalidRange!
+  try {
+    await node.client.send(
+      new GetObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: targetKey,
+        Range: `bytes=${buf.length + 100}-${buf.length + 200}`,
+      }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_range_416_enforced", false, {
+      node: node.nodeId,
+      key: targetKey,
+      reason: "Out-of-bounds Range returned 200/206 instead of 416",
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(Range-416)", node, st, err);
+    if (st === 416) {
+      savescum.reachable("s3_range_416_ok");
+    }
+  }
+}
+
+async function doCopyObjectCheck(): Promise<void> {
+  let srcKey = SENTINEL_KEY;
+  let srcBody = SENTINEL_BODY;
+  let srcEtag = md5Etag(SENTINEL_BODY);
+  for (const [k, t] of keyTrackers.entries()) {
+    if (t.confirmed.kind === "present" && t.indeterminate.size === 0) {
+      srcKey = k;
+      srcBody = t.confirmed.payload;
+      srcEtag = t.confirmed.etag;
+      break;
+    }
+  }
+  copySeq += 1;
+  const dstKey = `copy/c-${copySeq}.dat`;
+  const writer = pickNode();
+  const reader = pickNode(writer.index);
+
+  try {
+    const cp = await writer.client.send(
+      new CopyObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: dstKey,
+        CopySource: `${DATA_BUCKET}/${srcKey}`,
+      }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_copy_object_etag", cp.CopyObjectResult?.ETag === srcEtag, {
+      node: writer.nodeId,
+      dstKey,
+      got: cp.CopyObjectResult?.ETag,
+      expected: srcEtag,
+    });
+    savescum.reachable("s3_copy_object_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("CopyObject", writer, httpStatusOf(err), err);
+    return;
+  }
+
+  try {
+    const got = await reader.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: dstKey }),
+      { abortSignal: abortSignal() }
+    );
+    const body = (await got.Body?.transformToString()) ?? "";
+    savescum.always("s3_copy_object_exact", body === srcBody && got.ETag === srcEtag, {
+      node: reader.nodeId,
+      dstKey,
+      gotEtag: got.ETag,
+      expectedEtag: srcEtag,
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(copy)", reader, st, err);
+    if (st === 404) {
+      savescum.always("s3_copy_object_durable", false, { node: reader.nodeId, dstKey });
+    }
+  }
+}
+
+async function doDeleteObjectsBatchCheck(): Promise<void> {
+  batchSeq += 1;
+  const k1 = `batch/b-${batchSeq}-1.txt`;
+  const k2 = `batch/b-${batchSeq}-2.txt`;
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+
+  try {
+    await n1.client.send(
+      new PutObjectCommand({ Bucket: DATA_BUCKET, Key: k1, Body: "batch-1" }),
+      { abortSignal: abortSignal() }
+    );
+    await n1.client.send(
+      new PutObjectCommand({ Bucket: DATA_BUCKET, Key: k2, Body: "batch-2" }),
+      { abortSignal: abortSignal() }
+    );
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(batch-setup)", n1, httpStatusOf(err), err);
+    return;
+  }
+
+  try {
+    const del = await n2.client.send(
+      new DeleteObjectsCommand({
+        Bucket: DATA_BUCKET,
+        Delete: { Objects: [{ Key: k1 }, { Key: k2 }] },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const delKeys = new Set((del.Deleted ?? []).map((d) => d.Key));
+    const ok = delKeys.has(k1) && delKeys.has(k2) && (del.Errors ?? []).length === 0;
+    savescum.always("s3_delete_objects_response_ok", ok, {
+      node: n2.nodeId,
+      deleted: Array.from(delKeys),
+      errors: del.Errors ?? [],
+    });
+    if (ok) savescum.reachable("s3_delete_objects_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("DeleteObjects", n2, httpStatusOf(err), err);
+    return;
+  }
+
+  // Verify deleted keys return 404 on another node.
+  const n3 = pickNode(n2.index);
+  for (const k of [k1, k2]) {
+    try {
+      await n3.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: k }),
+        { abortSignal: abortSignal() }
+      );
+      savescum.always("s3_delete_objects_no_resurrection", false, {
+        node: n3.nodeId,
+        key: k,
+      });
+    } catch (err) {
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("GetObject(after-batch-del)", n3, st, err);
+    }
+  }
+}
+
+async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<void> {
+  const path = `/${DATA_BUCKET}/${SENTINEL_KEY}`;
+
+  // 1. Invalid SigV4 signature MUST be rejected with 403 SignatureDoesNotMatch (NEVER 2xx!).
+  const badHdrs = buildSigV4Headers({
+    method: "GET",
+    path,
+    hostHeader: node.hostHeader,
+    date: new Date(),
+    secretKey: "definitely-wrong-secret-key",
+  });
+  const badRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: path,
+    headers: badHdrs,
+  });
+  if (badRes !== null && badRes.status !== 503) {
+    savescum.always("s3_sigv4_rejects_bad_signature", badRes.status === 403, {
+      node: node.nodeId,
+      status: badRes.status,
+    });
+    if (badRes.status === 403) savescum.reachable("s3_sigv4_bad_sig_403");
+  }
+
+  // 2. Deliberately skewed timestamp (year 2020) MUST be rejected with 403 RequestTimeTooSkewed!
+  const oldDate = new Date("2020-01-01T00:00:00Z");
+  const skewHdrs = buildSigV4Headers({
+    method: "GET",
+    path,
+    hostHeader: node.hostHeader,
+    date: oldDate,
+  });
+  const skewRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: path,
+    headers: skewHdrs,
+  });
+  if (skewRes !== null && skewRes.status !== 503) {
+    const txt = skewRes.body.toString("utf8");
+    savescum.always(
+      "s3_sigv4_rejects_skewed_time",
+      skewRes.status === 403 && txt.includes("RequestTimeTooSkewed"),
+      { node: node.nodeId, status: skewRes.status, body: txt.slice(0, 120) }
+    );
+    if (skewRes.status === 403) savescum.reachable("s3_sigv4_clock_skew_403");
+  }
+
+  // 3. Valid presigned GET URL -> 200 with exact sentinel body (or 403 if node clock jumped!).
+  const pq = buildPresignedQuery({
+    method: "GET",
+    path,
+    hostHeader: node.hostHeader,
+    date: new Date(),
+    expiresSec: 120,
+  });
+  const preRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: `${path}?${pq}`,
+    headers: { Host: node.hostHeader },
+  });
+  if (preRes !== null && preRes.status === 200) {
+    const body = preRes.body.toString("utf8");
+    savescum.always("s3_presigned_get_exact", body === SENTINEL_BODY, {
+      node: node.nodeId,
+      got: body,
+    });
+    if (body === SENTINEL_BODY) savescum.reachable("s3_presigned_get_ok");
+  }
+
+  // 4. Expired presigned GET URL -> MUST return 403 (never 200!).
+  const expQ = buildPresignedQuery({
+    method: "GET",
+    path,
+    hostHeader: node.hostHeader,
+    date: oldDate,
+    expiresSec: 60,
+  });
+  const expRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: `${path}?${expQ}`,
+    headers: { Host: node.hostHeader },
+  });
+  if (expRes !== null && expRes.status !== 503) {
+    savescum.always("s3_presigned_expired_rejected", expRes.status === 403, {
+      node: node.nodeId,
+      status: expRes.status,
+    });
+    if (expRes.status === 403) savescum.reachable("s3_presigned_expired_403");
+  }
+
+  // 5. Virtual-hosted-style GET (`Host: sanguine-data.s3.localhost:9000`, path `/sentinel/keep.txt`).
+  const vhostHeader = `${DATA_BUCKET}.s3.localhost:${node.port}`;
+  const vpath = `/${SENTINEL_KEY}`;
+  const vhHdrs = buildSigV4Headers({
+    method: "GET",
+    path: vpath,
+    hostHeader: vhostHeader,
+    date: new Date(),
+  });
+  const vhRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: vpath,
+    headers: vhHdrs,
+  });
+  if (vhRes !== null && vhRes.status === 200) {
+    const body = vhRes.body.toString("utf8");
+    savescum.always("s3_vhost_routing_ok", body === SENTINEL_BODY, {
+      node: node.nodeId,
+      got: body,
+    });
+    if (body === SENTINEL_BODY) savescum.reachable("s3_vhost_get_ok");
+  }
+}
+
+async function doLargeObjectRoundtrip(): Promise<void> {
+  if (largeDone) return;
+  const key = "large/big.bin";
+  // 1.1 MiB payload (> 1 MiB) with deterministic content.
+  const chunk = Buffer.from("SANGUINE-LARGE-1MIB-BLOCK-0123456789abcdef\n", "utf8");
+  const repeats = Math.ceil(1_150_000 / chunk.length);
+  const payload = Buffer.concat(Array.from({ length: repeats }, () => chunk)).subarray(0, 1_150_000);
+  const expectedEtag = md5Etag(payload);
+  const expectedSha = sha256Hex(payload);
+
+  const writer = pickNode();
+  const reader = pickNode(writer.index);
+
+  try {
+    const put = await writer.client.send(
+      new PutObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        Body: payload,
+        ContentType: "application/octet-stream",
+      }),
+      { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+    );
+    savescum.always("s3_large_put_etag", put.ETag === expectedEtag, {
+      node: writer.nodeId,
+      got: put.ETag,
+      expected: expectedEtag,
+    });
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(large)", writer, httpStatusOf(err), err);
+    return;
+  }
+
+  try {
+    const got = await reader.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+      { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
+    );
+    const bytes = Buffer.from(await got.Body!.transformToByteArray());
+    const ok = bytes.length === payload.length && sha256Hex(bytes) === expectedSha;
+    savescum.always("s3_large_object_roundtrip", ok, {
+      node: reader.nodeId,
+      gotLen: bytes.length,
+      expectedLen: payload.length,
+    });
+    if (ok) {
+      largeDone = true;
+      savescum.reachable("s3_large_object_ok");
+    }
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(large)", reader, st, err);
+    if (st === 404) {
+      savescum.always("s3_large_object_durable", false, { node: reader.nodeId, key });
+    }
+  }
+}
+
+// ============================================================================
+// Main Driver Entrypoint with Swarm Feature Subsetting
+// ============================================================================
+
+const features = savescum.swarmFeatures(
+  [
+    "core_kv",
+    "conditional_cas",
+    "multipart",
+    "range_reads",
+    "copy_object",
+    "delete_objects",
+    "sigv4_and_presigned",
+    "large_objects",
+  ] as const,
+  { minActive: 4, defaultProbability: 0.7, allOnProbability: 0.35 }
+);
+
 await waitForClusterReady();
 savescum.setupComplete();
 await savescum.flush();
 savescum.reachable("all_three_nodes_ready");
 await savescum.flush();
-console.log("driver: setupComplete sent; starting distributed 3-node S3 linearizability & durability loop");
+console.log(
+  `driver: setupComplete sent; active M3 swarm features=${JSON.stringify(features)}`
+);
 
 let round = 0;
 while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
@@ -728,42 +1674,71 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
     }
   }
 
-  // 2. Pick a deterministic key and writer node, perform PUT, then immediately verify
-  //    linearizable GET & HEAD from a DIFFERENT node (cross-node linearizability + forwarding).
-  const key = keyNames[savescum.randomInt(keyNames.length)]!;
-  const writerNode = pickNode();
-  const readerNode = pickNode(writerNode.index);
+  // 2. Build weighted action pool from active swarm features.
+  const actions: Array<() => Promise<void>> = [];
 
-  const action = savescum.randomInt(10);
-  if (action < 5) {
-    // PUT -> cross-node GET -> HEAD
-    const committed = await doPutObject(writerNode, key);
-    if (committed) {
-      await doGetAndVerify(readerNode, key, writerNode.index);
-      await doHeadAndVerify(pickNode(), key);
-    } else {
-      // Even after an ambiguous PUT, verify GET on another node returns only allowed atomic state!
-      await doGetAndVerify(readerNode, key);
-    }
-  } else if (action < 7) {
-    // DELETE -> cross-node GET (no delete resurrection!)
-    const deleted = await doDeleteObject(writerNode, key);
-    if (deleted) {
-      await doGetAndVerify(readerNode, key, writerNode.index);
-    } else {
-      await doGetAndVerify(readerNode, key);
-    }
-  } else if (action < 9) {
-    // Consistent ListObjectsV2 across arbitrary node + random spot GET.
-    await doListObjectsAndVerify(pickNode());
-    await doGetAndVerify(pickNode(), keyNames[savescum.randomInt(keyNames.length)]!);
-  } else {
-    // BucketNotEmpty (409), duplicate CreateBucket (409), and ephemeral bucket lifecycle.
-    await doBucketNotEmptyAndConflictChecks(pickNode());
+  if (features.core_kv) {
+    actions.push(async () => {
+      const key = keyNames[savescum.randomInt(keyNames.length)]!;
+      const writerNode = pickNode();
+      const readerNode = pickNode(writerNode.index);
+      const committed = await doPutObject(writerNode, key);
+      if (committed) {
+        await doGetAndVerify(readerNode, key, writerNode.index);
+        await doHeadAndVerify(pickNode(), key);
+      } else {
+        await doGetAndVerify(readerNode, key);
+      }
+    });
+    actions.push(async () => {
+      const key = keyNames[savescum.randomInt(keyNames.length)]!;
+      const writerNode = pickNode();
+      const readerNode = pickNode(writerNode.index);
+      const deleted = await doDeleteObject(writerNode, key);
+      if (deleted) {
+        await doGetAndVerify(readerNode, key, writerNode.index);
+      } else {
+        await doGetAndVerify(readerNode, key);
+      }
+    });
+    actions.push(async () => {
+      await doListObjectsAndVerify(pickNode());
+      await doGetAndVerify(pickNode(), keyNames[savescum.randomInt(keyNames.length)]!);
+    });
+    actions.push(async () => {
+      await doBucketNotEmptyAndConflictChecks(pickNode());
+    });
+  }
+
+  if (features.conditional_cas) {
+    actions.push(async () => doConditionalCasRace());
+  }
+  if (features.multipart) {
+    actions.push(async () => doMultipartUploadFlow());
+  }
+  if (features.range_reads) {
+    actions.push(async () => doRangeReadChecks(pickNode()));
+  }
+  if (features.copy_object) {
+    actions.push(async () => doCopyObjectCheck());
+  }
+  if (features.delete_objects) {
+    actions.push(async () => doDeleteObjectsBatchCheck());
+  }
+  if (features.sigv4_and_presigned) {
+    actions.push(async () => doSigV4PresignedAndVhostChecks(pickNode()));
+  }
+  if (features.large_objects && !largeDone) {
+    actions.push(async () => doLargeObjectRoundtrip());
+  }
+
+  if (actions.length > 0) {
+    const chosen = actions[savescum.randomInt(actions.length)]!;
+    await chosen();
   }
 
   await savescum.flush();
   await Bun.sleep(25);
 }
 
-console.log(`driver: completed ${round} distributed rounds cleanly`);
+console.log(`driver: completed ${round} distributed M3 rounds cleanly`);

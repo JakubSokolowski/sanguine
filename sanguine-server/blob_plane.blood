@@ -12,17 +12,39 @@ pub fn replicate_blob_quorum_shared(
     peers: Vec<PeerInfo>,
     payload_shared: std.sync.Shared<Vec<u8>>,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    prehashed: Option<(str, str, u64)> = .None,
 ) -> Result<sanguine_store.BlobMeta, sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
-    let (digest, etag, size): (str, str, u64) =
-        std.sync.Shared.with<Vec<u8>, (str, str, u64)>(payload_shared, { bytes =>
+    let (digest, etag, size): (str, str, u64) = match prehashed {
+        .Some(triple) => triple,
+        .None => std.sync.Shared.with<Vec<u8>, (str, str, u64)>(payload_shared, { bytes =>
             (
                 sanguine_core.sha256_hex(bytes.view_of()),
                 sanguine_core.etag_from_bytes(bytes.view_of()),
                 bytes.len(),
             )
-        })
+        }),
+    }
     let cluster_size: u64 = peers.len() + 1u64
     let need_acks: u64 = sanguine_raft.quorum_size(cluster_size)
+
+    if peers.is_empty() {
+        let local_ok: bool = std.sync.Shared.with<Vec<u8>, bool>(payload_shared, { bytes =>
+            try {
+                let _ = sanguine_store.put_blob_prehashed_at(blobs_dir, digest, etag, bytes.view_of())?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+        })
+        return if local_ok {
+            .Ok(sanguine_store.BlobMeta { digest: digest.clone(), size, etag: etag.clone() })
+        } else {
+            .Err(.ServiceUnavailable)
+        }
+    }
 
     let acks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
 
@@ -68,7 +90,7 @@ pub fn replicate_blob_quorum_shared(
 
         let local_ok: bool = std.sync.Shared.with<Vec<u8>, bool>(payload_shared, { bytes =>
             try {
-                let _ = sanguine_store.put_blob_at(blobs_dir, bytes.view_of())?
+                let _ = sanguine_store.put_blob_prehashed_at(blobs_dir, digest, etag, bytes.view_of())?
                 true
             } catch {
                 err => {
@@ -90,7 +112,7 @@ pub fn replicate_blob_quorum_shared(
 
     let total_acks: u64 = acks.load(std.sync.Ordering.Acquire)
     if total_acks >= need_acks {
-        .Ok(sanguine_store.BlobMeta { digest, size, etag })
+        .Ok(sanguine_store.BlobMeta { digest: digest.clone(), size, etag: etag.clone() })
     } else {
         .Err(.ServiceUnavailable)
     }
@@ -176,6 +198,16 @@ priv fn store_shard_on_node(
     }
 }
 
+priv struct EcShardPutJob {
+    target_idx: u64,
+    sh_idx: u64,
+    host: str,
+    cached_ip: Option<std.sys.Ipv4Addr>,
+    port: u16,
+    digest: str,
+    data: Vec<u8>,
+}
+
 pub fn replicate_ec_quorum_shared(
     self_id: u64,
     blobs_dir: str,
@@ -185,7 +217,7 @@ pub fn replicate_ec_quorum_shared(
     payload_shared: std.sync.Shared<Vec<u8>>,
     pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Result<(sanguine_core.EcShardManifest, str), sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+) -> Result<(sanguine_core.EcShardManifest, str), sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let encoded_res: Result<sanguine_core.EcEncoded, sanguine_core.EcError> =
         std.sync.Shared.with<Vec<u8>, Result<sanguine_core.EcEncoded, sanguine_core.EcError>>(payload_shared, { bytes =>
             sanguine_core.rs_encode(bytes.view_of(), data_shards, parity_shards)
@@ -222,30 +254,101 @@ pub fn replicate_ec_quorum_shared(
         shard_stored_anywhere.push(false)
     }
 
+    let scheduled: Vec<Set<u64>> = []
+    for _ in 0u64..n_nodes {
+        scheduled.push(Set.new())
+    }
+    let local_jobs: Vec<(u64, u64)> = []
+    let remote_jobs: Vec<EcShardPutJob> = []
     let placement_count: u64 = std.num.max<u64>(total_shards, n_nodes)
     for pi in 0u64..placement_count {
-        if is_shutdown(shutdown) {
-            return .Err(.ServiceUnavailable)
-        }
         let sh_idx: u64 = pi % total_shards
         let target_idx: u64 = pi % n_nodes
-        let target_id: u64 = node_ids[target_idx]
-        if node_shards[target_idx].contains(sh_idx) {
+        if scheduled[target_idx].contains(sh_idx) {
             continue
         }
-        let ok: bool = store_shard_on_node(
-            self_id,
-            blobs_dir,
-            peers,
-            target_id,
-            encoded.manifest.shard_digests[sh_idx],
-            encoded.shards[sh_idx].view_of(),
-            shutdown,
-        )
-        if ok {
-            let _ = node_shards[target_idx].insert(sh_idx)
-            shard_stored_anywhere[sh_idx] = true
+        let _ = scheduled[target_idx].insert(sh_idx)
+        let target_id: u64 = node_ids[target_idx]
+        if target_id == self_id {
+            local_jobs.push((target_idx, sh_idx))
+        } else if find_peer_info(peers, target_id) is .Some(p) {
+            remote_jobs.push(EcShardPutJob {
+                target_idx,
+                sh_idx,
+                host: p.host.clone(),
+                cached_ip: p.cached_ip,
+                port: p.port,
+                digest: encoded.manifest.shard_digests[sh_idx].clone(),
+                data: encoded.shards[sh_idx].clone(),
+            })
         }
+    }
+
+    let remote_count: u64 = remote_jobs.len()
+    let jobs_shared: std.sync.Shared<std.sync.Mutex<Vec<EcShardPutJob>>> =
+        std.sync.Shared.new_mutex<Vec<EcShardPutJob>>(move remote_jobs)
+    defer { std.sync.Shared.release_mutex<Vec<EcShardPutJob>>(move jobs_shared) }
+
+    scope {
+        let peer_tasks: Vec<std.tasks.Task<Option<(u64, u64)>, std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<Option<(u64, u64)>, std.tasks.NoError>>()
+        for _ in 0u64..remote_count {
+            let t: std.tasks.Task<Option<(u64, u64)>, std.tasks.NoError> = fork {
+                let jb: std.sync.Shared<std.sync.Mutex<Vec<EcShardPutJob>>> = jobs_shared.share()
+                defer { std.sync.Shared.release_mutex<Vec<EcShardPutJob>>(move jb) }
+                let sd: std.sync.Shared<std.sync.Atomic<bool>> = shutdown.share()
+                defer { std.sync.Shared.release_atomic<bool>(move sd) }
+                let taken: Option<EcShardPutJob> =
+                    std.sync.Shared.with_mutex<Vec<EcShardPutJob>, Option<EcShardPutJob>>(jb, { mut q =>
+                        try { .Some(q.pop()?) } catch { NotFound { .. } => .None }
+                    })
+                let res: Option<(u64, u64)> = match move taken {
+                    .Some(EcShardPutJob { target_idx, sh_idx, host, cached_ip, port, digest, data }) => {
+                        if !is_shutdown(sd) && put_blob_to_peer(host, cached_ip, port, digest, data.view_of(), sd) {
+                            .Some((target_idx, sh_idx))
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+                res
+            }
+            peer_tasks.push_linear(move t)
+        }
+
+        for (target_idx, sh_idx) in local_jobs {
+            if is_shutdown(shutdown) {
+                break
+            }
+            let ok: bool = try {
+                let _ = sanguine_store.put_blob_verified_at(
+                    blobs_dir,
+                    encoded.manifest.shard_digests[sh_idx],
+                    encoded.shards[sh_idx].view_of(),
+                )?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+            if ok {
+                let _ = node_shards[target_idx].insert(sh_idx)
+                shard_stored_anywhere[sh_idx] = true
+            }
+        }
+
+        for t in move peer_tasks {
+            if std.tasks.Task.join_ok<Option<(u64, u64)>>(move t) is .Some((target_idx, sh_idx)) {
+                let _ = node_shards[target_idx].insert(sh_idx)
+                shard_stored_anywhere[sh_idx] = true
+            }
+        }
+    }
+    if is_shutdown(shutdown) {
+        return .Err(.ServiceUnavailable)
     }
 
     let all_primary_ok: bool = n_nodes >= total_shards

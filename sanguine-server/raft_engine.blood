@@ -1,14 +1,60 @@
 namespace sanguine_server
 
+priv const MAX_PROPOSE_BATCH: u64 = 64u64
+priv const MAX_READ_BATCH: u64 = 64u64
+
 priv fn make_raft_config(raft_id: u64) -> sanguine_raft.RaftConfig {
     sanguine_raft.RaftConfig {
         id: raft_id,
         election_timeout_min: 6u64,
         election_timeout_max: 12u64,
         heartbeat_interval: 2u64,
-        max_entries_per_append: 64u64,
+        max_entries_per_append: 256u64,
         bugs: sanguine_raft.RaftBugs.none(),
     }
+}
+
+priv fn set_fast_read_ready(
+    fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    val: bool,
+) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fast_read_ready, { a =>
+        a.store(val, std.sync.Ordering.Release)
+    })
+}
+
+priv fn sync_fast_read_ready(
+    fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    raft: sanguine_raft.RaftNode,
+    needs_reopen: bool,
+) {
+    let ready: bool = !needs_reopen
+        && raft.role == .Leader
+        && raft.config.is_single_voter(raft.cfg.id)
+        && raft.leader_noop_index > 0u64
+        && raft.applied_index >= raft.leader_noop_index
+    set_fast_read_ready(fast_read_ready, ready)
+}
+
+priv fn pop_front_linear_event(mut q: Vec<RaftEvent>) -> Option<RaftEvent> {
+    if q.is_empty() {
+        return .None
+    }
+    let old: Vec<RaftEvent> = std.mem.replace<Vec<RaftEvent>>(mut q, Vec.new_linear<RaftEvent>())
+    let first: Option<RaftEvent> = .None
+    let rest: Vec<RaftEvent> = Vec.new_linear<RaftEvent>()
+    for ev in move old {
+        match move first {
+            .None => { first = .Some(move ev) },
+            .Some(kept) => {
+                first = .Some(move kept)
+                rest.push_linear(move ev)
+            },
+        }
+    }
+    let prev: Vec<RaftEvent> = std.mem.replace<Vec<RaftEvent>>(mut q, move rest)
+    prev.drain_with { move ev => release_raft_event(move ev) }
+    first
 }
 
 @overflow(wrap)
@@ -280,12 +326,14 @@ priv fn replace_pending_reads(mut dst: Vec<PendingRead>, move src: Vec<PendingRe
 
 priv fn try_reopen_raft_store(
     mut raft: sanguine_raft.RaftNode,
-    mut s3: sanguine_core.S3State,
+    shared_s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
+    fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
     mut store: sanguine_store.LocalStore,
     initial_config: sanguine_raft.ClusterConfig,
     mut rng_state: u64,
     context: str,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    set_fast_read_ready(fast_read_ready, false)
     let reopened: Option<(sanguine_store.LocalStore, sanguine_store.RecoveredRaftState)> = try {
         .Some(sanguine_store.LocalStore.open(store.data_dir)?)
     } catch {
@@ -306,7 +354,9 @@ priv fn try_reopen_raft_store(
                 move rec.log,
                 rand_seed,
             )
-            s3 = move restored_s3
+            std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(shared_s3, { mut s3_slot =>
+                s3_slot = move restored_s3
+            })
             return true
         }
     }
@@ -315,7 +365,8 @@ priv fn try_reopen_raft_store(
 
 priv fn process_step_output(
     mut raft: sanguine_raft.RaftNode,
-    mut s3: sanguine_core.S3State,
+    shared_s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
+    fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
     mut store: sanguine_store.LocalStore,
     initial_config: sanguine_raft.ClusterConfig,
     peers_out: Vec<PeerOutbound>,
@@ -333,6 +384,9 @@ priv fn process_step_output(
     mut rng_state: u64,
     move out: sanguine_raft.StepOutput,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if raft.role != .Leader || !raft.config.is_single_voter(raft.cfg.id) {
+        set_fast_read_ready(fast_read_ready, false)
+    }
     let persist_ok: bool = true
     let installed_s3_opt: Option<sanguine_core.S3State> = .None
 
@@ -353,6 +407,7 @@ priv fn process_step_output(
 
     if persist_ok {
         if out.install_snapshot is .Some(snap) {
+            set_fast_read_ready(fast_read_ready, false)
             if restore_s3_from_snapshot(.Some(snap.clone())) is .Some(decoded_s3) {
                 let snap_ok: bool = try {
                     store.save_snapshot_and_compact(snap, raft.log)?
@@ -390,17 +445,20 @@ priv fn process_step_output(
     }
 
     if !persist_ok {
+        set_fast_read_ready(fast_read_ready, false)
         abort_all_pending_writes(mut pending_writes, 0u8, .None)
         abort_all_pending_configs(mut pending_configs, 0u8, .None)
         abort_all_pending_reads(mut pending_reads, 0u8, .None)
-        if try_reopen_raft_store(mut raft, mut s3, mut store, initial_config, mut rng_state, "reopen") {
+        if try_reopen_raft_store(mut raft, shared_s3, fast_read_ready, mut store, initial_config, mut rng_state, "reopen") {
             return false
         }
         return true
     }
 
     if move installed_s3_opt is .Some(new_s3) {
-        s3 = move new_s3
+        std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(shared_s3, { mut s3_slot =>
+            s3_slot = move new_s3
+        })
     }
 
     send_envelopes_to_peers(peers_out, meta, dyn_out, move out.messages)
@@ -412,52 +470,74 @@ priv fn process_step_output(
     }
 
     let max_applied: u64 = raft.applied_index
-    for entry in out.committed_entries {
-        if entry.index <= raft.applied_index {
-            continue
-        }
-        if entry.index > max_applied {
-            max_applied = entry.index
-        }
-        let apply_res_opt: Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>> =
-            if entry.kind == .Normal && entry.data.len() > 0u64 {
-                let cmd_opt: Option<sanguine_core.S3Command> = try {
-                    .Some(sanguine_core.decode_s3_command(entry.data.view_of())?)
-                } catch {
-                    sanguine_core.CommandCodecError.Truncated => .None,
-                    sanguine_core.CommandCodecError.InvalidTag => .None,
-                    sanguine_core.CommandCodecError.InvalidUtf8 => .None,
-                }
-                if cmd_opt is .Some(cmd) {
-                    .Some(s3.apply(move cmd))
+    if !out.committed_entries.is_empty() {
+        let decoded_batch: Vec<(u64, u64, Option<sanguine_core.S3Command>)> =
+            Vec.with_capacity<(u64, u64, Option<sanguine_core.S3Command>)>(out.committed_entries.len())
+        for entry in out.committed_entries {
+            if entry.index <= raft.applied_index {
+                continue
+            }
+            if entry.index > max_applied {
+                max_applied = entry.index
+            }
+            let cmd_opt: Option<sanguine_core.S3Command> =
+                if entry.kind == .Normal && entry.data.len() > 0u64 {
+                    try {
+                        .Some(sanguine_core.decode_s3_command(entry.data.view_of())?)
+                    } catch {
+                        sanguine_core.CommandCodecError.Truncated => .None,
+                        sanguine_core.CommandCodecError.InvalidTag => .None,
+                        sanguine_core.CommandCodecError.InvalidUtf8 => .None,
+                    }
                 } else {
                     .None
                 }
-            } else {
-                .None
-            }
+            decoded_batch.push((entry.index, entry.term, move cmd_opt))
+        }
 
-        let kept_w: Vec<PendingWrite> = Vec.new_linear<PendingWrite>()
-        let old_w: Vec<PendingWrite> =
-            std.mem.replace<Vec<PendingWrite>>(mut pending_writes, Vec.new_linear<PendingWrite>())
-        for w in move old_w {
-            let PendingWrite { log_index, term, reply } = move w
-            if log_index == entry.index {
-                let outcome: ProposeOutcome = if term == entry.term {
-                    match apply_res_opt {
-                        .Some(r) => .Applied(r.clone()),
-                        .None => .Unavailable,
+        if !decoded_batch.is_empty() {
+            let applied_results: Vec<(u64, u64, Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>)> =
+                std.sync.Shared.with_mutex<
+                    sanguine_core.S3State,
+                    Vec<(u64, u64, Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>)>,
+                >(shared_s3, { mut s3_ref =>
+                    let out_res: Vec<(u64, u64, Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>)> =
+                        Vec.with_capacity<(u64, u64, Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>)>(decoded_batch.len())
+                    for (e_idx, e_term, cmd_opt) in move decoded_batch {
+                        let res_opt: Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>> =
+                            match move cmd_opt {
+                                .Some(cmd) => .Some(s3_ref.apply(move cmd)),
+                                .None => .None,
+                            }
+                        out_res.push((e_idx, e_term, move res_opt))
                     }
-                } else {
-                    .NotLeader { leader_hint: raft.leader_id }
+                    out_res
+                })
+
+            for (e_idx, e_term, apply_res_opt) in move applied_results {
+                let kept_w: Vec<PendingWrite> = Vec.new_linear<PendingWrite>()
+                let old_w: Vec<PendingWrite> =
+                    std.mem.replace<Vec<PendingWrite>>(mut pending_writes, Vec.new_linear<PendingWrite>())
+                for w in move old_w {
+                    let PendingWrite { log_index, term, reply } = move w
+                    if log_index == e_idx {
+                        let outcome: ProposeOutcome = if term == e_term {
+                            match apply_res_opt {
+                                .Some(r) => .Applied(r.clone()),
+                                .None => .Unavailable,
+                            }
+                        } else {
+                            .NotLeader { leader_hint: raft.leader_id }
+                        }
+                        let _ = reply.try_send(move outcome)
+                        std.sync.Sink.release<ProposeOutcome>(move reply)
+                    } else {
+                        kept_w.push_linear(PendingWrite { log_index, term, reply: move reply })
+                    }
                 }
-                let _ = reply.try_send(move outcome)
-                std.sync.Sink.release<ProposeOutcome>(move reply)
-            } else {
-                kept_w.push_linear(PendingWrite { log_index, term, reply: move reply })
+                replace_pending_writes(mut pending_writes, move kept_w)
             }
         }
-        replace_pending_writes(mut pending_writes, move kept_w)
     }
 
     if !pending_configs.is_empty() {
@@ -496,20 +576,24 @@ priv fn process_step_output(
         for pr in move old_r {
             let PendingRead { read_id, op, reply } = move pr
             if read_id == rs.read_id {
-                let res: S3ReadOutcome = eval_read_op(s3, op)
-                let pinned: Vec<str> = match res {
-                    .ObjMeta(entry) => {
-                        let digs: Vec<str> = extract_entry_digests(entry)
-                        pin_read_digests(pins, digs)
-                        digs
-                    },
-                    .ObjMetaVersion { entry, .. } => {
-                        let digs: Vec<str> = extract_entry_digests(entry)
-                        pin_read_digests(pins, digs)
-                        digs
-                    },
-                    _ => [],
-                }
+                let (res, pinned): (S3ReadOutcome, Vec<str>) =
+                    std.sync.Shared.with_mutex<sanguine_core.S3State, (S3ReadOutcome, Vec<str>)>(shared_s3, { mut s3_ref =>
+                        let r_out: S3ReadOutcome = eval_read_op(s3_ref, op)
+                        let digs: Vec<str> = match r_out {
+                            .ObjMeta(entry) => {
+                                let d: Vec<str> = extract_entry_digests(entry)
+                                pin_read_digests(pins, d)
+                                d
+                            },
+                            .ObjMetaVersion { entry, .. } => {
+                                let d: Vec<str> = extract_entry_digests(entry)
+                                pin_read_digests(pins, d)
+                                d
+                            },
+                            _ => [],
+                        }
+                        (move r_out, move digs)
+                    })
                 let sent_ok: bool = match reply.try_send(move res) {
                     .Ok(_) => true,
                     .Err(_) => false,
@@ -546,7 +630,10 @@ priv fn process_step_output(
         && raft.applied_index > raft.snapshot_index
         && (raft.applied_index - raft.snapshot_index) >= snapshot_threshold
     {
-        let snap_bytes: Vec<u8> = sanguine_core.encode_s3_state_snapshot(s3)
+        let snap_bytes: Vec<u8> =
+            std.sync.Shared.with_mutex<sanguine_core.S3State, Vec<u8>>(shared_s3, { mut s3_ref =>
+                sanguine_core.encode_s3_state_snapshot(s3_ref)
+            })
         let snap_idx: u64 = raft.applied_index
         let snap_term: u64 = raft.term_at(snap_idx)
         let tail_start: u64 = snap_idx - raft.snapshot_index
@@ -577,6 +664,7 @@ priv fn process_step_output(
         }
     }
 
+    sync_fast_read_ready(fast_read_ready, raft, false)
     false
 }
 
@@ -594,6 +682,8 @@ pub linear struct RaftEngineStart {
     pub active_voters_box: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
     pub pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
     pub obs: SanguineObs,
+    pub s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
+    pub fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
 }
 
 pub linear struct DynamicSenderStart {
@@ -630,6 +720,8 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
         active_voters_box,
         pins,
         obs,
+        s3,
+        fast_read_ready,
     } = move s
     std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
     peers_out.drain_with { move po =>
@@ -644,6 +736,8 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
     std.sync.Shared.release_mutex<Vec<u64>>(move active_voters_box)
     std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
     obs.release()
+    std.sync.Shared.release_mutex<sanguine_core.S3State>(move s3)
+    std.sync.Shared.release_atomic<bool>(move fast_read_ready)
 }
 
 pub fn release_peer_sender_start(move s: PeerSenderStart) {
@@ -667,8 +761,13 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         active_voters_box,
         pins,
         obs,
+        s3: shared_s3,
+        fast_read_ready,
     } = move start
+    let deferred: Vec<RaftEvent> = Vec.new_linear<RaftEvent>()
     defer {
+        set_fast_read_ready(fast_read_ready, false)
+        deferred.drain_with { move ev => release_raft_event(move ev) }
         std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
         peers_out.drain_with { move po =>
             let PeerOutbound { peer_id: _, sink } = move po
@@ -682,14 +781,19 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         std.sync.Shared.release_mutex<Vec<u64>>(move active_voters_box)
         std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
         obs.release()
+        std.sync.Shared.release_mutex<sanguine_core.S3State>(move shared_s3)
+        std.sync.Shared.release_atomic<bool>(move fast_read_ready)
     }
 
     let rng_state: u64 = seed_rng(std.sys.Clock.now(), raft_id)
     let init_rand: u64 = xorshift64(mut rng_state)
-    let s3: sanguine_core.S3State = match restore_s3_from_snapshot(recovered.snapshot) {
+    let init_s3: sanguine_core.S3State = match restore_s3_from_snapshot(recovered.snapshot) {
         .Some(restored) => move restored,
         .None => sanguine_core.S3State.new(),
     }
+    std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(shared_s3, { mut s3_slot =>
+        s3_slot = move init_s3
+    })
     let raft: sanguine_raft.RaftNode = sanguine_raft.RaftNode.recover_with_config(
         make_raft_config(raft_id),
         initial_config,
@@ -726,6 +830,7 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
     let last_tick_ns: u64 = std.sys.Clock.now()
     let needs_reopen: bool = false
     update_status_snapshot(status, active_voters_box, raft, snapshots_taken, snapshots_installed)
+    sync_fast_read_ready(fast_read_ready, raft, needs_reopen)
 
     let running: bool = true
     while running {
@@ -733,209 +838,286 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         let elapsed_ns: u64 = if now_ns >= last_tick_ns { now_ns - last_tick_ns } else { RAFT_TICK_NS }
         let wait_ns: u64 = if elapsed_ns >= RAFT_TICK_NS { 1_000_000u64 } else { RAFT_TICK_NS - elapsed_ns }
 
-        match inbox.recv_timeout(wait_ns) {
-            .Ok(ev) => {
-                match move ev {
-                    .Shutdown => {
-                        running = false
-                    },
-                    .GetClusterInfo { reply } => {
-                        let cinfo: ClusterInfo = ClusterInfo {
-                            raft_id: raft.cfg.id,
-                            role: raft.role,
-                            term: raft.current_term,
-                            leader_id: raft.leader_id,
-                            config: raft.config.clone(),
-                            committed_config: raft.committed_config.clone(),
-                            joint_configs_committed: raft.joint_configs_committed,
-                        }
-                        let _ = reply.try_send(move cinfo)
-                        std.sync.Sink.release<ClusterInfo>(move reply)
-                    },
-                    .GetMaintenanceState { stale_cutoff_s, now_ms, lifecycle_day_ms, reply } => {
-                        let ref_set: Set<str> = s3.referenced_blob_digests()
-                        let ref_vec: Vec<str> = Vec.with_capacity<str>(ref_set.len())
+        let next_ev_opt: Option<RaftEvent> = match pop_front_linear_event(mut deferred) {
+            .Some(ev) => .Some(move ev),
+            .None => match inbox.recv_timeout(wait_ns) {
+                .Ok(ev) => .Some(move ev),
+                .Err(.Timeout) => .None,
+                .Err(.Closed) => {
+                    running = false
+                    .None
+                },
+            },
+        }
+
+        if move next_ev_opt is .Some(ev) {
+            match move ev {
+                .Shutdown => {
+                    running = false
+                },
+                .GetClusterInfo { reply } => {
+                    let cinfo: ClusterInfo = ClusterInfo {
+                        raft_id: raft.cfg.id,
+                        role: raft.role,
+                        term: raft.current_term,
+                        leader_id: raft.leader_id,
+                        config: raft.config.clone(),
+                        committed_config: raft.committed_config.clone(),
+                        joint_configs_committed: raft.joint_configs_committed,
+                    }
+                    let _ = reply.try_send(move cinfo)
+                    std.sync.Sink.release<ClusterInfo>(move reply)
+                },
+                .GetMaintenanceState { stale_cutoff_s, now_ms, lifecycle_day_ms, reply } => {
+                    let (ref_vec, ec_manifests, has_stale, has_due_lc): (
+                        Vec<str>,
+                        Vec<sanguine_core.EcShardManifest>,
+                        bool,
+                        bool,
+                    ) = std.sync.Shared.with_mutex<
+                        sanguine_core.S3State,
+                        (Vec<str>, Vec<sanguine_core.EcShardManifest>, bool, bool),
+                    >(shared_s3, { mut s3_ref =>
+                        let ref_set: Set<str> = s3_ref.referenced_blob_digests()
+                        let rv: Vec<str> = Vec.with_capacity<str>(ref_set.len())
                         for d in ref_set.items_view() {
-                            ref_vec.push(d.clone())
+                            rv.push(d.clone())
                         }
-                        let ec_manifests: Vec<sanguine_core.EcShardManifest> = s3.referenced_ec_manifests()
-                        let has_stale: bool = stale_cutoff_s > 0u64 && s3.has_stale_multipart_uploads(stale_cutoff_s)
-                        let has_due_lc: bool = now_ms > 0u64 && s3.has_due_lifecycle_work(now_ms, lifecycle_day_ms)
-                        let msnap: MaintenanceSnapshot = MaintenanceSnapshot {
-                            role: raft.role,
-                            leader_id: raft.leader_id,
-                            commit_index: raft.commit_index,
-                            applied_index: raft.applied_index,
-                            has_stale_uploads: has_stale,
-                            has_due_lifecycle: has_due_lc,
-                            referenced_digests: move ref_vec,
-                            ec_manifests: move ec_manifests,
+                        let ecm: Vec<sanguine_core.EcShardManifest> = s3_ref.referenced_ec_manifests()
+                        let hs: bool = stale_cutoff_s > 0u64 && s3_ref.has_stale_multipart_uploads(stale_cutoff_s)
+                        let hdl: bool = now_ms > 0u64 && s3_ref.has_due_lifecycle_work(now_ms, lifecycle_day_ms)
+                        (move rv, move ecm, hs, hdl)
+                    })
+                    let msnap: MaintenanceSnapshot = MaintenanceSnapshot {
+                        role: raft.role,
+                        leader_id: raft.leader_id,
+                        commit_index: raft.commit_index,
+                        applied_index: raft.applied_index,
+                        has_stale_uploads: has_stale,
+                        has_due_lifecycle: has_due_lc,
+                        referenced_digests: move ref_vec,
+                        ec_manifests: move ec_manifests,
+                    }
+                    let _ = reply.try_send(move msnap)
+                    std.sync.Sink.release<MaintenanceSnapshot>(move reply)
+                },
+                .RecvEnvelope(env) => {
+                    if !needs_reopen {
+                        let out: sanguine_raft.StepOutput = raft.step(move env)
+                        needs_reopen = process_step_output(
+                            mut raft,
+                            shared_s3,
+                            fast_read_ready,
+                            mut store,
+                            initial_config,
+                            peers_out,
+                            meta,
+                            dyn_out,
+                            pins,
+                            obs,
+                            snapshot_threshold,
+                            mut snapshots_taken,
+                            mut snapshots_installed,
+                            mut prev_joint_committed,
+                            mut pending_writes,
+                            mut pending_configs,
+                            mut pending_reads,
+                            mut rng_state,
+                            move out,
+                        )
+                    }
+                },
+                .Propose { cmd_bytes, reply } => {
+                    if needs_reopen {
+                        let _ = reply.try_send(.Unavailable)
+                        std.sync.Sink.release<ProposeOutcome>(move reply)
+                    } else {
+                        let batch_cmds: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(8u64)
+                        let batch_replies: Vec<std.sync.Sink<ProposeOutcome>> =
+                            Vec.new_linear<std.sync.Sink<ProposeOutcome>>()
+                        batch_cmds.push(move cmd_bytes)
+                        batch_replies.push_linear(move reply)
+                        while batch_cmds.len() < MAX_PROPOSE_BATCH {
+                            match inbox.try_recv() {
+                                .Ok(extra_ev) => {
+                                    match move extra_ev {
+                                        .Propose { cmd_bytes: cb, reply: r } => {
+                                            batch_cmds.push(move cb)
+                                            batch_replies.push_linear(move r)
+                                        },
+                                        other => {
+                                            deferred.push_linear(move other)
+                                        },
+                                    }
+                                },
+                                .Err(_) => { break },
+                            }
                         }
-                        let _ = reply.try_send(move msnap)
-                        std.sync.Sink.release<MaintenanceSnapshot>(move reply)
-                    },
-                    .RecvEnvelope(env) => {
-                        if !needs_reopen {
-                            let out: sanguine_raft.StepOutput = raft.step(move env)
-                            needs_reopen = process_step_output(
-                                mut raft,
-                                mut s3,
-                                mut store,
-                                initial_config,
-                                peers_out,
-                                meta,
-                                dyn_out,
-                                pins,
-                                obs,
-                                snapshot_threshold,
-                                mut snapshots_taken,
-                                mut snapshots_installed,
-                                mut prev_joint_committed,
-                                mut pending_writes,
-                                mut pending_configs,
-                                mut pending_reads,
-                                mut rng_state,
-                                move out,
-                            )
-                        }
-                    },
-                    .Propose { cmd_bytes, reply } => {
-                        if needs_reopen {
-                            let _ = reply.try_send(.Unavailable)
-                            std.sync.Sink.release<ProposeOutcome>(move reply)
-                        } else {
-                            match raft.propose(move cmd_bytes) {
-                                .Ok((idx, out)) => {
+                        match raft.propose_batch(move batch_cmds) {
+                            .Ok((indices, out)) => {
+                                let i: u64 = 0u64
+                                for rep in move batch_replies {
                                     pending_writes.push_linear(PendingWrite {
-                                        log_index: idx,
+                                        log_index: indices[i],
                                         term: raft.current_term,
-                                        reply: move reply,
+                                        reply: move rep,
                                     })
-                                    needs_reopen = process_step_output(
-                                        mut raft,
-                                        mut s3,
-                                        mut store,
-                                        initial_config,
-                                        peers_out,
-                                        meta,
-                                        dyn_out,
-                                        pins,
-                                        obs,
-                                        snapshot_threshold,
-                                        mut snapshots_taken,
-                                        mut snapshots_installed,
-                                        mut prev_joint_committed,
-                                        mut pending_writes,
-                                        mut pending_configs,
-                                        mut pending_reads,
-                                        mut rng_state,
-                                        out.clone(),
-                                    )
+                                    i += 1u64
+                                }
+                                needs_reopen = process_step_output(
+                                    mut raft,
+                                    shared_s3,
+                                    fast_read_ready,
+                                    mut store,
+                                    initial_config,
+                                    peers_out,
+                                    meta,
+                                    dyn_out,
+                                    pins,
+                                    obs,
+                                    snapshot_threshold,
+                                    mut snapshots_taken,
+                                    mut snapshots_installed,
+                                    mut prev_joint_committed,
+                                    mut pending_writes,
+                                    mut pending_configs,
+                                    mut pending_reads,
+                                    mut rng_state,
+                                    out.clone(),
+                                )
+                            },
+                            .Err(.NotLeader { leader_hint }) => {
+                                for rep in move batch_replies {
+                                    let _ = rep.try_send(.NotLeader { leader_hint })
+                                    std.sync.Sink.release<ProposeOutcome>(move rep)
+                                }
+                            },
+                        }
+                    }
+                },
+                .ProposeConfigChange { new_voters, reply } => {
+                    if needs_reopen {
+                        let _ = reply.try_send(.Unavailable)
+                        std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+                    } else {
+                        set_fast_read_ready(fast_read_ready, false)
+                        match raft.propose_config_change(new_voters) {
+                            .Ok((idx, out)) => {
+                                pending_configs.push_linear(PendingConfigChange {
+                                    joint_index: idx,
+                                    term: raft.current_term,
+                                    reply: move reply,
+                                })
+                                needs_reopen = process_step_output(
+                                    mut raft,
+                                    shared_s3,
+                                    fast_read_ready,
+                                    mut store,
+                                    initial_config,
+                                    peers_out,
+                                    meta,
+                                    dyn_out,
+                                    pins,
+                                    obs,
+                                    snapshot_threshold,
+                                    mut snapshots_taken,
+                                    mut snapshots_installed,
+                                    mut prev_joint_committed,
+                                    mut pending_writes,
+                                    mut pending_configs,
+                                    mut pending_reads,
+                                    mut rng_state,
+                                    out.clone(),
+                                )
+                            },
+                            .Err(.NotLeader { leader_hint }) => {
+                                let _ = reply.try_send(.NotLeader { leader_hint })
+                                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+                            },
+                            .Err(.JointConfigInProgress) => {
+                                let _ = reply.try_send(.JointInProgress)
+                                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+                            },
+                            .Err(.EmptyVoters) => {
+                                let _ = reply.try_send(.InvalidConfig)
+                                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+                            },
+                        }
+                    }
+                },
+                .Read { op, reply } => {
+                    if needs_reopen {
+                        let _ = reply.try_send(.Unavailable)
+                        std.sync.Sink.release<S3ReadOutcome>(move reply)
+                    } else {
+                        let batch_rids: Vec<u64> = Vec.with_capacity<u64>(8u64)
+                        let batch_reads: Vec<PendingRead> = Vec.new_linear<PendingRead>()
+                        let rid0: u64 = next_read_id
+                        next_read_id += 1u64
+                        batch_rids.push(rid0)
+                        batch_reads.push_linear(PendingRead { read_id: rid0, op: move op, reply: move reply })
+                        while batch_rids.len() < MAX_READ_BATCH {
+                            match inbox.try_recv() {
+                                .Ok(extra_ev) => {
+                                    match move extra_ev {
+                                        .Read { op: o, reply: r } => {
+                                            let rid: u64 = next_read_id
+                                            next_read_id += 1u64
+                                            batch_rids.push(rid)
+                                            batch_reads.push_linear(PendingRead {
+                                                read_id: rid,
+                                                op: move o,
+                                                reply: move r,
+                                            })
+                                        },
+                                        other => {
+                                            deferred.push_linear(move other)
+                                        },
+                                    }
                                 },
-                                .Err(.NotLeader { leader_hint }) => {
-                                    let _ = reply.try_send(.NotLeader { leader_hint })
-                                    std.sync.Sink.release<ProposeOutcome>(move reply)
-                                },
+                                .Err(_) => { break },
                             }
                         }
-                    },
-                    .ProposeConfigChange { new_voters, reply } => {
-                        if needs_reopen {
-                            let _ = reply.try_send(.Unavailable)
-                            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-                        } else {
-                            match raft.propose_config_change(new_voters) {
-                                .Ok((idx, out)) => {
-                                    pending_configs.push_linear(PendingConfigChange {
-                                        joint_index: idx,
-                                        term: raft.current_term,
-                                        reply: move reply,
-                                    })
-                                    needs_reopen = process_step_output(
-                                        mut raft,
-                                        mut s3,
-                                        mut store,
-                                        initial_config,
-                                        peers_out,
-                                        meta,
-                                        dyn_out,
-                                        pins,
-                                        obs,
-                                        snapshot_threshold,
-                                        mut snapshots_taken,
-                                        mut snapshots_installed,
-                                        mut prev_joint_committed,
-                                        mut pending_writes,
-                                        mut pending_configs,
-                                        mut pending_reads,
-                                        mut rng_state,
-                                        out.clone(),
-                                    )
-                                },
-                                .Err(.NotLeader { leader_hint }) => {
-                                    let _ = reply.try_send(.NotLeader { leader_hint })
-                                    std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-                                },
-                                .Err(.JointConfigInProgress) => {
-                                    let _ = reply.try_send(.JointInProgress)
-                                    std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-                                },
-                                .Err(.EmptyVoters) => {
-                                    let _ = reply.try_send(.InvalidConfig)
-                                    std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-                                },
-                            }
+                        let rr: Result<sanguine_raft.StepOutput, sanguine_raft.NotLeaderError> =
+                            raft.request_read_batch(batch_rids)
+                        match move rr {
+                            .Ok(out) => {
+                                for pr in move batch_reads {
+                                    pending_reads.push_linear(move pr)
+                                }
+                                needs_reopen = process_step_output(
+                                    mut raft,
+                                    shared_s3,
+                                    fast_read_ready,
+                                    mut store,
+                                    initial_config,
+                                    peers_out,
+                                    meta,
+                                    dyn_out,
+                                    pins,
+                                    obs,
+                                    snapshot_threshold,
+                                    mut snapshots_taken,
+                                    mut snapshots_installed,
+                                    mut prev_joint_committed,
+                                    mut pending_writes,
+                                    mut pending_configs,
+                                    mut pending_reads,
+                                    mut rng_state,
+                                    out.clone(),
+                                )
+                            },
+                            .Err(.NotLeader { leader_hint }) => {
+                                for pr in move batch_reads {
+                                    let PendingRead { read_id: _, op: _, reply: rep } = move pr
+                                    let _ = rep.try_send(.NotLeader { leader_hint })
+                                    std.sync.Sink.release<S3ReadOutcome>(move rep)
+                                }
+                            },
                         }
-                    },
-                    .Read { op, reply } => {
-                        if needs_reopen {
-                            let _ = reply.try_send(.Unavailable)
-                            std.sync.Sink.release<S3ReadOutcome>(move reply)
-                        } else {
-                            let rid: u64 = next_read_id
-                            next_read_id += 1u64
-                            let rr: Result<sanguine_raft.StepOutput, sanguine_raft.NotLeaderError> = raft.request_read(rid)
-                            match move rr {
-                                .Ok(out) => {
-                                    pending_reads.push_linear(PendingRead {
-                                        read_id: rid,
-                                        op: move op,
-                                        reply: move reply,
-                                    })
-                                    needs_reopen = process_step_output(
-                                        mut raft,
-                                        mut s3,
-                                        mut store,
-                                        initial_config,
-                                        peers_out,
-                                        meta,
-                                        dyn_out,
-                                        pins,
-                                        obs,
-                                        snapshot_threshold,
-                                        mut snapshots_taken,
-                                        mut snapshots_installed,
-                                        mut prev_joint_committed,
-                                        mut pending_writes,
-                                        mut pending_configs,
-                                        mut pending_reads,
-                                        mut rng_state,
-                                        out.clone(),
-                                    )
-                                },
-                                .Err(.NotLeader { leader_hint }) => {
-                                    let _ = reply.try_send(.NotLeader { leader_hint })
-                                    std.sync.Sink.release<S3ReadOutcome>(move reply)
-                                },
-                            }
-                        }
-                    },
-                }
-            },
-            .Err(.Timeout) => (),
-            .Err(.Closed) => {
-                running = false
-            },
+                    }
+                },
+            }
         }
 
         let after_ns: u64 = std.sys.Clock.now()
@@ -943,7 +1125,15 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         if running && since_tick >= RAFT_TICK_NS {
             last_tick_ns = after_ns
             if needs_reopen {
-                if try_reopen_raft_store(mut raft, mut s3, mut store, initial_config, mut rng_state, "reopen retry") {
+                if try_reopen_raft_store(
+                    mut raft,
+                    shared_s3,
+                    fast_read_ready,
+                    mut store,
+                    initial_config,
+                    mut rng_state,
+                    "reopen retry",
+                ) {
                     needs_reopen = false
                 }
             } else {
@@ -951,7 +1141,8 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                 let out: sanguine_raft.StepOutput = raft.tick(r_tick)
                 needs_reopen = process_step_output(
                     mut raft,
-                    mut s3,
+                    shared_s3,
+                    fast_read_ready,
                     mut store,
                     initial_config,
                     peers_out,
@@ -973,12 +1164,14 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         }
 
         if needs_reopen {
+            set_fast_read_ready(fast_read_ready, false)
             std.sync.Shared.with_mutex<RaftStatus, ()>(status, { mut st =>
                 st.role = .Follower
                 st.leader_id = .None
             })
         } else {
             update_status_snapshot(status, active_voters_box, raft, snapshots_taken, snapshots_installed)
+            sync_fast_read_ready(fast_read_ready, raft, false)
         }
     }
 }

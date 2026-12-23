@@ -9,3 +9,139 @@ test "init_data_dir persists and reads node marker in MemFs" {
         assert text.contains("boot_ns=")
     }
 }
+
+test "LocalStore persists HardState, WAL append, truncate, and checkpoint recovery" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let (store, rec0) = LocalStore.open("/data")?
+        assert rec0.hard_state == sanguine_raft.HardState { current_term: 0u64, voted_for: .None }
+        assert rec0.log.len() == 0u64
+
+        let hs1: sanguine_raft.HardState = sanguine_raft.HardState { current_term: 3u64, voted_for: .Some(2u64) }
+        store.save_hard_state(hs1)?
+
+        let log: Vec<sanguine_raft.LogEntry> = [
+            sanguine_raft.LogEntry { index: 1u64, term: 1u64, data: std.bytes.of_str("cmd-1") },
+            sanguine_raft.LogEntry { index: 2u64, term: 1u64, data: std.bytes.of_str("cmd-2") },
+        ]
+        store.persist_log(log, 1u64)?
+
+        // Append a third entry.
+        log.push(sanguine_raft.LogEntry { index: 3u64, term: 2u64, data: std.bytes.of_str("cmd-3") })
+        store.persist_log(log, 3u64)?
+
+        // Reopen and verify full WAL replay.
+        let (store2, rec1) = LocalStore.open("/data")?
+        assert rec1.hard_state == hs1
+        assert rec1.log == log
+
+        // Simulate conflicting-term truncation at index 2 and replacement.
+        let truncated: Vec<sanguine_raft.LogEntry> = [
+            sanguine_raft.LogEntry { index: 1u64, term: 1u64, data: std.bytes.of_str("cmd-1") },
+            sanguine_raft.LogEntry { index: 2u64, term: 3u64, data: std.bytes.of_str("cmd-2-new") },
+        ]
+        store2.persist_log(truncated, 2u64)?
+
+        let (store3, rec2) = LocalStore.open("/data")?
+        assert rec2.log == truncated
+
+        // Compact checkpoint and verify clean reopen.
+        store3.compact_log(truncated)?
+        let (_, rec3) = LocalStore.open("/data")?
+        assert rec3.log == truncated
+        assert rec3.checkpoint_seq == 1u64
+        assert rec3.wal_records == 0u64
+    }
+}
+
+test "LocalStore content-addressed blobs, SHA-256 verification, and orphan sweep" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let (store, _) = LocalStore.open("/data")?
+        let payload: Vec<u8> = std.bytes.of_str("hello durable blob world")
+        let meta: BlobMeta = store.put_blob(payload.view_of())?
+        assert meta.size == payload.len()
+        assert meta.digest == sanguine_core.sha256_hex(payload.view_of())
+        assert meta.etag == sanguine_core.etag_from_bytes(payload.view_of())
+        assert store.has_blob(meta.digest)
+
+        let got: Vec<u8> = store.get_blob(meta.digest)?
+        assert got == payload
+
+        // Dedup write of identical bytes succeeds idempotently.
+        let meta2: BlobMeta = store.put_blob_verified(meta.digest, payload.view_of())?
+        assert meta2 == meta
+
+        // Digest mismatch is rejected fail-closed.
+        let bad_put = try {
+            let _ = store.put_blob_verified(meta.digest, std.bytes.of_str("wrong").view_of())?
+            true
+        } catch {
+            StoreError.DigestMismatch => false,
+            StoreError.InvalidDigest => true,
+            StoreError.Io(_) => true,
+            StoreError.CorruptHardState => true,
+            StoreError.CorruptLog => true,
+            StoreError.BlobNotFound => true,
+            StoreError.CorruptBlob => true,
+        }
+        assert !bad_put
+
+        // Create uncommitted .tmp orphans in raft/ and blobs/<shard>/ and verify startup sweep
+        // deletes only .tmp files while keeping committed blobs intact.
+        let shard: str = meta.digest[0u64..2u64].clone()
+        std.sys.Fs.write("/data/raft/orphan.tmp", std.bytes.of_str("partial"))?
+        std.sys.Fs.write("/data/blobs/$shard/uncommitted.tmp", std.bytes.of_str("torn"))?
+
+        let (store2, rec) = LocalStore.open("/data")?
+        assert rec.orphans_swept == 2u64
+        assert !std.sys.Fs.exists("/data/raft/orphan.tmp")?
+        assert !std.sys.Fs.exists("/data/blobs/$shard/uncommitted.tmp")?
+        assert store2.get_blob(meta.digest)? == payload
+
+        // Corrupt the committed blob on disk and verify get_blob fails closed with CorruptBlob.
+        std.sys.Fs.write("/data/blobs/$shard/${meta.digest}", std.bytes.of_str("corrupted-bytes"))?
+        let corrupt_rejected: bool = try {
+            let _ = store2.get_blob(meta.digest)?
+            false
+        } catch {
+            StoreError.CorruptBlob => true,
+            StoreError.BlobNotFound => false,
+            StoreError.InvalidDigest => false,
+            StoreError.DigestMismatch => false,
+            StoreError.CorruptHardState => false,
+            StoreError.CorruptLog => false,
+            StoreError.Io(_) => false,
+        }
+        assert corrupt_rejected
+    }
+}
+
+test "LocalStore recovers cleanly from torn WAL tail bytes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let (store, _) = LocalStore.open("/data")?
+        let log: Vec<sanguine_raft.LogEntry> = [
+            sanguine_raft.LogEntry { index: 1u64, term: 1u64, data: std.bytes.of_str("good-1") },
+        ]
+        store.persist_log(log, 1u64)?
+
+        // Append torn partial bytes to wal.bin simulating a mid-write crash before fsync.
+        let fd: std.os.Fd = std.sys.Fs.open("/data/raft/wal.bin", .Append)?
+        let w_ok: bool = try {
+            std.sys.Fs.write_all(fd, [0x43u8, 0x45u8, 0x52u8, 0x53u8, 0x01u8, 0xffu8, 0x00u8])?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Fs.close(move fd)?
+        assert w_ok
+
+        // Recovery must preserve entry 1 and clean up the torn tail so subsequent appends work.
+        let (store2, rec) = LocalStore.open("/data")?
+        assert rec.log == log
+
+        log.push(sanguine_raft.LogEntry { index: 2u64, term: 1u64, data: std.bytes.of_str("good-2") })
+        store2.persist_log(log, 2u64)?
+
+        let (_, rec2) = LocalStore.open("/data")?
+        assert rec2.log == log
+    }
+}

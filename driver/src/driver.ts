@@ -1634,6 +1634,14 @@ async function doLargeObjectRoundtrip(): Promise<void> {
 // Main Driver Entrypoint with Swarm Feature Subsetting
 // ============================================================================
 
+await waitForClusterReady();
+savescum.setupComplete();
+await savescum.flush();
+savescum.reachable("all_three_nodes_ready");
+await savescum.flush();
+
+// Draw per-branch swarm features AFTER setupComplete() so every forked Savescum branch
+// explores an independent feature combination (instead of freezing one draw in the snapshot).
 const features = savescum.swarmFeatures(
   [
     "core_kv",
@@ -1647,12 +1655,6 @@ const features = savescum.swarmFeatures(
   ] as const,
   { minActive: 4, defaultProbability: 0.7, allOnProbability: 0.35 }
 );
-
-await waitForClusterReady();
-savescum.setupComplete();
-await savescum.flush();
-savescum.reachable("all_three_nodes_ready");
-await savescum.flush();
 console.log(
   `driver: setupComplete sent; active M3 swarm features=${JSON.stringify(features)}`
 );

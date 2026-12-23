@@ -35,6 +35,7 @@ import {
 } from "./oracles/auth-and-routing";
 import { doChurnAndCompactionBurst, doGcConcurrentReadRace } from "./oracles/churn-and-gc";
 import { doAdminClusterAndJointReconfig, doMetricsAndOtelCheck } from "./oracles/observability-admin";
+import { doShardSplitAndTransferChaos } from "./oracles/shard-ops";
 import {
   doBucketVersioningCheck,
   doObjectTaggingCheck,
@@ -70,6 +71,7 @@ const features = savescum.swarmFeatures(
     "gc_read_race",
     "metrics_and_otel",
     "admin_cluster_membership",
+    "shard_split_and_transfer",
     "bucket_versioning",
     "object_tagging",
     "bucket_lifecycle",
@@ -167,6 +169,11 @@ const weightedActions: WeightedAction[] = [
     enabled: () => features.admin_cluster_membership,
     weight: 2,
     run: () => doAdminClusterAndJointReconfig(pickNode()),
+  },
+  {
+    enabled: () => features.shard_split_and_transfer,
+    weight: 2,
+    run: () => doShardSplitAndTransferChaos(pickNode()),
   },
   { enabled: () => features.bucket_versioning, weight: 2, run: doBucketVersioningCheck },
   { enabled: () => features.object_tagging, weight: 1, run: doObjectTaggingCheck },

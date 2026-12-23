@@ -3,6 +3,7 @@ namespace sanguine_server
 priv const RAFT_TICK_NS: u64 = 50_000_000u64 // 50 ms logical Raft tick
 priv const RAFT_PROPOSE_TIMEOUT_NS: u64 = 3_000_000_000u64
 priv const RAFT_READ_TIMEOUT_NS: u64 = 2_500_000_000u64
+pub const MAX_RAFT_GROUPS: u64 = 16u64
 
 @derive(Copy, Eq, Show)
 pub struct RaftStatus {
@@ -38,6 +39,15 @@ pub enum ConfigChangeOutcome {
     NotLeader { leader_hint: Option<u64> },
     JointInProgress,
     InvalidConfig,
+    Unavailable,
+}
+
+pub enum TransferLeaderOutcome {
+    Initiated,
+    AlreadyLeader,
+    NotLeader { leader_hint: Option<u64> },
+    TargetNotVoter,
+    JointInProgress,
     Unavailable,
 }
 
@@ -98,12 +108,14 @@ pub enum S3ReadOutcome {
     BucketEmpty(bool),
     S3Err(sanguine_core.S3Error),
     NotLeader { leader_hint: Option<u64> },
+    EpochMismatch { current_epoch: u64 },
     Unavailable,
 }
 
 pub enum ProposeOutcome {
     Applied(Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>),
     NotLeader { leader_hint: Option<u64> },
+    EpochMismatch { current_epoch: u64 },
     Unavailable,
 }
 
@@ -111,6 +123,7 @@ pub linear enum RaftEvent {
     RecvEnvelope(sanguine_raft.Envelope),
     Propose { cmd_bytes: Vec<u8>, reply: std.sync.Sink<ProposeOutcome> },
     ProposeConfigChange { new_voters: Vec<u64>, reply: std.sync.Sink<ConfigChangeOutcome> },
+    TransferLeader { target_id: u64, reply: std.sync.Sink<TransferLeaderOutcome> },
     Read { op: S3ReadOp, reply: std.sync.Sink<S3ReadOutcome> },
     GetMaintenanceState { stale_cutoff_s: u64, now_ms: u64, lifecycle_day_ms: u64, reply: std.sync.Sink<MaintenanceSnapshot> },
     GetClusterInfo { reply: std.sync.Sink<ClusterInfo> },
@@ -127,6 +140,10 @@ pub fn release_raft_event(move ev: RaftEvent) {
         .ProposeConfigChange { new_voters: _, reply } => {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+        },
+        .TransferLeader { target_id: _, reply } => {
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<TransferLeaderOutcome>(move reply)
         },
         .Read { op: _, reply } => {
             let _ = reply.try_send(.Unavailable)
@@ -201,6 +218,106 @@ pub fn GroupTxEntry.release(move g: GroupTxEntry) {
     std.sync.Sink.release<RaftEvent>(move tx)
 }
 
+pub linear struct GroupStatusEntry {
+    pub group_id: u64,
+    pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
+}
+
+pub fn GroupStatusEntry.share(g: GroupStatusEntry) -> GroupStatusEntry {
+    GroupStatusEntry {
+        group_id: g.group_id,
+        status: g.status.share(),
+    }
+}
+
+pub fn GroupStatusEntry.release(move g: GroupStatusEntry) {
+    let GroupStatusEntry { group_id: _, status } = move g
+    std.sync.Shared.release_mutex<RaftStatus>(move status)
+}
+
+priv fn share_group_statuses(xs: Vec<GroupStatusEntry>) -> Vec<GroupStatusEntry> {
+    let out: Vec<GroupStatusEntry> = Vec.new_linear<GroupStatusEntry>()
+    for x in xs {
+        out.push_linear(x.share())
+    }
+    out
+}
+
+pub linear struct DynamicShardRegistry {
+    pub shard_map: sanguine_raft.ShardMap,
+    pub custom_voter_groups: Set<u64>,
+    pub groups: Vec<GroupHandle>,
+    pub spawn_tx: Option<std.sync.Sink<RaftEngineStart>>,
+    pub snapshot_threshold: u64,
+    pub peers_out: Vec<PeerOutbound>,
+    pub dyn_out: Option<std.sync.Sink<DynamicEnvelope>>,
+}
+
+pub fn DynamicShardRegistry.new(
+    shard_map: sanguine_raft.ShardMap,
+    snapshot_threshold: u64,
+    move spawn_tx: Option<std.sync.Sink<RaftEngineStart>>,
+    move peers_out: Vec<PeerOutbound>,
+    move dyn_out: Option<std.sync.Sink<DynamicEnvelope>>,
+) -> DynamicShardRegistry {
+    DynamicShardRegistry {
+        shard_map: shard_map.clone(),
+        custom_voter_groups: Set.new(),
+        groups: Vec.new_linear<GroupHandle>(),
+        spawn_tx: move spawn_tx,
+        snapshot_threshold,
+        peers_out: move peers_out,
+        dyn_out: move dyn_out,
+    }
+}
+
+pub fn DynamicShardRegistry.find_group_shared(reg: DynamicShardRegistry, gid: u64) -> Option<GroupHandle> {
+    for g in reg.groups {
+        if g.group_id == gid {
+            return .Some(g.share())
+        }
+    }
+    .None
+}
+
+pub fn DynamicShardRegistry.shutdown_all(mut reg: DynamicShardRegistry) {
+    for g in reg.groups {
+        match g.tx.try_send(.Shutdown) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => release_raft_event(move item),
+            .Err(.Closed { item }) => release_raft_event(move item),
+        }
+        std.sync.Sink.close<RaftEvent>(g.tx)
+    }
+    if reg.spawn_tx is .Some(stx) {
+        std.sync.Sink.close<RaftEngineStart>(stx)
+    }
+}
+
+pub fn DynamicShardRegistry.release(move reg: DynamicShardRegistry) {
+    let DynamicShardRegistry {
+        shard_map: _,
+        custom_voter_groups: _,
+        groups,
+        spawn_tx,
+        snapshot_threshold: _,
+        peers_out,
+        dyn_out,
+    } = move reg
+    groups.drain_with { move g => g.release() }
+    if move spawn_tx is .Some(stx) {
+        std.sync.Sink.close<RaftEngineStart>(stx)
+        std.sync.Sink.release<RaftEngineStart>(move stx)
+    }
+    peers_out.drain_with { move po =>
+        let PeerOutbound { peer_id: _, sink } = move po
+        std.sync.Sink.release<sanguine_raft.Envelope>(move sink)
+    }
+    if move dyn_out is .Some(ds) {
+        std.sync.Sink.release<DynamicEnvelope>(move ds)
+    }
+}
+
 pub linear struct GroupHandle {
     pub group_id: u64,
     pub tx: std.sync.Sink<RaftEvent>,
@@ -251,14 +368,6 @@ priv fn release_opt_group_handle(move opt: Option<GroupHandle>) {
     }
 }
 
-priv fn share_group_handles(xs: Vec<GroupHandle>) -> Vec<GroupHandle> {
-    let out: Vec<GroupHandle> = Vec.new_linear<GroupHandle>()
-    for x in xs {
-        out.push_linear(x.share())
-    }
-    out
-}
-
 pub struct NodeMeta {
     pub raft_id: u64,
     pub cfg: sanguine_core.NodeConfig,
@@ -278,6 +387,9 @@ pub linear struct ReactorHandle {
     pub tx: std.sync.Sink<RaftEvent>,
     pub extra_txs: Vec<GroupTxEntry>,
     pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
+    pub extra_statuses: Vec<GroupStatusEntry>,
+    pub shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     pub bg_stats: std.sync.Shared<std.sync.Mutex<BgStats>>,
     pub obs: SanguineObs,
 }
@@ -288,23 +400,66 @@ pub fn ReactorHandle.share(r: ReactorHandle) -> ReactorHandle {
         tx: r.tx.share(),
         extra_txs: share_group_txs(r.extra_txs),
         status: r.status.share(),
+        extra_statuses: share_group_statuses(r.extra_statuses),
+        shard_epoch: r.shard_epoch.share(),
+        dyn_shards: r.dyn_shards.share(),
         bg_stats: r.bg_stats.share(),
         obs: r.obs.share(),
     }
 }
 
 pub fn ReactorHandle.release(move r: ReactorHandle) {
-    let ReactorHandle { meta, tx, extra_txs, status, bg_stats, obs } = move r
+    let ReactorHandle { meta, tx, extra_txs, status, extra_statuses, shard_epoch, dyn_shards, bg_stats, obs } = move r
     std.sync.Shared.release_mutex<NodeMeta>(move meta)
     std.sync.Sink.release<RaftEvent>(move tx)
     extra_txs.drain_with { move g => g.release() }
     std.sync.Shared.release_mutex<RaftStatus>(move status)
+    extra_statuses.drain_with { move gs => gs.release() }
+    std.sync.Shared.release_atomic<u64>(move shard_epoch)
+    std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move dyn_shards, { move reg => reg.release() })
     std.sync.Shared.release_mutex<BgStats>(move bg_stats)
     obs.release()
 }
 
-pub fn ReactorHandle.snapshot(r: ReactorHandle) -> RaftStatus {
-    std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(r.status, { mut st => st })
+priv fn merge_group_health_status(mut agg: RaftStatus, g: RaftStatus) {
+    agg.snapshots_taken += g.snapshots_taken
+    agg.snapshots_installed += g.snapshots_installed
+    if g.snapshot_index > agg.snapshot_index {
+        agg.snapshot_index = g.snapshot_index
+        agg.snapshot_term = g.snapshot_term
+    }
+    if g.log_len > agg.log_len {
+        agg.log_len = g.log_len
+    }
+}
+
+// Aggregates snapshot/compaction counters across every active Raft group while keeping
+// Group 0's `role`/`leader_id`/`term`/`voter_count`/`is_joint`/`joint_configs_committed` intact.
+pub fn ReactorHandle.aggregated_health_status(r: ReactorHandle) -> (RaftStatus, u64, u64) {
+    let agg: RaftStatus = std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(r.status, { mut st => st })
+    let count: u64 = 1u64
+    for gs in r.extra_statuses {
+        let gst: RaftStatus = std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(gs.status, { mut st => st })
+        merge_group_health_status(mut agg, gst)
+        count += 1u64
+    }
+    let epoch: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(r.shard_epoch, { a =>
+        a.load(std.sync.Ordering.Acquire)
+    })
+    let dyn_statuses: Vec<RaftStatus> =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, Vec<RaftStatus>>(r.dyn_shards, { mut reg =>
+            let out: Vec<RaftStatus> = []
+            for dg in reg.groups {
+                let gst: RaftStatus = std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(dg.status, { mut st => st })
+                out.push(gst)
+            }
+            out
+        })
+    for gst in dyn_statuses {
+        merge_group_health_status(mut agg, gst)
+        count += 1u64
+    }
+    (agg, count, epoch)
 }
 
 pub fn ReactorHandle.bg_stats_snapshot(r: ReactorHandle) -> BgStats {
@@ -345,6 +500,29 @@ pub fn ReactorHandle.deliver_envelope(r: ReactorHandle, move env: sanguine_raft.
             }
         }
     }
+    let dyn_tx_opt: Option<std.sync.Sink<RaftEvent>> =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, Option<std.sync.Sink<RaftEvent>>>(r.dyn_shards, { mut reg =>
+            for dg in reg.groups {
+                if dg.group_id == gid {
+                    return .Some(dg.tx.share())
+                }
+            }
+            .None
+        })
+    if move dyn_tx_opt is .Some(dtx) {
+        defer { std.sync.Sink.release<RaftEvent>(move dtx) }
+        return match dtx.try_send(.RecvEnvelope(move env)) {
+            .Ok(_) => true,
+            .Err(.Full { item }) => {
+                release_raft_event(move item)
+                false
+            },
+            .Err(.Closed { item }) => {
+                release_raft_event(move item)
+                false
+            },
+        }
+    }
     false
 }
 
@@ -365,7 +543,8 @@ pub linear struct RaftHandle {
     pub fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     pub g1: Option<GroupHandle>,
     pub g2: Option<GroupHandle>,
-    pub extra_groups: Vec<GroupHandle>,
+    pub shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     pub direct_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>>,
     pub max_direct_s3: u64,
     pub total_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -394,7 +573,8 @@ pub fn RaftHandle.share(h: RaftHandle) -> RaftHandle {
         fast_read_until_ns: h.fast_read_until_ns.share(),
         g1: share_opt_group_handle(h.g1),
         g2: share_opt_group_handle(h.g2),
-        extra_groups: share_group_handles(h.extra_groups),
+        shard_epoch: h.shard_epoch.share(),
+        dyn_shards: h.dyn_shards.share(),
         direct_s3_inflight: h.direct_s3_inflight.share(),
         max_direct_s3: h.max_direct_s3,
         total_s3_inflight: h.total_s3_inflight.share(),
@@ -424,7 +604,8 @@ pub fn RaftHandle.release(move h: RaftHandle) needs { std.sys.Fs, std.sys.Net } 
         fast_read_until_ns,
         g1,
         g2,
-        extra_groups,
+        shard_epoch,
+        dyn_shards,
         direct_s3_inflight,
         max_direct_s3: _,
         total_s3_inflight,
@@ -450,7 +631,8 @@ pub fn RaftHandle.release(move h: RaftHandle) needs { std.sys.Fs, std.sys.Net } 
     std.sync.Shared.release_atomic<u64>(move fast_read_until_ns)
     release_opt_group_handle(move g1)
     release_opt_group_handle(move g2)
-    extra_groups.drain_with { move g => g.release() }
+    std.sync.Shared.release_atomic<u64>(move shard_epoch)
+    std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move dyn_shards, { move reg => reg.release() })
     std.sync.Shared.release_atomic<u64>(move direct_s3_inflight)
     std.sync.Shared.release_atomic<u64>(move total_s3_inflight)
     std.sync.Shared.release_atomic<u64>(move forward_inflight)
@@ -637,6 +819,60 @@ priv fn propose_config_change_on_sink(tx: std.sync.Sink<RaftEvent>, new_voters: 
     }
 }
 
+priv fn transfer_leader_on_sink(tx: std.sync.Sink<RaftEvent>, target_id: u64) -> TransferLeaderOutcome {
+    let ch: std.sync.Channel<TransferLeaderOutcome> = std.sync.Channel.new<TransferLeaderOutcome>(1u64)
+    defer { std.sync.Channel.release<TransferLeaderOutcome>(move ch) }
+    let sink: std.sync.Sink<TransferLeaderOutcome> = ch.sink()
+    match tx.try_send(.TransferLeader { target_id, reply: move sink }) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => {
+            release_raft_event(move item)
+            return .Unavailable
+        },
+        .Err(.Closed { item }) => {
+            release_raft_event(move item)
+            return .Unavailable
+        },
+    }
+    match ch.recv_timeout(RAFT_PROPOSE_TIMEOUT_NS) {
+        .Ok(outcome) => outcome,
+        .Err(_) => .Unavailable,
+    }
+}
+
+pub fn read_op_in_hash_range(op: S3ReadOp, start_hash: u64, end_hash: u64) -> bool {
+    match op {
+        .ListBuckets => true,
+        .HeadBucket { .. } => true,
+        .GetBucketVersioning { .. } => true,
+        .GetBucketLifecycle { .. } => true,
+        .ListObjectsV2 { .. } => true,
+        .ListObjectVersions { .. } => true,
+        .ListMultipartUploads { .. } => true,
+        .IsBucketEmpty { .. } => true,
+        .HeadObject { bucket, key } =>
+            sanguine_core.hash_in_range(sanguine_core.hash_object_key(bucket, key), start_hash, end_hash),
+        .HeadObjectVersion { bucket, key, .. } =>
+            sanguine_core.hash_in_range(sanguine_core.hash_object_key(bucket, key), start_hash, end_hash),
+        .GetObjectMeta { bucket, key } =>
+            sanguine_core.hash_in_range(sanguine_core.hash_object_key(bucket, key), start_hash, end_hash),
+        .GetObjectVersionMeta { bucket, key, .. } =>
+            sanguine_core.hash_in_range(sanguine_core.hash_object_key(bucket, key), start_hash, end_hash),
+        .GetObjectTagging { bucket, key, .. } =>
+            sanguine_core.hash_in_range(sanguine_core.hash_object_key(bucket, key), start_hash, end_hash),
+        .ListParts { bucket, key, .. } =>
+            sanguine_core.hash_in_range(sanguine_core.hash_object_key(bucket, key), start_hash, end_hash),
+        .GetUploadChecksumAlgo { bucket, key, .. } =>
+            sanguine_core.hash_in_range(sanguine_core.hash_object_key(bucket, key), start_hash, end_hash),
+    }
+}
+
+priv fn load_shard_epoch(atom: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with<std.sync.Atomic<u64>, u64>(atom, { a =>
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
 priv fn get_maint_on_sink(
     tx: std.sync.Sink<RaftEvent>,
     stale_cutoff_s: u64,
@@ -696,12 +932,18 @@ priv fn read_linearizable_on_group(
     tx: std.sync.Sink<RaftEvent>,
     s3_box: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
     fast_atom: std.sync.Shared<std.sync.Atomic<u64>>,
+    shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
     pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
     move op: S3ReadOp,
 ) -> S3ReadOutcome needs { std.sys.Clock } {
+    let ep_before: u64 = load_shard_epoch(shard_epoch)
     if is_fast_read_atomic_ready(fast_atom) {
         let fast_opt: Option<S3ReadOutcome> =
             std.sync.Shared.with_mutex<sanguine_core.S3State, Option<S3ReadOutcome>>(s3_box, { mut s3_ref =>
+                let ep_now: u64 = load_shard_epoch(shard_epoch)
+                if ep_now != ep_before {
+                    return .Some(.EpochMismatch { current_epoch: ep_now })
+                }
                 if !is_fast_read_atomic_ready(fast_atom) {
                     .None
                 } else {
@@ -743,23 +985,106 @@ priv fn read_linearizable_on_group(
     }
 }
 
+priv fn find_dyn_group(h: RaftHandle, group_id: u64) -> Option<GroupHandle> {
+    std.sync.Shared.with_mutex<DynamicShardRegistry, Option<GroupHandle>>(h.dyn_shards, { mut reg =>
+        reg.find_group_shared(group_id)
+    })
+}
+
+pub fn RaftHandle.shard_map_epoch(h: RaftHandle) -> u64 {
+    load_shard_epoch(h.shard_epoch)
+}
+
+pub fn RaftHandle.shard_map(h: RaftHandle) -> sanguine_raft.ShardMap {
+    if h.shard_map_epoch() <= 1u64 {
+        return std.sync.Shared.with<StaticNodeMeta, sanguine_raft.ShardMap>(h.static_meta, { m =>
+            m.shard_map.clone()
+        })
+    }
+    std.sync.Shared.with_mutex<DynamicShardRegistry, sanguine_raft.ShardMap>(h.dyn_shards, { mut reg =>
+        reg.shard_map.clone()
+    })
+}
+
+pub fn RaftHandle.group_ids(h: RaftHandle) -> Vec<u64> {
+    if h.shard_map_epoch() <= 1u64 {
+        let ids: Vec<u64> = [0u64]
+        if h.g1.is_some() {
+            ids.push(1u64)
+        }
+        if h.g2.is_some() {
+            ids.push(2u64)
+        }
+        return ids
+    }
+    std.sync.Shared.with_mutex<DynamicShardRegistry, Vec<u64>>(h.dyn_shards, { mut reg =>
+        reg.shard_map.group_ids()
+    })
+}
+
 pub fn RaftHandle.group_count(h: RaftHandle) -> u64 {
-    let n: u64 = 1u64
-    if h.g1.is_some() {
-        n += 1u64
+    if h.shard_map_epoch() <= 1u64 {
+        let n: u64 = 1u64
+        if h.g1.is_some() {
+            n += 1u64
+        }
+        if h.g2.is_some() {
+            n += 1u64
+        }
+        return n
     }
-    if h.g2.is_some() {
-        n += 1u64
+    std.sync.Shared.with_mutex<DynamicShardRegistry, u64>(h.dyn_shards, { mut reg =>
+        reg.shard_map.shards.len()
+    })
+}
+
+pub fn RaftHandle.has_group(h: RaftHandle, group_id: u64) -> bool {
+    if group_id == 0u64 {
+        return true
     }
-    n + h.extra_groups.len()
+    if group_id == 1u64 && h.g1.is_some() {
+        return true
+    }
+    if group_id == 2u64 && h.g2.is_some() {
+        return true
+    }
+    if h.shard_map_epoch() <= 1u64 {
+        return false
+    }
+    std.sync.Shared.with_mutex<DynamicShardRegistry, bool>(h.dyn_shards, { mut reg =>
+        for g in reg.groups {
+            if g.group_id == group_id {
+                return true
+            }
+        }
+        false
+    })
+}
+
+pub fn RaftHandle.mark_custom_voter_group(h: RaftHandle, group_id: u64) {
+    std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(h.dyn_shards, { mut reg =>
+        let _ = reg.custom_voter_groups.insert(group_id)
+    })
+}
+
+pub fn RaftHandle.custom_voter_groups(h: RaftHandle) -> Set<u64> {
+    std.sync.Shared.with_mutex<DynamicShardRegistry, Set<u64>>(h.dyn_shards, { mut reg =>
+        reg.custom_voter_groups.clone()
+    })
 }
 
 pub fn RaftHandle.route_key(h: RaftHandle, bucket: str, key: str) -> u64 {
-    if h.g1.is_none() && h.g2.is_none() && h.extra_groups.is_empty() {
-        return 0u64
+    let ep: u64 = h.shard_map_epoch()
+    if ep <= 1u64 {
+        if h.g1.is_none() && h.g2.is_none() {
+            return 0u64
+        }
+        return std.sync.Shared.with<StaticNodeMeta, u64>(h.static_meta, { m =>
+            m.shard_map.route_key(bucket, key)
+        })
     }
-    std.sync.Shared.with<StaticNodeMeta, u64>(h.static_meta, { m =>
-        m.shard_map.route_key(bucket, key)
+    std.sync.Shared.with_mutex<DynamicShardRegistry, u64>(h.dyn_shards, { mut reg =>
+        reg.shard_map.route_key(bucket, key)
     })
 }
 
@@ -777,10 +1102,9 @@ pub fn RaftHandle.get_cluster_info_for(h: RaftHandle, group_id: u64) -> Option<C
             return get_cluster_info_on_sink(g.tx)
         }
     }
-    for g in h.extra_groups {
-        if g.group_id == group_id {
-            return get_cluster_info_on_sink(g.tx)
-        }
+    if find_dyn_group(h, group_id) is .Some(dg) {
+        defer { dg.release() }
+        return get_cluster_info_on_sink(dg.tx)
     }
     .None
 }
@@ -807,16 +1131,40 @@ pub fn RaftHandle.propose_config_change_for(
             return propose_config_change_on_sink(g.tx, new_voters)
         }
     }
-    for g in h.extra_groups {
-        if g.group_id == group_id {
-            return propose_config_change_on_sink(g.tx, new_voters)
-        }
+    if find_dyn_group(h, group_id) is .Some(dg) {
+        defer { dg.release() }
+        return propose_config_change_on_sink(dg.tx, new_voters)
     }
     .Unavailable
 }
 
 pub fn RaftHandle.propose_config_change(h: RaftHandle, new_voters: Vec<u64>) -> ConfigChangeOutcome {
     h.propose_config_change_for(0u64, new_voters)
+}
+
+pub fn RaftHandle.transfer_leader_for(
+    h: RaftHandle,
+    group_id: u64,
+    target_id: u64,
+) -> TransferLeaderOutcome {
+    if group_id == 0u64 {
+        return transfer_leader_on_sink(h.tx, target_id)
+    }
+    if group_id == 1u64 {
+        if h.g1 is .Some(g) {
+            return transfer_leader_on_sink(g.tx, target_id)
+        }
+    }
+    if group_id == 2u64 {
+        if h.g2 is .Some(g) {
+            return transfer_leader_on_sink(g.tx, target_id)
+        }
+    }
+    if find_dyn_group(h, group_id) is .Some(dg) {
+        defer { dg.release() }
+        return transfer_leader_on_sink(dg.tx, target_id)
+    }
+    .Unavailable
 }
 
 pub fn RaftHandle.get_maintenance_snapshot_for(
@@ -839,10 +1187,9 @@ pub fn RaftHandle.get_maintenance_snapshot_for(
             return get_maint_on_sink(g.tx, stale_cutoff_s, now_ms, lifecycle_day_ms)
         }
     }
-    for g in h.extra_groups {
-        if g.group_id == group_id {
-            return get_maint_on_sink(g.tx, stale_cutoff_s, now_ms, lifecycle_day_ms)
-        }
+    if find_dyn_group(h, group_id) is .Some(dg) {
+        defer { dg.release() }
+        return get_maint_on_sink(dg.tx, stale_cutoff_s, now_ms, lifecycle_day_ms)
     }
     .None
 }
@@ -872,10 +1219,9 @@ pub fn RaftHandle.is_fast_read_ready_for(h: RaftHandle, group_id: u64) -> bool n
             return is_fast_read_atomic_ready(g.fast_read_until_ns)
         }
     }
-    for g in h.extra_groups {
-        if g.group_id == group_id {
-            return is_fast_read_atomic_ready(g.fast_read_until_ns)
-        }
+    if find_dyn_group(h, group_id) is .Some(dg) {
+        defer { dg.release() }
+        return is_fast_read_atomic_ready(dg.fast_read_until_ns)
     }
     false
 }
@@ -900,10 +1246,9 @@ pub fn RaftHandle.snapshot_for(h: RaftHandle, group_id: u64) -> RaftStatus {
             return std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(g.status, { mut st => st })
         }
     }
-    for g in h.extra_groups {
-        if g.group_id == group_id {
-            return std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(g.status, { mut st => st })
-        }
+    if find_dyn_group(h, group_id) is .Some(dg) {
+        defer { dg.release() }
+        return std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(dg.status, { mut st => st })
     }
     std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(h.status, { mut st => st })
 }
@@ -930,12 +1275,34 @@ pub fn RaftHandle.propose_for(
             return propose_on_sink(g.tx, move cmd)
         }
     }
-    for g in h.extra_groups {
-        if g.group_id == group_id {
-            return propose_on_sink(g.tx, move cmd)
-        }
+    if find_dyn_group(h, group_id) is .Some(dg) {
+        defer { dg.release() }
+        return propose_on_sink(dg.tx, move cmd)
     }
     .Unavailable
+}
+
+pub fn RaftHandle.propose_for_key(
+    h: RaftHandle,
+    bucket: str,
+    key: str,
+    initial_gid: u64,
+    move cmd: sanguine_core.S3Command,
+) -> (u64, ProposeOutcome) {
+    let cur_gid: u64 = initial_gid
+    for attempt in 0u64..4u64 {
+        let out: ProposeOutcome = if attempt == 0u64 {
+            h.propose_for(cur_gid, cmd.clone())
+        } else {
+            cur_gid = h.route_key(bucket, key)
+            h.propose_for(cur_gid, cmd.clone())
+        }
+        match move out {
+            .EpochMismatch { .. } => continue,
+            other => return (cur_gid, move other),
+        }
+    }
+    (cur_gid, .Unavailable)
 }
 
 pub fn RaftHandle.propose(h: RaftHandle, move cmd: sanguine_core.S3Command) -> ProposeOutcome {
@@ -948,24 +1315,46 @@ pub fn RaftHandle.read_linearizable_for(
     move op: S3ReadOp,
 ) -> S3ReadOutcome needs { std.sys.Clock } {
     if group_id == 0u64 {
-        return read_linearizable_on_group(h.tx, h.s3, h.fast_read_until_ns, h.pins, move op)
+        return read_linearizable_on_group(h.tx, h.s3, h.fast_read_until_ns, h.shard_epoch, h.pins, move op)
     }
     if group_id == 1u64 {
         if h.g1 is .Some(g) {
-            return read_linearizable_on_group(g.tx, g.s3, g.fast_read_until_ns, h.pins, move op)
+            return read_linearizable_on_group(g.tx, g.s3, g.fast_read_until_ns, h.shard_epoch, h.pins, move op)
         }
     }
     if group_id == 2u64 {
         if h.g2 is .Some(g) {
-            return read_linearizable_on_group(g.tx, g.s3, g.fast_read_until_ns, h.pins, move op)
+            return read_linearizable_on_group(g.tx, g.s3, g.fast_read_until_ns, h.shard_epoch, h.pins, move op)
         }
     }
-    for g in h.extra_groups {
-        if g.group_id == group_id {
-            return read_linearizable_on_group(g.tx, g.s3, g.fast_read_until_ns, h.pins, move op)
-        }
+    if find_dyn_group(h, group_id) is .Some(dg) {
+        defer { dg.release() }
+        return read_linearizable_on_group(dg.tx, dg.s3, dg.fast_read_until_ns, h.shard_epoch, h.pins, move op)
     }
     .Unavailable
+}
+
+pub fn RaftHandle.read_linearizable_for_key(
+    h: RaftHandle,
+    bucket: str,
+    key: str,
+    initial_gid: u64,
+    move op: S3ReadOp,
+) -> (u64, S3ReadOutcome) needs { std.sys.Clock } {
+    let cur_gid: u64 = initial_gid
+    for attempt in 0u64..4u64 {
+        let out: S3ReadOutcome = if attempt == 0u64 {
+            h.read_linearizable_for(cur_gid, op.clone())
+        } else {
+            cur_gid = h.route_key(bucket, key)
+            h.read_linearizable_for(cur_gid, op.clone())
+        }
+        match move out {
+            .EpochMismatch { .. } => continue,
+            other => return (cur_gid, move other),
+        }
+    }
+    (cur_gid, .Unavailable)
 }
 
 pub fn RaftHandle.read_linearizable(h: RaftHandle, move op: S3ReadOp) -> S3ReadOutcome needs { std.sys.Clock } {

@@ -3362,11 +3362,13 @@ async function doConcurrentLinStorm(): Promise<void> {
   const baseSeq = concStormSeq * 100;
 
   // Phase 1: Seed initial committed value v1 on a random node so we have a known baseline.
+  // Use monotonic `Bun.nanoseconds()` (CLOCK_MONOTONIC) so system `clock_jump` / `clock_skew`
+  // faults cannot invert happens-before intervals in the real-time linearizability oracle.
   const seedNode = pickNode();
   const v1Seq = baseSeq + 1;
   const v1Body = buildPayload(key, v1Seq, 6);
   const v1Etag = md5Etag(v1Body);
-  const t0 = Date.now();
+  const t0 = Bun.nanoseconds();
   try {
     const r = await seedNode.client.send(
       new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: v1Body }),
@@ -3382,7 +3384,7 @@ async function doConcurrentLinStorm(): Promise<void> {
     assertAllowedHttpStatus("PutObject(adv-lin-seed)", seedNode, httpStatusOf(err), err);
     return;
   }
-  const tSeedDone = Date.now();
+  const tSeedDone = Bun.nanoseconds();
 
   const writes: LinWriteEvent[] = [
     { seq: v1Seq, etag: v1Etag, invokeMs: t0, completeMs: tSeedDone, confirmed: true },
@@ -3400,13 +3402,13 @@ async function doConcurrentLinStorm(): Promise<void> {
     const etag = md5Etag(payload);
     wave1Tasks.push(
       (async () => {
-        const inv = Date.now();
+        const inv = Bun.nanoseconds();
         try {
           const res = await wNode.client.send(
             new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: payload }),
             { abortSignal: abortSignal() }
           );
-          const done = Date.now();
+          const done = Bun.nanoseconds();
           savescum.always("s3_adv_conc_put_etag", res.ETag === etag, {
             node: wNode.nodeId,
             key,
@@ -3418,7 +3420,7 @@ async function doConcurrentLinStorm(): Promise<void> {
           const st = httpStatusOf(err);
           assertAllowedHttpStatus("PutObject(adv-lin-conc)", wNode, st, err);
           if (st === undefined || st >= 500) {
-            writes.push({ seq, etag, invokeMs: inv, completeMs: Date.now(), confirmed: false });
+            writes.push({ seq, etag, invokeMs: inv, completeMs: Bun.nanoseconds(), confirmed: false });
           }
         }
       })()
@@ -3428,14 +3430,14 @@ async function doConcurrentLinStorm(): Promise<void> {
     const rNode = pool[(ri + 1) % pool.length]!;
     wave1Tasks.push(
       (async () => {
-        const inv = Date.now();
+        const inv = Bun.nanoseconds();
         try {
           const got = await rNode.client.send(
             new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
             { abortSignal: abortSignal() }
           );
           const body = (await got.Body?.transformToString()) ?? "";
-          const done = Date.now();
+          const done = Bun.nanoseconds();
           const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
           savescum.always("s3_adv_conc_no_torn_read", framed, {
             node: rNode.nodeId,
@@ -3457,7 +3459,7 @@ async function doConcurrentLinStorm(): Promise<void> {
             reads.push({
               nodeId: rNode.nodeId,
               invokeMs: inv,
-              completeMs: Date.now(),
+              completeMs: Bun.nanoseconds(),
               observedSeq: null,
               observedEtag: null,
             });
@@ -3474,14 +3476,14 @@ async function doConcurrentLinStorm(): Promise<void> {
   const finalSeq = baseSeq + 10;
   const finalBody = buildPayload(key, finalSeq, 8);
   const finalEtag = md5Etag(finalBody);
-  const invFinal = Date.now();
+  const invFinal = Bun.nanoseconds();
   let finalCommitted = false;
   try {
     const r = await finalWriter.client.send(
       new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: finalBody }),
       { abortSignal: abortSignal() }
     );
-    const doneFinal = Date.now();
+    const doneFinal = Bun.nanoseconds();
     savescum.always("s3_adv_conc_put_etag", r.ETag === finalEtag, {
       node: finalWriter.nodeId,
       key,
@@ -3504,7 +3506,7 @@ async function doConcurrentLinStorm(): Promise<void> {
         seq: finalSeq,
         etag: finalEtag,
         invokeMs: invFinal,
-        completeMs: Date.now(),
+        completeMs: Bun.nanoseconds(),
         confirmed: false,
       });
     }
@@ -3513,14 +3515,14 @@ async function doConcurrentLinStorm(): Promise<void> {
   if (finalCommitted) {
     await Promise.all(
       pool.map(async (rNode) => {
-        const inv = Date.now();
+        const inv = Bun.nanoseconds();
         try {
           const got = await rNode.client.send(
             new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
             { abortSignal: abortSignal() }
           );
           const body = (await got.Body?.transformToString()) ?? "";
-          const done = Date.now();
+          const done = Bun.nanoseconds();
           const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
           savescum.always("s3_adv_conc_no_torn_read", framed, {
             node: rNode.nodeId,
@@ -3542,7 +3544,7 @@ async function doConcurrentLinStorm(): Promise<void> {
             reads.push({
               nodeId: rNode.nodeId,
               invokeMs: inv,
-              completeMs: Date.now(),
+              completeMs: Bun.nanoseconds(),
               observedSeq: null,
               observedEtag: null,
             });

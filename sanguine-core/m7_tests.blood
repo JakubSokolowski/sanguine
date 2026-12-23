@@ -1,0 +1,283 @@
+namespace sanguine_core
+
+test "M7: ObjectMetadata normalization, 2 KiB MetadataTooLarge limit, aws-chunked stripping & CopyObject COPY/REPLACE" {
+    let raw_meta: ObjectMetadata = ObjectMetadata {
+        cache_control: .Some("  max-age=3600  "),
+        content_disposition: .Some("attachment; filename=\"report.pdf\""),
+        content_encoding: .Some("gzip, aws-chunked"),
+        content_language: .Some("en-US"),
+        expires: .Some("Wed, 21 Oct 2026 07:28:00 GMT"),
+        user_metadata: [
+            ("X-Amz-Meta-MTime", "1767225600.123"),
+            ("md5chksum", "abc123"),
+            ("x-amz-meta-Alpha", "first"),
+        ],
+    }
+    let .Ok(norm) = normalize_and_validate_metadata(raw_meta) else {
+        assert false
+        return
+    }
+    assert norm.cache_control == .Some("max-age=3600")
+    assert norm.content_disposition == .Some("attachment; filename=\"report.pdf\"")
+    assert norm.content_encoding == .Some("gzip")
+    assert norm.content_language == .Some("en-US")
+    assert norm.expires == .Some("Wed, 21 Oct 2026 07:28:00 GMT")
+    // Sorted by lowercased suffix
+    assert norm.user_metadata == [
+        ("alpha", "first"),
+        ("md5chksum", "abc123"),
+        ("mtime", "1767225600.123"),
+    ]
+
+    // Pure aws-chunked content-encoding becomes .None
+    assert strip_aws_chunked_encoding("aws-chunked") == .None
+    assert strip_aws_chunked_encoding("AWS-CHUNKED") == .None
+
+    // 2 KiB user metadata limit -> MetadataTooLarge (400)
+    let big_val_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2050u64)
+    for _ in 0u64..2045u64 {
+        big_val_buf.push_byte('a')
+    }
+    let big_val: str = std.bytes.to_str(big_val_buf.view_of()) ?? ""
+    let too_big: ObjectMetadata = ObjectMetadata {
+        user_metadata: [("key1", big_val)],
+    }
+    assert normalize_and_validate_metadata(too_big) == .Err(.MetadataTooLarge)
+    assert S3Error.MetadataTooLarge.http_status() == 400u16
+    assert S3Error.MetadataTooLarge.code() == "MetadataTooLarge"
+
+    // State machine: PutObject -> HeadObject -> CopyObject (COPY vs REPLACE) -> Multipart -> Snapshot v4
+    let st: S3State = S3State.new()
+    assert st.create_bucket("meta-bkt", "sanguine").is_ok()
+    assert st.apply(.PutObject {
+        bucket: "meta-bkt",
+        key: "src.txt",
+        body: std.bytes.of_str("hello-meta"),
+        content_type: "text/plain",
+        last_modified_s: 1000u64,
+        metadata: norm.clone(),
+    }).is_ok()
+
+    let .Ok(hm) = st.head_object("meta-bkt", "src.txt") else {
+        assert false
+        return
+    }
+    assert hm.metadata == norm
+
+    // CopyObject with COPY directive preserves all metadata & content-type
+    assert st.apply(.CopyObject {
+        src_bucket: "meta-bkt",
+        src_key: "src.txt",
+        dst_bucket: "meta-bkt",
+        dst_key: "copied.txt",
+        last_modified_s: 2000u64,
+    }).is_ok()
+    let .Ok(cp_entry) = st.get_object("meta-bkt", "copied.txt") else {
+        assert false
+        return
+    }
+    assert cp_entry.content_type == "text/plain"
+    assert cp_entry.metadata == norm
+
+    // CopyObject with REPLACE directive replaces both standard headers and user_metadata
+    let repl_meta: ObjectMetadata = ObjectMetadata {
+        cache_control: .Some("no-cache"),
+        user_metadata: [("replaced", "yes")],
+    }
+    assert st.apply(.CopyObject {
+        src_bucket: "meta-bkt",
+        src_key: "src.txt",
+        dst_bucket: "meta-bkt",
+        dst_key: "replaced.txt",
+        content_type_override: .Some("application/json"),
+        last_modified_s: 3000u64,
+        metadata_directive_replace: true,
+        metadata: repl_meta.clone(),
+    }).is_ok()
+    let .Ok(rp_entry) = st.get_object("meta-bkt", "replaced.txt") else {
+        assert false
+        return
+    }
+    assert rp_entry.content_type == "application/json"
+    assert rp_entry.metadata == repl_meta
+
+    // Multipart upload carries metadata from CreateMultipartUpload -> CompleteMultipartUpload
+    assert st.apply(.CreateMultipartUpload {
+        bucket: "meta-bkt",
+        key: "mpu.bin",
+        upload_id: "u-meta",
+        content_type: "application/octet-stream",
+        initiated_s: 4000u64,
+        metadata: norm.clone(),
+    }).is_ok()
+    let .Ok(.UploadPart { etag: p1_etag }) = st.apply(.UploadPart {
+        bucket: "meta-bkt",
+        key: "mpu.bin",
+        upload_id: "u-meta",
+        part_number: 1u32,
+        body: std.bytes.of_str("part-one"),
+        last_modified_s: 4001u64,
+    }) else {
+        assert false
+        return
+    }
+    // Snapshot v4 round-trip with BOTH committed objects AND active multipart upload carrying metadata!
+    let snap: Vec<u8> = encode_s3_state_snapshot(st)
+    let decoded: S3State = decode_s3_state_snapshot(snap.view_of())?
+    assert decoded.check_invariants()
+    let .Ok(dec_src) = decoded.get_object("meta-bkt", "src.txt") else {
+        assert false
+        return
+    }
+    assert dec_src.metadata == norm
+
+    // Complete multipart upload on decoded state and confirm metadata survived snapshot v4!
+    assert decoded.apply(.CompleteMultipartUpload {
+        bucket: "meta-bkt",
+        key: "mpu.bin",
+        upload_id: "u-meta",
+        parts: [CompletePartInput { part_number: 1u32, etag: p1_etag }],
+        last_modified_s: 4002u64,
+    }).is_ok()
+    let .Ok(mpu_obj) = decoded.get_object("meta-bkt", "mpu.bin") else {
+        assert false
+        return
+    }
+    assert mpu_obj.metadata == norm
+
+    // Binary command codec round-trip for PutObject, CopyObject, and CreateMultipartUpload with metadata
+    let cmds: Vec<S3Command> = [
+        .PutObject {
+            bucket: "meta-bkt",
+            key: "c1",
+            body: std.bytes.of_str("abc"),
+            content_type: "text/plain",
+            last_modified_s: 10u64,
+            metadata: norm.clone(),
+        },
+        .CopyObject {
+            src_bucket: "meta-bkt",
+            src_key: "c1",
+            dst_bucket: "meta-bkt",
+            dst_key: "c2",
+            content_type_override: .Some("text/html"),
+            last_modified_s: 11u64,
+            metadata_directive_replace: true,
+            metadata: repl_meta.clone(),
+        },
+        .CreateMultipartUpload {
+            bucket: "meta-bkt",
+            key: "c3",
+            upload_id: "up3",
+            content_type: "application/octet-stream",
+            initiated_s: 12u64,
+            metadata: norm.clone(),
+        },
+    ]
+    for c in cmds {
+        let enc: Vec<u8> = encode_s3_command(c.clone())
+        let dec: S3Command = decode_s3_command(enc.view_of())?
+        assert dec == c
+    }
+}
+
+test "M7: copy-source-range parsing, CopyPartResult XML, listing encoding-type=url, fetch-owner & partNumber resolution" {
+    // x-amz-copy-source-range strict validation
+    assert parse_copy_source_range("bytes=0-9", 10u64) == .Ok(ByteRange { start: 0u64, end: 9u64, total: 10u64 })
+    assert parse_copy_source_range("bytes=5-5", 10u64) == .Ok(ByteRange { start: 5u64, end: 5u64, total: 10u64 })
+    assert parse_copy_source_range("bytes=0-10", 10u64) == .Err(.InvalidRange)
+    assert parse_copy_source_range("bytes=5-3", 10u64) == .Err(.InvalidArgument)
+    assert parse_copy_source_range("bytes=5-", 10u64) == .Err(.InvalidArgument)
+    assert parse_copy_source_range("bytes=-5", 10u64) == .Err(.InvalidArgument)
+    assert parse_copy_source_range("items=0-5", 10u64) == .Err(.InvalidArgument)
+
+    // CopyPartResult XML
+    let cpx: str = copy_part_xml("\"abcd1234\"", 1767225600u64)
+    assert cpx.contains("<CopyPartResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+    assert cpx.contains("<ETag>&quot;abcd1234&quot;</ETag>")
+    assert cpx.contains("<LastModified>2026-01-01T00:00:00.000Z</LastModified>")
+
+    // encoding-type validation
+    assert parse_encoding_type(.None) == .Ok(false)
+    assert parse_encoding_type(.Some("url")) == .Ok(true)
+    assert parse_encoding_type(.Some("URL")) == .Ok(true)
+    assert parse_encoding_type(.Some("xml")) == .Err(.InvalidArgument)
+
+    // Listing encoding-type=url + fetch-owner=true + start-after
+    let st: S3State = S3State.new()
+    assert st.create_bucket("list-bkt", "sanguine").is_ok()
+    assert st.put_bucket_versioning("list-bkt", .Enabled).is_ok()
+    assert st.put_object("list-bkt", "dir/hello world+1.txt", std.bytes.of_str("a"), "text/plain").is_ok()
+    assert st.put_object("list-bkt", "dir/sub dir/item&2.txt", std.bytes.of_str("b"), "text/plain").is_ok()
+    assert st.create_multipart_upload("list-bkt", "dir/mpu file+3.bin", "u1", "application/octet-stream", 100u64).is_ok()
+
+    let .Ok(v2) = st.list_objects_v2("list-bkt", ListObjectsV2Options {
+        prefix: "dir/",
+        delimiter: "/",
+        start_after: "dir/a b",
+        encoding_type_url: true,
+        fetch_owner: true,
+    }) else {
+        assert false
+        return
+    }
+    let v2_xml: str = list_objects_v2_result_xml(v2.clone())
+    assert v2_xml.contains("<EncodingType>url</EncodingType>")
+    assert v2_xml.contains("<StartAfter>dir/a%20b</StartAfter>")
+    assert v2_xml.contains("<Key>dir/hello%20world%2B1.txt</Key>")
+    assert v2_xml.contains("<Prefix>dir/sub%20dir/</Prefix>")
+    assert v2_xml.contains("<Owner><ID>sanguine</ID><DisplayName>sanguine</DisplayName></Owner>")
+
+    let v1_xml: str = list_objects_v1_result_xml(v2)
+    assert v1_xml.contains("<EncodingType>url</EncodingType>")
+    assert v1_xml.contains("<Key>dir/hello%20world%2B1.txt</Key>")
+
+    let .Ok(lv) = st.list_object_versions("list-bkt", ListObjectVersionsOptions {
+        prefix: "dir/",
+        encoding_type_url: true,
+    }) else {
+        assert false
+        return
+    }
+    let lv_xml: str = list_object_versions_xml(lv)
+    assert lv_xml.contains("<EncodingType>url</EncodingType>")
+    assert lv_xml.contains("<Key>dir/hello%20world%2B1.txt</Key>")
+    assert lv_xml.contains("<Key>dir/sub%20dir/item%262.txt</Key>")
+
+    let .Ok(lmu) = st.list_multipart_uploads("list-bkt", ListMultipartUploadsOptions {
+        prefix: "dir/",
+        encoding_type_url: true,
+    }) else {
+        assert false
+        return
+    }
+    let lmu_xml: str = list_multipart_uploads_xml(lmu)
+    assert lmu_xml.contains("<EncodingType>url</EncodingType>")
+    assert lmu_xml.contains("<Key>dir/mpu%20file%2B3.bin</Key>")
+
+    // partNumber resolution for multipart & single-part objects
+    let .Ok(p1) = resolve_part_range([5u64, 7u64, 3u64], 15u64, 1u64) else {
+        assert false
+        return
+    }
+    assert p1.is_multipart && p1.parts_count == 3u64 && p1.part_size == 5u64
+    assert p1.range_opt == .Some(ByteRange { start: 0u64, end: 4u64, total: 15u64 })
+
+    let .Ok(p2) = resolve_part_range([5u64, 7u64, 3u64], 15u64, 2u64) else {
+        assert false
+        return
+    }
+    assert p2.part_size == 7u64
+    assert p2.range_opt == .Some(ByteRange { start: 5u64, end: 11u64, total: 15u64 })
+
+    assert resolve_part_range([5u64, 7u64, 3u64], 15u64, 0u64) == .Err(.InvalidPartNumber)
+    assert resolve_part_range([5u64, 7u64, 3u64], 15u64, 4u64) == .Err(.InvalidRange)
+
+    // Single-part object
+    let .Ok(sp1) = resolve_part_range([], 42u64, 1u64) else {
+        assert false
+        return
+    }
+    assert !sp1.is_multipart && sp1.parts_count == 1u64 && sp1.part_size == 42u64
+    assert resolve_part_range([], 42u64, 2u64) == .Err(.InvalidRange)
+}

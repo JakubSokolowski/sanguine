@@ -1,0 +1,1463 @@
+// Generated from sdk/ts/src/ by scripts/build.mjs — edit sdk/ts/src/ and run `npm run build`.
+import * as fs from "node:fs";
+const MAX_TOKEN_LENGTH = 120;
+const MAX_DETAIL_LENGTH = 2048;
+const MAX_DETAIL_DEPTH = 6;
+const TRUNCATED_KEY = "_truncated";
+const OMIT = Symbol("omit");
+const WIRE_I64_MIN = -(1n << 63n);
+const WIRE_I64_MAX = (1n << 63n) - 1n;
+const WIRE_I64_UPPER_EXCLUSIVE = 9223372036854775808;
+const WIRE_I64_LOWER_INCLUSIVE = -9223372036854775808;
+function toWireI64(value) {
+    const truncated = Math.trunc(value);
+    if (truncated >= WIRE_I64_UPPER_EXCLUSIVE) {
+        return WIRE_I64_MAX;
+    }
+    if (truncated <= WIRE_I64_LOWER_INCLUSIVE) {
+        return WIRE_I64_MIN;
+    }
+    return BigInt(truncated);
+}
+function sanitizeToken(value) {
+    const cleaned = value
+        .replace(/[^A-Za-z0-9_.:/-]+/g, "_")
+        .replace(/^_+|_+$/g, "");
+    if (cleaned.length === 0) {
+        return "empty";
+    }
+    const truncated = cleaned.slice(0, MAX_TOKEN_LENGTH).replace(/_+$/g, "");
+    return truncated.length > 0 ? truncated : "empty";
+}
+function compareLex(a, b) {
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+function escapeJsonWhitespace(json) {
+    return json.replace(/[\s\u0085\u007f-\u009f]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+function encodeJson(value) {
+    return escapeJsonWhitespace(JSON.stringify(value));
+}
+function normalizeDetailValue(value, depth, seen) {
+    if (value === undefined) {
+        return OMIT;
+    }
+    if (value === null || typeof value === "boolean" || typeof value === "string") {
+        return value;
+    }
+    if (typeof value === "number") {
+        if (!Number.isFinite(value)) {
+            return String(value);
+        }
+        return Object.is(value, -0) ? 0 : value;
+    }
+    if (typeof value === "bigint") {
+        return value.toString();
+    }
+    if (typeof value !== "object") {
+        return OMIT;
+    }
+    if (seen.has(value)) {
+        return "[Circular]";
+    }
+    if (depth >= MAX_DETAIL_DEPTH) {
+        return "[MaxDepth]";
+    }
+    if (value instanceof Date) {
+        return Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString();
+    }
+    if (value instanceof RegExp) {
+        return value.toString();
+    }
+    if (Array.isArray(value) || value instanceof Set) {
+        seen.add(value);
+        const out = [];
+        for (const item of value) {
+            const normalized = normalizeDetailValue(item, depth + 1, seen);
+            out.push(normalized === OMIT ? null : normalized);
+        }
+        seen.delete(value);
+        return out;
+    }
+    if (value instanceof Map) {
+        seen.add(value);
+        const entries = [];
+        for (const [k, v] of value.entries()) {
+            entries.push([String(k), v]);
+        }
+        entries.sort(([a], [b]) => compareLex(a, b));
+        const out = {};
+        for (const [k, v] of entries) {
+            const normalized = normalizeDetailValue(v, depth + 1, seen);
+            if (normalized !== OMIT) {
+                out[k] = normalized;
+            }
+        }
+        seen.delete(value);
+        return out;
+    }
+    if (value instanceof Error) {
+        const raw = {
+            name: value.name,
+            message: value.message,
+        };
+        for (const key of Object.keys(value)) {
+            raw[key] = value[key];
+        }
+        return normalizeRecordEntries(value, raw, depth, seen, false);
+    }
+    const maybeToJson = value.toJSON;
+    if (typeof maybeToJson === "function") {
+        seen.add(value);
+        try {
+            const converted = maybeToJson.call(value);
+            return normalizeDetailValue(converted, depth + 1, seen);
+        }
+        catch {
+            return "[Unserializable]";
+        }
+        finally {
+            seen.delete(value);
+        }
+    }
+    return normalizeRecordEntries(value, value, depth, seen, true);
+}
+function normalizeRecordEntries(tracked, record, depth, seen, guardGetters) {
+    seen.add(tracked);
+    const out = {};
+    for (const key of Object.keys(record).sort(compareLex)) {
+        let prop;
+        if (guardGetters) {
+            try {
+                prop = record[key];
+            }
+            catch {
+                prop = "[Unreadable]";
+            }
+        }
+        else {
+            prop = record[key];
+        }
+        const normalized = normalizeDetailValue(prop, depth + 1, seen);
+        if (normalized !== OMIT) {
+            out[key] = normalized;
+        }
+    }
+    seen.delete(tracked);
+    return out;
+}
+function truncateJsonString(raw, maxEncodedLen) {
+    if (maxEncodedLen < 5) {
+        return null;
+    }
+    const chars = Array.from(raw);
+    let lo = 0;
+    let hi = chars.length;
+    while (lo < hi) {
+        const mid = (lo + hi + 1) >>> 1;
+        const candidate = encodeJson(`${chars.slice(0, mid).join("")}...`);
+        if (candidate.length <= maxEncodedLen) {
+            lo = mid;
+        }
+        else {
+            hi = mid - 1;
+        }
+    }
+    const result = encodeJson(`${chars.slice(0, lo).join("")}...`);
+    return result.length <= maxEncodedLen ? result : null;
+}
+function serializeStructuredDetail(detail) {
+    const normalized = normalizeDetailValue(detail, 0, new Set());
+    if (normalized === null || typeof normalized !== "object" || Array.isArray(normalized)) {
+        return null;
+    }
+    const record = normalized;
+    const keys = Object.keys(record);
+    if (keys.length === 0) {
+        return null;
+    }
+    const full = encodeJson(record);
+    if (full.length <= MAX_DETAIL_LENGTH) {
+        return full;
+    }
+    const kept = new Map();
+    kept.set(TRUNCATED_KEY, "true");
+    let currentLen = 2 + encodeJson(TRUNCATED_KEY).length + 1 + 4;
+    const skipped = [];
+    for (const key of keys) {
+        if (key === TRUNCATED_KEY) {
+            continue;
+        }
+        const encKey = encodeJson(key);
+        const encVal = encodeJson(record[key]);
+        const delta = 1 + encKey.length + 1 + encVal.length;
+        if (currentLen + delta <= MAX_DETAIL_LENGTH) {
+            kept.set(key, encVal);
+            currentLen += delta;
+        }
+        else {
+            skipped.push(key);
+        }
+    }
+    for (const key of skipped) {
+        const val = record[key];
+        if (typeof val !== "string") {
+            continue;
+        }
+        const encKey = encodeJson(key);
+        const overhead = 1 + encKey.length + 1;
+        const availForVal = MAX_DETAIL_LENGTH - currentLen - overhead;
+        if (availForVal < 12) {
+            continue;
+        }
+        const truncatedVal = truncateJsonString(val, availForVal);
+        if (truncatedVal !== null) {
+            kept.set(key, truncatedVal);
+            currentLen += overhead + truncatedVal.length;
+        }
+    }
+    const sortedKeptKeys = Array.from(kept.keys()).sort(compareLex);
+    const body = sortedKeptKeys
+        .map((key) => `${encodeJson(key)}:${kept.get(key)}`)
+        .join(",");
+    return `{${body}}`;
+}
+function isSimpleDetailToken(value) {
+    return (value.length > 0 &&
+        value.length <= MAX_TOKEN_LENGTH &&
+        /^[A-Za-z0-9_.:/-]+$/.test(value) &&
+        !value.startsWith("_") &&
+        !value.endsWith("_"));
+}
+function formatDetailSuffix(detail) {
+    if (detail === undefined || detail === null) {
+        return "";
+    }
+    if (typeof detail === "string") {
+        const trimmed = detail.trim();
+        if (trimmed.length === 0) {
+            return "";
+        }
+        if (isSimpleDetailToken(trimmed)) {
+            return ` detail=${trimmed}`;
+        }
+        const serialized = serializeStructuredDetail({ message: trimmed });
+        return serialized === null ? "" : ` detail=${serialized}`;
+    }
+    if (typeof detail === "object") {
+        const serialized = serializeStructuredDetail(detail);
+        return serialized === null ? "" : ` detail=${serialized}`;
+    }
+    return "";
+}
+const DEFAULT_CHANNEL_PATH = "/dev/savescum";
+const DEFAULT_URANDOM_PATH = "/dev/urandom";
+const DEFAULT_BRIDGE_TIMEOUT_MS = 5000;
+function tryOpen(path, flags) {
+    try {
+        return fs.openSync(path, flags, 0o666);
+    }
+    catch {
+        return null;
+    }
+}
+function normalizeBridgeUrl(raw) {
+    if (!raw) {
+        return null;
+    }
+    const trimmed = raw.trim().replace(/\/+$/, "");
+    return trimmed.length > 0 ? trimmed : null;
+}
+function createTransport(options) {
+    const envChannel = process.env.SAVESCUM_CHANNEL_PATH?.trim() || null;
+    const resolvedChannelPath = options.channelPath === undefined
+        ? (envChannel ?? DEFAULT_CHANNEL_PATH)
+        : options.channelPath;
+    const shouldCreateChannel = options.createChannel ??
+        (options.channelPath !== undefined
+            ? options.channelPath !== null && options.channelPath !== DEFAULT_CHANNEL_PATH
+            : envChannel !== null);
+    const channelFlags = shouldCreateChannel
+        ? fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND
+        : fs.constants.O_WRONLY;
+    let channelFd = resolvedChannelPath !== null ? tryOpen(resolvedChannelPath, channelFlags) : null;
+    const bridgeUrl = options.bridgeUrl === undefined
+        ? normalizeBridgeUrl(process.env.SAVESCUM_BRIDGE_URL)
+        : normalizeBridgeUrl(options.bridgeUrl);
+    const bridgeTimeoutMs = typeof options.bridgeTimeoutMs === "number" &&
+        Number.isFinite(options.bridgeTimeoutMs) &&
+        options.bridgeTimeoutMs > 0
+        ? Math.trunc(options.bridgeTimeoutMs)
+        : DEFAULT_BRIDGE_TIMEOUT_MS;
+    const resolvedUrandomPath = options.urandomPath === undefined ? DEFAULT_URANDOM_PATH : options.urandomPath;
+    let urandomFd = resolvedUrandomPath !== null
+        ? tryOpen(resolvedUrandomPath, fs.constants.O_RDONLY)
+        : null;
+    const fetchFn = options.fetchImpl ??
+        (typeof globalThis.fetch === "function"
+            ? (input, init) => globalThis.fetch(input, init)
+            : null);
+    const randBuf = Buffer.allocUnsafe(4);
+    let pendingBridge = Promise.resolve();
+    function isActive() {
+        return channelFd !== null || bridgeUrl !== null;
+    }
+    function writeChannelSync(line) {
+        if (channelFd === null) {
+            return;
+        }
+        try {
+            fs.writeSync(channelFd, `${line}\n`);
+        }
+        catch {
+            // Never crash the program under test if the channel disappears.
+        }
+    }
+    function postToBridge(line) {
+        if (!bridgeUrl) {
+            return;
+        }
+        if (!fetchFn) {
+            writeChannelSync(line);
+            return;
+        }
+        const url = `${bridgeUrl}/sdk`;
+        pendingBridge = pendingBridge
+            .then(async () => {
+            try {
+                const signal = typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+                    ? AbortSignal.timeout(bridgeTimeoutMs)
+                    : undefined;
+                const response = await fetchFn(url, {
+                    method: "POST",
+                    headers: { "content-type": "text/plain" },
+                    body: `${line}\n`,
+                    ...(signal ? { signal } : {}),
+                });
+                if (response.body && typeof response.body.cancel === "function") {
+                    await response.body.cancel().catch(() => { });
+                }
+                if (!response.ok) {
+                    throw new Error(`bridge returned HTTP ${response.status}`);
+                }
+            }
+            catch {
+                writeChannelSync(line);
+            }
+        })
+            .catch(() => { });
+    }
+    function emitLine(line, preferBridge = false) {
+        if (preferBridge && bridgeUrl) {
+            postToBridge(line);
+            return;
+        }
+        if (channelFd !== null) {
+            writeChannelSync(line);
+            return;
+        }
+        if (bridgeUrl) {
+            postToBridge(line);
+        }
+    }
+    async function flush() {
+        await pendingBridge;
+    }
+    function close() {
+        if (channelFd !== null) {
+            try {
+                fs.closeSync(channelFd);
+            }
+            catch {
+                // Ignore already-closed descriptors.
+            }
+            channelFd = null;
+        }
+        if (urandomFd !== null) {
+            try {
+                fs.closeSync(urandomFd);
+            }
+            catch {
+                // Ignore already-closed descriptors.
+            }
+            urandomFd = null;
+        }
+    }
+    function randomU32() {
+        if (urandomFd !== null) {
+            let offset = 0;
+            try {
+                while (offset < 4) {
+                    const n = fs.readSync(urandomFd, randBuf, offset, 4 - offset, null);
+                    if (n <= 0) {
+                        break;
+                    }
+                    offset += n;
+                }
+            }
+            catch {
+                offset = 0;
+            }
+            if (offset === 4) {
+                return randBuf.readUInt32LE(0);
+            }
+        }
+        return Math.floor(Math.random() * 0x1_0000_0000) >>> 0;
+    }
+    return { isActive, emitLine, flush, close, randomU32 };
+}
+const NUMERIC_AMOUNT_EDGE_CASES = [
+    0,
+    -0,
+    -1,
+    0.01,
+    0.005,
+    0.001,
+    0.1 + 0.2,
+    1e-7,
+    1e-8,
+    99.999,
+    1e16,
+    Number.MAX_SAFE_INTEGER,
+    9007199254740992,
+    1e21,
+    Number.NaN,
+    Infinity,
+    -Infinity,
+];
+const STRING_AMOUNT_EDGE_CASES = [
+    "0",
+    "-0",
+    "-1",
+    "0.00",
+    "0.005",
+    "0.0001",
+    "1e2",
+    "1e-7",
+    "1E+2",
+    "0100",
+    "+50",
+    " 50 ",
+    "50.00",
+    "100.005",
+    "1,000",
+    "1_000",
+    "9007199254740993",
+    "NaN",
+    "Infinity",
+    "",
+    "   ",
+];
+const DEFAULT_STRING_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+const STRING_EDGE_CASES = [
+    "",
+    " ",
+    "\t\n",
+    "0",
+    "-0",
+    "-1",
+    "1e-7",
+    "1e2",
+    "0100",
+    "+50",
+    "NaN",
+    "null",
+    "undefined",
+    "__proto__",
+    "'\"\\",
+    "\u0000",
+];
+function buildIntEdgeTable(min, max) {
+    const simplest = min <= 0 && max >= 0 ? 0 : min > 0 ? min : max;
+    const candidates = [
+        simplest,
+        min,
+        max,
+        0,
+        1,
+        -1,
+        min + 1,
+        max - 1,
+        2,
+        -2,
+        10,
+        100,
+        127,
+        128,
+        255,
+        256,
+        32767,
+        32768,
+        65535,
+        65536,
+        0x7fff_ffff,
+        -0x8000_0000,
+        Number.MAX_SAFE_INTEGER,
+        Number.MIN_SAFE_INTEGER,
+    ];
+    const seen = new Set();
+    const out = [];
+    for (const value of candidates) {
+        if (value >= min && value <= max && !seen.has(value)) {
+            seen.add(value);
+            out.push(value);
+        }
+    }
+    return out;
+}
+function createChoiceGenerators(randomU32) {
+    function randomInt(maxExclusive) {
+        const bound = Math.trunc(maxExclusive);
+        if (!(bound > 1)) {
+            return 0;
+        }
+        return randomU32() % bound;
+    }
+    function randomChoice(items) {
+        if (items.length === 0) {
+            throw new RangeError("randomChoice requires a non-empty array");
+        }
+        return items[randomInt(items.length)];
+    }
+    function drawBool(trueProbability = 0.5) {
+        const raw = randomU32();
+        if (trueProbability <= 0 || raw === 0) {
+            return false;
+        }
+        if (trueProbability >= 1) {
+            return true;
+        }
+        const threshold = Math.floor((1 - trueProbability) * 0x1_0000_0000);
+        return raw >= threshold;
+    }
+    function drawInt(min, max) {
+        const lo = Math.trunc(min);
+        const hi = Math.trunc(max);
+        if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo > hi) {
+            throw new RangeError(`drawInt requires safe integer bounds with min <= max, got [${min}, ${max}]`);
+        }
+        if (lo === hi) {
+            return lo;
+        }
+        const raw = randomU32();
+        const edges = buildIntEdgeTable(lo, hi);
+        if (raw < edges.length) {
+            return edges[raw];
+        }
+        const span = hi - lo + 1;
+        const tag = raw >>> 24;
+        if (tag < 48) {
+            return edges[raw % edges.length];
+        }
+        if (tag < 112) {
+            const bitWidth = 1 + ((raw >>> 16) & 15);
+            const smallBound = Math.min(span, 1 << bitWidth);
+            const offset = (raw & 0xffff) % smallBound;
+            const simplest = edges[0];
+            if (simplest === 0 && lo < 0 && hi > 0 && ((raw >>> 20) & 1) === 1) {
+                const neg = -offset;
+                if (neg >= lo) {
+                    return neg;
+                }
+            }
+            const pos = simplest + offset;
+            if (pos <= hi) {
+                return pos;
+            }
+            return Math.max(lo, simplest - offset);
+        }
+        if (span <= 0x1_0000_0000) {
+            return lo + (raw % span);
+        }
+        const hiWord = randomU32();
+        const combined = (hiWord & 0x001f_ffff) * 0x1_0000_0000 + raw;
+        return lo + (combined % span);
+    }
+    function drawFloat(options = {}) {
+        const min = options.min ?? -1e6;
+        const max = options.max ?? 1e6;
+        if (!Number.isFinite(min) || !Number.isFinite(max) || min > max) {
+            throw new RangeError(`drawFloat requires finite bounds with min <= max, got [${min}, ${max}]`);
+        }
+        const allowNan = options.allowNan ?? false;
+        const allowInfinity = options.allowInfinity ?? false;
+        const allowNegativeZero = options.allowNegativeZero ?? (min <= 0 && max >= 0);
+        const simplest = min <= 0 && max >= 0 ? 0 : min > 0 ? min : max;
+        const edges = [simplest];
+        const finiteCandidates = [
+            min,
+            max,
+            0,
+            1,
+            -1,
+            0.5,
+            -0.5,
+            0.1,
+            0.2,
+            0.1 + 0.2,
+            0.01,
+            0.005,
+            0.001,
+            1e-7,
+            1e-15,
+            Number.EPSILON,
+            Number.MIN_VALUE,
+            99.999,
+            Number.MAX_SAFE_INTEGER,
+        ];
+        for (const candidate of finiteCandidates) {
+            if (candidate >= min && candidate <= max && !edges.includes(candidate)) {
+                edges.push(candidate);
+            }
+        }
+        if (allowNegativeZero && min <= 0 && max >= 0) {
+            edges.push(-0);
+        }
+        if (allowInfinity) {
+            edges.push(Infinity, -Infinity);
+        }
+        if (allowNan) {
+            edges.push(Number.NaN);
+        }
+        const raw = randomU32();
+        if (raw < edges.length) {
+            return edges[raw];
+        }
+        const tag = raw >>> 24;
+        if (tag < 64) {
+            return edges[raw % edges.length];
+        }
+        const unit = raw / 0x1_0000_0000;
+        return min + unit * (max - min);
+    }
+    function drawAmount(options = {}) {
+        const min = options.min ?? 1;
+        const max = options.max ?? 1000;
+        const decimals = Math.max(0, Math.min(6, Math.trunc(options.decimals ?? 2)));
+        const allowStrings = options.allowStrings ?? false;
+        const allowEdgeCases = options.allowEdgeCases ?? true;
+        const simplest = min > 0 ? min : Math.min(1, max);
+        const edges = [simplest];
+        if (allowEdgeCases) {
+            edges.push(...NUMERIC_AMOUNT_EDGE_CASES);
+            if (allowStrings) {
+                edges.push(...STRING_AMOUNT_EDGE_CASES);
+            }
+        }
+        const raw = randomU32();
+        if (raw < edges.length) {
+            return edges[raw];
+        }
+        const tag = raw >>> 24;
+        if (allowEdgeCases && tag < 64) {
+            return edges[raw % edges.length];
+        }
+        const scale = 10 ** decimals;
+        const loUnits = Math.round(min * scale);
+        const hiUnits = Math.max(loUnits, Math.round(max * scale));
+        const span = hiUnits - loUnits + 1;
+        const units = loUnits + (raw % span);
+        const amount = decimals === 0 ? units : units / scale;
+        if (allowStrings && (tag & 1) === 1) {
+            return decimals === 0 ? String(amount) : amount.toFixed(decimals);
+        }
+        return amount;
+    }
+    function drawString(options = {}) {
+        const minLength = Math.max(0, Math.trunc(options.minLength ?? 0));
+        const maxLength = Math.max(minLength, Math.trunc(options.maxLength ?? 24));
+        const alphabet = options.alphabet && options.alphabet.length > 0
+            ? options.alphabet
+            : DEFAULT_STRING_ALPHABET;
+        const allowEdgeCases = options.allowEdgeCases ?? true;
+        const simplest = alphabet[0].repeat(minLength);
+        const edges = [simplest];
+        if (allowEdgeCases) {
+            for (const candidate of STRING_EDGE_CASES) {
+                if (candidate.length >= minLength &&
+                    candidate.length <= maxLength &&
+                    !edges.includes(candidate)) {
+                    edges.push(candidate);
+                }
+            }
+        }
+        const raw = randomU32();
+        if (raw < edges.length) {
+            return edges[raw];
+        }
+        const tag = raw >>> 24;
+        if (allowEdgeCases && tag < 48) {
+            return edges[raw % edges.length];
+        }
+        const lenSpan = maxLength - minLength + 1;
+        const length = minLength + (raw % lenSpan);
+        let out = "";
+        for (let i = 0; i < length; i++) {
+            out += alphabet[randomU32() % alphabet.length];
+        }
+        return out;
+    }
+    function drawChoice(items) {
+        if (items.length === 0) {
+            throw new RangeError("drawChoice requires a non-empty array");
+        }
+        const raw = randomU32();
+        return items[raw % items.length];
+    }
+    function drawWeighted(entries) {
+        if (entries.length === 0) {
+            throw new RangeError("drawWeighted requires at least one entry");
+        }
+        let totalWeight = 0;
+        for (const [weight] of entries) {
+            if (!Number.isFinite(weight) || weight <= 0) {
+                throw new RangeError(`drawWeighted requires positive weights, got ${weight}`);
+            }
+            totalWeight += weight;
+        }
+        const raw = randomU32();
+        if (raw === 0) {
+            return entries[0][1];
+        }
+        let pick = (raw / 0x1_0000_0000) * totalWeight;
+        for (const [weight, value] of entries) {
+            pick -= weight;
+            if (pick < 0) {
+                return value;
+            }
+        }
+        return entries[entries.length - 1][1];
+    }
+    function drawArray(drawItem, options = {}) {
+        const minLength = Math.max(0, Math.trunc(options.minLength ?? 0));
+        const maxLength = Math.max(minLength, Math.trunc(options.maxLength ?? 8));
+        const raw = randomU32();
+        const length = minLength === maxLength ? minLength : minLength + (raw % (maxLength - minLength + 1));
+        const out = [];
+        for (let i = 0; i < length; i++) {
+            out.push(drawItem());
+        }
+        return out;
+    }
+    function fillInactiveUniformly(mask, activeCount, required) {
+        if (activeCount >= required) {
+            return;
+        }
+        const inactive = [];
+        for (let i = 0; i < mask.length; i++) {
+            if (!mask[i]) {
+                inactive.push(i);
+            }
+        }
+        let active = activeCount;
+        while (active < required && inactive.length > 0) {
+            const pick = randomInt(inactive.length);
+            const idx = inactive[pick];
+            mask[idx] = true;
+            inactive.splice(pick, 1);
+            active += 1;
+        }
+    }
+    function swarmProfile(featureCount, minActive = 1) {
+        const count = Math.max(0, Math.trunc(featureCount));
+        if (count === 0) {
+            return [];
+        }
+        const required = Math.max(0, Math.min(count, Math.trunc(minActive)));
+        const raw = randomU32();
+        const mask = [];
+        let active = 0;
+        for (let i = 0; i < count; i++) {
+            const bit = i < 32 ? ((raw >>> i) & 1) === 1 : (randomU32() & 1) === 1;
+            mask.push(bit);
+            if (bit) {
+                active += 1;
+            }
+        }
+        fillInactiveUniformly(mask, active, required);
+        return mask;
+    }
+    function swarmFeaturesMask(features, options = {}) {
+        const count = features.length;
+        if (count === 0) {
+            return [];
+        }
+        const required = Math.max(0, Math.min(count, Math.trunc(options.minActive ?? 1)));
+        const defaultProb = Math.max(0, Math.min(1, options.defaultProbability ?? 0.5));
+        const allOnProb = Math.max(0, Math.min(1, options.allOnProbability ?? 0.1));
+        const probabilities = options.probabilities ?? {};
+        if (allOnProb > 0 && drawBool(allOnProb)) {
+            return new Array(count).fill(true);
+        }
+        const mask = [];
+        let active = 0;
+        for (let i = 0; i < count; i++) {
+            const name = features[i];
+            const rawProb = probabilities[name];
+            const prob = rawProb !== undefined && Number.isFinite(rawProb)
+                ? Math.max(0, Math.min(1, rawProb))
+                : defaultProb;
+            const enabled = prob >= 1 ? true : prob <= 0 ? false : drawBool(prob);
+            mask.push(enabled);
+            if (enabled) {
+                active += 1;
+            }
+        }
+        fillInactiveUniformly(mask, active, required);
+        return mask;
+    }
+    return {
+        randomInt,
+        randomChoice,
+        drawBool,
+        drawInt,
+        drawFloat,
+        drawAmount,
+        drawString,
+        drawChoice,
+        drawWeighted,
+        drawArray,
+        swarmProfile,
+        swarmFeaturesMask,
+    };
+}
+const HEGEL_DYNAMIC_MODULE = "@hegeldev/hegel";
+const HEGEL_DYNAMIC_GENERATORS = "@hegeldev/hegel/generators";
+class AssumeRejectedError extends Error {
+    constructor() {
+        super("workload rule assumption rejected");
+    }
+}
+function resolveWorkloadEngine(defaultEngine = "legacy", envValue) {
+    const raw = (envValue ?? process.env.SAVESCUM_WORKLOAD_ENGINE ?? "").trim().toLowerCase();
+    if (raw === "legacy") {
+        return "legacy";
+    }
+    if (raw === "swarm") {
+        return "swarm";
+    }
+    if (raw === "hegel" || raw === "libhegel") {
+        return "libhegel";
+    }
+    return defaultEngine;
+}
+async function loadHegelModules(options) {
+    if (options?.hegel && options?.generators) {
+        return { hegel: options.hegel, generators: options.generators };
+    }
+    const hegelMod = options?.hegel ?? (await import(HEGEL_DYNAMIC_MODULE));
+    const genMod = options?.generators ?? (await import(HEGEL_DYNAMIC_GENERATORS));
+    return { hegel: hegelMod, generators: genMod };
+}
+async function warmupHegelEngine(hegel, generators) {
+    try {
+        await hegel.testAsync(async (tc) => {
+            await hegel.stateful.runAsync(tc, {
+                rules: {
+                    warmup: async (t, s) => {
+                        s.n += t.draw(generators.integers({ minValue: 1, maxValue: 2 }));
+                        const flag = t.draw(generators.booleans());
+                        const pick = t.draw(generators.sampledFrom(["a", "b"]));
+                        if (!flag && pick === "z") {
+                            t.assume(false);
+                        }
+                    },
+                    rejected: async (t, s) => {
+                        t.assume(s.n > 100);
+                    },
+                },
+            }, { n: 0 }, { stepCount: 2 });
+        }, {
+            profile: "workload",
+            seed: 1,
+            testCases: 1,
+            unboundedChoices: true,
+            database: hegel.Database.disabled,
+            phases: [hegel.Phase.Generate],
+            verbosity: hegel.Verbosity.Quiet,
+        });
+        return typeof hegel.engineVersion === "function" ? hegel.engineVersion() : null;
+    }
+    catch {
+        return null;
+    }
+}
+async function prepareWorkloadForSdk(sdk, options = {}) {
+    const engine = resolveWorkloadEngine(options.defaultEngine ?? "legacy", options.engine);
+    if (engine !== "libhegel") {
+        return { engine, hegelVersion: null };
+    }
+    const { hegel, generators } = await loadHegelModules(options);
+    const hegelVersion = await warmupHegelEngine(hegel, generators);
+    if (hegelVersion) {
+        sdk.explore("hegel_engine", hegelVersion);
+    }
+    return { engine, hegelVersion, hegel, generators };
+}
+function createSdkRuleContext(sdk) {
+    return {
+        assume(condition) {
+            if (!condition) {
+                throw new AssumeRejectedError();
+            }
+        },
+        drawBool(trueProbability) {
+            return sdk.drawBool(trueProbability);
+        },
+        drawInt(min, max) {
+            return sdk.drawInt(min, max);
+        },
+        drawChoice(items) {
+            return sdk.drawChoice(items);
+        },
+        drawString(options) {
+            return sdk.drawString(options);
+        },
+        drawAmount(options) {
+            return sdk.drawAmount(options);
+        },
+    };
+}
+function createHegelRuleContext(sdk, tc, gs) {
+    return {
+        tc,
+        assume(condition) {
+            tc.assume(condition);
+        },
+        drawBool(trueProbability) {
+            if (trueProbability === undefined || trueProbability === 0.5) {
+                return tc.draw(gs.booleans());
+            }
+            const p = Math.max(0, Math.min(1, trueProbability));
+            if (p <= 0)
+                return false;
+            if (p >= 1)
+                return true;
+            return tc.draw(gs.integers({ minValue: 0, maxValue: 9999 })) < Math.round(p * 10000);
+        },
+        drawInt(min, max) {
+            const lo = Math.trunc(min);
+            const hi = Math.trunc(max);
+            if (lo >= hi) {
+                return lo;
+            }
+            return tc.draw(gs.integers({ minValue: lo, maxValue: hi }));
+        },
+        drawChoice(items) {
+            if (items.length === 0) {
+                throw new RangeError("drawChoice requires a non-empty array");
+            }
+            return tc.draw(gs.sampledFrom(items));
+        },
+        drawString(options) {
+            if (typeof gs.text === "function") {
+                return tc.draw(gs.text({
+                    minSize: options?.minLength ?? 0,
+                    maxSize: options?.maxLength ?? 16,
+                }));
+            }
+            return sdk.drawString(options);
+        },
+        drawAmount(options) {
+            if (options?.allowStrings) {
+                const mode = tc.draw(gs.integers({ minValue: 0, maxValue: 3 }));
+                if (mode === 0) {
+                    return tc.draw(gs.sampledFrom([
+                        "0",
+                        "-0",
+                        "-1",
+                        "0.00",
+                        "0.005",
+                        "1e2",
+                        "1e-7",
+                        "1E+2",
+                        "0100",
+                        "+50",
+                        " 50 ",
+                        "9007199254740993",
+                    ]));
+                }
+            }
+            const min = Math.trunc(options?.min ?? 1);
+            const max = Math.trunc(options?.max ?? 200);
+            return tc.draw(gs.integers({ minValue: min, maxValue: max }));
+        },
+    };
+}
+function normalizeRule(rule) {
+    return typeof rule === "function" ? { apply: rule } : rule;
+}
+function normalizeInvariant(inv) {
+    return typeof inv === "function" ? { check: inv } : inv;
+}
+async function runWorkloadForSdk(sdk, options) {
+    const engine = options.prepared?.engine ??
+        resolveWorkloadEngine(options.defaultEngine ?? "legacy", options.engine);
+    sdk.explore("workload_engine", engine);
+    if (engine === "legacy" && options.legacy) {
+        await options.legacy();
+        return;
+    }
+    const ruleEntries = Object.entries(options.rules).map(([name, raw]) => [name, normalizeRule(raw)]);
+    if (ruleEntries.length === 0) {
+        throw new RangeError("runWorkload requires at least one rule");
+    }
+    const invariantEntries = Object.entries(options.invariants ?? {}).map(([name, raw]) => [name, normalizeInvariant(raw)]);
+    if (engine === "libhegel") {
+        const loaded = options.prepared?.hegel && options.prepared?.generators
+            ? { hegel: options.prepared.hegel, generators: options.prepared.generators }
+            : await loadHegelModules(options);
+        const { hegel, generators } = loaded;
+        const stepCount = Math.max(1, Math.trunc(options.stepCount ?? 2000));
+        const maxEpisodes = options.maxEpisodes ?? Number.POSITIVE_INFINITY;
+        const allRuleNames = ruleEntries.map(([name]) => name);
+        let episode = 0;
+        while (episode < maxEpisodes) {
+            episode += 1;
+            const seenRules = new Set();
+            let stepsInEpisode = 0;
+            let reportedMidEpisode = false;
+            const reportObservedFeatures = () => {
+                const enabled = allRuleNames.filter((n) => seenRules.has(n));
+                const omitted = allRuleNames.filter((n) => !seenRules.has(n));
+                sdk.reportSwarmFeatures(enabled, omitted);
+            };
+            const hegelRules = {};
+            for (const [name, rule] of ruleEntries) {
+                hegelRules[name] = {
+                    weight: rule.weight,
+                    apply: async (tc, state) => {
+                        if (rule.when && !rule.when(state)) {
+                            tc.assume(false);
+                            return;
+                        }
+                        const ctx = createHegelRuleContext(sdk, tc, generators);
+                        await rule.apply(ctx, state);
+                        seenRules.add(name);
+                        stepsInEpisode += 1;
+                        if (!reportedMidEpisode && stepsInEpisode >= 24) {
+                            reportedMidEpisode = true;
+                            reportObservedFeatures();
+                        }
+                    },
+                };
+            }
+            const hegelInvariants = {};
+            for (const [name, inv] of invariantEntries) {
+                hegelInvariants[name] = {
+                    alwaysCheck: inv.alwaysCheck,
+                    pauseFaults: inv.pauseFaults,
+                    check: async (tc, state) => {
+                        const ctx = createHegelRuleContext(sdk, tc, generators);
+                        try {
+                            await inv.check(ctx, state);
+                        }
+                        catch (err) {
+                            sdk.always(name, false, err instanceof Error ? err.message : String(err));
+                            if (options.rethrowInvariantErrors) {
+                                throw err;
+                            }
+                        }
+                    },
+                };
+            }
+            await hegel.testAsync(async (tc) => {
+                const state = options.initialState();
+                await hegel.stateful.runAsync(tc, { rules: hegelRules, invariants: hegelInvariants }, state, { stepCount });
+                reportObservedFeatures();
+            }, {
+                profile: "workload",
+                testCases: 1,
+                unboundedChoices: true,
+                phases: [hegel.Phase.Generate],
+                verbosity: hegel.Verbosity.Quiet,
+            });
+        }
+        return;
+    }
+    // "swarm" (per-run feature omission via sdk.swarmFeatures) or fallback "legacy" (all rules on)
+    const activeRuleEntries = engine === "swarm"
+        ? (() => {
+            const probabilities = {};
+            for (const [name, rule] of ruleEntries) {
+                if (rule.probability !== undefined) {
+                    probabilities[name] = rule.probability;
+                }
+            }
+            const mask = sdk.swarmFeatures(ruleEntries.map(([name]) => name), { minActive: 1, allOnProbability: 0.1, probabilities });
+            return ruleEntries.filter(([name]) => mask[name]);
+        })()
+        : ruleEntries;
+    const ctx = createSdkRuleContext(sdk);
+    const state = options.initialState();
+    const maxSteps = options.maxEpisodes !== undefined
+        ? Math.max(1, Math.trunc(options.maxEpisodes * (options.stepCount ?? 200)))
+        : Number.POSITIVE_INFINITY;
+    const applicablePool = (entries) => {
+        const out = [];
+        for (const entry of entries) {
+            const rule = entry[1];
+            if (!rule.when || rule.when(state)) {
+                out.push([rule.weight ?? 1, entry]);
+            }
+        }
+        return out;
+    };
+    let step = 0;
+    let consecutiveRejects = 0;
+    const maxConsecutiveRejects = Math.max(64, activeRuleEntries.length * 16);
+    while (step < maxSteps) {
+        let pool = consecutiveRejects >= maxConsecutiveRejects
+            ? applicablePool(ruleEntries)
+            : applicablePool(activeRuleEntries);
+        if (pool.length === 0) {
+            pool = applicablePool(ruleEntries);
+        }
+        if (pool.length === 0) {
+            break;
+        }
+        const [, rule] = sdk.drawWeighted(pool);
+        try {
+            await rule.apply(ctx, state);
+            consecutiveRejects = 0;
+        }
+        catch (err) {
+            if (err instanceof AssumeRejectedError) {
+                consecutiveRejects += 1;
+                if (consecutiveRejects > maxConsecutiveRejects * 2) {
+                    break;
+                }
+                continue;
+            }
+            throw err;
+        }
+        step += 1;
+        for (const [invName, inv] of invariantEntries) {
+            if (inv.alwaysCheck || step % 5 === 0) {
+                try {
+                    await inv.check(ctx, state);
+                }
+                catch (err) {
+                    sdk.always(invName, false, err instanceof Error ? err.message : String(err));
+                    if (options.rethrowInvariantErrors) {
+                        throw err;
+                    }
+                }
+            }
+        }
+    }
+}
+export function createSdk(options = {}) {
+    const transport = createTransport(options);
+    const choices = createChoiceGenerators(transport.randomU32);
+    const seenReachable = new Set();
+    const seenExplore = new Set();
+    const seenCov = new Set();
+    const seenAlwaysOk = new Set();
+    const seenSometimes = new Set();
+    const localMaxima = new Map();
+    const localMinima = new Map();
+    const localLteMargin = new Map();
+    const localGteMargin = new Map();
+    function setupComplete() {
+        if (!transport.isActive()) {
+            return;
+        }
+        transport.emitLine("sdk setup_complete", true);
+    }
+    function always(id, ok, detail) {
+        if (!transport.isActive()) {
+            return;
+        }
+        const cleanId = sanitizeToken(id);
+        if (!ok) {
+            transport.emitLine(`sdk always id=${cleanId} ok=false${formatDetailSuffix(detail)}`, true);
+            return;
+        }
+        if (!seenAlwaysOk.has(cleanId)) {
+            seenAlwaysOk.add(cleanId);
+            transport.emitLine(`sdk always id=${cleanId} ok=true`);
+        }
+    }
+    function emitBoundAssertion(kind, id, left, right, margins, detail) {
+        if (!transport.isActive()) {
+            return;
+        }
+        const cleanId = sanitizeToken(id);
+        if (!Number.isFinite(left) || !Number.isFinite(right)) {
+            const nonFiniteDetail = detail === undefined ? `non_finite_left_${left}_right_${right}` : detail;
+            transport.emitLine(`sdk always id=${cleanId} ok=false${formatDetailSuffix(nonFiniteDetail)}`, true);
+            return;
+        }
+        const rawLhs = Math.trunc(left);
+        const rawRhs = Math.trunc(right);
+        const violated = kind === "always_lte" ? rawLhs > rawRhs : rawLhs < rawRhs;
+        const lhs = toWireI64(rawLhs);
+        const rhs = toWireI64(rawRhs);
+        if (violated) {
+            const wireViolated = kind === "always_lte" ? lhs > rhs : lhs < rhs;
+            if (wireViolated) {
+                transport.emitLine(`sdk ${kind} id=${cleanId} left=${lhs} right=${rhs}${formatDetailSuffix(detail)}`, true);
+            }
+            else {
+                const overflowDetail = detail === undefined ? `i64_overflow_left_${rawLhs}_right_${rawRhs}` : detail;
+                transport.emitLine(`sdk always id=${cleanId} ok=false${formatDetailSuffix(overflowDetail)}`, true);
+            }
+            return;
+        }
+        const margin = kind === "always_lte" ? lhs - rhs : rhs - lhs;
+        const prev = margins.get(cleanId);
+        if (prev === undefined || margin > prev) {
+            margins.set(cleanId, margin);
+            transport.emitLine(`sdk ${kind} id=${cleanId} left=${lhs} right=${rhs}`);
+        }
+    }
+    function alwaysLte(id, left, right, detail) {
+        emitBoundAssertion("always_lte", id, left, right, localLteMargin, detail);
+    }
+    function alwaysGte(id, left, right, detail) {
+        emitBoundAssertion("always_gte", id, left, right, localGteMargin, detail);
+    }
+    function sometimes(id, ok) {
+        if (!transport.isActive()) {
+            return;
+        }
+        const cleanId = sanitizeToken(id);
+        const key = `${cleanId}:${ok ? "1" : "0"}`;
+        if (!seenSometimes.has(key)) {
+            seenSometimes.add(key);
+            transport.emitLine(`sdk sometimes id=${cleanId} ok=${ok ? "true" : "false"}`);
+        }
+    }
+    function reachable(id) {
+        if (!transport.isActive()) {
+            return;
+        }
+        const cleanId = sanitizeToken(id);
+        if (!seenReachable.has(cleanId)) {
+            seenReachable.add(cleanId);
+            transport.emitLine(`sdk reachable id=${cleanId}`);
+        }
+    }
+    function explore(id, key) {
+        if (!transport.isActive()) {
+            return;
+        }
+        const cleanId = sanitizeToken(id);
+        const cleanKey = sanitizeToken(key);
+        const composite = `${cleanId}=${cleanKey}`;
+        if (!seenExplore.has(composite)) {
+            seenExplore.add(composite);
+            transport.emitLine(`sdk explore id=${cleanId} key=${cleanKey}`);
+        }
+    }
+    function maximize(id, value) {
+        if (!transport.isActive() || !Number.isFinite(value)) {
+            return;
+        }
+        const cleanId = sanitizeToken(id);
+        const intVal = toWireI64(value);
+        const prev = localMaxima.get(cleanId);
+        if (prev === undefined || intVal > prev) {
+            localMaxima.set(cleanId, intVal);
+            transport.emitLine(`sdk maximize id=${cleanId} value=${intVal}`);
+        }
+    }
+    function minimize(id, value) {
+        if (!transport.isActive() || !Number.isFinite(value)) {
+            return;
+        }
+        const cleanId = sanitizeToken(id);
+        const intVal = toWireI64(value);
+        const prev = localMinima.get(cleanId);
+        if (prev === undefined || intVal < prev) {
+            localMinima.set(cleanId, intVal);
+            transport.emitLine(`sdk minimize id=${cleanId} value=${intVal}`);
+        }
+    }
+    function cov(edge) {
+        if (!transport.isActive()) {
+            return;
+        }
+        const cleanEdge = sanitizeToken(edge);
+        if (!seenCov.has(cleanEdge)) {
+            seenCov.add(cleanEdge);
+            transport.emitLine(`sdk cov edge=${cleanEdge}`);
+        }
+    }
+    function reportSwarmFeatures(enabled, omitted, telemetryId = "workload_swarm") {
+        const cleanEnabled = [...new Set(enabled.map(sanitizeToken))].sort();
+        const cleanOmitted = [...new Set(omitted.map(sanitizeToken))].sort();
+        const summaryKey = cleanEnabled.length > 0 ? cleanEnabled.join("+") : "none";
+        explore(telemetryId, summaryKey);
+        for (const feature of cleanEnabled) {
+            explore("swarm_feature_on", feature);
+        }
+        for (const feature of cleanOmitted) {
+            explore("swarm_feature_off", feature);
+        }
+    }
+    function swarmProfile(featureCount, minActive = 1) {
+        const mask = choices.swarmProfile(featureCount, minActive);
+        if (mask.length > 0) {
+            const enabled = [];
+            const omitted = [];
+            for (let i = 0; i < mask.length; i++) {
+                const label = `f${i}`;
+                if (mask[i]) {
+                    enabled.push(label);
+                }
+                else {
+                    omitted.push(label);
+                }
+            }
+            reportSwarmFeatures(enabled, omitted);
+        }
+        return mask;
+    }
+    function swarmFeatures(features, options = {}) {
+        const mask = choices.swarmFeaturesMask(features, options);
+        const result = {};
+        const enabled = [];
+        const omitted = [];
+        for (let i = 0; i < features.length; i++) {
+            const name = features[i];
+            const active = mask[i] ?? false;
+            result[name] = active;
+            if (active) {
+                enabled.push(name);
+            }
+            else {
+                omitted.push(name);
+            }
+        }
+        if (features.length > 0) {
+            reportSwarmFeatures(enabled, omitted, options.telemetryId ?? "workload_swarm");
+        }
+        return result;
+    }
+    const sdkInstance = {
+        isActive: transport.isActive,
+        flush: transport.flush,
+        close: transport.close,
+        randomU32: transport.randomU32,
+        randomInt: choices.randomInt,
+        randomChoice: choices.randomChoice,
+        drawBool: choices.drawBool,
+        drawInt: choices.drawInt,
+        drawFloat: choices.drawFloat,
+        drawAmount: choices.drawAmount,
+        drawString: choices.drawString,
+        drawChoice: choices.drawChoice,
+        drawWeighted: choices.drawWeighted,
+        drawArray: choices.drawArray,
+        swarmProfile,
+        swarmFeatures,
+        reportSwarmFeatures,
+        workloadEngine: (defaultEngine) => resolveWorkloadEngine(defaultEngine),
+        prepareWorkload: (opts) => prepareWorkloadForSdk(sdkInstance, opts),
+        runWorkload: (opts) => runWorkloadForSdk(sdkInstance, opts),
+        setupComplete,
+        always,
+        alwaysLte,
+        alwaysGte,
+        sometimes,
+        reachable,
+        explore,
+        maximize,
+        minimize,
+        cov,
+    };
+    return sdkInstance;
+}
+const defaultSdk = createSdk();
+export function isActive() {
+    return defaultSdk.isActive();
+}
+export async function flush() {
+    await defaultSdk.flush();
+}
+export function close() {
+    defaultSdk.close();
+}
+export function randomU32() {
+    return defaultSdk.randomU32();
+}
+export function randomInt(maxExclusive) {
+    return defaultSdk.randomInt(maxExclusive);
+}
+export function randomChoice(items) {
+    return defaultSdk.randomChoice(items);
+}
+export function drawBool(trueProbability) {
+    return defaultSdk.drawBool(trueProbability);
+}
+export function drawInt(min, max) {
+    return defaultSdk.drawInt(min, max);
+}
+export function drawFloat(options) {
+    return defaultSdk.drawFloat(options);
+}
+export function drawAmount(options) {
+    return defaultSdk.drawAmount(options);
+}
+export function drawString(options) {
+    return defaultSdk.drawString(options);
+}
+export function drawChoice(items) {
+    return defaultSdk.drawChoice(items);
+}
+export function drawWeighted(entries) {
+    return defaultSdk.drawWeighted(entries);
+}
+export function drawArray(drawItem, options) {
+    return defaultSdk.drawArray(drawItem, options);
+}
+export function swarmProfile(featureCount, minActive) {
+    return defaultSdk.swarmProfile(featureCount, minActive);
+}
+export function swarmFeatures(features, options) {
+    return defaultSdk.swarmFeatures(features, options);
+}
+export function reportSwarmFeatures(enabled, omitted, telemetryId) {
+    defaultSdk.reportSwarmFeatures(enabled, omitted, telemetryId);
+}
+export function workloadEngine(defaultEngine) {
+    return defaultSdk.workloadEngine(defaultEngine);
+}
+export async function prepareWorkload(options) {
+    return defaultSdk.prepareWorkload(options);
+}
+export async function runWorkload(options) {
+    return defaultSdk.runWorkload(options);
+}
+export function setupComplete() {
+    defaultSdk.setupComplete();
+}
+export function always(id, ok, detail) {
+    defaultSdk.always(id, ok, detail);
+}
+export function alwaysLte(id, left, right, detail) {
+    defaultSdk.alwaysLte(id, left, right, detail);
+}
+export function alwaysGte(id, left, right, detail) {
+    defaultSdk.alwaysGte(id, left, right, detail);
+}
+export function sometimes(id, ok) {
+    defaultSdk.sometimes(id, ok);
+}
+export function reachable(id) {
+    defaultSdk.reachable(id);
+}
+export function explore(id, key) {
+    defaultSdk.explore(id, key);
+}
+export function maximize(id, value) {
+    defaultSdk.maximize(id, value);
+}
+export function minimize(id, value) {
+    defaultSdk.minimize(id, value);
+}
+export function cov(edge) {
+    defaultSdk.cov(edge);
+}

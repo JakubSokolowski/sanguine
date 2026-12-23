@@ -376,6 +376,12 @@ interface HealthzInfo {
   liveBlobCount?: number;
   gcReclaimed?: number;
   repairedBlobs?: number;
+  ecEncoded?: number;
+  ecReconstructed?: number;
+  ecShardsRepaired?: number;
+  voterCount?: number;
+  isJoint?: boolean;
+  jointConfigsCommitted?: number;
 }
 
 async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true): Promise<HealthzInfo> {
@@ -408,6 +414,12 @@ async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true):
       live_blob_count?: unknown;
       gc_reclaimed?: unknown;
       repaired_blobs?: unknown;
+      ec_encoded?: unknown;
+      ec_reconstructed?: unknown;
+      ec_shards_repaired?: unknown;
+      voter_count?: unknown;
+      is_joint?: unknown;
+      joint_configs_committed?: unknown;
     };
     const valid =
       body.status === "ok" &&
@@ -432,8 +444,34 @@ async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true):
       liveBlobCount: typeof body.live_blob_count === "number" ? body.live_blob_count : 0,
       gcReclaimed: typeof body.gc_reclaimed === "number" ? body.gc_reclaimed : 0,
       repairedBlobs: typeof body.repaired_blobs === "number" ? body.repaired_blobs : 0,
+      ecEncoded: typeof body.ec_encoded === "number" ? body.ec_encoded : 0,
+      ecReconstructed: typeof body.ec_reconstructed === "number" ? body.ec_reconstructed : 0,
+      ecShardsRepaired: typeof body.ec_shards_repaired === "number" ? body.ec_shards_repaired : 0,
+      voterCount: typeof body.voter_count === "number" ? body.voter_count : 0,
+      isJoint: typeof body.is_joint === "boolean" ? body.is_joint : false,
+      jointConfigsCommitted:
+        typeof body.joint_configs_committed === "number" ? body.joint_configs_committed : 0,
     };
     if (valid && recordPostSetupAssertions) {
+      if ((info.ecEncoded ?? 0) > 0) {
+        savescum.reachable("ec_object_committed");
+      }
+      if ((info.ecReconstructed ?? 0) > 0) {
+        savescum.reachable("ec_shard_reconstructed");
+      }
+      if ((info.ecShardsRepaired ?? 0) > 0) {
+        savescum.reachable("ec_shard_repaired");
+      }
+      if ((info.jointConfigsCommitted ?? 0) > 0) {
+        savescum.reachable("raft_joint_config_committed");
+      }
+      if ((info.voterCount ?? 0) > 0) {
+        savescum.always(
+          "raft_voter_count_valid",
+          (info.voterCount ?? 0) >= 1 && (info.voterCount ?? 0) <= 5,
+          { node: node.nodeId, voterCount: info.voterCount }
+        );
+      }
       if ((info.snapshotIndex ?? 0) > 0 || (info.snapshotsTaken ?? 0) > 0) {
         savescum.reachable("raft_snapshot_compacted");
         savescum.always("raft_log_bounded_after_compaction", (info.logLen ?? 0) <= 512, {
@@ -1870,6 +1908,192 @@ async function doGcConcurrentReadRace(): Promise<void> {
 }
 
 // ============================================================================
+// Milestone 5 Oracles: Prometheus /metrics, OTel traceparent, EC & Dynamic Membership
+// ============================================================================
+
+async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
+  // 1. Scrape Prometheus text exposition on GET /metrics.
+  try {
+    const res = await fetch(`${node.endpoint}/metrics`, {
+      method: "GET",
+      headers: { connection: "close" },
+      signal: abortSignal(1200),
+    });
+    if (res.status === 200) {
+      const text = await res.text();
+      const valid =
+        text.includes("# HELP") &&
+        text.includes("# TYPE") &&
+        text.includes("sanguine_http_requests_total") &&
+        text.includes("sanguine_raft_term") &&
+        text.includes("sanguine_raft_voters") &&
+        text.includes("sanguine_ec_objects_encoded_total") &&
+        text.includes("sanguine_ec_shards_reconstructed_total") &&
+        text.includes("sanguine_blob_gc_reclaimed_total");
+      savescum.always("metrics_endpoint_valid", valid, {
+        node: node.nodeId,
+        len: text.length,
+        preview: text.slice(0, 240),
+      });
+      if (valid) {
+        savescum.reachable("metrics_endpoint_valid");
+      }
+    } else {
+      savescum.always("metrics_no_5xx", res.status < 500, {
+        node: node.nodeId,
+        status: res.status,
+      });
+    }
+  } catch {
+    // Transient network fault or node crash during scrape.
+  }
+
+  // 2. Verify W3C OTel traceparent propagation across S3 requests & leader forwarding.
+  const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+  const parentSpan = "00f067aa0ba902b7";
+  const incomingTp = `00-${traceId}-${parentSpan}-01`;
+  const path = `/${DATA_BUCKET}/${SENTINEL_KEY}`;
+  const hdrs = {
+    ...buildSigV4Headers({
+      method: "GET",
+      path,
+      hostHeader: node.hostHeader,
+      date: new Date(),
+    }),
+    traceparent: incomingTp,
+  };
+  const tpRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: path,
+    headers: hdrs,
+  });
+  if (tpRes !== null && tpRes.status === 200) {
+    const outTp = tpRes.headers["traceparent"] ?? "";
+    const parts = outTp.split("-");
+    const ok =
+      parts.length === 4 &&
+      parts[0] === "00" &&
+      parts[1] === traceId &&
+      parts[2] !== parentSpan &&
+      (parts[2]?.length ?? 0) === 16;
+    savescum.always("otel_traceparent_propagated", ok, {
+      node: node.nodeId,
+      incomingTp,
+      outTp,
+    });
+    if (ok) {
+      savescum.reachable("otel_traceparent_ok");
+    }
+  }
+}
+
+async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<void> {
+  // 1. Inspect GET /_admin/cluster (SigV4 authenticated).
+  const getHdrs = buildSigV4Headers({
+    method: "GET",
+    path: "/_admin/cluster",
+    hostHeader: node.hostHeader,
+    date: new Date(),
+  });
+  const getRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: "/_admin/cluster",
+    headers: getHdrs,
+  });
+  if (getRes !== null && getRes.status === 200) {
+    try {
+      const parsed = JSON.parse(getRes.body.toString("utf8")) as {
+        voters?: unknown;
+        storage_mode?: unknown;
+        joint_configs_committed?: unknown;
+      };
+      const votersOk =
+        Array.isArray(parsed.voters) &&
+        parsed.voters.length === 3 &&
+        parsed.voters[0] === 1 &&
+        parsed.voters[1] === 2 &&
+        parsed.voters[2] === 3;
+      const modeOk = parsed.storage_mode === "ec-2+1";
+      savescum.always("admin_cluster_json_valid", votersOk && modeOk, {
+        node: node.nodeId,
+        parsed,
+      });
+      if (votersOk && modeOk) {
+        savescum.reachable("admin_cluster_inspected");
+      }
+      if (typeof parsed.joint_configs_committed === "number" && parsed.joint_configs_committed > 0) {
+        savescum.reachable("raft_joint_config_committed");
+      }
+    } catch {
+      savescum.always("admin_cluster_json_valid", false, {
+        node: node.nodeId,
+        body: getRes.body.toString("utf8").slice(0, 200),
+      });
+    }
+  }
+
+  // 2. Propose a safe Raft §6 Joint Consensus transition (`C_old,new -> C_new`) via POST /_admin/cluster/members.
+  const body = Buffer.from(JSON.stringify({ action: "reconfigure", voters: [1, 2, 3] }), "utf8");
+  const postHdrs = {
+    ...buildSigV4Headers({
+      method: "POST",
+      path: "/_admin/cluster/members",
+      hostHeader: node.hostHeader,
+      body,
+      date: new Date(),
+    }),
+    "Content-Type": "application/json",
+  };
+  const postRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "POST",
+    target: "/_admin/cluster/members",
+    headers: postHdrs,
+    body,
+    timeoutMs: 3500,
+  });
+  if (postRes !== null) {
+    if (postRes.status === 200) {
+      try {
+        const parsed = JSON.parse(postRes.body.toString("utf8")) as {
+          voters?: unknown;
+          is_joint?: unknown;
+          joint_configs_committed?: unknown;
+        };
+        const ok =
+          Array.isArray(parsed.voters) &&
+          parsed.voters.length === 3 &&
+          parsed.is_joint === false &&
+          typeof parsed.joint_configs_committed === "number" &&
+          parsed.joint_configs_committed >= 1;
+        savescum.always("raft_joint_reconfig_valid", ok, {
+          node: node.nodeId,
+          parsed,
+        });
+        if (ok) {
+          savescum.reachable("raft_joint_config_committed");
+        }
+      } catch {
+        savescum.always("raft_joint_reconfig_valid", false, {
+          node: node.nodeId,
+          body: postRes.body.toString("utf8").slice(0, 200),
+        });
+      }
+    } else if (postRes.status !== 409 && postRes.status !== 503 && postRes.status !== 403) {
+      savescum.always("admin_members_no_unexpected_error", postRes.status < 500, {
+        node: node.nodeId,
+        status: postRes.status,
+      });
+    }
+  }
+}
+
+// ============================================================================
 // Main Driver Entrypoint with Swarm Feature Subsetting
 // ============================================================================
 
@@ -1893,11 +2117,13 @@ const features = savescum.swarmFeatures(
     "large_objects",
     "churn_and_compaction",
     "gc_read_race",
+    "metrics_and_otel",
+    "admin_cluster_membership",
   ] as const,
-  { minActive: 5, defaultProbability: 0.75, allOnProbability: 0.35 }
+  { minActive: 6, defaultProbability: 0.78, allOnProbability: 0.35 }
 );
 console.log(
-  `driver: setupComplete sent; active M4 swarm features=${JSON.stringify(features)}`
+  `driver: setupComplete sent; active M5 swarm features=${JSON.stringify(features)}`
 );
 
 let round = 0;
@@ -1983,6 +2209,12 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
   if (features.gc_read_race) {
     actions.push(async () => doGcConcurrentReadRace());
   }
+  if (features.metrics_and_otel) {
+    actions.push(async () => doMetricsAndOtelCheck(pickNode()));
+  }
+  if (features.admin_cluster_membership) {
+    actions.push(async () => doAdminClusterAndJointReconfig(pickNode()));
+  }
 
   if (actions.length > 0) {
     const chosen = actions[savescum.randomInt(actions.length)]!;
@@ -1993,4 +2225,4 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
   await Bun.sleep(25);
 }
 
-console.log(`driver: completed ${round} distributed M4 rounds cleanly`);
+console.log(`driver: completed ${round} distributed M5 rounds cleanly`);

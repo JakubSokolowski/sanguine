@@ -1,0 +1,332 @@
+namespace sanguine_sim
+
+priv struct MultiSimNode {
+    id: u64,
+    alive: bool,
+    mr: sanguine_raft.MultiRaftNode,
+    stores: Map<u64, sanguine_store.LocalStore>,
+    s3_groups: Map<u64, sanguine_core.S3State>,
+}
+
+priv fn persist_and_apply_group(
+    mut node: MultiSimNode,
+    gid: u64,
+    out: sanguine_raft.StepOutput,
+    mut net: Vec<sanguine_raft.Envelope>,
+) needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    if node.stores.remove(gid) is .Some(st) {
+        if out.persist_hard_state is .Some(hs) {
+            st.save_hard_state(hs)?
+        }
+        if out.persist_log_from is .Some(from_idx) {
+            if node.mr.groups.get_view(gid) is .Some(rn) {
+                st.persist_log(rn.log, from_idx)?
+            }
+        }
+        node.stores.insert(gid, move st)
+    }
+
+    if !out.committed_entries.is_empty() {
+        let max_idx: u64 = 0u64
+        if node.s3_groups.remove(gid) is .Some(s3) {
+            for e in out.committed_entries {
+                if e.index > max_idx {
+                    max_idx = e.index
+                }
+                if e.kind == .Normal && !e.data.is_empty() {
+                    let cmd_opt: Option<sanguine_core.S3Command> = try {
+                        .Some(sanguine_core.decode_s3_command(e.data.view_of())?)
+                    } catch {
+                        sanguine_core.CommandCodecError.Truncated => .None,
+                        sanguine_core.CommandCodecError.InvalidTag => .None,
+                        sanguine_core.CommandCodecError.InvalidUtf8 => .None,
+                    }
+                    if move cmd_opt is .Some(cmd) {
+                        let _ = s3.apply(move cmd)
+                    }
+                }
+            }
+            node.s3_groups.insert(gid, move s3)
+        }
+        if max_idx > 0u64 {
+            let _ = node.mr.mark_applied(gid, max_idx)
+        }
+    }
+
+    for env in out.messages {
+        // Round-trip through the V2 wire codec to prove multiplexed framing end-to-end.
+        let wire: Vec<u8> = sanguine_raft.encode_envelope(env)
+        let decoded_opt: Option<sanguine_raft.Envelope> = try {
+            .Some(sanguine_raft.decode_envelope(wire.view_of())?)
+        } catch {
+            sanguine_raft.CodecError.Truncated => .None,
+            sanguine_raft.CodecError.BadMagic => .None,
+            sanguine_raft.CodecError.ChecksumMismatch => .None,
+            sanguine_raft.CodecError.InvalidTag => .None,
+        }
+        if move decoded_opt is .Some(dec) {
+            net.push(move dec)
+        }
+    }
+}
+
+priv fn drain_multi_net(
+    mut nodes: Map<u64, MultiSimNode>,
+    mut net: Vec<sanguine_raft.Envelope>,
+) needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    let rounds: u64 = 0u64
+    while !net.is_empty() && rounds < 32u64 {
+        rounds += 1u64
+        let batch: Vec<sanguine_raft.Envelope> = std.mem.replace<Vec<sanguine_raft.Envelope>>(mut net, [])
+        for env in move batch {
+            let target: u64 = env.to
+            if nodes.remove(target) is .Some(node) {
+                if node.alive {
+                    let (gid, out) = node.mr.step(move env)
+                    persist_and_apply_group(mut node, gid, out, mut net)?
+                }
+                nodes.insert(target, move node)
+            }
+        }
+    }
+}
+
+priv fn tick_multi_cluster(
+    mut nodes: Map<u64, MultiSimNode>,
+    mut net: Vec<sanguine_raft.Envelope>,
+    ticks: u64,
+    seed_base: u64,
+) needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    for t in 0u64..ticks {
+        for id in 1u64..=3u64 {
+            if nodes.remove(id) is .Some(node) {
+                if node.alive {
+                    let outs: Vec<(u64, sanguine_raft.StepOutput)> = node.mr.tick_all(seed_base + t * 17u64 + id)
+                    for (gid, out) in move outs {
+                        persist_and_apply_group(mut node, gid, out, mut net)?
+                    }
+                }
+                nodes.insert(id, move node)
+            }
+        }
+        drain_multi_net(mut nodes, mut net)?
+    }
+}
+
+priv fn find_group_leader(nodes: Map<u64, MultiSimNode>, gid: u64) -> Option<u64> {
+    for id in 1u64..=3u64 {
+        if nodes.get_view(id) is .Some(n) {
+            if n.alive && n.mr.role_of(gid) == .Some(.Leader) {
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn propose_s3_on_group(
+    mut nodes: Map<u64, MultiSimNode>,
+    mut net: Vec<sanguine_raft.Envelope>,
+    gid: u64,
+    move cmd: sanguine_core.S3Command,
+) -> bool needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    let .Some(lid) = find_group_leader(nodes, gid) else {
+        return false
+    }
+    let bytes: Vec<u8> = sanguine_core.encode_s3_command(cmd)
+    let ok: bool = false
+    if nodes.remove(lid) is .Some(leader) {
+        match leader.mr.propose(gid, move bytes) {
+            .Ok((_, out)) => {
+                persist_and_apply_group(mut leader, gid, out, mut net)?
+                ok = true
+            },
+            .Err(_) => (),
+        }
+        nodes.insert(lid, move leader)
+    }
+    if ok {
+        drain_multi_net(mut nodes, mut net)?
+        // One extra tick to propagate leader_commit to followers.
+        tick_multi_cluster(mut nodes, mut net, 2u64, 9000u64 + gid)?
+    }
+    ok
+}
+
+test "multi-raft 3-node 3-group balanced leadership, crash isolation, and durable recovery" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let init_cfg: sanguine_raft.ClusterConfig = sanguine_raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let sm: sanguine_raft.ShardMap = sanguine_raft.ShardMap.uniform(3u64)
+        let nodes: Map<u64, MultiSimNode> = Map.new()
+        let net: Vec<sanguine_raft.Envelope> = []
+
+        for id in 1u64..=3u64 {
+            let base: sanguine_raft.RaftConfig = sanguine_raft.RaftConfig {
+                id,
+                election_timeout_min: 6u64,
+                election_timeout_max: 8u64,
+                heartbeat_interval: 1u64,
+                max_entries_per_append: 64u64,
+                bugs: sanguine_raft.RaftBugs.none(),
+            }
+            let mr: sanguine_raft.MultiRaftNode =
+                sanguine_raft.MultiRaftNode.new(base, init_cfg, sm, id * 101u64)
+            let stores: Map<u64, sanguine_store.LocalStore> = Map.new()
+            let s3_groups: Map<u64, sanguine_core.S3State> = Map.new()
+            for gid in 0u64..3u64 {
+                let (st, _) = sanguine_store.LocalStore.open_group("/n$id", gid)?
+                stores.insert(gid, move st)
+                s3_groups.insert(gid, sanguine_core.S3State.new())
+            }
+            nodes.insert(id, MultiSimNode {
+                id,
+                alive: true,
+                mr: move mr,
+                stores: move stores,
+                s3_groups: move s3_groups,
+            })
+        }
+
+        // 1. Elect balanced leaders across all 3 nodes.
+        tick_multi_cluster(mut nodes, mut net, 25u64, 100u64)?
+        assert find_group_leader(nodes, 0u64) == .Some(1u64)
+        assert find_group_leader(nodes, 1u64) == .Some(2u64)
+        assert find_group_leader(nodes, 2u64) == .Some(3u64)
+
+        // 2. Create bucket on all 3 groups and write 30 keys routed by ShardMap.
+        for gid in 0u64..3u64 {
+            assert propose_s3_on_group(mut nodes, mut net, gid, .CreateBucket { bucket: "bucket1", owner: "sanguine" })?
+        }
+
+        let per_group_writes: Vec<u64> = [0u64, 0u64, 0u64]
+        for i in 0u64..30u64 {
+            let key: str = "prefix/obj-$i"
+            let gid: u64 = sm.route_key("bucket1", key)
+            per_group_writes[gid] = per_group_writes[gid] + 1u64
+            let body: Vec<u8> = std.bytes.of_str("val-$i")
+            assert propose_s3_on_group(
+                mut nodes,
+                mut net,
+                gid,
+                .PutObject {
+                    bucket: "bucket1",
+                    key: key.clone(),
+                    body: move body,
+                    content_type: "text/plain",
+                },
+            )?
+        }
+        assert per_group_writes[0u64] > 0u64
+        assert per_group_writes[1u64] > 0u64
+        assert per_group_writes[2u64] > 0u64
+
+        // 3. Crash Node 1 (leader of Group 0). Groups 1 & 2 stay led by Nodes 2 & 3 with zero disruption.
+        if nodes.remove(1u64) is .Some(n1) {
+            n1.alive = false
+            nodes.insert(1u64, move n1)
+        }
+        assert find_group_leader(nodes, 1u64) == .Some(2u64)
+        assert find_group_leader(nodes, 2u64) == .Some(3u64)
+        assert propose_s3_on_group(
+            mut nodes,
+            mut net,
+            1u64,
+            .PutObject {
+                bucket: "bucket1",
+                key: "during-outage-g1",
+                body: std.bytes.of_str("ok-g1"),
+                content_type: "text/plain",
+            },
+        )?
+        assert propose_s3_on_group(
+            mut nodes,
+            mut net,
+            2u64,
+            .PutObject {
+                bucket: "bucket1",
+                key: "during-outage-g2",
+                body: std.bytes.of_str("ok-g2"),
+                content_type: "text/plain",
+            },
+        )?
+
+        // Tick until Group 0 elects a new leader (Node 2 or Node 3) and commits a new entry.
+        tick_multi_cluster(mut nodes, mut net, 35u64, 5000u64)?
+        let g0_new_leader: Option<u64> = find_group_leader(nodes, 0u64)
+        assert g0_new_leader == .Some(2u64) || g0_new_leader == .Some(3u64)
+        assert propose_s3_on_group(
+            mut nodes,
+            mut net,
+            0u64,
+            .PutObject {
+                bucket: "bucket1",
+                key: "after-failover-g0",
+                body: std.bytes.of_str("ok-g0"),
+                content_type: "text/plain",
+            },
+        )?
+
+        // 4. Restart Node 1 from durable per-group WALs on SimDisk and verify full catch-up across all 3 groups.
+        let base1: sanguine_raft.RaftConfig = sanguine_raft.RaftConfig {
+            id: 1u64,
+            election_timeout_min: 6u64,
+            election_timeout_max: 8u64,
+            heartbeat_interval: 1u64,
+            max_entries_per_append: 64u64,
+            bugs: sanguine_raft.RaftBugs.none(),
+        }
+        let rec_groups: Map<u64, sanguine_raft.RaftNode> = Map.new()
+        let rec_stores: Map<u64, sanguine_store.LocalStore> = Map.new()
+        let rec_s3: Map<u64, sanguine_core.S3State> = Map.new()
+        let voters: Vec<u64> = init_cfg.all_voters()
+        for gid in 0u64..3u64 {
+            let (st, rec) = sanguine_store.LocalStore.open_group("/n1", gid)?
+            let gcfg: sanguine_raft.RaftConfig = sanguine_raft.make_group_raft_config(base1, voters, gid)
+            let rn: sanguine_raft.RaftNode = sanguine_raft.RaftNode.recover_with_config(
+                gcfg,
+                init_cfg,
+                rec.hard_state,
+                move rec.snapshot,
+                move rec.log,
+                777u64 + gid,
+            )
+            rec_groups.insert(gid, move rn)
+            rec_stores.insert(gid, move st)
+            rec_s3.insert(gid, sanguine_core.S3State.new())
+        }
+        nodes.insert(1u64, MultiSimNode {
+            id: 1u64,
+            alive: true,
+            mr: sanguine_raft.MultiRaftNode {
+                self_id: 1u64,
+                shard_map: sm.clone(),
+                groups: move rec_groups,
+            },
+            stores: move rec_stores,
+            s3_groups: move rec_s3,
+        })
+
+        tick_multi_cluster(mut nodes, mut net, 20u64, 12000u64)?
+
+        // All 3 nodes must have converged S3 state on every group (including entries written during outage).
+        for id in 1u64..=3u64 {
+            let .Some(n) = nodes.get_view(id) else { assert false; return }
+            let .Some(s0) = n.s3_groups.get_view(0u64) else { assert false; return }
+            let .Some(s1) = n.s3_groups.get_view(1u64) else { assert false; return }
+            let .Some(s2) = n.s3_groups.get_view(2u64) else { assert false; return }
+            assert s0.head_object("bucket1", "after-failover-g0").is_ok()
+            assert s1.head_object("bucket1", "during-outage-g1").is_ok()
+            assert s2.head_object("bucket1", "during-outage-g2").is_ok()
+            for i in 0u64..30u64 {
+                let key: str = "prefix/obj-$i"
+                let gid: u64 = sm.route_key("bucket1", key)
+                let .Some(sg) = n.s3_groups.get_view(gid) else { assert false; return }
+                assert sg.head_object("bucket1", key).is_ok()
+            }
+        }
+    }
+}

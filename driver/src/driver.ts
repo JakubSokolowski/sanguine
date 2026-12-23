@@ -226,18 +226,37 @@ async function waitForClusterReady(): Promise<void> {
         }
       }
       if (bucketReady) {
-        const listChecks = await Promise.all(
-          nodes.map(async (node) => {
-            try {
-              const res = await node.client.send(new ListBucketsCommand({}), {
-                abortSignal: abortSignal(1500),
-              });
-              return (res.Buckets ?? []).some((b) => b.Name === DATA_BUCKET);
-            } catch {
-              return false;
-            }
-          })
-        );
+        // Seed a permanent sentinel object (outside Prefix "obj/") so DATA_BUCKET is provably
+        // non-empty even if a delayed DeleteBucket(DATA_BUCKET) arrives when all obj/* keys are deleted.
+        let sentinelReady = false;
+        try {
+          await nodes[0]!.client.send(
+            new PutObjectCommand({
+              Bucket: DATA_BUCKET,
+              Key: "sentinel/keep.txt",
+              Body: "sanguine-data-bucket-guard",
+              ContentType: "text/plain",
+            }),
+            { abortSignal: abortSignal(1500) }
+          );
+          sentinelReady = true;
+        } catch {
+          sentinelReady = false;
+        }
+        const listChecks = sentinelReady
+          ? await Promise.all(
+              nodes.map(async (node) => {
+                try {
+                  const res = await node.client.send(new ListBucketsCommand({}), {
+                    abortSignal: abortSignal(1500),
+                  });
+                  return (res.Buckets ?? []).some((b) => b.Name === DATA_BUCKET);
+                } catch {
+                  return false;
+                }
+              })
+            )
+          : [false];
         if (listChecks.every(Boolean)) {
           console.log(
             `driver: all ${nodes.length} nodes healthy, Raft elected, and ${DATA_BUCKET} replicated after attempt=${attempt}`

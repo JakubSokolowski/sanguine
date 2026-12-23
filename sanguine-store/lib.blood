@@ -1,6 +1,7 @@
 namespace sanguine_store
 
-priv const MAGIC_CKPT: u32 = 0x53434b50u32 // "SCKP"
+priv const MAGIC_CKPT: u32 = 0x53434b50u32 // "SCKP" (v1: log only)
+priv const MAGIC_CKPT_V2: u32 = 0x53434b32u32 // "SCK2" (v2: optional Raft Snapshot + tail log)
 priv const MAGIC_WAL_HDR: u32 = 0x5357414cu32 // "SWAL"
 priv const MAGIC_WAL_REC: u32 = 0x53524543u32 // "SREC"
 
@@ -32,6 +33,7 @@ pub struct BlobMeta {
 @derive(Eq, Show)
 pub struct RecoveredRaftState {
     pub hard_state: sanguine_raft.HardState,
+    pub snapshot: Option<sanguine_raft.Snapshot> = .None,
     pub log: Vec<sanguine_raft.LogEntry>,
     pub checkpoint_seq: u64,
     pub wal_records: u64,
@@ -39,7 +41,7 @@ pub struct RecoveredRaftState {
 }
 
 /// Local durable storage engine (`caps: [.Fs, .Clock]`) managing Raft HardState,
-/// epoch-versioned Raft WAL + checkpoint, and content-addressed immutable blobs.
+/// epoch-versioned Raft Snapshot + WAL + checkpoint, and content-addressed immutable blobs.
 pub struct LocalStore {
     pub data_dir: str,
     pub raft_dir: str,
@@ -48,7 +50,9 @@ pub struct LocalStore {
     priv wal_records: u64,
     priv wal_initialized: bool,
     priv wal_dirty_after_error: bool,
-    priv persisted_len: u64,
+    priv snapshot_index: u64,
+    priv snapshot: Option<sanguine_raft.Snapshot>,
+    priv persisted_last_index: u64,
     priv tmp_seq: u64,
 }
 
@@ -139,28 +143,43 @@ priv fn wal_path(raft_dir: str) -> str {
     std.path.join(raft_dir, "wal.bin")
 }
 
-priv fn encode_checkpoint(seq: u64, log: Vec<sanguine_raft.LogEntry>) -> Vec<u8> {
+priv fn encode_checkpoint_v2(
+    seq: u64,
+    snap_opt: Option<sanguine_raft.Snapshot>,
+    log: Vec<sanguine_raft.LogEntry>,
+) -> Vec<u8> {
     let log_bytes: Vec<u8> = sanguine_raft.encode_log(log)
-    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + log_bytes.len())
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64 + log_bytes.len())
     payload.push_u64_le(seq)
+    match snap_opt {
+        .Some(snap) => {
+            let snap_bytes: Vec<u8> = sanguine_raft.encode_snapshot(snap)
+            payload.push_byte(1u8)
+            payload.push_u64_le(snap_bytes.len())
+            payload.push_bytes(snap_bytes.view_of())
+        },
+        .None => {
+            payload.push_byte(0u8)
+        },
+    }
     payload.push_bytes(log_bytes.view_of())
     let pview: [u8] = payload.view_of()
     let crc: u64 = fnv1a_64(pview)
 
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64 + pview.len())
-    out.push_u32_le(MAGIC_CKPT)
+    out.push_u32_le(MAGIC_CKPT_V2)
     out.push_u32_le(pview.len().to_u32())
     out.push_bytes(pview)
     out.push_u64_le(crc)
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn decode_checkpoint(raw: [u8]) -> (u64, Vec<sanguine_raft.LogEntry>) fails { StoreError } {
+priv fn decode_checkpoint(raw: [u8]) -> (u64, Option<sanguine_raft.Snapshot>, Vec<sanguine_raft.LogEntry>) fails { StoreError } {
     if raw.len() < 24u64 {
         fail .CorruptLog
     }
     let magic: u32 = read_u32_le(raw, 0u64)
-    if magic != MAGIC_CKPT {
+    if magic != MAGIC_CKPT && magic != MAGIC_CKPT_V2 {
         fail .CorruptLog
     }
     let plen: u64 = read_u32_le(raw, 4u64).to_u64()
@@ -173,7 +192,51 @@ priv fn decode_checkpoint(raw: [u8]) -> (u64, Vec<sanguine_raft.LogEntry>) fails
         fail .CorruptLog
     }
     let seq: u64 = read_u64_le(payload, 0u64)
-    let log_slice: [u8] = payload[8u64..plen]
+    if magic == MAGIC_CKPT {
+        let log_slice: [u8] = payload[8u64..plen]
+        let log: Vec<sanguine_raft.LogEntry> = try {
+            sanguine_raft.decode_log(log_slice)?
+        } catch {
+            sanguine_raft.CodecError.Truncated => fail .CorruptLog,
+            sanguine_raft.CodecError.BadMagic => fail .CorruptLog,
+            sanguine_raft.CodecError.ChecksumMismatch => fail .CorruptLog,
+            sanguine_raft.CodecError.InvalidTag => fail .CorruptLog,
+        }
+        return (seq, .None, log)
+    }
+
+    if plen < 9u64 {
+        fail .CorruptLog
+    }
+    let has_snap: u8 = payload[8u64]
+    let pos: u64 = 9u64
+    let snap_opt: Option<sanguine_raft.Snapshot> = if has_snap == 1u8 {
+        if pos + 8u64 > plen {
+            fail .CorruptLog
+        }
+        let slen: u64 = read_u64_le(payload, pos)
+        pos += 8u64
+        if pos + slen > plen {
+            fail .CorruptLog
+        }
+        let sslice: [u8] = payload[pos..pos + slen]
+        pos += slen
+        let snap: sanguine_raft.Snapshot = try {
+            sanguine_raft.decode_snapshot(sslice)?
+        } catch {
+            sanguine_raft.CodecError.Truncated => fail .CorruptLog,
+            sanguine_raft.CodecError.BadMagic => fail .CorruptLog,
+            sanguine_raft.CodecError.ChecksumMismatch => fail .CorruptLog,
+            sanguine_raft.CodecError.InvalidTag => fail .CorruptLog,
+        }
+        .Some(move snap)
+    } else if has_snap == 0u8 {
+        .None
+    } else {
+        fail .CorruptLog
+    }
+
+    let log_slice: [u8] = payload[pos..plen]
     let log: Vec<sanguine_raft.LogEntry> = try {
         sanguine_raft.decode_log(log_slice)?
     } catch {
@@ -182,7 +245,7 @@ priv fn decode_checkpoint(raw: [u8]) -> (u64, Vec<sanguine_raft.LogEntry>) fails
         sanguine_raft.CodecError.ChecksumMismatch => fail .CorruptLog,
         sanguine_raft.CodecError.InvalidTag => fail .CorruptLog,
     }
-    (seq, log)
+    (seq, move snap_opt, move log)
 }
 
 priv fn encode_wal_header(seq: u64) -> Vec<u8> {
@@ -222,11 +285,13 @@ priv fn push_wal_truncate(mut out: std.bytes.Bytes, new_len: u64) {
     push_wal_record(mut out, WAL_REC_TRUNCATE, body.view_of())
 }
 
-/// Replays valid checksummed WAL frames onto `log`, stopping cleanly at any partial/torn tail.
+/// Replays valid checksummed WAL frames onto `log` (whose entries start at `base_index + 1`),
+/// stopping cleanly at any partial/torn tail.
 /// Returns `(records_replayed, had_torn_tail, valid_prefix_bytes)`.
 priv fn replay_wal(
     raw: [u8],
     expected_seq: u64,
+    base_index: u64,
     mut log: Vec<sanguine_raft.LogEntry>,
 ) -> (u64, bool, u64) {
     if raw.len() < 20u64 {
@@ -273,7 +338,7 @@ priv fn replay_wal(
             let e_idx: u64 = read_u64_le(body, 0u64)
             let e_term: u64 = read_u64_le(body, 8u64)
             let d_len: u64 = read_u64_le(body, 16u64)
-            if 24u64 + d_len != blen || e_idx == 0u64 {
+            if 24u64 + d_len != blen || e_idx <= base_index {
                 return (records, true, pos)
             }
             let dbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(d_len)
@@ -283,10 +348,12 @@ priv fn replay_wal(
                 term: e_term,
                 data: std.bytes.Bytes.into_vec(move dbuf),
             }
-            if e_idx == log.len() + 1u64 {
+            let cur_last: u64 = base_index + log.len()
+            if e_idx == cur_last + 1u64 {
                 log.push(move entry)
-            } else if e_idx <= log.len() {
-                let prefix: Vec<sanguine_raft.LogEntry> = log.slice(0u64, e_idx - 1u64)
+            } else if e_idx <= cur_last {
+                let offset: u64 = e_idx - base_index - 1u64
+                let prefix: Vec<sanguine_raft.LogEntry> = log.slice(0u64, offset)
                 log = move prefix
                 log.push(move entry)
             } else {
@@ -297,9 +364,13 @@ priv fn replay_wal(
             if blen != 8u64 {
                 return (records, true, pos)
             }
-            let new_len: u64 = read_u64_le(body, 0u64)
-            if new_len < log.len() {
-                let prefix: Vec<sanguine_raft.LogEntry> = log.slice(0u64, new_len)
+            let new_last_idx: u64 = read_u64_le(body, 0u64)
+            let cur_last: u64 = base_index + log.len()
+            if new_last_idx <= base_index {
+                log.clear()
+            } else if new_last_idx < cur_last {
+                let keep_len: u64 = new_last_idx - base_index
+                let prefix: Vec<sanguine_raft.LogEntry> = log.slice(0u64, keep_len)
                 log = move prefix
             }
         } else {
@@ -400,16 +471,22 @@ pub fn LocalStore.open(data_dir: str) -> (LocalStore, RecoveredRaftState) needs 
         sanguine_raft.HardState { current_term: 0u64, voted_for: .None }
     }
 
-    // 2. Recover checkpointed Raft log.
+    // 2. Recover checkpointed Raft snapshot + tail log.
     let ckpt_p: str = checkpoint_path(raft_dir)
     let ckpt_exists: bool = try { std.sys.Fs.exists(ckpt_p)? } catch { err => fail .Io(err) }
     let checkpoint_seq: u64 = 0u64
+    let snapshot_opt: Option<sanguine_raft.Snapshot> = .None
     let log: Vec<sanguine_raft.LogEntry> = []
     if ckpt_exists {
         let raw_ckpt: Vec<u8> = try { std.sys.Fs.read(ckpt_p)? } catch { err => fail .Io(err) }
-        let (seq, ckpt_log) = decode_checkpoint(raw_ckpt.view_of())?
+        let (seq, snap, ckpt_log) = decode_checkpoint(raw_ckpt.view_of())?
         checkpoint_seq = seq
+        snapshot_opt = move snap
         log = move ckpt_log
+    }
+    let snapshot_index: u64 = match snapshot_opt {
+        .Some(sn) => sn.last_included_index,
+        .None => 0u64,
     }
 
     // 3. Replay WAL records for the active checkpoint epoch; repair any torn tail durably.
@@ -419,7 +496,7 @@ pub fn LocalStore.open(data_dir: str) -> (LocalStore, RecoveredRaftState) needs 
     let wal_initialized: bool = false
     if wal_exists {
         let raw_wal: Vec<u8> = try { std.sys.Fs.read(wal_p)? } catch { err => fail .Io(err) }
-        let (recs, had_torn, valid_end) = replay_wal(raw_wal.view_of(), checkpoint_seq, mut log)
+        let (recs, had_torn, valid_end) = replay_wal(raw_wal.view_of(), checkpoint_seq, snapshot_index, mut log)
         wal_records = recs
         if had_torn {
             if valid_end >= 20u64 {
@@ -436,7 +513,7 @@ pub fn LocalStore.open(data_dir: str) -> (LocalStore, RecoveredRaftState) needs 
         }
     }
 
-    let persisted_len: u64 = log.len()
+    let persisted_last_index: u64 = snapshot_index + log.len()
     let store: LocalStore = LocalStore {
         data_dir: data_dir.clone(),
         raft_dir: move raft_dir,
@@ -445,11 +522,14 @@ pub fn LocalStore.open(data_dir: str) -> (LocalStore, RecoveredRaftState) needs 
         wal_records,
         wal_initialized,
         wal_dirty_after_error: false,
-        persisted_len,
+        snapshot_index,
+        snapshot: snapshot_opt.clone(),
+        persisted_last_index,
         tmp_seq: 0u64,
     }
     let recovered: RecoveredRaftState = RecoveredRaftState {
         hard_state,
+        snapshot: move snapshot_opt,
         log: move log,
         checkpoint_seq,
         wal_records,
@@ -465,19 +545,45 @@ pub fn LocalStore.save_hard_state(s: LocalStore, hs: sanguine_raft.HardState) ne
     write_durable_stable(hard_state_path(s.raft_dir), encoded.view_of())?
 }
 
-/// Atomically compacts `log` into `checkpoint.bin` (`checkpoint_seq + 1`) and resets `wal.bin`
-/// with `SyncMode.Stable`. Crash-safe at every syscall cut.
-pub fn LocalStore.compact_log(mut s: LocalStore, log: Vec<sanguine_raft.LogEntry>) needs { std.sys.Fs } fails { StoreError } {
+/// Atomically persists an optional Raft `Snapshot` together with its compacted tail `log` into
+/// `checkpoint.bin` (`checkpoint_seq + 1`) and resets `wal.bin` with `SyncMode.Stable`.
+/// Crash-safe at every syscall cut (`sim_fs_cut_sweep`).
+pub fn LocalStore.compact_log_with_snapshot(
+    mut s: LocalStore,
+    snap_opt: Option<sanguine_raft.Snapshot>,
+    log: Vec<sanguine_raft.LogEntry>,
+) needs { std.sys.Fs } fails { StoreError } {
     let next_seq: u64 = s.checkpoint_seq + 1u64
-    let ckpt_bytes: Vec<u8> = encode_checkpoint(next_seq, log)
+    let ckpt_bytes: Vec<u8> = encode_checkpoint_v2(next_seq, snap_opt.clone(), log)
     write_durable_stable(checkpoint_path(s.raft_dir), ckpt_bytes.view_of())?
     let hdr_bytes: Vec<u8> = encode_wal_header(next_seq)
     write_durable_stable(wal_path(s.raft_dir), hdr_bytes.view_of())?
+    let new_base: u64 = match snap_opt {
+        .Some(sn) => sn.last_included_index,
+        .None => 0u64,
+    }
     s.checkpoint_seq = next_seq
     s.wal_records = 0u64
     s.wal_initialized = true
     s.wal_dirty_after_error = false
-    s.persisted_len = log.len()
+    s.snapshot_index = new_base
+    s.snapshot = snap_opt.clone()
+    s.persisted_last_index = new_base + log.len()
+}
+
+/// Atomically persists a Raft `Snapshot` and its compacted tail `log` with `SyncMode.Stable`.
+pub fn LocalStore.save_snapshot_and_compact(
+    mut s: LocalStore,
+    snap: sanguine_raft.Snapshot,
+    log: Vec<sanguine_raft.LogEntry>,
+) needs { std.sys.Fs } fails { StoreError } {
+    s.compact_log_with_snapshot(.Some(snap.clone()), log)?
+}
+
+/// Atomically compacts `log` (preserving any active snapshot) into `checkpoint.bin`
+/// (`checkpoint_seq + 1`) and resets `wal.bin` with `SyncMode.Stable`.
+pub fn LocalStore.compact_log(mut s: LocalStore, log: Vec<sanguine_raft.LogEntry>) needs { std.sys.Fs } fails { StoreError } {
+    s.compact_log_with_snapshot(s.snapshot.clone(), log)?
 }
 
 /// Durably persists Raft log changes starting at 1-based `from_index` with `SyncMode.Stable`.
@@ -500,17 +606,20 @@ pub fn LocalStore.persist_log(
         s.wal_initialized = true
     }
 
-    let start_idx: u64 = if from_index == 0u64 { 1u64 } else { from_index }
+    let min_idx: u64 = s.snapshot_index + 1u64
+    let start_idx: u64 = if from_index < min_idx { min_idx } else { from_index }
+    let log_last_idx: u64 = s.snapshot_index + log.len()
     let frames: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
     let added_records: u64 = 0u64
 
-    if start_idx <= s.persisted_len {
+    if start_idx <= s.persisted_last_index {
         push_wal_truncate(mut frames, start_idx - 1u64)
         added_records += 1u64
     }
     let idx: u64 = start_idx
-    while idx <= log.len() {
-        push_wal_append(mut frames, log[idx - 1u64])
+    while idx <= log_last_idx {
+        let offset: u64 = idx - s.snapshot_index - 1u64
+        push_wal_append(mut frames, log[offset])
         added_records += 1u64
         idx += 1u64
     }
@@ -557,7 +666,7 @@ pub fn LocalStore.persist_log(
     }
 
     s.wal_records += added_records
-    s.persisted_len = log.len()
+    s.persisted_last_index = log_last_idx
 }
 
 priv fn blob_shard_dir(blobs_dir: str, digest: str) -> str {
@@ -705,6 +814,80 @@ pub fn has_blob_at(blobs_dir: str, digest: str) -> bool needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => false,
     }
+}
+
+/// Enumerates all committed content-addressed blob digests currently stored under `blobs_dir`
+/// (skipping uncommitted `*.tmp` staging files and non-digest entries).
+pub fn list_blobs_at(blobs_dir: str) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<str> = []
+    let shard_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(blobs_dir)?
+    } catch {
+        err => {
+            if err.kind == .NotFound {
+                return out
+            }
+            fail .Io(err)
+        },
+    }
+    for se in shard_entries {
+        if se.kind is std.sys.FileKind.Dir && se.name.len() == 2u64 {
+            let sub: str = std.path.join(blobs_dir, se.name)
+            let files: Vec<std.sys.DirEntry> = try {
+                std.sys.Fs.list(sub)?
+            } catch {
+                err => {
+                    if err.kind == .NotFound {
+                        continue
+                    }
+                    fail .Io(err)
+                },
+            }
+            for f in files {
+                if !(f.kind is std.sys.FileKind.Dir) && sanguine_core.is_valid_digest(f.name) {
+                    out.push(f.name.clone())
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Durably deletes an immutable blob file under `blobs_dir` and syncs its shard directory.
+/// Returns `true` if a file was unlinked, `false` if it was already absent.
+pub fn delete_blob_at(blobs_dir: str, digest: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    if !sanguine_core.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    let shard_dir: str = blob_shard_dir(blobs_dir, digest)
+    let path: str = std.path.join(shard_dir, digest)
+    let removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        err => {
+            if err.kind == .NotFound {
+                false
+            } else {
+                fail .Io(err)
+            }
+        },
+    }
+    if removed {
+        sync_dir(shard_dir)?
+    }
+    removed
+}
+
+/// Enumerates all committed local blob digests.
+pub fn LocalStore.list_blobs(s: LocalStore) -> Vec<str> needs { std.sys.Fs } fails { StoreError } {
+    list_blobs_at(s.blobs_dir)?
+}
+
+/// Durably removes an unreferenced local blob by `digest`.
+pub fn LocalStore.delete_blob(s: LocalStore, digest: str) -> bool needs { std.sys.Fs } fails { StoreError } {
+    delete_blob_at(s.blobs_dir, digest)?
 }
 
 /// Durably stores an immutable content-addressed blob:

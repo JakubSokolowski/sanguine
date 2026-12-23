@@ -2,38 +2,77 @@ namespace sanguine_server
 
 priv const MAX_PROPOSE_BATCH: u64 = 64u64
 priv const MAX_READ_BATCH: u64 = 64u64
+// 100 ms conservative monotonic quorum lease (3x safety margin under election_timeout_min = 300 ms).
+priv const LEADER_LEASE_NS: u64 = 100_000_000u64
+priv const LEASE_MAX_TICK_STALL_NS: u64 = 150_000_000u64
+
+priv struct LeaderLeaseTracker {
+    round_seq: u64,
+    round_term: u64,
+    round_start_ns: u64,
+    round_acks: Set<u64>,
+    lease_until_ns: u64,
+}
+
+priv fn LeaderLeaseTracker.new() -> LeaderLeaseTracker {
+    LeaderLeaseTracker {
+        round_seq: 0u64,
+        round_term: 0u64,
+        round_start_ns: 0u64,
+        round_acks: Set.new(),
+        lease_until_ns: 0u64,
+    }
+}
+
+priv fn LeaderLeaseTracker.invalidate(mut lt: LeaderLeaseTracker) {
+    lt.round_seq = 0u64
+    lt.round_term = 0u64
+    lt.round_start_ns = 0u64
+    lt.round_acks = Set.new()
+    lt.lease_until_ns = 0u64
+}
 
 priv fn make_raft_config(raft_id: u64) -> sanguine_raft.RaftConfig {
     sanguine_raft.RaftConfig {
         id: raft_id,
         election_timeout_min: 6u64,
         election_timeout_max: 12u64,
-        heartbeat_interval: 2u64,
+        heartbeat_interval: 1u64,
         max_entries_per_append: 256u64,
         bugs: sanguine_raft.RaftBugs.none(),
     }
 }
 
-priv fn set_fast_read_ready(
-    fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
-    val: bool,
+priv fn set_fast_read_until(
+    fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    val: u64,
 ) {
-    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fast_read_ready, { a =>
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(fast_read_until_ns, { a =>
         a.store(val, std.sync.Ordering.Release)
     })
 }
 
-priv fn sync_fast_read_ready(
-    fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+priv fn sync_fast_read_until(
+    fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     raft: sanguine_raft.RaftNode,
+    mut lease: LeaderLeaseTracker,
     needs_reopen: bool,
 ) {
-    let ready: bool = !needs_reopen
+    let eligible: bool = !needs_reopen
         && raft.role == .Leader
-        && raft.config.is_single_voter(raft.cfg.id)
+        && !raft.config.is_joint()
         && raft.leader_noop_index > 0u64
         && raft.applied_index >= raft.leader_noop_index
-    set_fast_read_ready(fast_read_ready, ready)
+    if !eligible {
+        lease.invalidate()
+        set_fast_read_until(fast_read_until_ns, 0u64)
+        return
+    }
+    if raft.config.is_single_voter(raft.cfg.id) {
+        set_fast_read_until(fast_read_until_ns, std.u64.MAX)
+    } else {
+        set_fast_read_until(fast_read_until_ns, lease.lease_until_ns)
+    }
 }
 
 priv fn pop_front_linear_event(mut q: Vec<RaftEvent>) -> Option<RaftEvent> {
@@ -327,13 +366,13 @@ priv fn replace_pending_reads(mut dst: Vec<PendingRead>, move src: Vec<PendingRe
 priv fn try_reopen_raft_store(
     mut raft: sanguine_raft.RaftNode,
     shared_s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
-    fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     mut store: sanguine_store.LocalStore,
     initial_config: sanguine_raft.ClusterConfig,
     mut rng_state: u64,
     context: str,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    set_fast_read_ready(fast_read_ready, false)
+    set_fast_read_until(fast_read_until_ns, 0u64)
     let reopened: Option<(sanguine_store.LocalStore, sanguine_store.RecoveredRaftState)> = try {
         .Some(sanguine_store.LocalStore.open(store.data_dir)?)
     } catch {
@@ -363,11 +402,20 @@ priv fn try_reopen_raft_store(
     false
 }
 
+priv fn close_wal_fd(mut wal_fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let old: Option<std.os.Fd> = std.mem.replace<Option<std.os.Fd>>(mut wal_fd, .None)
+    if move old is .Some(f) {
+        std.sys.Fs.close_quiet(move f)
+    }
+}
+
 priv fn process_step_output(
     mut raft: sanguine_raft.RaftNode,
     shared_s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
-    fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
+    mut lease: LeaderLeaseTracker,
     mut store: sanguine_store.LocalStore,
+    mut wal_fd: Option<std.os.Fd>,
     initial_config: sanguine_raft.ClusterConfig,
     peers_out: Vec<PeerOutbound>,
     meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
@@ -383,9 +431,10 @@ priv fn process_step_output(
     mut pending_reads: Vec<PendingRead>,
     mut rng_state: u64,
     move out: sanguine_raft.StepOutput,
-) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    if raft.role != .Leader || !raft.config.is_single_voter(raft.cfg.id) {
-        set_fast_read_ready(fast_read_ready, false)
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if raft.role != .Leader || raft.config.is_joint() {
+        lease.invalidate()
+        set_fast_read_until(fast_read_until_ns, 0u64)
     }
     let persist_ok: bool = true
     let installed_s3_opt: Option<sanguine_core.S3State> = .None
@@ -407,7 +456,9 @@ priv fn process_step_output(
 
     if persist_ok {
         if out.install_snapshot is .Some(snap) {
-            set_fast_read_ready(fast_read_ready, false)
+            lease.invalidate()
+            set_fast_read_until(fast_read_until_ns, 0u64)
+            close_wal_fd(mut wal_fd)
             if restore_s3_from_snapshot(.Some(snap.clone())) is .Some(decoded_s3) {
                 let snap_ok: bool = try {
                     store.save_snapshot_and_compact(snap, raft.log)?
@@ -430,7 +481,7 @@ priv fn process_step_output(
             }
         } else if out.persist_log_from is .Some(from_idx) {
             let log_ok: bool = try {
-                store.persist_log(raft.log, from_idx)?
+                store.persist_log_with_fd(mut wal_fd, raft.log, from_idx)?
                 true
             } catch {
                 err => {
@@ -445,11 +496,13 @@ priv fn process_step_output(
     }
 
     if !persist_ok {
-        set_fast_read_ready(fast_read_ready, false)
+        lease.invalidate()
+        set_fast_read_until(fast_read_until_ns, 0u64)
+        close_wal_fd(mut wal_fd)
         abort_all_pending_writes(mut pending_writes, 0u8, .None)
         abort_all_pending_configs(mut pending_configs, 0u8, .None)
         abort_all_pending_reads(mut pending_reads, 0u8, .None)
-        if try_reopen_raft_store(mut raft, shared_s3, fast_read_ready, mut store, initial_config, mut rng_state, "reopen") {
+        if try_reopen_raft_store(mut raft, shared_s3, fast_read_until_ns, mut store, initial_config, mut rng_state, "reopen") {
             return false
         }
         return true
@@ -459,6 +512,27 @@ priv fn process_step_output(
         std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(shared_s3, { mut s3_slot =>
             s3_slot = move new_s3
         })
+    }
+
+    if raft.role == .Leader && !raft.config.is_joint() && !raft.config.is_single_voter(raft.cfg.id) {
+        let max_ae_seq: u64 = 0u64
+        for env in out.messages {
+            if env.msg is .AppendEntries { term, read_seq, .. } {
+                if term == raft.current_term && read_seq > max_ae_seq {
+                    max_ae_seq = read_seq
+                }
+            }
+        }
+        if max_ae_seq > 0u64 && (raft.current_term != lease.round_term || max_ae_seq > lease.round_seq) {
+            let send_now: u64 = std.sys.Clock.now()
+            lease.round_term = raft.current_term
+            lease.round_seq = max_ae_seq
+            lease.round_start_ns = send_now
+            lease.round_acks = Set.new()
+            if raft.config.contains_voter(raft.cfg.id) {
+                let _ = lease.round_acks.insert(raft.cfg.id)
+            }
+        }
     }
 
     send_envelopes_to_peers(peers_out, meta, dyn_out, move out.messages)
@@ -649,6 +723,7 @@ priv fn process_step_output(
             data: snap_bytes.clone(),
             config: .Some(snap_cfg),
         }
+        close_wal_fd(mut wal_fd)
         let compact_persisted: bool = try {
             store.save_snapshot_and_compact(candidate_snap, next_tail)?
             true
@@ -664,7 +739,7 @@ priv fn process_step_output(
         }
     }
 
-    sync_fast_read_ready(fast_read_ready, raft, false)
+    sync_fast_read_until(fast_read_until_ns, raft, mut lease, false)
     false
 }
 
@@ -683,7 +758,7 @@ pub linear struct RaftEngineStart {
     pub pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
     pub obs: SanguineObs,
     pub s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
-    pub fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
 }
 
 pub linear struct DynamicSenderStart {
@@ -724,7 +799,7 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
         pins,
         obs,
         s3,
-        fast_read_ready,
+        fast_read_until_ns,
     } = move s
     std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
     peers_out.drain_with { move po =>
@@ -740,7 +815,7 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
     std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
     obs.release()
     std.sync.Shared.release_mutex<sanguine_core.S3State>(move s3)
-    std.sync.Shared.release_atomic<bool>(move fast_read_ready)
+    std.sync.Shared.release_atomic<u64>(move fast_read_until_ns)
 }
 
 pub fn release_peer_sender_start(move s: PeerSenderStart) needs { std.sys.Net } {
@@ -766,11 +841,15 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         pins,
         obs,
         s3: shared_s3,
-        fast_read_ready,
+        fast_read_until_ns,
     } = move start
     let deferred: Vec<RaftEvent> = Vec.new_linear<RaftEvent>()
+    let wal_fd: Option<std.os.Fd> = .None
     defer {
-        set_fast_read_ready(fast_read_ready, false)
+        if move wal_fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+        set_fast_read_until(fast_read_until_ns, 0u64)
         deferred.drain_with { move ev => release_raft_event(move ev) }
         std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
         peers_out.drain_with { move po =>
@@ -786,7 +865,7 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
         obs.release()
         std.sync.Shared.release_mutex<sanguine_core.S3State>(move shared_s3)
-        std.sync.Shared.release_atomic<bool>(move fast_read_ready)
+        std.sync.Shared.release_atomic<u64>(move fast_read_until_ns)
     }
 
     let rng_state: u64 = seed_rng(std.sys.Clock.now(), raft_id)
@@ -832,13 +911,20 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
     let snapshots_installed: u64 = 0u64
     let prev_joint_committed: u64 = 0u64
     let last_tick_ns: u64 = std.sys.Clock.now()
+    let prev_loop_ns: u64 = last_tick_ns
+    let lease: LeaderLeaseTracker = LeaderLeaseTracker.new()
     let needs_reopen: bool = false
     update_status_snapshot(status, active_voters_box, raft, snapshots_taken, snapshots_installed)
-    sync_fast_read_ready(fast_read_ready, raft, needs_reopen)
+    sync_fast_read_until(fast_read_until_ns, raft, mut lease, needs_reopen)
 
     let running: bool = true
     while running {
         let now_ns: u64 = std.sys.Clock.now()
+        if now_ns < prev_loop_ns {
+            lease.invalidate()
+            set_fast_read_until(fast_read_until_ns, 0u64)
+        }
+        prev_loop_ns = now_ns
         let elapsed_ns: u64 = if now_ns >= last_tick_ns { now_ns - last_tick_ns } else { RAFT_TICK_NS }
         let wait_ns: u64 = if elapsed_ns >= RAFT_TICK_NS { 1_000_000u64 } else { RAFT_TICK_NS - elapsed_ns }
 
@@ -907,12 +993,37 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                 },
                 .RecvEnvelope(env) => {
                     if !needs_reopen {
+                        let ack_from: u64 = env.from
+                        let ack_info: Option<(u64, u64)> = match env.msg {
+                            .AppendEntriesResponse { term, read_seq, .. } => .Some((term, read_seq)),
+                            _ => .None,
+                        }
                         let out: sanguine_raft.StepOutput = raft.step(move env)
+                        if ack_info is .Some((aterm, aseq)) {
+                            if raft.role == .Leader
+                                && !raft.config.is_joint()
+                                && aterm == raft.current_term
+                                && aterm == lease.round_term
+                                && lease.round_seq > 0u64
+                                && aseq >= lease.round_seq
+                                && raft.config.contains_voter(ack_from)
+                            {
+                                let _ = lease.round_acks.insert(ack_from)
+                                if raft.config.has_quorum(lease.round_acks, raft.cfg.bugs) {
+                                    let cand: u64 = lease.round_start_ns + LEADER_LEASE_NS
+                                    if cand > lease.lease_until_ns {
+                                        lease.lease_until_ns = cand
+                                    }
+                                }
+                            }
+                        }
                         needs_reopen = process_step_output(
                             mut raft,
                             shared_s3,
-                            fast_read_ready,
+                            fast_read_until_ns,
+                            mut lease,
                             mut store,
+                            mut wal_fd,
                             initial_config,
                             peers_out,
                             meta,
@@ -971,8 +1082,10 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                 needs_reopen = process_step_output(
                                     mut raft,
                                     shared_s3,
-                                    fast_read_ready,
+                                    fast_read_until_ns,
+                                    mut lease,
                                     mut store,
+                                    mut wal_fd,
                                     initial_config,
                                     peers_out,
                                     meta,
@@ -1004,7 +1117,8 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<ConfigChangeOutcome>(move reply)
                     } else {
-                        set_fast_read_ready(fast_read_ready, false)
+                        lease.invalidate()
+                        set_fast_read_until(fast_read_until_ns, 0u64)
                         match raft.propose_config_change(new_voters) {
                             .Ok((idx, out)) => {
                                 pending_configs.push_linear(PendingConfigChange {
@@ -1015,8 +1129,10 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                 needs_reopen = process_step_output(
                                     mut raft,
                                     shared_s3,
-                                    fast_read_ready,
+                                    fast_read_until_ns,
+                                    mut lease,
                                     mut store,
+                                    mut wal_fd,
                                     initial_config,
                                     peers_out,
                                     meta,
@@ -1092,8 +1208,10 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                 needs_reopen = process_step_output(
                                     mut raft,
                                     shared_s3,
-                                    fast_read_ready,
+                                    fast_read_until_ns,
+                                    mut lease,
                                     mut store,
+                                    mut wal_fd,
                                     initial_config,
                                     peers_out,
                                     meta,
@@ -1125,14 +1243,23 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         }
 
         let after_ns: u64 = std.sys.Clock.now()
+        if after_ns < prev_loop_ns {
+            lease.invalidate()
+            set_fast_read_until(fast_read_until_ns, 0u64)
+        }
         let since_tick: u64 = if after_ns >= last_tick_ns { after_ns - last_tick_ns } else { RAFT_TICK_NS }
+        if since_tick > LEASE_MAX_TICK_STALL_NS {
+            lease.invalidate()
+            set_fast_read_until(fast_read_until_ns, 0u64)
+        }
         if running && since_tick >= RAFT_TICK_NS {
             last_tick_ns = after_ns
             if needs_reopen {
+                close_wal_fd(mut wal_fd)
                 if try_reopen_raft_store(
                     mut raft,
                     shared_s3,
-                    fast_read_ready,
+                    fast_read_until_ns,
                     mut store,
                     initial_config,
                     mut rng_state,
@@ -1146,8 +1273,10 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                 needs_reopen = process_step_output(
                     mut raft,
                     shared_s3,
-                    fast_read_ready,
+                    fast_read_until_ns,
+                    mut lease,
                     mut store,
+                    mut wal_fd,
                     initial_config,
                     peers_out,
                     meta,
@@ -1168,14 +1297,15 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         }
 
         if needs_reopen {
-            set_fast_read_ready(fast_read_ready, false)
+            lease.invalidate()
+            set_fast_read_until(fast_read_until_ns, 0u64)
             std.sync.Shared.with_mutex<RaftStatus, ()>(status, { mut st =>
                 st.role = .Follower
                 st.leader_id = .None
             })
         } else {
             update_status_snapshot(status, active_voters_box, raft, snapshots_taken, snapshots_installed)
-            sync_fast_read_ready(fast_read_ready, raft, false)
+            sync_fast_read_until(fast_read_until_ns, raft, mut lease, false)
         }
     }
 }

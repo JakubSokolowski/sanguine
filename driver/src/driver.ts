@@ -378,7 +378,7 @@ interface HealthzInfo {
   repairedBlobs?: number;
 }
 
-async function probeHealthz(node: NodeTarget): Promise<HealthzInfo> {
+async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true): Promise<HealthzInfo> {
   try {
     const res = await fetch(`${node.endpoint}/healthz`, {
       method: "GET",
@@ -386,10 +386,12 @@ async function probeHealthz(node: NodeTarget): Promise<HealthzInfo> {
       signal: abortSignal(800),
     });
     if (res.status !== 200) {
-      savescum.always("healthz_no_5xx", res.status < 500, {
-        node: node.nodeId,
-        status: res.status,
-      });
+      if (recordPostSetupAssertions) {
+        savescum.always("healthz_no_5xx", res.status < 500, {
+          node: node.nodeId,
+          status: res.status,
+        });
+      }
       return { ok: false };
     }
     const body = (await res.json()) as {
@@ -411,10 +413,12 @@ async function probeHealthz(node: NodeTarget): Promise<HealthzInfo> {
       body.status === "ok" &&
       typeof body.node_id === "string" &&
       body.node_id.length > 0;
-    savescum.always("healthz_response_valid", valid, {
-      node: node.nodeId,
-      body,
-    });
+    if (recordPostSetupAssertions) {
+      savescum.always("healthz_response_valid", valid, {
+        node: node.nodeId,
+        body,
+      });
+    }
     const info: HealthzInfo = {
       ok: valid,
       role: typeof body.role === "string" ? body.role : undefined,
@@ -429,7 +433,7 @@ async function probeHealthz(node: NodeTarget): Promise<HealthzInfo> {
       gcReclaimed: typeof body.gc_reclaimed === "number" ? body.gc_reclaimed : 0,
       repairedBlobs: typeof body.repaired_blobs === "number" ? body.repaired_blobs : 0,
     };
-    if (valid) {
+    if (valid && recordPostSetupAssertions) {
       if ((info.snapshotIndex ?? 0) > 0 || (info.snapshotsTaken ?? 0) > 0) {
         savescum.reachable("raft_snapshot_compacted");
         savescum.always("raft_log_bounded_after_compaction", (info.logLen ?? 0) <= 512, {
@@ -469,7 +473,7 @@ async function waitForClusterReady(): Promise<void> {
       .join(", ")}`
   );
   for (let attempt = 1; attempt <= 300; attempt++) {
-    const healths = await Promise.all(nodes.map((n) => probeHealthz(n)));
+    const healths = await Promise.all(nodes.map((n) => probeHealthz(n, false)));
     const allOk = healths.every((h) => h.ok);
     const hasLeader = healths.some((h) => h.role === "Leader");
     if (allOk && hasLeader) {

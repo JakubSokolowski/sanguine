@@ -192,6 +192,10 @@ pub linear struct RaftHandle {
     pub obs: SanguineObs,
     pub req_seq: std.sync.Shared<std.sync.Atomic<u64>>,
     pub shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>>,
+    pub fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub forward_inflight: std.sync.Shared<std.sync.Atomic<u64>>,
+    pub max_forwards: u64,
 }
 
 pub fn RaftHandle.share(h: RaftHandle) -> RaftHandle {
@@ -205,11 +209,29 @@ pub fn RaftHandle.share(h: RaftHandle) -> RaftHandle {
         obs: h.obs.share(),
         req_seq: h.req_seq.share(),
         shutdown: h.shutdown.share(),
+        s3: h.s3.share(),
+        fast_read_ready: h.fast_read_ready.share(),
+        forward_inflight: h.forward_inflight.share(),
+        max_forwards: h.max_forwards,
     }
 }
 
 pub fn RaftHandle.release(move h: RaftHandle) {
-    let RaftHandle { meta, tx, status, active_voters_box, bg_stats, pins, obs, req_seq, shutdown } = move h
+    let RaftHandle {
+        meta,
+        tx,
+        status,
+        active_voters_box,
+        bg_stats,
+        pins,
+        obs,
+        req_seq,
+        shutdown,
+        s3,
+        fast_read_ready,
+        forward_inflight,
+        max_forwards: _,
+    } = move h
     std.sync.Shared.release_mutex<NodeMeta>(move meta)
     std.sync.Sink.release<RaftEvent>(move tx)
     std.sync.Shared.release_mutex<RaftStatus>(move status)
@@ -219,6 +241,36 @@ pub fn RaftHandle.release(move h: RaftHandle) {
     obs.release()
     std.sync.Shared.release_atomic<u64>(move req_seq)
     std.sync.Shared.release_atomic<bool>(move shutdown)
+    std.sync.Shared.release_mutex<sanguine_core.S3State>(move s3)
+    std.sync.Shared.release_atomic<bool>(move fast_read_ready)
+    std.sync.Shared.release_atomic<u64>(move forward_inflight)
+}
+
+pub fn RaftHandle.try_acquire_forward_slot(h: RaftHandle) -> bool {
+    let limit: u64 = if h.max_forwards == 0u64 { 1u64 } else { h.max_forwards }
+    std.sync.Shared.with<std.sync.Atomic<u64>, bool>(h.forward_inflight, { a =>
+        loop {
+            let cur: u64 = a.load(std.sync.Ordering.Acquire)
+            if cur >= limit {
+                return false
+            }
+            let (_, swapped) = a.compare_exchange(
+                cur,
+                cur + 1u64,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire,
+            )
+            if swapped {
+                return true
+            }
+        }
+    })
+}
+
+pub fn RaftHandle.release_forward_slot(h: RaftHandle) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(h.forward_inflight, { a =>
+        let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+    })
 }
 
 pub fn RaftHandle.active_voters(h: RaftHandle) -> Vec<u64> {
@@ -322,10 +374,20 @@ pub fn RaftHandle.node_meta(h: RaftHandle) -> NodeMeta {
 
 pub fn RaftHandle.next_req_id(h: RaftHandle) -> str {
     let node_id: str = std.sync.Shared.with_mutex<NodeMeta, str>(h.meta, { mut m => m.cfg.node_id.clone() })
+    h.next_req_id_with(node_id)
+}
+
+pub fn RaftHandle.next_req_id_with(h: RaftHandle, node_id: str) -> str {
     let seq: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.req_seq, { a =>
         a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
     })
     "$node_id-$seq"
+}
+
+pub fn RaftHandle.is_fast_read_ready(h: RaftHandle) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(h.fast_read_ready, { a =>
+        a.load(std.sync.Ordering.Acquire)
+    })
 }
 
 pub fn RaftHandle.next_seq(h: RaftHandle) -> u64 {
@@ -375,6 +437,38 @@ pub fn RaftHandle.propose(h: RaftHandle, move cmd: sanguine_core.S3Command) -> P
 }
 
 pub fn RaftHandle.read_linearizable(h: RaftHandle, move op: S3ReadOp) -> S3ReadOutcome {
+    // Fast path for single-voter leaders: committed `S3State` is unconditionally linearizable
+    // because no other voter can ever be elected, so reads bypass the Raft WAL fsync loop.
+    let can_fast: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(h.fast_read_ready, { a =>
+        a.load(std.sync.Ordering.Acquire)
+    })
+    if can_fast {
+        let fast_opt: Option<S3ReadOutcome> =
+            std.sync.Shared.with_mutex<sanguine_core.S3State, Option<S3ReadOutcome>>(h.s3, { mut s3_ref =>
+                let still_ready: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(h.fast_read_ready, { a =>
+                    a.load(std.sync.Ordering.Acquire)
+                })
+                if !still_ready {
+                    .None
+                } else {
+                    let res: S3ReadOutcome = eval_read_op(s3_ref, op)
+                    match res {
+                        .ObjMeta(entry) => {
+                            pin_read_digests(h.pins, extract_entry_digests(entry))
+                        },
+                        .ObjMetaVersion { entry, .. } => {
+                            pin_read_digests(h.pins, extract_entry_digests(entry))
+                        },
+                        _ => (),
+                    }
+                    .Some(move res)
+                }
+            })
+        if move fast_opt is .Some(res) {
+            return move res
+        }
+    }
+
     let ch: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
     defer { std.sync.Channel.release<S3ReadOutcome>(move ch) }
     let sink: std.sync.Sink<S3ReadOutcome> = ch.sink()

@@ -46,7 +46,7 @@ priv fn handle_worker_request(
 
     if rid == ROUTE_ADMIN_CLUSTER_GET || rid == ROUTE_ADMIN_MEMBERS_POST {
         let start_ns: u64 = std.sys.Clock.now()
-        let req_id: str = h.next_req_id()
+        let req_id: str = h.next_req_id_with(meta.cfg.node_id)
         let tp: str = h.obs.child_traceparent(req.header("traceparent"))
         let method: http.Method = req.method()
         let path_str: str = std.bytes.to_str(req.path()) ?? "/_admin/cluster"
@@ -162,7 +162,7 @@ priv fn handle_s3_request(
     is_verified_internal_fwd: bool,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
 
-    let req_id: str = h.next_req_id()
+    let req_id: str = h.next_req_id_with(meta.cfg.node_id)
     let method: http.Method = req.method()
     let is_head: bool = method == http.Method.Head
     let path_str: str = std.bytes.to_str(req.path()) ?? "/"
@@ -207,11 +207,13 @@ priv fn handle_s3_request(
         "/$bucket/$key"
     }
 
-    let snap: RaftStatus = h.snapshot()
-    if snap.role != .Leader {
-        return match decoded_opt {
-            .Some(d) => maybe_forward_to_leader(h, req, orig_host, d.view_of(), snap.leader_id, resource, req_id, is_head, verified_trailers),
-            .None => maybe_forward_to_leader(h, req, orig_host, req.body_bytes(), snap.leader_id, resource, req_id, is_head, verified_trailers),
+    if !h.is_fast_read_ready() {
+        let snap: RaftStatus = h.snapshot()
+        if snap.role != .Leader {
+            return match decoded_opt {
+                .Some(d) => maybe_forward_to_leader(h, req, orig_host, d.view_of(), snap.leader_id, resource, req_id, is_head, verified_trailers),
+                .None => maybe_forward_to_leader(h, req, orig_host, req.body_bytes(), snap.leader_id, resource, req_id, is_head, verified_trailers),
+            }
         }
     }
 
@@ -436,6 +438,38 @@ priv fn wait_for_cgroup_thread_budget(signals: std.sys.SignalWatcher) -> bool ne
     true
 }
 
+priv fn choose_http_workers(max_w: u64, override_w: u64) -> u64 needs { std.sys.Fs } {
+    if max_w <= 1u64 {
+        return 1u64
+    }
+    if override_w > 0u64 {
+        return std.num.min<u64>(max_w, override_w)
+    }
+    let tight_cgroup: bool = try {
+        let max_raw: str = std.sys.Fs.read_text("/sys/fs/cgroup/pids.max")?
+        let max_s: str = max_raw.trim()
+        if max_s.is_empty() || max_s == "max" {
+            false
+        } else {
+            let max_v: u64 = std.num.parse_u64(max_s)?
+            let cur_v: u64 = try {
+                std.num.parse_u64(std.sys.Fs.read_text("/sys/fs/cgroup/pids.current")?.trim())?
+            } catch {
+                std.sys.IoError { .. } => 0u64,
+                std.Malformed { .. } => 0u64,
+                std.Overflow { .. } => 0u64,
+            }
+            max_v < cur_v + 48u64
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.Overflow { .. } => false,
+    }
+    let target: u64 = if tight_cgroup { 4u64 } else { 8u64 }
+    std.num.min<u64>(max_w, target)
+}
+
 priv fn run_server() -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
@@ -514,11 +548,14 @@ priv fn run_server() -> u8 needs {
     defer { srv_handle.release() }
 
     let max_w: u64 = http.WorkerPool.max_workers()
-    let n_workers: u64 = std.num.min<u64>(max_w, 4u64)
+    let n_workers: u64 = choose_http_workers(max_w, load_http_workers_override())
+    let reserved_internal: u64 = std.num.max<u64>(2u64, n_workers / 4u64)
+    let max_forwards: u64 = if n_workers > reserved_internal { n_workers - reserved_internal } else { 1u64 }
+    let max_in_flight: u64 = std.num.max<u64>(64u64, n_workers * 8u64)
     let pool: http.WorkerPool = try {
         http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions {
-                max_in_flight: 32u64,
+                max_in_flight,
                 retry_after_secs: .Some(1u64),
             },
             workers: n_workers,
@@ -533,7 +570,7 @@ priv fn run_server() -> u8 needs {
     }
     defer { pool.release() }
 
-    let raft_inbox: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(128u64)
+    let raft_inbox: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(512u64)
     let raft_tx: std.sync.Sink<RaftEvent> = raft_inbox.sink()
 
     let init_snap_idx: u64 = match recovered.snapshot {
@@ -599,6 +636,12 @@ priv fn run_server() -> u8 needs {
         std.sync.Shared.new_atomic<u64>(0u64)
     let shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>> =
         std.sync.Shared.new_atomic<bool>(false)
+    let shared_s3: std.sync.Shared<std.sync.Mutex<sanguine_core.S3State>> =
+        std.sync.Shared.new_mutex<sanguine_core.S3State>(sanguine_core.S3State.new())
+    let shared_fast_read_ready: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
+    let shared_forward_inflight: std.sync.Shared<std.sync.Atomic<u64>> =
+        std.sync.Shared.new_atomic<u64>(0u64)
 
     let handle_box: std.sync.Shared<std.sync.Mutex<RaftHandle>> =
         std.sync.Shared.new_mutex<RaftHandle>(RaftHandle {
@@ -611,6 +654,10 @@ priv fn run_server() -> u8 needs {
             obs: obs.share(),
             req_seq: shared_req_seq.share(),
             shutdown: shared_shutdown.share(),
+            s3: shared_s3.share(),
+            fast_read_ready: shared_fast_read_ready.share(),
+            forward_inflight: shared_forward_inflight.share(),
+            max_forwards,
         })
     let maint_start_box: std.sync.Shared<std.sync.Mutex<Option<MaintenanceStart>>> =
         std.sync.Shared.new_mutex<Option<MaintenanceStart>>(.Some(MaintenanceStart {
@@ -624,6 +671,10 @@ priv fn run_server() -> u8 needs {
                 obs: obs.share(),
                 req_seq: shared_req_seq.share(),
                 shutdown: shared_shutdown.share(),
+                s3: shared_s3.share(),
+                fast_read_ready: shared_fast_read_ready.share(),
+                forward_inflight: shared_forward_inflight.share(),
+                max_forwards,
             },
             cfg: maint_cfg,
         }))
@@ -643,6 +694,9 @@ priv fn run_server() -> u8 needs {
         obs.release()
         std.sync.Shared.release_atomic<u64>(move shared_req_seq)
         std.sync.Shared.release_atomic<bool>(move shared_shutdown)
+        std.sync.Shared.release_mutex<sanguine_core.S3State>(move shared_s3)
+        std.sync.Shared.release_atomic<bool>(move shared_fast_read_ready)
+        std.sync.Shared.release_atomic<u64>(move shared_forward_inflight)
     }
 
     let sender_starts: Vec<PeerSenderStart> = Vec.new_linear<PeerSenderStart>()
@@ -692,6 +746,8 @@ priv fn run_server() -> u8 needs {
             active_voters_box: shared_active_voters.share(),
             pins: shared_pins.share(),
             obs: obs.share(),
+            s3: shared_s3.share(),
+            fast_read_ready: shared_fast_read_ready.share(),
         }))
     defer {
         std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move raft_start_box, { move opt =>

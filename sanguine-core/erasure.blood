@@ -1,0 +1,507 @@
+namespace sanguine_core
+
+/// Pure errors returned by `GF(2^8)` Reed-Solomon erasure coding (`caps: []`).
+@derive(Copy, Eq, Hash, Show)
+pub enum EcError {
+    InvalidParams,
+    InvalidManifest,
+    InsufficientShards,
+    CorruptShard,
+    SingularMatrix,
+    SizeMismatch,
+}
+
+/// Explicit bug-injection flags (all `false` by default) used by `verify.breaks` mutation gates.
+@derive(Copy, Eq, Show)
+pub struct EcBugs {
+    pub skip_shard_checksum: bool = false,
+    pub corrupt_parity_coeff: bool = false,
+}
+
+pub fn EcBugs.none() -> EcBugs {
+    EcBugs {}
+}
+
+/// Erasure-coded shard manifest stored inside Raft-replicated S3 object/part metadata.
+///
+/// Layout: `shard_digests[0..data_shards]` are systematic data shards and
+/// `shard_digests[data_shards..data_shards+parity_shards]` are Cauchy Reed-Solomon parity shards.
+@derive(Eq, Hash, Show)
+pub struct EcShardManifest {
+    pub data_shards: u8,
+    pub parity_shards: u8,
+    pub shard_size: u64,
+    pub orig_size: u64,
+    pub shard_digests: Vec<str>,
+}
+
+/// Total number of shards (`k + m`).
+pub fn EcShardManifest.total_shards(m: EcShardManifest) -> u64 {
+    m.data_shards.to_u64() + m.parity_shards.to_u64()
+}
+
+/// Validates structural invariants of an `EcShardManifest`.
+pub fn EcShardManifest.is_valid(m: EcShardManifest) -> bool {
+    let k: u64 = m.data_shards.to_u64()
+    let p: u64 = m.parity_shards.to_u64()
+    let total: u64 = k + p
+    if k == 0u64 || p == 0u64 || total > 255u64 {
+        return false
+    }
+    if m.shard_digests.len() != total {
+        return false
+    }
+    let expected_shard_size: u64 = if m.orig_size == 0u64 {
+        0u64
+    } else {
+        (m.orig_size + k - 1u64) / k
+    }
+    if m.shard_size != expected_shard_size {
+        return false
+    }
+    for d in m.shard_digests {
+        if !is_valid_digest(d) {
+            return false
+        }
+    }
+    true
+}
+
+/// Result of encoding an arbitrary payload into `k + m` verified Reed-Solomon shards.
+@derive(Eq, Show)
+pub struct EcEncoded {
+    pub manifest: EcShardManifest,
+    pub shards: Vec<Vec<u8>>,
+    pub object_digest: str,
+    pub etag: str,
+}
+
+// ============================================================================
+// Pure GF(2^8) Arithmetic (Primitive Polynomial 0x11D: x^8 + x^4 + x^3 + x^2 + 1)
+// ============================================================================
+
+priv struct GfTables {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+priv fn build_gf_tables() -> GfTables {
+    let exp: [u8; 512] = [0u8; 512]
+    let log: [u8; 256] = [0u8; 256]
+    let x: u32 = 1u32
+    for i in 0u64..255u64 {
+        exp[i] = x.to_u8()
+        exp[i + 255u64] = x.to_u8()
+        log[x.to_u64()] = i.to_u8()
+        x = x << 1u32
+        if (x & 0x100u32) != 0u32 {
+            x = x ^ 0x11du32
+        }
+    }
+    exp[510u64] = exp[0u64]
+    exp[511u64] = exp[1u64]
+    GfTables { exp, log }
+}
+
+priv fn gf_mul(tbl: GfTables, a: u8, b: u8) -> u8 {
+    if a == 0u8 || b == 0u8 {
+        0u8
+    } else {
+        let sum: u64 = tbl.log[a.to_u64()].to_u64() + tbl.log[b.to_u64()].to_u64()
+        tbl.exp[sum]
+    }
+}
+
+priv fn gf_inv(tbl: GfTables, a: u8) -> u8 {
+    if a == 0u8 {
+        0u8
+    } else {
+        let l: u64 = tbl.log[a.to_u64()].to_u64()
+        tbl.exp[255u64 - l]
+    }
+}
+
+priv fn build_mul_row(tbl: GfTables, coeff: u8) -> [u8; 256] {
+    let row: [u8; 256] = [0u8; 256]
+    if coeff == 0u8 {
+        return row
+    }
+    if coeff == 1u8 {
+        for v in 0u64..256u64 {
+            row[v] = v.to_u8()
+        }
+        return row
+    }
+    let lc: u64 = tbl.log[coeff.to_u64()].to_u64()
+    for v in 1u64..256u64 {
+        row[v] = tbl.exp[lc + tbl.log[v].to_u64()]
+    }
+    row
+}
+
+/// Systematic Cauchy encoding matrix entry `G[row][col]` for `(k, m)` (`k + m <= 255`):
+/// - Rows `0..k`: Identity matrix `I_k`.
+/// - Rows `k..k+m`: Cauchy matrix `1 / ((row - k) ^ (m + col))` in `GF(2^8)`.
+///
+/// Every `k x k` submatrix of `[I_k; C]` is mathematically guaranteed invertible in `GF(2^8)`.
+priv fn cauchy_matrix_entry(tbl: GfTables, k: u64, m: u64, row: u64, col: u64, bugs: EcBugs) -> u8 {
+    if row < k {
+        if row == col { 1u8 } else { 0u8 }
+    } else {
+        let r: u8 = (row - k).to_u8()
+        let y: u8 = (m + col).to_u8()
+        let base: u8 = gf_inv(tbl, r ^ y)
+        if bugs.corrupt_parity_coeff && row == k && col == 0u64 {
+            base ^ 0x55u8
+        } else {
+            base
+        }
+    }
+}
+
+priv fn xor_mul_into(tbl: GfTables, coeff: u8, src: [u8], mut dst: Vec<u8>) {
+    if coeff == 0u8 || src.is_empty() {
+        return
+    }
+    let n: u64 = src.len()
+    if coeff == 1u8 {
+        for i in 0u64..n {
+            dst[i] = dst[i] ^ src[i]
+        }
+        return
+    }
+    let lut: [u8; 256] = build_mul_row(tbl, coeff)
+    for i in 0u64..n {
+        dst[i] = dst[i] ^ lut[src[i].to_u64()]
+    }
+}
+
+/// Inverts a `k x k` matrix `a` (row-major flat `Vec<u8>`) over `GF(2^8)` via Gauss-Jordan elimination.
+priv fn invert_gf_matrix(tbl: GfTables, k: u64, a_in: Vec<u8>) -> Result<Vec<u8>, EcError> {
+    let a: Vec<u8> = a_in.clone()
+    let inv: Vec<u8> = Vec.with_capacity<u8>(k * k)
+    for r in 0u64..k {
+        for c in 0u64..k {
+            inv.push(if r == c { 1u8 } else { 0u8 })
+        }
+    }
+
+    for col in 0u64..k {
+        // Find non-zero pivot at or below `col`.
+        let piv: u64 = col
+        let found: bool = false
+        while piv < k {
+            if a[piv * k + col] != 0u8 {
+                found = true
+                break
+            }
+            piv += 1u64
+        }
+        if !found {
+            return .Err(.SingularMatrix)
+        }
+        if piv != col {
+            for j in 0u64..k {
+                let tmp_a: u8 = a[col * k + j]
+                a[col * k + j] = a[piv * k + j]
+                a[piv * k + j] = tmp_a
+
+                let tmp_i: u8 = inv[col * k + j]
+                inv[col * k + j] = inv[piv * k + j]
+                inv[piv * k + j] = tmp_i
+            }
+        }
+
+        let diag: u8 = a[col * k + col]
+        if diag != 1u8 {
+            let scale: u8 = gf_inv(tbl, diag)
+            for j in 0u64..k {
+                a[col * k + j] = gf_mul(tbl, a[col * k + j], scale)
+                inv[col * k + j] = gf_mul(tbl, inv[col * k + j], scale)
+            }
+        }
+
+        for row in 0u64..k {
+            if row == col {
+                continue
+            }
+            let factor: u8 = a[row * k + col]
+            if factor != 0u8 {
+                for j in 0u64..k {
+                    a[row * k + j] = a[row * k + j] ^ gf_mul(tbl, factor, a[col * k + j])
+                    inv[row * k + j] = inv[row * k + j] ^ gf_mul(tbl, factor, inv[col * k + j])
+                }
+            }
+        }
+    }
+    .Ok(move inv)
+}
+
+/// Encodes `data` (any length, including 0 bytes and >1 MiB) into `data_shards + parity_shards`
+/// systematic Cauchy Reed-Solomon shards over `GF(2^8)` with per-shard SHA-256 digests and
+/// full-object SHA-256 / MD5 ETag.
+pub fn rs_encode_with_bugs(
+    data: [u8],
+    data_shards: u8,
+    parity_shards: u8,
+    bugs: EcBugs,
+) -> Result<EcEncoded, EcError> {
+    let k: u64 = data_shards.to_u64()
+    let m: u64 = parity_shards.to_u64()
+    let total: u64 = k + m
+    if k == 0u64 || m == 0u64 || total > 255u64 {
+        return .Err(.InvalidParams)
+    }
+
+    let orig_size: u64 = data.len()
+    let shard_size: u64 = if orig_size == 0u64 { 0u64 } else { (orig_size + k - 1u64) / k }
+    let object_digest: str = sha256_hex(data)
+    let etag: str = etag_from_bytes(data)
+
+    let shards: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(total)
+
+    // 1. Systematic data shards 0..k (zero-padded to exact `shard_size`).
+    for i in 0u64..k {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(shard_size)
+        let start: u64 = i * shard_size
+        if start < orig_size {
+            let end: u64 = std.num.min<u64>(start + shard_size, orig_size)
+            buf.push_bytes(data[start..end])
+        }
+        while buf.len() < shard_size {
+            buf.push_byte(0u8)
+        }
+        shards.push(std.bytes.Bytes.into_vec(move buf))
+    }
+
+    // 2. Cauchy parity shards k..k+m.
+    let tbl: GfTables = build_gf_tables()
+    for p in 0u64..m {
+        let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(shard_size)
+        for _ in 0u64..shard_size {
+            pbuf.push_byte(0u8)
+        }
+        let pvec: Vec<u8> = std.bytes.Bytes.into_vec(move pbuf)
+        if shard_size > 0u64 {
+            let row: u64 = k + p
+            for c in 0u64..k {
+                let coeff: u8 = cauchy_matrix_entry(tbl, k, m, row, c, bugs)
+                xor_mul_into(tbl, coeff, shards[c].view_of(), mut pvec)
+            }
+        }
+        shards.push(move pvec)
+    }
+
+    // 3. Per-shard SHA-256 digests for tamper/bit-rot detection before reconstruction.
+    let digests: Vec<str> = Vec.with_capacity<str>(total)
+    for sh in shards {
+        digests.push(sha256_hex(sh.view_of()))
+    }
+
+    let manifest: EcShardManifest = EcShardManifest {
+        data_shards,
+        parity_shards,
+        shard_size,
+        orig_size,
+        shard_digests: move digests,
+    }
+    .Ok(EcEncoded {
+        manifest: move manifest,
+        shards: move shards,
+        object_digest,
+        etag,
+    })
+}
+
+/// Encodes `data` into `data_shards + parity_shards` verified Reed-Solomon shards (`caps: []`).
+pub fn rs_encode(data: [u8], data_shards: u8, parity_shards: u8) -> Result<EcEncoded, EcError> {
+    rs_encode_with_bugs(data, data_shards, parity_shards, EcBugs.none())
+}
+
+/// Verifies that `shard` matches the expected length and SHA-256 digest at `shard_idx` in `manifest`.
+pub fn rs_verify_shard(manifest: EcShardManifest, shard_idx: u64, shard: [u8]) -> bool {
+    if shard_idx >= manifest.shard_digests.len() {
+        return false
+    }
+    if shard.len() != manifest.shard_size {
+        return false
+    }
+    sha256_hex(shard) == manifest.shard_digests[shard_idx]
+}
+
+/// Reconstructs ALL `k + m` shards from any `>= k` valid shards in `present`, rejecting corrupt
+/// shards via per-shard SHA-256 before solving the Cauchy submatrix.
+pub fn rs_reconstruct_all_with_bugs(
+    manifest: EcShardManifest,
+    present: Vec<Option<Vec<u8>>>,
+    bugs: EcBugs,
+) -> Result<Vec<Vec<u8>>, EcError> {
+    if !manifest.is_valid() {
+        return .Err(.InvalidManifest)
+    }
+    let k: u64 = manifest.data_shards.to_u64()
+    let m: u64 = manifest.parity_shards.to_u64()
+    let total: u64 = k + m
+    if present.len() != total {
+        return .Err(.InvalidManifest)
+    }
+
+    // 1. Validate each supplied shard against length and per-shard SHA-256 digest.
+    let valid_indices: Vec<u64> = []
+    let valid_shards: Vec<Vec<u8>> = []
+    let is_valid_slot: Vec<bool> = Vec.with_capacity<bool>(total)
+    for i in 0u64..total {
+        is_valid_slot.push(false)
+        if present[i] is .Some(sh) {
+            let len_ok: bool = sh.len() == manifest.shard_size
+            let hash_ok: bool = bugs.skip_shard_checksum || sha256_hex(sh.view_of()) == manifest.shard_digests[i]
+            if len_ok && hash_ok {
+                is_valid_slot[i] = true
+                if valid_indices.len() < k {
+                    valid_indices.push(i)
+                    valid_shards.push(sh.clone())
+                }
+            }
+        }
+    }
+
+    if valid_indices.len() < k {
+        return .Err(.InsufficientShards)
+    }
+
+    let shard_size: u64 = manifest.shard_size
+    if shard_size == 0u64 {
+        let empty_out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(total)
+        for _ in 0u64..total {
+            empty_out.push([])
+        }
+        return .Ok(move empty_out)
+    }
+
+    let tbl: GfTables = build_gf_tables()
+    let clean_bugs: EcBugs = EcBugs.none()
+
+    // 2. Recover the `k` systematic data shards.
+    let all_data_present: bool = true
+    for i in 0u64..k {
+        if !is_valid_slot[i] {
+            all_data_present = false
+            break
+        }
+    }
+
+    let data_out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(k)
+    if all_data_present {
+        for i in 0u64..k {
+            if present[i] is .Some(sh) {
+                data_out.push(sh.clone())
+            } else {
+                return .Err(.InsufficientShards)
+            }
+        }
+    } else {
+        // Build `k x k` submatrix from `valid_indices` and invert over GF(2^8).
+        let sub_mat: Vec<u8> = Vec.with_capacity<u8>(k * k)
+        for r_idx in 0u64..k {
+            let row_id: u64 = valid_indices[r_idx]
+            for c in 0u64..k {
+                sub_mat.push(cauchy_matrix_entry(tbl, k, m, row_id, c, clean_bugs))
+            }
+        }
+        let inv_mat: Vec<u8> = match invert_gf_matrix(tbl, k, sub_mat) {
+            .Ok(inv) => move inv,
+            .Err(e) => return .Err(e),
+        }
+
+        for d_idx in 0u64..k {
+            let dbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(shard_size)
+            for _ in 0u64..shard_size {
+                dbuf.push_byte(0u8)
+            }
+            let dvec: Vec<u8> = std.bytes.Bytes.into_vec(move dbuf)
+            for s_idx in 0u64..k {
+                let coeff: u8 = inv_mat[d_idx * k + s_idx]
+                xor_mul_into(tbl, coeff, valid_shards[s_idx].view_of(), mut dvec)
+            }
+            if !bugs.skip_shard_checksum && sha256_hex(dvec.view_of()) != manifest.shard_digests[d_idx] {
+                return .Err(.CorruptShard)
+            }
+            data_out.push(move dvec)
+        }
+    }
+
+    // 3. Assemble all `k + m` shards, recomputing any missing/corrupt parity shards.
+    let all_out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(total)
+    for d in data_out {
+        all_out.push(d.clone())
+    }
+    for p in 0u64..m {
+        let p_slot: u64 = k + p
+        if is_valid_slot[p_slot] {
+            if present[p_slot] is .Some(existing_p) {
+                all_out.push(existing_p.clone())
+                continue
+            }
+        }
+        let pbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(shard_size)
+        for _ in 0u64..shard_size {
+            pbuf.push_byte(0u8)
+        }
+        let pvec: Vec<u8> = std.bytes.Bytes.into_vec(move pbuf)
+        for c in 0u64..k {
+            let coeff: u8 = cauchy_matrix_entry(tbl, k, m, p_slot, c, clean_bugs)
+            xor_mul_into(tbl, coeff, all_out[c].view_of(), mut pvec)
+        }
+        if !bugs.skip_shard_checksum && sha256_hex(pvec.view_of()) != manifest.shard_digests[p_slot] {
+            return .Err(.CorruptShard)
+        }
+        all_out.push(move pvec)
+    }
+
+    .Ok(move all_out)
+}
+
+/// Reconstructs ALL `k + m` verified shards from any `>= k` valid shards in `present`.
+pub fn rs_reconstruct_all(
+    manifest: EcShardManifest,
+    present: Vec<Option<Vec<u8>>>,
+) -> Result<Vec<Vec<u8>>, EcError> {
+    rs_reconstruct_all_with_bugs(manifest, present, EcBugs.none())
+}
+
+/// Reconstructs the exact original object payload (`manifest.orig_size` bytes) from ANY `k` valid
+/// shards in `present` (automatically detecting and ignoring bit-flipped/corrupt shards via SHA-256).
+pub fn rs_decode_with_bugs(
+    manifest: EcShardManifest,
+    present: Vec<Option<Vec<u8>>>,
+    bugs: EcBugs,
+) -> Result<Vec<u8>, EcError> {
+    let all_shards: Vec<Vec<u8>> = match rs_reconstruct_all_with_bugs(manifest, present, bugs) {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(e),
+    }
+    let k: u64 = manifest.data_shards.to_u64()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(manifest.orig_size)
+    let remaining: u64 = manifest.orig_size
+    for i in 0u64..k {
+        if remaining == 0u64 {
+            break
+        }
+        let sh: [u8] = all_shards[i].view_of()
+        let take: u64 = std.num.min<u64>(remaining, sh.len())
+        out.push_bytes(sh[0u64..take])
+        remaining -= take
+    }
+    if out.len() != manifest.orig_size {
+        return .Err(.SizeMismatch)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Reconstructs the exact original payload from ANY `k` valid shards in `present`.
+pub fn rs_decode(
+    manifest: EcShardManifest,
+    present: Vec<Option<Vec<u8>>>,
+) -> Result<Vec<u8>, EcError> {
+    rs_decode_with_bugs(manifest, present, EcBugs.none())
+}

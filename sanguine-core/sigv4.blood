@@ -1,0 +1,674 @@
+namespace sanguine_core
+
+priv const EMPTY_SHA256_HEX: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+priv const PRESIGN_MAX_EXPIRES_S: u64 = 604800u64 // 7 days
+
+/// Configured static SigV4 credentials for Sanguine.
+@derive(Eq, Show)
+pub struct SigV4Credentials {
+    pub access_key: str,
+    pub secret_key: str,
+}
+
+/// Pure HTTP request view passed into the SigV4 verifier (`caps: []`).
+@derive(Eq, Show)
+pub struct SigV4Request {
+    pub method: str,
+    pub raw_path: str,
+    pub raw_query: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+/// Result of successful SigV4 verification (returns decoded payload bytes when `aws-chunked` is used).
+@derive(Eq, Show)
+pub struct SigV4Verified {
+    pub access_key: str,
+    pub is_presigned: bool,
+    pub is_aws_chunked: bool,
+    pub decoded_body: Option<Vec<u8>>,
+}
+
+priv fn is_unreserved_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '_'
+        || b == '.'
+        || b == '~'
+}
+
+priv fn push_pct_upper(mut out: std.bytes.Bytes, b: u8) {
+    let hex: str = "0123456789ABCDEF"
+    out.push_byte('%')
+    out.push_byte(hex.byte((b >> 4u8).to_u64()))
+    out.push_byte(hex.byte((b & 0x0fu8).to_u64()))
+}
+
+/// AWS SigV4 strict RFC 3986 URI encoding (`encode_slash = true` for query params, `false` for path).
+pub fn sigv4_uri_encode(raw: str, encode_slash: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if is_unreserved_byte(b) || (!encode_slash && b == '/') {
+            out.push_byte(b)
+        } else {
+            push_pct_upper(mut out, b)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? raw.clone()
+}
+
+/// Canonicalizes a wire HTTP path for SigV4 without double-encoding existing valid `%XX` escapes
+/// (normalizing hex digits to uppercase and encoding any raw non-unreserved bytes).
+pub fn sigv4_canonical_uri(raw_path: str) -> str {
+    if raw_path.is_empty() {
+        return "/"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_path.len())
+    let i: u64 = 0u64
+    let n: u64 = raw_path.len()
+    while i < n {
+        let b: u8 = raw_path.byte(i)
+        if b == '%' && i + 2u64 < n {
+            if hex_nibble(raw_path.byte(i + 1u64)) is .Some(hi) {
+                if hex_nibble(raw_path.byte(i + 2u64)) is .Some(lo) {
+                    let byte_val: u8 = (hi << 4u8) | lo
+                    // Keep `%2F` encoded as `%2F` (S3 does not decode slashes in keys),
+                    // unreserved bytes unencoded, and other escapes uppercase `%XX`.
+                    if is_unreserved_byte(byte_val) {
+                        out.push_byte(byte_val)
+                    } else {
+                        push_pct_upper(mut out, byte_val)
+                    }
+                    i += 3u64
+                    continue
+                }
+            }
+        }
+        if is_unreserved_byte(b) || b == '/' {
+            out.push_byte(b)
+        } else {
+            push_pct_upper(mut out, b)
+        }
+        i += 1u64
+    }
+    std.bytes.to_str(out.view_of()) ?? raw_path.clone()
+}
+
+/// Builds the SigV4 canonical query string (excluding `X-Amz-Signature` when `exclude_signature` is true).
+pub fn sigv4_canonical_query(raw_query: str, exclude_signature: bool) -> str {
+    if raw_query.is_empty() {
+        return ""
+    }
+    let pairs: Vec<(str, str)> = []
+    for part in raw_query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let eq_opt: Option<u64> = try { .Some(part.find("=")?) } catch { NotFound { .. } => .None }
+        let (k_raw, v_raw): (str, str) = match eq_opt {
+            .Some(eq) => (part[0u64..eq].clone(), part[eq + 1u64..part.len()].clone()),
+            .None => (part.clone(), ""),
+        }
+        let k_dec: str = percent_decode(k_raw)
+        if exclude_signature && k_dec == "X-Amz-Signature" {
+            continue
+        }
+        let k_enc: str = sigv4_uri_encode(k_dec, true)
+        let v_enc: str = sigv4_uri_encode(percent_decode(v_raw), true)
+        pairs.push((k_enc, v_enc))
+    }
+    pairs.sort_by { a, b =>
+        let (ak, av) = a
+        let (bk, bv) = b
+        if ak < bk {
+            Ordering.Less
+        } else if ak > bk {
+            Ordering.Greater
+        } else if av < bv {
+            Ordering.Less
+        } else if av > bv {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let out: str = std.text.with_capacity(raw_query.len() + 16u64)
+    for i in 0..pairs.len() {
+        if i > 0u64 {
+            out.push("&")
+        }
+        let (k, v) = pairs[i]
+        out.push(k)
+        out.push("=")
+        out.push(v)
+    }
+    out
+}
+
+/// Trims leading/trailing whitespace and collapses sequential internal spaces/tabs to one space
+/// (per AWS SigV4 header value canonicalization).
+priv fn canonicalize_header_value(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed.len())
+    let prev_ws: bool = false
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == ' ' || b == '\t' {
+            if !prev_ws {
+                out.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? trimmed
+}
+
+/// Collects lowercased header values, joining multiple occurrences of the same header with `,`.
+priv fn collect_headers_map(headers: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for (k, v) in headers {
+        let lk: str = ascii_lowercase(k.trim())
+        let cv: str = canonicalize_header_value(v)
+        if m.remove(lk) is .Some(existing) {
+            let joined: str = "$existing,$cv"
+            m.insert(move lk, move joined)
+        } else {
+            m.insert(move lk, move cv)
+        }
+    }
+    m
+}
+
+/// Derives the SigV4 binary signing key:
+/// `HMAC(HMAC(HMAC(HMAC("AWS4" + secret, date_stamp), region), service), "aws4_request")`.
+pub fn sigv4_signing_key(secret_key: str, date_stamp: str, aws_region: str, service: str) -> [u8; 32] {
+    let k_secret: Vec<u8> = std.bytes.of_str("AWS4$secret_key")
+    let k_date: [u8; 32] = std.crypto.hmac_sha256(k_secret.view_of(), std.bytes.of_str(date_stamp).view_of())
+    let k_region: [u8; 32] = std.crypto.hmac_sha256(k_date, std.bytes.of_str(aws_region).view_of())
+    let k_service: [u8; 32] = std.crypto.hmac_sha256(k_region, std.bytes.of_str(service).view_of())
+    std.crypto.hmac_sha256(k_service, std.bytes.of_str("aws4_request").view_of())
+}
+
+/// Parses an AWS SigV4 credential scope `"<ak>/<YYYYMMDD>/<region>/<service>/aws4_request"`.
+priv fn parse_credential_scope(cred: str) -> Option<(str, str, str, str)> {
+    let parts: Vec<str> = cred.split("/")
+    if parts.len() != 5u64 {
+        return .None
+    }
+    if parts[4] != "aws4_request" || parts[1].len() != 8u64 {
+        return .None
+    }
+    if parts[0].is_empty() || parts[2].is_empty() || parts[3].is_empty() {
+        return .None
+    }
+    .Some((parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[3].clone()))
+}
+
+priv fn ct_hex_eq(a: str, b: str) -> bool {
+    let ab: Vec<u8> = std.bytes.of_str(ascii_lowercase(a))
+    let bb: Vec<u8> = std.bytes.of_str(ascii_lowercase(b))
+    std.crypto.ct_eq(ab.view_of(), bb.view_of())
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn parse_hex_u64(raw: str) -> Option<u64> {
+    let s: str = raw.trim()
+    if s.is_empty() || s.len() > 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let .Some(nib) = hex_nibble(s.byte(i)) else { return .None }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn find_crlf(data: [u8], from: u64) -> Option<u64> {
+    if from + 1u64 >= data.len() {
+        return .None
+    }
+    let limit: u64 = data.len() - 1u64
+    let i: u64 = from
+    while i < limit {
+        if data[i] == 13u8 && data[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Decodes and cryptographically verifies an AWS `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`
+/// (`aws-chunked`) request body, stripping chunk headers/signatures and verifying the
+/// chained chunk HMAC-SHA256 signatures against `signing_key` and `seed_signature`.
+pub fn decode_and_verify_aws_chunked(
+    raw_body: [u8],
+    amz_date: str,
+    scope: str,
+    signing_key: [u8; 32],
+    seed_signature: str,
+    verify_chunk_sigs: bool,
+) -> Result<Vec<u8>, S3Error> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_body.len())
+    let prev_sig: str = ascii_lowercase(seed_signature)
+    let pos: u64 = 0u64
+    let saw_final_zero: bool = false
+
+    while pos < raw_body.len() {
+        let .Some(line_end) = find_crlf(raw_body, pos) else {
+            return .Err(.SignatureDoesNotMatch)
+        }
+        let hdr_line: str = std.bytes.to_str(raw_body[pos..line_end]) ?? ""
+        pos = line_end + 2u64
+
+        // Format: "<hex-size>;chunk-signature=<64-hex>" (or "<hex-size>" for unsigned trailer mode).
+        let semi_opt: Option<u64> = try { .Some(hdr_line.find(";")?) } catch { NotFound { .. } => .None }
+        let (size_hex, chunk_sig_opt): (str, Option<str>) = match semi_opt {
+            .Some(sp) => {
+                let sz_s: str = hdr_line[0u64..sp].trim()
+                let rest: str = hdr_line[sp + 1u64..hdr_line.len()].trim()
+                let sig_opt: Option<str> = if rest.starts_with("chunk-signature=") {
+                    .Some(rest[16u64..rest.len()].trim())
+                } else {
+                    .None
+                }
+                (sz_s, sig_opt)
+            },
+            .None => (hdr_line.trim(), .None),
+        }
+
+        let .Some(chunk_len) = parse_hex_u64(size_hex) else {
+            return .Err(.SignatureDoesNotMatch)
+        }
+        if chunk_len == 0u64 {
+            if verify_chunk_sigs {
+                let .Some(got_chunk_sig) = chunk_sig_opt else {
+                    return .Err(.SignatureDoesNotMatch)
+                }
+                let sts: str = "AWS4-HMAC-SHA256-PAYLOAD\n$amz_date\n$scope\n$prev_sig\n$EMPTY_SHA256_HEX\n$EMPTY_SHA256_HEX"
+                let expected_mac: [u8; 32] = std.crypto.hmac_sha256(signing_key, std.bytes.of_str(sts).view_of())
+                let expected_hex: str = bytes_to_hex(expected_mac)
+                if !ct_hex_eq(expected_hex, got_chunk_sig) {
+                    return .Err(.SignatureDoesNotMatch)
+                }
+            }
+            saw_final_zero = true
+            break
+        }
+        if pos + chunk_len + 2u64 > raw_body.len() {
+            return .Err(.SignatureDoesNotMatch)
+        }
+        let chunk_slice: [u8] = raw_body[pos..pos + chunk_len]
+        if raw_body[pos + chunk_len] != 13u8 || raw_body[pos + chunk_len + 1u64] != 10u8 {
+            return .Err(.SignatureDoesNotMatch)
+        }
+        pos += chunk_len + 2u64
+
+        if verify_chunk_sigs {
+            let .Some(got_chunk_sig) = chunk_sig_opt else {
+                return .Err(.SignatureDoesNotMatch)
+            }
+            let chunk_hash: str = sha256_hex(chunk_slice)
+            let sts: str = "AWS4-HMAC-SHA256-PAYLOAD\n$amz_date\n$scope\n$prev_sig\n$EMPTY_SHA256_HEX\n$chunk_hash"
+            let expected_mac: [u8; 32] = std.crypto.hmac_sha256(signing_key, std.bytes.of_str(sts).view_of())
+            let expected_hex: str = bytes_to_hex(expected_mac)
+            if !ct_hex_eq(expected_hex, got_chunk_sig) {
+                return .Err(.SignatureDoesNotMatch)
+            }
+            prev_sig = expected_hex
+        }
+        out.push_bytes(chunk_slice)
+    }
+
+    if !saw_final_zero {
+        return .Err(.SignatureDoesNotMatch)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn parse_query_map(raw_query: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    if raw_query.is_empty() {
+        return m
+    }
+    for part in raw_query.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let eq_opt: Option<u64> = try { .Some(part.find("=")?) } catch { NotFound { .. } => .None }
+        match eq_opt {
+            .Some(eq) => {
+                let k: str = percent_decode(part[0u64..eq].clone())
+                let v: str = percent_decode(part[eq + 1u64..part.len()].clone())
+                m.insert(move k, move v)
+            },
+            .None => {
+                let k: str = percent_decode(part.clone())
+                m.insert(move k, "")
+            },
+        }
+    }
+    m
+}
+
+priv fn build_canonical_headers_block(
+    headers_map: Map<str, str>,
+    signed_headers_raw: str,
+) -> Result<(str, str), S3Error> {
+    let sh_lower: str = ascii_lowercase(signed_headers_raw.trim())
+    if sh_lower.is_empty() {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    let names: Vec<str> = sh_lower.split(";")
+    let block: str = std.text.with_capacity(256u64)
+    for name in names {
+        if name.is_empty() {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        let val: str = headers_map.lookup(name) ?? ""
+        block.push(name)
+        block.push(":")
+        block.push(val)
+        block.push("\n")
+    }
+    .Ok((block, sh_lower))
+}
+
+/// Parses `Authorization: AWS4-HMAC-SHA256 Credential=..., SignedHeaders=..., Signature=...`.
+priv fn parse_auth_header(auth: str) -> Result<(str, str, str), S3Error> {
+    let trimmed: str = auth.trim()
+    if !trimmed.starts_with("AWS4-HMAC-SHA256 ") {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    let rest: str = trimmed[17u64..trimmed.len()].trim()
+    let cred: Option<str> = .None
+    let signed_hdrs: Option<str> = .None
+    let sig: Option<str> = .None
+    for part in rest.split(",") {
+        let p: str = part.trim()
+        if p.starts_with("Credential=") {
+            cred = .Some(p[11u64..p.len()].trim())
+        } else if p.starts_with("SignedHeaders=") {
+            signed_hdrs = .Some(p[14u64..p.len()].trim())
+        } else if p.starts_with("Signature=") {
+            sig = .Some(p[10u64..p.len()].trim())
+        }
+    }
+    match (cred, signed_hdrs, sig) {
+        (.Some(c), .Some(sh), .Some(s)) => .Ok((c, sh, s)),
+        _ => .Err(.AuthorizationHeaderMalformed),
+    }
+}
+
+/// Verifies an incoming HTTP request using AWS Signature Version 4 (either `Authorization`
+/// header auth or presigned query URL auth), enforces 15-minute (`900s`) clock skew and
+/// presigned expiration, verifies payload SHA-256 (or decodes & verifies `aws-chunked`),
+/// and uses constant-time comparison (`std.crypto.ct_eq`).
+pub fn verify_sigv4(
+    req: SigV4Request,
+    creds: SigV4Credentials,
+    now_epoch_s: u64,
+) -> Result<SigV4Verified, S3Error> {
+    let hmap: Map<str, str> = collect_headers_map(req.headers)
+    let qmap: Map<str, str> = parse_query_map(req.raw_query)
+
+    // 1. Presigned URL query authentication path.
+    if qmap.lookup("X-Amz-Algorithm") is .Some(algo) {
+        if algo != "AWS4-HMAC-SHA256" {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        let .Some(cred_raw) = qmap.lookup("X-Amz-Credential") else {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        let .Some(amz_date) = qmap.lookup("X-Amz-Date") else {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        let .Some(expires_raw) = qmap.lookup("X-Amz-Expires") else {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        let .Some(signed_hdrs_raw) = qmap.lookup("X-Amz-SignedHeaders") else {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        let .Some(got_sig) = qmap.lookup("X-Amz-Signature") else {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+
+        let .Some((ak, date_stamp, aws_region, service)) = parse_credential_scope(cred_raw) else {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        if !std.crypto.ct_eq(std.bytes.of_str(ak).view_of(), std.bytes.of_str(creds.access_key).view_of()) {
+            return .Err(.InvalidAccessKeyId)
+        }
+        let .Some(req_epoch_s) = parse_amz_date(amz_date) else {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        if !amz_date.starts_with(date_stamp) {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        let expires_s: u64 = try {
+            std.num.parse_u64(expires_raw)?
+        } catch {
+            std.Malformed { .. } => return .Err(.AuthorizationHeaderMalformed),
+            std.Overflow { .. } => return .Err(.AuthorizationHeaderMalformed),
+        }
+        if expires_s == 0u64 || expires_s > PRESIGN_MAX_EXPIRES_S {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        // Future timestamp beyond 15m skew -> RequestTimeTooSkewed; past expiry -> AccessDenied.
+        if req_epoch_s > now_epoch_s + SIGV4_MAX_SKEW_SECS {
+            return .Err(.RequestTimeTooSkewed)
+        }
+        if now_epoch_s > req_epoch_s + expires_s {
+            return .Err(.AccessDenied)
+        }
+
+        let (canon_hdrs, sh_lower) = match build_canonical_headers_block(hmap, signed_hdrs_raw) {
+            .Ok(pair) => pair,
+            .Err(e) => return .Err(e),
+        }
+        let canon_uri: str = sigv4_canonical_uri(req.raw_path)
+        let canon_query: str = sigv4_canonical_query(req.raw_query, true)
+        let canon_req: str = "${req.method}\n$canon_uri\n$canon_query\n$canon_hdrs\n$sh_lower\nUNSIGNED-PAYLOAD"
+        let canon_hash: str = sha256_hex(std.bytes.of_str(canon_req).view_of())
+        let scope: str = "$date_stamp/$aws_region/$service/aws4_request"
+        let string_to_sign: str = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canon_hash"
+        let skey: [u8; 32] = sigv4_signing_key(creds.secret_key, date_stamp, aws_region, service)
+        let expected_mac: [u8; 32] = std.crypto.hmac_sha256(skey, std.bytes.of_str(string_to_sign).view_of())
+        let expected_hex: str = bytes_to_hex(expected_mac)
+        if !ct_hex_eq(expected_hex, got_sig) {
+            return .Err(.SignatureDoesNotMatch)
+        }
+        return .Ok(SigV4Verified {
+            access_key: ak,
+            is_presigned: true,
+            is_aws_chunked: false,
+            decoded_body: .None,
+        })
+    }
+
+    // 2. Authorization header authentication path.
+    let .Some(auth_hdr) = hmap.lookup("authorization") else {
+        return .Err(.AccessDenied)
+    }
+    let (cred_raw, signed_hdrs_raw, got_sig) = match parse_auth_header(auth_hdr) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let .Some((ak, date_stamp, aws_region, service)) = parse_credential_scope(cred_raw) else {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(ak).view_of(), std.bytes.of_str(creds.access_key).view_of()) {
+        return .Err(.InvalidAccessKeyId)
+    }
+
+    // Extract timestamp from X-Amz-Date (preferred) or Date header and enforce +-15m skew.
+    let (amz_date, req_epoch_s): (str, u64) = if hmap.lookup("x-amz-date") is .Some(xd) {
+        let .Some(ts) = parse_amz_date(xd) else {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        (xd, ts)
+    } else if hmap.lookup("date") is .Some(dh) {
+        let .Some(ts) = parse_http_date(dh) else {
+            return .Err(.AuthorizationHeaderMalformed)
+        }
+        (format_amz_date(ts), ts)
+    } else {
+        return .Err(.AccessDenied)
+    }
+    if !amz_date.starts_with(date_stamp) {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    if abs_diff_u64(now_epoch_s, req_epoch_s) > SIGV4_MAX_SKEW_SECS {
+        return .Err(.RequestTimeTooSkewed)
+    }
+
+    let payload_hdr_opt: Option<str> = hmap.lookup("x-amz-content-sha256")
+    let payload_hdr: str = match payload_hdr_opt {
+        .Some(v) => v,
+        .None => sha256_hex(req.body.view_of()),
+    }
+    let is_streaming_signed: bool = payload_hdr == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD"
+        || payload_hdr == "STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER"
+    let is_streaming_unsigned: bool = payload_hdr == "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
+    let is_unsigned: bool = payload_hdr == "UNSIGNED-PAYLOAD"
+
+    let (canon_hdrs, sh_lower) = match build_canonical_headers_block(hmap, signed_hdrs_raw) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    let canon_uri: str = sigv4_canonical_uri(req.raw_path)
+    let canon_query: str = sigv4_canonical_query(req.raw_query, false)
+    let canon_req: str = "${req.method}\n$canon_uri\n$canon_query\n$canon_hdrs\n$sh_lower\n$payload_hdr"
+    let canon_hash: str = sha256_hex(std.bytes.of_str(canon_req).view_of())
+    let scope: str = "$date_stamp/$aws_region/$service/aws4_request"
+    let string_to_sign: str = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canon_hash"
+    let skey: [u8; 32] = sigv4_signing_key(creds.secret_key, date_stamp, aws_region, service)
+    let expected_mac: [u8; 32] = std.crypto.hmac_sha256(skey, std.bytes.of_str(string_to_sign).view_of())
+    let expected_hex: str = bytes_to_hex(expected_mac)
+    if !ct_hex_eq(expected_hex, got_sig) {
+        return .Err(.SignatureDoesNotMatch)
+    }
+
+    if is_streaming_signed || is_streaming_unsigned {
+        let decoded: Vec<u8> = match decode_and_verify_aws_chunked(
+            req.body.view_of(),
+            amz_date,
+            scope,
+            skey,
+            expected_hex,
+            is_streaming_signed,
+        ) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(SigV4Verified {
+            access_key: ak,
+            is_presigned: false,
+            is_aws_chunked: true,
+            decoded_body: .Some(move decoded),
+        })
+    }
+
+    if !is_unsigned {
+        let actual_body_hash: str = sha256_hex(req.body.view_of())
+        if !ct_hex_eq(actual_body_hash, payload_hdr) {
+            return .Err(.XAmzContentSHA256Mismatch)
+        }
+    }
+
+    .Ok(SigV4Verified {
+        access_key: ak,
+        is_presigned: false,
+        is_aws_chunked: false,
+        decoded_body: .None,
+    })
+}
+
+/// Pure SigV4 request signer (produces `X-Amz-Date`, `X-Amz-Content-Sha256`, and `Authorization`
+/// headers) for deterministic tests and internal clients.
+pub fn sign_sigv4_headers(
+    method: str,
+    raw_path: str,
+    raw_query: str,
+    host: str,
+    body: [u8],
+    creds: SigV4Credentials,
+    aws_region: str,
+    epoch_s: u64,
+    unsigned_payload: bool = false,
+) -> Vec<(str, str)> {
+    let amz_date: str = format_amz_date(epoch_s)
+    let date_stamp: str = amz_date[0u64..8u64].clone()
+    let payload_hash: str = if unsigned_payload { "UNSIGNED-PAYLOAD" } else { sha256_hex(body) }
+    let canon_uri: str = sigv4_canonical_uri(raw_path)
+    let canon_query: str = sigv4_canonical_query(raw_query, false)
+    let canon_hdrs: str = "host:$host\nx-amz-content-sha256:$payload_hash\nx-amz-date:$amz_date\n"
+    let signed_hdrs: str = "host;x-amz-content-sha256;x-amz-date"
+    let canon_req: str = "$method\n$canon_uri\n$canon_query\n$canon_hdrs\n$signed_hdrs\n$payload_hash"
+    let canon_hash: str = sha256_hex(std.bytes.of_str(canon_req).view_of())
+    let scope: str = "$date_stamp/$aws_region/s3/aws4_request"
+    let sts: str = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canon_hash"
+    let skey: [u8; 32] = sigv4_signing_key(creds.secret_key, date_stamp, aws_region, "s3")
+    let sig_hex: str = bytes_to_hex(std.crypto.hmac_sha256(skey, std.bytes.of_str(sts).view_of()))
+    let auth: str = "AWS4-HMAC-SHA256 Credential=${creds.access_key}/$scope, SignedHeaders=$signed_hdrs, Signature=$sig_hex"
+    [
+        ("x-amz-date", amz_date),
+        ("x-amz-content-sha256", payload_hash),
+        ("authorization", auth),
+    ]
+}
+
+/// Pure SigV4 presigned query string generator (returns full query string including `X-Amz-Signature`).
+pub fn presign_sigv4_query(
+    method: str,
+    raw_path: str,
+    extra_query: str,
+    host: str,
+    creds: SigV4Credentials,
+    aws_region: str,
+    epoch_s: u64,
+    expires_s: u64,
+) -> str {
+    let amz_date: str = format_amz_date(epoch_s)
+    let date_stamp: str = amz_date[0u64..8u64].clone()
+    let scope: str = "$date_stamp/$aws_region/s3/aws4_request"
+    let cred_val: str = sigv4_uri_encode("${creds.access_key}/$scope", true)
+    let base_q: str = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=$cred_val&X-Amz-Date=$amz_date&X-Amz-Expires=$expires_s&X-Amz-SignedHeaders=host"
+    let combined_q: str = if extra_query.is_empty() { base_q } else { "$extra_query&$base_q" }
+    let canon_query: str = sigv4_canonical_query(combined_q, true)
+    let canon_uri: str = sigv4_canonical_uri(raw_path)
+    let canon_hdrs: str = "host:$host\n"
+    let canon_req: str = "$method\n$canon_uri\n$canon_query\n$canon_hdrs\nhost\nUNSIGNED-PAYLOAD"
+    let canon_hash: str = sha256_hex(std.bytes.of_str(canon_req).view_of())
+    let sts: str = "AWS4-HMAC-SHA256\n$amz_date\n$scope\n$canon_hash"
+    let skey: [u8; 32] = sigv4_signing_key(creds.secret_key, date_stamp, aws_region, "s3")
+    let sig_hex: str = bytes_to_hex(std.crypto.hmac_sha256(skey, std.bytes.of_str(sts).view_of()))
+    "$canon_query&X-Amz-Signature=$sig_hex"
+}
+
+/// Computes an HMAC-SHA256 internal forwarding proof token so follower->leader forwarded S3
+/// requests cannot be spoofed by unauthenticated external clients.
+pub fn compute_forward_token(secret_key: str, method: str, target: str) -> str {
+    let msg: str = "sanguine-fwd:$method:$target"
+    let mac: [u8; 32] = std.crypto.hmac_sha256(
+        std.bytes.of_str(secret_key).view_of(),
+        std.bytes.of_str(msg).view_of(),
+    )
+    bytes_to_hex(mac)
+}
+
+/// Verifies an internal follower->leader forwarding token in constant time.
+pub fn verify_forward_token(secret_key: str, method: str, target: str, token: str) -> bool {
+    let expected: str = compute_forward_token(secret_key, method, target)
+    ct_hex_eq(expected, token)
+}

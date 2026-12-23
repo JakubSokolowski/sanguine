@@ -4,24 +4,22 @@ import {
   GetObjectAttributesCommand,
   GetObjectCommand,
   HeadObjectCommand,
-  ListPartsCommand,
   PutObjectCommand,
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { ACCESS_KEY, DATA_BUCKET, REGION, SECRET_KEY } from "../config";
-import { pickNode, pickThreeNodes } from "../cluster";
+import { pickThreeNodes } from "../cluster";
 import {
   compositeSha256Base64,
   crc32cBase64,
   hmacSha256,
   sha256Base64,
   sha256Hex,
-  sha256Raw,
 } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { createHmac } from "node:crypto";
-import { deriveSigningKey, formatAmzDate, sigv4Encode } from "../sigv4";
+import { formatAmzDate, sigv4Encode } from "../sigv4";
 
 let ckSeq = 0;
 let attrSeq = 0;

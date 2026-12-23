@@ -1,5 +1,4 @@
 import {
-  CopyObjectCommand,
   CreateBucketCommand,
   DeleteBucketCommand,
   CreateMultipartUploadCommand,
@@ -19,7 +18,6 @@ import {
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, SUSPENDED_BUCKET, VERSIONED_BUCKET } from "../config";
 import { pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
-import { md5Etag } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf } from "../http-raw";
 import { buildPayload } from "../payload";
 

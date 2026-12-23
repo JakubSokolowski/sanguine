@@ -3,19 +3,6 @@ import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "./config";
 import { nodes, type NodeTarget } from "./cluster";
 import { abortSignal, httpStatusOf } from "./http-raw";
-import { md5Etag } from "./crypto";
-
-export async function ensureBucketExists(node: NodeTarget, bucket: string): Promise<boolean> {
-  try {
-    await node.client.send(new CreateBucketCommand({ Bucket: bucket }), {
-      abortSignal: abortSignal(),
-    });
-    return true;
-  } catch (err) {
-    const st = httpStatusOf(err);
-    return st === 409;
-  }
-}
 
 export interface HealthzInfo {
   ok: boolean;

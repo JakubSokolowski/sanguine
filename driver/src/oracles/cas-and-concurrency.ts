@@ -4,13 +4,12 @@ import {
   CreateMultipartUploadCommand,
   GetObjectCommand,
   GetObjectTaggingCommand,
-  HeadObjectCommand,
   PutObjectCommand,
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET } from "../config";
-import { activeNodes, nodes, pickNode, pickThreeNodes } from "../cluster";
+import { activeNodes, nodes, pickNode } from "../cluster";
 import { md5Etag } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError } from "../http-raw";
 import { buildPayload, verifyPayloadFraming } from "../payload";

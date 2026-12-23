@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, LARGE_TIMEOUT_MS } from "../config";
 import { pickNode, pickThreeNodes } from "../cluster";
-import { compositeEtag, md5Etag, repeatBuffer, sha256Hex } from "../crypto";
+import { compositeEtag, md5Etag, sha256Hex } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers } from "../sigv4";
 

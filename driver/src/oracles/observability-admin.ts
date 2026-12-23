@@ -1,10 +1,9 @@
-import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
+import { GetObjectCommand } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
 import { nodes, setActiveVoterIds, type NodeTarget } from "../cluster";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers } from "../sigv4";
-import { probeHealthz } from "../health";
 
 export async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
   // 1. Scrape Prometheus text exposition on GET /metrics.

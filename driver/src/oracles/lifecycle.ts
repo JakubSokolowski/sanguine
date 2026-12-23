@@ -3,7 +3,6 @@ import {
   CreateMultipartUploadCommand,
   GetBucketLifecycleConfigurationCommand,
   GetObjectCommand,
-  ListMultipartUploadsCommand,
   PutBucketLifecycleConfigurationCommand,
   PutBucketVersioningCommand,
   PutObjectCommand,

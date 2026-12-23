@@ -9,7 +9,7 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
-import { DATA_BUCKET, EPHEM_BUCKET, KEY_SLOTS, SENTINEL_KEY } from "../config";
+import { DATA_BUCKET, EPHEM_BUCKET, KEY_SLOTS } from "../config";
 import { type NodeTarget } from "../cluster";
 import { md5Etag } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, errorNameOf, httpStatusOf, isClockSkewError } from "../http-raw";
@@ -52,7 +52,7 @@ export function allowedSummary(tracker: KeyTracker): string[] {
 export const keyTrackers = new Map<string, KeyTracker>();
 export const keyNames: string[] = [];
 for (let i = 0; i < KEY_SLOTS; i++) {
-  const k = `keys/slot-${i}.txt`;
+  const k = `obj/k${i}.dat`;
   keyNames.push(k);
   keyTrackers.set(k, {
     confirmed: { kind: "absent" },

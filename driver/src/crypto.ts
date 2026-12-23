@@ -63,10 +63,3 @@ export function compositeSha256Base64(parts: Buffer[]): string {
 export function hmacSha256(key: string | Buffer, data: string): Buffer {
   return createHmac("sha256", key).update(data, "utf8").digest();
 }
-
-export function repeatBuffer(chunkText: string, totalBytes: number): Buffer {
-  const chunk = Buffer.from(chunkText, "utf8");
-  return Buffer.concat(
-    Array.from({ length: Math.ceil(totalBytes / chunk.length) }, () => chunk)
-  ).subarray(0, totalBytes);
-}

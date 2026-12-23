@@ -21,7 +21,7 @@ export const KEY_SLOTS = 8;
 
 export const endpoints = rawEndpoints
   .split(",")
-  .map((s) => s.trim())
+  .map((s) => s.trim().replace(/\/+$/, ""))
   .filter((s) => s.length > 0);
 
 if (endpoints.length === 0) {

@@ -3,6 +3,89 @@ namespace sanguine_server
 priv const POLL_SLICE_NS: u64 = 2_000_000u64 // 2 ms cancel-check slice for fast SIGTERM exit
 priv const MAX_HEAD_PLACEHOLDER: u64 = 67_108_864u64
 priv const MAX_PEER_RX_BYTES: u64 = 67_108_864u64
+priv const PEER_POOL_MAX_PER_KEY: u64 = 16u64
+priv const PEER_POOL_IDLE_TTL_NS: u64 = 8_000_000_000u64 // strictly under server 15s idle_ms
+
+priv linear struct PooledPeerConn {
+    key: str,
+    fd: std.os.Fd,
+    last_used_ns: u64,
+}
+
+pub linear struct PeerConnPool {
+    conns: Vec<PooledPeerConn>,
+}
+
+pub fn PeerConnPool.new() -> PeerConnPool {
+    PeerConnPool {
+        conns: Vec.new_linear<PooledPeerConn>(),
+    }
+}
+
+pub fn PeerConnPool.close(move pool: PeerConnPool) needs { std.sys.Net } {
+    let PeerConnPool { conns } = move pool
+    conns.drain_with { move c =>
+        let PooledPeerConn { key: _, fd, last_used_ns: _ } = move c
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn peer_pool_take(
+    pool_sh: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
+    key: str,
+    now_ns: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net } {
+    std.sync.Shared.with_mutex<PeerConnPool, Option<std.os.Fd>>(pool_sh, { mut p =>
+        let old: Vec<PooledPeerConn> =
+            std.mem.replace<Vec<PooledPeerConn>>(mut p.conns, Vec.new_linear<PooledPeerConn>())
+        let kept: Vec<PooledPeerConn> = Vec.new_linear<PooledPeerConn>()
+        let picked: Option<std.os.Fd> = .None
+        for c in move old {
+            let PooledPeerConn { key: ck, fd, last_used_ns } = move c
+            let expired: bool = now_ns >= last_used_ns && (now_ns - last_used_ns) >= PEER_POOL_IDLE_TTL_NS
+            if expired {
+                std.sys.Net.close_quiet(move fd)
+            } else if ck == key && picked.is_none() {
+                match move picked {
+                    .None => { picked = .Some(move fd) },
+                    .Some(prev) => {
+                        picked = .Some(move prev)
+                        kept.push_linear(PooledPeerConn { key: ck, fd: move fd, last_used_ns })
+                    },
+                }
+            } else {
+                kept.push_linear(PooledPeerConn { key: ck, fd: move fd, last_used_ns })
+            }
+        }
+        let drop_empty: Vec<PooledPeerConn> = std.mem.replace<Vec<PooledPeerConn>>(mut p.conns, move kept)
+        drop_empty.drain_with { move c =>
+            let PooledPeerConn { key: _, fd, last_used_ns: _ } = move c
+            std.sys.Net.close_quiet(move fd)
+        }
+        picked
+    })
+}
+
+priv fn peer_pool_put(
+    pool_sh: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
+    key: str,
+    move fd: std.os.Fd,
+    now_ns: u64,
+) needs { std.sys.Net } {
+    std.sync.Shared.with_mutex<PeerConnPool, ()>(pool_sh, { mut p =>
+        let count_for_key: u64 = 0u64
+        for i in 0u64..p.conns.len() {
+            if p.conns[i].key == key {
+                count_for_key += 1u64
+            }
+        }
+        if count_for_key >= PEER_POOL_MAX_PER_KEY {
+            std.sys.Net.close_quiet(move fd)
+        } else {
+            p.conns.push_linear(PooledPeerConn { key: key.clone(), fd: move fd, last_used_ns: now_ns })
+        }
+    })
+}
 
 // Peer descriptor mapping a numeric Raft node ID to its HTTP base URL, host, port, and cached IPv4.
 @derive(Eq, Show)
@@ -364,50 +447,22 @@ priv fn send_bytes_all(
     true
 }
 
-// Uses `cached_ip` when present to avoid blocking DNS lookups during DNS faults and `SIGTERM`.
-pub fn peer_http_exchange_with_ip(
+priv fn peer_http_exchange_on_fd(
+    fd: std.os.Fd,
     host: str,
-    cached_ip: Option<std.sys.Ipv4Addr>,
     port: u16,
     method: http.Method,
     target: str,
     extra_headers: str,
     body: [u8],
-    connect_ms: u64,
-    total_ms: u64,
+    total_deadline: u64,
+    keep_alive: bool,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Option<PeerHttpResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    if is_shutdown(shutdown) {
-        return .None
-    }
-    let ip: std.sys.Ipv4Addr = match cached_ip {
-        .Some(v) => v,
-        .None => match resolve_ipv4(host) {
-            .Some(v) => v,
-            .None => return .None,
-        },
-    }
-    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ip, port)
-    let start_ns: u64 = std.sys.Clock.now()
-    let connect_deadline: u64 = start_ns + connect_ms * 1_000_000u64
-    let total_deadline: u64 = start_ns + total_ms * 1_000_000u64
-
-    let conn_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
-        .Ok(std.sys.Net.connect_start(addr)?)
-    } catch {
-        err => .Err(err),
-    }
-    let (fd, in_progress): (std.os.Fd, bool) = match move conn_res {
-        .Ok(.Connected { fd }) => (move fd, false),
-        .Ok(.InProgress { fd }) => (move fd, true),
-        .Err(_) => return .None,
-    }
-    defer { std.sys.Net.close_quiet(move fd) }
-
+) -> (Option<PeerHttpResponse>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let poller: std.sys.Poller = try {
         std.sys.Poll.open()?
     } catch {
-        std.sys.IoError { .. } => return .None,
+        std.sys.IoError { .. } => return (.None, false),
     }
     defer { let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false } }
 
@@ -423,29 +478,7 @@ pub fn peer_http_exchange_with_ip(
         std.sys.IoError { .. } => false,
     }
     if !reg_ok {
-        return .None
-    }
-
-    if in_progress {
-        let ready: bool = poll_fd_ready(
-            mut poller,
-            fd,
-            std.sys.Interest.of(std.sys.InterestFlag.Writable),
-            std.num.min<u64>(connect_deadline, total_deadline),
-            shutdown,
-        )
-        if !ready {
-            return .None
-        }
-        let fin_ok: bool = try {
-            std.sys.Net.connect_finish(fd)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        if !fin_ok {
-            return .None
-        }
+        return (.None, false)
     }
 
     let has_custom_host: bool = for hdr_line in extra_headers.split("\r\n") {
@@ -455,8 +488,8 @@ pub fn peer_http_exchange_with_ip(
     } else {
         false
     }
-    let inline_body: bool = body.len() <= 65536u64
-    let tx_cap: u64 = if inline_body { 256u64 + body.len() } else { 256u64 }
+    let first_chunk_len: u64 = std.num.min<u64>(body.len(), 65536u64)
+    let tx_cap: u64 = 256u64 + first_chunk_len
     let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tx_cap)
     tx.push_str(method_wire_str(method))
     tx.push_str(" ")
@@ -469,30 +502,35 @@ pub fn peer_http_exchange_with_ip(
         tx.push_u64(port.to_u64())
         tx.push_str("\r\n")
     }
-    tx.push_str("Connection: close\r\nContent-Length: ")
+    if keep_alive {
+        tx.push_str("Connection: keep-alive\r\nContent-Length: ")
+    } else {
+        tx.push_str("Connection: close\r\nContent-Length: ")
+    }
     tx.push_u64(body.len())
     tx.push_str("\r\n")
     if !extra_headers.is_empty() {
         tx.push_str(extra_headers)
     }
     tx.push_str("\r\n")
-    if inline_body && body.len() > 0u64 {
-        tx.push_bytes(body)
+    if first_chunk_len > 0u64 {
+        tx.push_bytes(body[0u64..first_chunk_len])
     }
 
     if !send_bytes_all(fd, mut poller, tx, total_deadline, shutdown) {
-        return .None
+        return (.None, false)
     }
 
-    if !inline_body {
-        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
-        let off: u64 = 0u64
+    if first_chunk_len < body.len() {
+        let chunk_sz: u64 = 262_144u64
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.num.min<u64>(chunk_sz, body.len() - first_chunk_len))
+        let off: u64 = first_chunk_len
         while off < body.len() {
-            let end: u64 = std.num.min<u64>(off + 65536u64, body.len())
+            let end: u64 = std.num.min<u64>(off + chunk_sz, body.len())
             chunk.clear()
             chunk.push_bytes(body[off..end])
             if !send_bytes_all(fd, mut poller, chunk, total_deadline, shutdown) {
-                return .None
+                return (.None, false)
             }
             off = end
         }
@@ -501,9 +539,10 @@ pub fn peer_http_exchange_with_ip(
     let is_head: bool = method == http.Method.Head
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
     let expected_total: Option<u64> = .None
+    let saw_eof: bool = false
     loop {
         if is_shutdown(shutdown) || std.sys.Clock.now() >= total_deadline {
-            return .None
+            return (.None, false)
         }
         let got_res: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.recv_upto(fd, mut rx, 65536u64)?)
@@ -511,7 +550,10 @@ pub fn peer_http_exchange_with_ip(
             err => .Err(err),
         }
         match got_res {
-            .Ok(0u64) => { break },
+            .Ok(0u64) => {
+                saw_eof = true
+                break
+            },
             .Ok(_) => {
                 if expected_total.is_none() {
                     if find_header_end(rx.view_of()) is .Some(hend) {
@@ -519,17 +561,23 @@ pub fn peer_http_exchange_with_ip(
                             expected_total = .Some(hend + 4u64)
                         } else {
                             let hstr: str = std.bytes.to_str(rx.view_of()[0u64..hend]) ?? ""
-                            for line in hstr.split("\r\n") {
-                                if sanguine_core.ascii_lowercase(line).starts_with("content-length:") {
-                                    let val_s: str = line[15u64..line.len()].trim()
-                                    let cl_opt: Option<u64> = try {
-                                        .Some(std.num.parse_u64(val_s)?)
-                                    } catch {
-                                        std.Malformed { .. } => .None,
-                                        std.Overflow { .. } => .None,
-                                    }
-                                    if cl_opt is .Some(cl) {
-                                        expected_total = .Some(hend + 4u64 + cl)
+                            let first_line: str = hstr.lines().get_cloned(0u64) ?? ""
+                            let no_body_status: bool = first_line.contains(" 204 ") || first_line.contains(" 304 ")
+                            if no_body_status {
+                                expected_total = .Some(hend + 4u64)
+                            } else {
+                                for line in hstr.split("\r\n") {
+                                    if sanguine_core.ascii_lowercase(line).starts_with("content-length:") {
+                                        let val_s: str = line[15u64..line.len()].trim()
+                                        let cl_opt: Option<u64> = try {
+                                            .Some(std.num.parse_u64(val_s)?)
+                                        } catch {
+                                            std.Malformed { .. } => .None,
+                                            std.Overflow { .. } => .None,
+                                        }
+                                        if cl_opt is .Some(cl) {
+                                            expected_total = .Some(hend + 4u64 + cl)
+                                        }
                                     }
                                 }
                             }
@@ -542,7 +590,7 @@ pub fn peer_http_exchange_with_ip(
                     }
                 }
                 if rx.len() > MAX_PEER_RX_BYTES {
-                    return .None
+                    return (.None, false)
                 }
             },
             .Err(err) => {
@@ -554,16 +602,167 @@ pub fn peer_http_exchange_with_ip(
                         total_deadline,
                         shutdown,
                     ) {
-                        return .None
+                        return (.None, false)
                     }
                 } else {
-                    return .None
+                    return (.None, false)
                 }
             },
         }
     }
 
-    parse_http_response(rx.view_of(), is_head)
+    let parsed: Option<PeerHttpResponse> = parse_http_response(rx.view_of(), is_head)
+    let reusable: bool = match parsed {
+        .Some(r) => {
+            let conn_hdr: str = sanguine_core.ascii_lowercase(r.headers.lookup("connection") ?? "")
+            let peer_wants_close: bool = conn_hdr.contains("close")
+            let exact_len: bool = match expected_total {
+                .Some(tot) => rx.len() == tot,
+                .None => false,
+            }
+            keep_alive && !saw_eof && !peer_wants_close && exact_len
+        },
+        .None => false,
+    }
+    (move parsed, reusable)
+}
+
+// Uses `cached_ip` when present to avoid blocking DNS lookups during DNS faults and `SIGTERM`.
+pub fn peer_http_exchange_with_ip(
+    host: str,
+    cached_ip: Option<std.sys.Ipv4Addr>,
+    port: u16,
+    method: http.Method,
+    target: str,
+    extra_headers: str,
+    body: [u8],
+    connect_ms: u64,
+    total_ms: u64,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
+) -> Option<PeerHttpResponse> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if is_shutdown(shutdown) {
+        return .None
+    }
+    let start_ns: u64 = std.sys.Clock.now()
+    let connect_deadline: u64 = start_ns + connect_ms * 1_000_000u64
+    let total_deadline: u64 = start_ns + total_ms * 1_000_000u64
+    let pool_key: str = "$host:$port"
+
+    // Fast path: reuse a warm keep-alive TCP socket from the peer pool.
+    if peer_pool_take(peer_pool, pool_key, start_ns) is .Some(reused_fd) {
+        let (resp_opt, reusable) = peer_http_exchange_on_fd(
+            reused_fd,
+            host,
+            port,
+            method,
+            target,
+            extra_headers,
+            body,
+            total_deadline,
+            true,
+            shutdown,
+        )
+        if resp_opt is .Some(resp) {
+            if reusable && !is_shutdown(shutdown) {
+                peer_pool_put(peer_pool, pool_key, move reused_fd, std.sys.Clock.now())
+            } else {
+                std.sys.Net.close_quiet(move reused_fd)
+            }
+            return .Some(move resp)
+        }
+        std.sys.Net.close_quiet(move reused_fd)
+    }
+
+    if is_shutdown(shutdown) || std.sys.Clock.now() >= total_deadline {
+        return .None
+    }
+    let ip: std.sys.Ipv4Addr = match cached_ip {
+        .Some(v) => v,
+        .None => match resolve_ipv4(host) {
+            .Some(v) => v,
+            .None => return .None,
+        },
+    }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.v4(ip, port)
+
+    let conn_res: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        err => .Err(err),
+    }
+    let (fd, in_progress): (std.os.Fd, bool) = match move conn_res {
+        .Ok(.Connected { fd }) => (move fd, false),
+        .Ok(.InProgress { fd }) => (move fd, true),
+        .Err(_) => return .None,
+    }
+
+    if in_progress {
+        let c_poller: std.sys.Poller = try {
+            std.sys.Poll.open()?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            },
+        }
+        let reg_ok: bool = try {
+            std.sys.Poll.register_fd(
+                mut c_poller,
+                fd.borrow(),
+                std.sys.Token { raw: 1u64 },
+                std.sys.Interest.of(std.sys.InterestFlag.Writable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let ready: bool = if reg_ok {
+            poll_fd_ready(
+                mut c_poller,
+                fd,
+                std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                std.num.min<u64>(connect_deadline, total_deadline),
+                shutdown,
+            )
+        } else {
+            false
+        }
+        let _ = try { std.sys.Poll.close(mut c_poller)?; true } catch { std.sys.IoError { .. } => false }
+        if !ready {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        let fin_ok: bool = try {
+            std.sys.Net.connect_finish(fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !fin_ok {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+
+    let (resp_opt, reusable) = peer_http_exchange_on_fd(
+        fd,
+        host,
+        port,
+        method,
+        target,
+        extra_headers,
+        body,
+        total_deadline,
+        true,
+        shutdown,
+    )
+    if reusable && !is_shutdown(shutdown) {
+        peer_pool_put(peer_pool, pool_key, move fd, std.sys.Clock.now())
+        return move resp_opt
+    }
+    std.sys.Net.close_quiet(move fd)
+    move resp_opt
 }
 
 // Sends one encoded Raft `Envelope` over HTTP `POST /_internal/raft` (cancel-aware on SIGTERM).
@@ -573,6 +772,7 @@ pub fn send_raft_envelope_http(
     port: u16,
     env: sanguine_raft.Envelope,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let is_snap: bool = match env.msg {
         .InstallSnapshot { .. } => true,
@@ -591,6 +791,7 @@ pub fn send_raft_envelope_http(
         350u64,
         total_ms,
         shutdown,
+        peer_pool,
     ) {
         .Some(resp) => resp.status >= 200u16 && resp.status < 300u16,
         .None => false,
@@ -604,6 +805,7 @@ pub fn put_blob_to_peer(
     digest: str,
     data: [u8],
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     match peer_http_exchange_with_ip(
         host,
@@ -616,6 +818,7 @@ pub fn put_blob_to_peer(
         500u64,
         2400u64,
         shutdown,
+        peer_pool,
     ) {
         .Some(resp) => resp.status == 200u16,
         .None => false,
@@ -626,6 +829,7 @@ pub fn query_peer_missing_blobs(
     peer: PeerInfo,
     digests: Vec<str>,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
 ) -> Vec<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     if digests.is_empty() || is_shutdown(shutdown) {
         return []
@@ -646,6 +850,7 @@ pub fn query_peer_missing_blobs(
         350u64,
         1200u64,
         shutdown,
+        peer_pool,
     )
     let out: Vec<str> = []
     if resp_opt is .Some(resp) {

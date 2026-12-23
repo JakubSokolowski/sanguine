@@ -1,0 +1,308 @@
+namespace sanguine_server
+
+priv const MAX_PACK_BATCH: u64 = 64u64
+priv const PACK_OP_TIMEOUT_NS: u64 = 3_000_000_000u64
+
+pub linear enum PackWriterMsg {
+    Put { digest: str, data: Vec<u8>, reply: std.sync.Sink<bool> },
+    Delete { digest: str, reply: std.sync.Sink<bool> },
+    Shutdown,
+}
+
+pub fn release_pack_writer_msg(move msg: PackWriterMsg) {
+    match move msg {
+        .Put { digest: _, data: _, reply } => {
+            let _ = reply.try_send(false)
+            std.sync.Sink.release<bool>(move reply)
+        },
+        .Delete { digest: _, reply } => {
+            let _ = reply.try_send(false)
+            std.sync.Sink.release<bool>(move reply)
+        },
+        .Shutdown => (),
+    }
+}
+
+pub linear struct PackHandle {
+    pub index: std.sync.Shared<std.sync.Mutex<sanguine_store.PackIndex>>,
+    pub tx: std.sync.Sink<PackWriterMsg>,
+}
+
+pub fn PackHandle.share(p: PackHandle) -> PackHandle {
+    PackHandle {
+        index: p.index.share(),
+        tx: p.tx.share(),
+    }
+}
+
+pub fn PackHandle.release(move p: PackHandle) needs { std.sys.Fs } {
+    let PackHandle { index, tx } = move p
+    std.sync.Shared.release_mutex_with<sanguine_store.PackIndex>(move index, { move idx => idx.close() })
+    std.sync.Sink.release<PackWriterMsg>(move tx)
+}
+
+pub linear struct PackWriterStart {
+    pub writer: sanguine_store.PackWriterState,
+    pub index: std.sync.Shared<std.sync.Mutex<sanguine_store.PackIndex>>,
+    pub rx: std.sync.Channel<PackWriterMsg>,
+    pub shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+pub fn release_pack_writer_start(move s: PackWriterStart) needs { std.sys.Fs } {
+    let PackWriterStart { writer, index, rx, shutdown } = move s
+    writer.close()
+    std.sync.Shared.release_mutex_with<sanguine_store.PackIndex>(move index, { move idx => idx.close() })
+    std.sync.Channel.close_drain<PackWriterMsg>(move rx, { move m => release_pack_writer_msg(move m) })
+    std.sync.Shared.release_atomic<bool>(move shutdown)
+}
+
+pub fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys.Stdio } {
+    let PackWriterStart { writer, index, rx, shutdown } = move start
+    defer {
+        writer.close()
+        std.sync.Shared.release_mutex_with<sanguine_store.PackIndex>(move index, { move idx => idx.close() })
+        std.sync.Channel.close_drain<PackWriterMsg>(move rx, { move m => release_pack_writer_msg(move m) })
+        std.sync.Shared.release_atomic<bool>(move shutdown)
+    }
+
+    let running: bool = true
+    while running && !is_shutdown(shutdown) {
+        let first_opt: Option<PackWriterMsg> = match rx.recv_timeout(20_000_000u64) {
+            .Ok(m) => .Some(move m),
+            .Err(.Timeout) => .None,
+            .Err(.Closed) => {
+                running = false
+                .None
+            },
+        }
+        let .Some(first_msg) = move first_opt else {
+            continue
+        }
+
+        let ops: Vec<sanguine_store.PackBatchOp> = Vec.with_capacity<sanguine_store.PackBatchOp>(8u64)
+        let replies: Vec<std.sync.Sink<bool>> = Vec.new_linear<std.sync.Sink<bool>>()
+
+        match move first_msg {
+            .Shutdown => {
+                running = false
+            },
+            .Put { digest, data, reply } => {
+                ops.push(sanguine_store.PackBatchOp { is_delete: false, digest, data })
+                replies.push_linear(move reply)
+            },
+            .Delete { digest, reply } => {
+                ops.push(sanguine_store.PackBatchOp { is_delete: true, digest, data: [] })
+                replies.push_linear(move reply)
+            },
+        }
+
+        while running && ops.len() < MAX_PACK_BATCH {
+            match rx.try_recv() {
+                .Ok(extra) => {
+                    match move extra {
+                        .Shutdown => {
+                            running = false
+                        },
+                        .Put { digest, data, reply } => {
+                            ops.push(sanguine_store.PackBatchOp { is_delete: false, digest, data })
+                            replies.push_linear(move reply)
+                        },
+                        .Delete { digest, reply } => {
+                            ops.push(sanguine_store.PackBatchOp { is_delete: true, digest, data: [] })
+                            replies.push_linear(move reply)
+                        },
+                    }
+                },
+                .Err(_) => { break },
+            }
+        }
+
+        if ops.is_empty() {
+            replies.drain_with { move r =>
+                let _ = r.try_send(false)
+                std.sync.Sink.release<bool>(move r)
+            }
+            continue
+        }
+
+        let commit_res: Result<Vec<bool>, sanguine_store.StoreError> = try {
+            .Ok(writer.commit_batch(index, ops)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: pack writer commit error: $err")
+                .Err(err)
+            },
+        }
+
+        match move commit_res {
+            .Ok(flags) => {
+                let i: u64 = 0u64
+                for rep in move replies {
+                    let ok: bool = if i < flags.len() { flags[i] } else { false }
+                    let _ = rep.try_send(ok)
+                    std.sync.Sink.release<bool>(move rep)
+                    i += 1u64
+                }
+            },
+            .Err(_) => {
+                for rep in move replies {
+                    let _ = rep.try_send(false)
+                    std.sync.Sink.release<bool>(move rep)
+                }
+            },
+        }
+    }
+}
+
+pub fn pack_put_blob_prehashed(
+    pack: PackHandle,
+    blobs_dir: str,
+    digest: str,
+    etag: str,
+    data: [u8],
+) -> sanguine_store.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { sanguine_store.StoreError } {
+    if !sanguine_core.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    if data.len() > sanguine_store.PACK_MAX_BLOB_BYTES {
+        return sanguine_store.put_blob_prehashed_at(blobs_dir, digest, etag, data)?
+    }
+
+    let already: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(pack.index, { mut idx =>
+        idx.contains(digest)
+    })
+    if already {
+        return sanguine_store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
+    }
+
+    let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+    defer { std.sync.Channel.release<bool>(move ch) }
+    let sink: std.sync.Sink<bool> = ch.sink()
+    let owned: Vec<u8> = copy_slice_to_vec(data)
+    match pack.tx.try_send(.Put { digest: digest.clone(), data: move owned, reply: move sink }) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => {
+            release_pack_writer_msg(move item)
+            return sanguine_store.put_blob_prehashed_at(blobs_dir, digest, etag, data)?
+        },
+        .Err(.Closed { item }) => {
+            release_pack_writer_msg(move item)
+            return sanguine_store.put_blob_prehashed_at(blobs_dir, digest, etag, data)?
+        },
+    }
+    match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
+        .Ok(true) => sanguine_store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() },
+        _ => sanguine_store.put_blob_prehashed_at(blobs_dir, digest, etag, data)?,
+    }
+}
+
+pub fn pack_put_blob_verified(
+    pack: PackHandle,
+    blobs_dir: str,
+    expected_digest: str,
+    data: [u8],
+) -> sanguine_store.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { sanguine_store.StoreError } {
+    if !sanguine_core.is_valid_digest(expected_digest) {
+        fail .InvalidDigest
+    }
+    let actual: str = sanguine_core.sha256_hex(data)
+    if actual != expected_digest {
+        fail .DigestMismatch
+    }
+    let etag: str = sanguine_core.etag_from_bytes(data)
+    pack_put_blob_prehashed(pack, blobs_dir, actual, etag, data)?
+}
+
+pub fn pack_get_blob(
+    pack: PackHandle,
+    blobs_dir: str,
+    digest: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    if !sanguine_core.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    let handle_opt: Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)> =
+        std.sync.Shared.with_mutex<
+            sanguine_store.PackIndex,
+            Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+        >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
+    if move handle_opt is .Some((loc, fd_sh)) {
+        return sanguine_store.read_packed_blob_with_handle(digest, loc, move fd_sh)?
+    }
+    sanguine_store.get_blob_at(blobs_dir, digest)?
+}
+
+pub fn pack_has_blob(
+    pack: PackHandle,
+    blobs_dir: str,
+    digest: str,
+) -> bool needs { std.sys.Fs } {
+    if !sanguine_core.is_valid_digest(digest) {
+        return false
+    }
+    let in_pack: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(pack.index, { mut idx =>
+        idx.contains(digest)
+    })
+    if in_pack {
+        return true
+    }
+    sanguine_store.has_blob_at(blobs_dir, digest)
+}
+
+pub fn pack_list_blobs(
+    pack: PackHandle,
+    blobs_dir: str,
+) -> Vec<str> needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    let loose: Vec<str> = sanguine_store.list_blobs_at(blobs_dir)?
+    let packed: Vec<str> = std.sync.Shared.with_mutex<sanguine_store.PackIndex, Vec<str>>(pack.index, { mut idx =>
+        idx.list_digests()
+    })
+    if packed.is_empty() {
+        return loose
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = Vec.with_capacity<str>(loose.len() + packed.len())
+    for d in loose {
+        if seen.insert(d.clone()) {
+            out.push(d.clone())
+        }
+    }
+    for d in packed {
+        if seen.insert(d.clone()) {
+            out.push(d.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn pack_delete_blob(
+    pack: PackHandle,
+    blobs_dir: str,
+    digest: str,
+) -> bool needs { std.sys.Fs } fails { sanguine_store.StoreError } {
+    if !sanguine_core.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    let deleted_packed: bool = false
+    let in_pack: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(pack.index, { mut idx =>
+        idx.contains(digest)
+    })
+    if in_pack {
+        let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+        defer { std.sync.Channel.release<bool>(move ch) }
+        let sink: std.sync.Sink<bool> = ch.sink()
+        match pack.tx.try_send(.Delete { digest: digest.clone(), reply: move sink }) {
+            .Ok(_) => {
+                deleted_packed = match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
+                    .Ok(ok) => ok,
+                    _ => false,
+                }
+            },
+            .Err(.Full { item }) => { release_pack_writer_msg(move item) },
+            .Err(.Closed { item }) => { release_pack_writer_msg(move item) },
+        }
+    }
+    let deleted_loose: bool = sanguine_store.delete_blob_at(blobs_dir, digest)?
+    deleted_packed || deleted_loose
+}

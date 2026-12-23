@@ -663,6 +663,47 @@ priv fn copy_slice_to_vec(data: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move buf)
 }
 
+priv fn verify_internal_forward_request(
+    secret_key: str,
+    req: http.Request,
+    method: http.Method,
+    target_uri: str,
+) -> Option<str> {
+    if req.header("x-sanguine-forwarded") != .Some("1") {
+        return .None
+    }
+    let .Some(tok) = req.header("x-sanguine-internal-auth") else {
+        return .None
+    }
+    let fwd_orig_host: str = req.header("x-sanguine-orig-host") ?? ""
+    let fwd_hdrs: Vec<(str, str)> = collect_forward_headers(req)
+    if sanguine_core.verify_forward_request_mac(
+        secret_key,
+        method_wire_str(method),
+        target_uri,
+        fwd_orig_host,
+        fwd_hdrs,
+        req.body_bytes(),
+        tok,
+    ) {
+        .Some(tok)
+    } else {
+        .None
+    }
+}
+
+priv fn maybe_sign_forwarded_response(
+    secret_key: str,
+    fwd_tok_opt: Option<str>,
+    is_head: bool,
+    move resp: http.Response,
+) -> http.Response {
+    match fwd_tok_opt {
+        .Some(tok) => sign_forwarded_http_response(secret_key, tok, is_head, move resp),
+        .None => move resp,
+    }
+}
+
 priv fn maybe_forward_to_leader(
     h: RaftHandle,
     req: http.Request,
@@ -794,15 +835,17 @@ priv fn handle_worker_request(
         let query_str: str = std.bytes.to_str(req.query()) ?? ""
         let target_uri: str = if query_str.is_empty() { path_str.clone() } else { "$path_str?$query_str" }
 
-        let is_verified_fwd: bool = if req.header("x-sanguine-forwarded") == .Some("1") {
-            if req.header("x-sanguine-internal-auth") is .Some(tok) {
-                sanguine_core.verify_forward_token(meta.creds.secret_key, method_wire_str(method), target_uri, tok)
-            } else {
-                false
-            }
-        } else {
-            false
+        let claimed_fwd: bool = req.header("x-sanguine-forwarded") is .Some(_)
+        let fwd_tok_opt: Option<str> = verify_internal_forward_request(meta.creds.secret_key, req, method, target_uri)
+        if claimed_fwd && fwd_tok_opt.is_none() {
+            // Corrupted or spoofed internal forward: reject fail-closed without x-sanguine-resp-auth.
+            let resp: http.Response = s3_err_response(.AccessDenied, path_str, req_id)
+                .with_header("traceparent", tp)
+            let el: u64 = std.sys.Clock.now()
+            h.obs.observe_http("admin_cluster", resp.status, if el >= start_ns { el - start_ns } else { 0u64 })
+            return resp
         }
+        let is_verified_fwd: bool = fwd_tok_opt.is_some()
 
         let decoded_admin_opt: Option<Vec<u8>> = .None
         if meta.auth_enabled && !is_verified_fwd {
@@ -841,9 +884,11 @@ priv fn handle_worker_request(
                     .with_header("x-amz-request-id", req_id)
                     .with_header("traceparent", tp),
             }
+            let signed_resp: http.Response =
+                maybe_sign_forwarded_response(meta.creds.secret_key, fwd_tok_opt, false, move resp)
             let el: u64 = std.sys.Clock.now()
-            h.obs.observe_http("admin_cluster_get", resp.status, if el >= start_ns { el - start_ns } else { 0u64 })
-            return resp
+            h.obs.observe_http("admin_cluster_get", signed_resp.status, if el >= start_ns { el - start_ns } else { 0u64 })
+            return signed_resp
         }
 
         // POST /_admin/cluster/members
@@ -856,131 +901,12 @@ priv fn handle_worker_request(
             .Some(d) => move d,
             .None => copy_slice_to_vec(req.body_bytes()),
         }
-        let snap: RaftStatus = h.snapshot()
-        if snap.role != .Leader {
-            let resp: http.Response = maybe_forward_to_leader(h, req, orig_host, raw_body.view_of(), snap.leader_id, path_str, req_id, false)
-                .with_header("traceparent", tp)
-            let el: u64 = std.sys.Clock.now()
-            h.obs.observe_http("admin_members_post", resp.status, if el >= start_ns { el - start_ns } else { 0u64 })
-            return resp
-        }
-
-        let body_str: str = std.bytes.to_str(raw_body.view_of()) ?? ""
-        let parsed_opt: Option<AdminMemberReq> = try {
-            .Some(std.json.decode<AdminMemberReq>(body_str)?)
-        } catch {
-            std.json.Bad { .. } => .None,
-        }
-        let .Some(mreq) = parsed_opt else {
-            let resp: http.Response = http.Response.text(400u16, "{\"error\":\"invalid_json\"}")
-                .with_content_type("application/json")
-                .with_header("x-amz-request-id", req_id)
-                .with_header("traceparent", tp)
-            let el: u64 = std.sys.Clock.now()
-            h.obs.observe_http("admin_members_post", resp.status, if el >= start_ns { el - start_ns } else { 0u64 })
-            return resp
-        }
-
-        let cur_info_opt: Option<ClusterInfo> = h.get_cluster_info()
-        let .Some(cur_info) = cur_info_opt else {
-            return http.Response.text(503u16, "{\"error\":\"unavailable\"}")
-                .with_content_type("application/json")
-                .with_header("x-amz-request-id", req_id)
-                .with_header("traceparent", tp)
-        }
-
-        let act: str = sanguine_core.ascii_lowercase(mreq.action.trim())
-        let target_voters: Vec<u64> = cur_info.config.voters.clone()
-        if act == "add" {
-            let ep_raw: str = if !mreq.endpoint.trim().is_empty() { mreq.endpoint.trim() } else { mreq.node_id.trim() }
-            if ep_raw.is_empty() && mreq.raft_id == 0u64 {
-                return http.Response.text(400u16, "{\"error\":\"missing_endpoint_or_node_id\"}")
-                    .with_content_type("application/json")
-                    .with_header("x-amz-request-id", req_id)
-                    .with_header("traceparent", tp)
-            }
-            let explicit_id: Option<u64> = if mreq.raft_id > 0u64 { .Some(mreq.raft_id) } else { .None }
-            let new_peer: PeerInfo = parse_single_peer_info(ep_raw, explicit_id)
-            if new_peer.cached_ip.is_none() {
-                new_peer.cached_ip = resolve_ipv4(new_peer.host)
-            }
-            if !target_voters.contains(new_peer.id) {
-                target_voters.push(new_peer.id)
-            }
-            h.upsert_peer(new_peer)
-        } else if act == "remove" {
-            let rem_id: u64 = if mreq.raft_id > 0u64 {
-                mreq.raft_id
-            } else if !mreq.node_id.trim().is_empty() {
-                sanguine_core.derive_node_numeric_id(mreq.node_id.trim())
-            } else if !mreq.endpoint.trim().is_empty() {
-                sanguine_core.derive_node_numeric_id(mreq.endpoint.trim())
-            } else {
-                0u64
-            }
-            if rem_id == 0u64 {
-                return http.Response.text(400u16, "{\"error\":\"missing_node_id\"}")
-                    .with_content_type("application/json")
-                    .with_header("x-amz-request-id", req_id)
-                    .with_header("traceparent", tp)
-            }
-            let filtered: Vec<u64> = []
-            for v in target_voters {
-                if v != rem_id {
-                    filtered.push(v)
-                }
-            }
-            target_voters = move filtered
-        } else if act == "reconfigure" {
-            if mreq.voters.is_empty() {
-                return http.Response.text(400u16, "{\"error\":\"empty_voters\"}")
-                    .with_content_type("application/json")
-                    .with_header("x-amz-request-id", req_id)
-                    .with_header("traceparent", tp)
-            }
-            target_voters = mreq.voters.clone()
-        } else {
-            return http.Response.text(400u16, "{\"error\":\"unsupported_action\"}")
-                .with_content_type("application/json")
-                .with_header("x-amz-request-id", req_id)
-                .with_header("traceparent", tp)
-        }
-
-        let resp: http.Response = match h.propose_config_change(target_voters) {
-            .Committed(_) => {
-                // Keep removed peers in NodeMeta.peers address book so historical EC shards remain
-                // readable across rotations and re-adding the node later works without DNS lookup;
-                // Raft & write placement exclusively target active voters.
-                let updated: Option<ClusterInfo> = h.get_cluster_info()
-                let cur_m: NodeMeta = h.node_meta()
-                let body: str = match updated {
-                    .Some(info) => cluster_info_json(cur_m, info),
-                    .None => "{\"status\":\"committed\"}",
-                }
-                http.Response.text(200u16, move body)
-                    .with_content_type("application/json")
-                    .with_header("x-amz-request-id", req_id)
-                    .with_header("traceparent", tp)
-            },
-            .NotLeader { leader_hint } =>
-                maybe_forward_to_leader(h, req, orig_host, raw_body.view_of(), leader_hint, path_str, req_id, false)
-                    .with_header("traceparent", tp),
-            .JointInProgress => http.Response.text(409u16, "{\"error\":\"joint_config_in_progress\"}")
-                .with_content_type("application/json")
-                .with_header("x-amz-request-id", req_id)
-                .with_header("traceparent", tp),
-            .InvalidConfig => http.Response.text(400u16, "{\"error\":\"invalid_voters\"}")
-                .with_content_type("application/json")
-                .with_header("x-amz-request-id", req_id)
-                .with_header("traceparent", tp),
-            .Unavailable => http.Response.text(503u16, "{\"error\":\"unavailable\"}")
-                .with_content_type("application/json")
-                .with_header("x-amz-request-id", req_id)
-                .with_header("traceparent", tp),
-        }
+        let resp: http.Response = handle_admin_members_post(h, req, orig_host, raw_body.view_of(), path_str, req_id, tp)
+        let signed_resp: http.Response =
+            maybe_sign_forwarded_response(meta.creds.secret_key, fwd_tok_opt, false, move resp)
         let el: u64 = std.sys.Clock.now()
-        h.obs.observe_http("admin_members_post", resp.status, if el >= start_ns { el - start_ns } else { 0u64 })
-        return resp
+        h.obs.observe_http("admin_members_post", signed_resp.status, if el >= start_ns { el - start_ns } else { 0u64 })
+        return signed_resp
     }
 
     // --- Client S3 Endpoints (SigV4 edge verification + vhost/path routing) ---
@@ -990,19 +916,161 @@ priv fn handle_worker_request(
 
     let req_start_ns: u64 = std.sys.Clock.now()
     let traceparent: str = h.obs.child_traceparent(req.header("traceparent"))
-    let resp: http.Response = handle_s3_request(h, meta, req)
+    let method: http.Method = req.method()
+    let is_head: bool = method == http.Method.Head
+    let path_str: str = std.bytes.to_str(req.path()) ?? "/"
+    let query_str: str = std.bytes.to_str(req.query()) ?? ""
+    let target_uri: str = if query_str.is_empty() { path_str.clone() } else { "$path_str?$query_str" }
+    let claimed_fwd: bool = req.header("x-sanguine-forwarded") is .Some(_)
+    let fwd_tok_opt: Option<str> = verify_internal_forward_request(meta.creds.secret_key, req, method, target_uri)
+    let resp: http.Response = if claimed_fwd && fwd_tok_opt.is_none() {
+        // Corrupted or spoofed internal forward: reject fail-closed without x-sanguine-resp-auth.
+        s3_err_response(.AccessDenied, path_str, h.next_req_id(), is_head)
+    } else {
+        handle_s3_request(h, meta, req, fwd_tok_opt.is_some())
+    }
     let resp_with_tp: http.Response = resp.with_header("traceparent", traceparent)
+    let final_resp: http.Response =
+        maybe_sign_forwarded_response(meta.creds.secret_key, fwd_tok_opt, is_head, move resp_with_tp)
     let done_ns: u64 = std.sys.Clock.now()
     let elapsed_ns: u64 = if done_ns >= req_start_ns { done_ns - req_start_ns } else { 0u64 }
-    let op_label: str = method_wire_str(req.method())
-    h.obs.observe_http(op_label, resp_with_tp.status, elapsed_ns)
-    resp_with_tp
+    let op_label: str = method_wire_str(method)
+    h.obs.observe_http(op_label, final_resp.status, elapsed_ns)
+    final_resp
+}
+
+priv fn handle_admin_members_post(
+    h: RaftHandle,
+    req: http.Request,
+    orig_host: str,
+    raw_body: [u8],
+    path_str: str,
+    req_id: str,
+    tp: str,
+) -> http.Response needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let snap: RaftStatus = h.snapshot()
+    if snap.role != .Leader {
+        return maybe_forward_to_leader(h, req, orig_host, raw_body, snap.leader_id, path_str, req_id, false)
+            .with_header("traceparent", tp)
+    }
+
+    let body_str: str = std.bytes.to_str(raw_body) ?? ""
+    let parsed_opt: Option<AdminMemberReq> = try {
+        .Some(std.json.decode<AdminMemberReq>(body_str)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(mreq) = parsed_opt else {
+        return http.Response.text(400u16, "{\"error\":\"invalid_json\"}")
+            .with_content_type("application/json")
+            .with_header("x-amz-request-id", req_id)
+            .with_header("traceparent", tp)
+    }
+
+    let cur_info_opt: Option<ClusterInfo> = h.get_cluster_info()
+    let .Some(cur_info) = cur_info_opt else {
+        return http.Response.text(503u16, "{\"error\":\"unavailable\"}")
+            .with_content_type("application/json")
+            .with_header("x-amz-request-id", req_id)
+            .with_header("traceparent", tp)
+    }
+
+    let act: str = sanguine_core.ascii_lowercase(mreq.action.trim())
+    let target_voters: Vec<u64> = cur_info.config.voters.clone()
+    if act == "add" {
+        let ep_raw: str = if !mreq.endpoint.trim().is_empty() { mreq.endpoint.trim() } else { mreq.node_id.trim() }
+        if ep_raw.is_empty() && mreq.raft_id == 0u64 {
+            return http.Response.text(400u16, "{\"error\":\"missing_endpoint_or_node_id\"}")
+                .with_content_type("application/json")
+                .with_header("x-amz-request-id", req_id)
+                .with_header("traceparent", tp)
+        }
+        let explicit_id: Option<u64> = if mreq.raft_id > 0u64 { .Some(mreq.raft_id) } else { .None }
+        let new_peer: PeerInfo = parse_single_peer_info(ep_raw, explicit_id)
+        if new_peer.cached_ip.is_none() {
+            new_peer.cached_ip = resolve_ipv4(new_peer.host)
+        }
+        if !target_voters.contains(new_peer.id) {
+            target_voters.push(new_peer.id)
+        }
+        h.upsert_peer(new_peer)
+    } else if act == "remove" {
+        let rem_id: u64 = if mreq.raft_id > 0u64 {
+            mreq.raft_id
+        } else if !mreq.node_id.trim().is_empty() {
+            sanguine_core.derive_node_numeric_id(mreq.node_id.trim())
+        } else if !mreq.endpoint.trim().is_empty() {
+            sanguine_core.derive_node_numeric_id(mreq.endpoint.trim())
+        } else {
+            0u64
+        }
+        if rem_id == 0u64 {
+            return http.Response.text(400u16, "{\"error\":\"missing_node_id\"}")
+                .with_content_type("application/json")
+                .with_header("x-amz-request-id", req_id)
+                .with_header("traceparent", tp)
+        }
+        let filtered: Vec<u64> = []
+        for v in target_voters {
+            if v != rem_id {
+                filtered.push(v)
+            }
+        }
+        target_voters = move filtered
+    } else if act == "reconfigure" {
+        if mreq.voters.is_empty() {
+            return http.Response.text(400u16, "{\"error\":\"empty_voters\"}")
+                .with_content_type("application/json")
+                .with_header("x-amz-request-id", req_id)
+                .with_header("traceparent", tp)
+        }
+        target_voters = mreq.voters.clone()
+    } else {
+        return http.Response.text(400u16, "{\"error\":\"unsupported_action\"}")
+            .with_content_type("application/json")
+            .with_header("x-amz-request-id", req_id)
+            .with_header("traceparent", tp)
+    }
+
+    match h.propose_config_change(target_voters) {
+        .Committed(_) => {
+            // Keep removed peers in NodeMeta.peers address book so historical EC shards remain
+            // readable across rotations and re-adding the node later works without DNS lookup;
+            // Raft & write placement exclusively target active voters.
+            let updated: Option<ClusterInfo> = h.get_cluster_info()
+            let cur_m: NodeMeta = h.node_meta()
+            let body: str = match updated {
+                .Some(info) => cluster_info_json(cur_m, info),
+                .None => "{\"status\":\"committed\"}",
+            }
+            http.Response.text(200u16, move body)
+                .with_content_type("application/json")
+                .with_header("x-amz-request-id", req_id)
+                .with_header("traceparent", tp)
+        },
+        .NotLeader { leader_hint } =>
+            maybe_forward_to_leader(h, req, orig_host, raw_body, leader_hint, path_str, req_id, false)
+                .with_header("traceparent", tp),
+        .JointInProgress => http.Response.text(409u16, "{\"error\":\"joint_config_in_progress\"}")
+            .with_content_type("application/json")
+            .with_header("x-amz-request-id", req_id)
+            .with_header("traceparent", tp),
+        .InvalidConfig => http.Response.text(400u16, "{\"error\":\"invalid_voters\"}")
+            .with_content_type("application/json")
+            .with_header("x-amz-request-id", req_id)
+            .with_header("traceparent", tp),
+        .Unavailable => http.Response.text(503u16, "{\"error\":\"unavailable\"}")
+            .with_content_type("application/json")
+            .with_header("x-amz-request-id", req_id)
+            .with_header("traceparent", tp),
+    }
 }
 
 priv fn handle_s3_request(
     h: RaftHandle,
     meta: NodeMeta,
     req: http.Request,
+    is_verified_internal_fwd: bool,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
 
     let req_id: str = h.next_req_id()
@@ -1010,19 +1078,8 @@ priv fn handle_s3_request(
     let is_head: bool = method == http.Method.Head
     let path_str: str = std.bytes.to_str(req.path()) ?? "/"
     let query_str: str = std.bytes.to_str(req.query()) ?? ""
-    let target_uri: str = if query_str.is_empty() { path_str.clone() } else { "$path_str?$query_str" }
 
     // 1. Edge SigV4 authentication (skipped ONLY for HMAC-verified internal leader forwards).
-    let is_verified_internal_fwd: bool = if req.header("x-sanguine-forwarded") == .Some("1") {
-        if req.header("x-sanguine-internal-auth") is .Some(tok) {
-            sanguine_core.verify_forward_token(meta.creds.secret_key, method_wire_str(method), target_uri, tok)
-        } else {
-            false
-        }
-    } else {
-        false
-    }
-
     let decoded_opt: Option<Vec<u8>> = .None
     if meta.auth_enabled && !is_verified_internal_fwd {
         let now_s: u64 = wall_epoch_s()

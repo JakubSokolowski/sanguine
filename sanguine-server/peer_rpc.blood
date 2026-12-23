@@ -1351,10 +1351,125 @@ pub fn fetch_object_bytes_with_read_repair(
     }
 }
 
+priv const FORWARD_RESP_HEADER_ALLOWLIST: [str; 18] = [
+    "cache-control",
+    "content-disposition",
+    "content-encoding",
+    "content-language",
+    "expires",
+    "etag",
+    "last-modified",
+    "accept-ranges",
+    "content-range",
+    "x-amz-mp-parts-count",
+    "location",
+    "x-amz-request-id",
+    "x-amz-bucket-region",
+    "x-amz-version-id",
+    "x-amz-delete-marker",
+    "x-amz-tagging-count",
+    "x-amz-copy-source-version-id",
+    "traceparent",
+]
+
+/// Extracts the exact canonical set of forwarded response headers signed by leader and verified
+/// by follower so any bit-flip in response metadata, status, or HEAD `Content-Length` is caught.
+pub fn extract_signed_forward_response_headers(
+    status: u16,
+    is_head: bool,
+    head_cl: u64,
+    headers: Map<str, str>,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if status != 204u16 && status != 304u16 {
+        if headers.lookup("content-type") is .Some(ct) {
+            out.push(("content-type", ct))
+        }
+    }
+    if is_head && (status == 200u16 || status == 206u16) {
+        out.push(("x-sanguine-head-len", std.text.show(head_cl)))
+    }
+    for i in 0u64..18u64 {
+        let name: str = FORWARD_RESP_HEADER_ALLOWLIST[i]
+        if headers.lookup(name) is .Some(val) {
+            out.push((name.clone(), val))
+        }
+    }
+    for hk in headers.keys_view() {
+        if hk.starts_with("x-amz-meta-") {
+            if headers.lookup(hk) is .Some(hv) {
+                out.push((hk.clone(), hv))
+            }
+        }
+    }
+    out
+}
+
+/// Attaches `x-sanguine-resp-auth` (end-to-end HMAC-SHA256 over request token, status, response
+/// headers, and body) to a leader response answering a verified internal follower forward.
+pub fn sign_forwarded_http_response(
+    secret_key: str,
+    fwd_req_token: str,
+    is_head: bool,
+    move resp: http.Response,
+) -> http.Response {
+    if resp.content_type.is_empty() && resp.status != 204u16 && resp.status != 304u16 {
+        resp = resp.with_content_type("text/plain; charset=utf-8")
+    }
+    let hdr_map: Map<str, str> = Map.new()
+    if !resp.content_type.is_empty() {
+        hdr_map.insert("content-type", resp.content_type.trim())
+    }
+    for line in resp.headers.split("\r\n") {
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        if colon_opt is .Some(cpos) {
+            let k: str = ascii_lower(line[0u64..cpos].trim())
+            let v: str = line[cpos + 1u64..line.len()].trim()
+            hdr_map.insert(move k, move v)
+        }
+    }
+    let head_cl: u64 = if is_head && (resp.status == 200u16 || resp.status == 206u16) {
+        match resp.body {
+            .Empty => 0u64,
+            .Text(t) => t.len(),
+            .Bytes(b) => b.len(),
+        }
+    } else {
+        0u64
+    }
+    let signed_hdrs: Vec<(str, str)> =
+        extract_signed_forward_response_headers(resp.status, is_head, head_cl, hdr_map)
+    let mac: str = if is_head || resp.status == 204u16 || resp.status == 304u16 {
+        sanguine_core.compute_forward_response_mac(secret_key, fwd_req_token, resp.status, signed_hdrs, [])
+    } else {
+        match resp.body {
+            .Empty => sanguine_core.compute_forward_response_mac(secret_key, fwd_req_token, resp.status, signed_hdrs, []),
+            .Text(t) => sanguine_core.compute_forward_response_mac(
+                secret_key,
+                fwd_req_token,
+                resp.status,
+                signed_hdrs,
+                std.bytes.of_str(t).view_of(),
+            ),
+            .Bytes(b) => sanguine_core.compute_forward_response_mac(
+                secret_key,
+                fwd_req_token,
+                resp.status,
+                signed_hdrs,
+                b.view_of(),
+            ),
+        }
+    }
+    resp.with_header("x-sanguine-resp-auth", mac)
+}
+
 /// Transparently forwards a SigV4-verified client S3 HTTP request to the current Raft leader
-/// with loop prevention (`x-sanguine-forwarded: 1`), HMAC internal proof (`x-sanguine-internal-auth`),
-/// original `Host` preservation (`x-sanguine-orig-host`), all S3 conditional/range/copy headers,
-/// and full response header preservation (including exact `HEAD` `Content-Length`).
+/// with loop prevention (`x-sanguine-forwarded: 1`), end-to-end HMAC-SHA256 request & response
+/// integrity (`x-sanguine-internal-auth` / `x-sanguine-resp-auth`), original `Host` preservation
+/// (`x-sanguine-orig-host`), all S3 conditional/range/copy/metadata headers, and full response
+/// header preservation (including exact `HEAD` `Content-Length`).
+/// Fails closed (returns `.None` -> `503 ServiceUnavailable`) if wire corruption affects either
+/// the forwarded request or the leader's response.
 pub fn forward_s3_to_leader(
     leader: PeerInfo,
     secret_key: str,
@@ -1368,7 +1483,15 @@ pub fn forward_s3_to_leader(
 ) -> Option<http.Response> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let target: str = if query.is_empty() { path.clone() } else { "$path?$query" }
     let mstr: str = method_wire_str(method)
-    let fwd_tok: str = sanguine_core.compute_forward_token(secret_key, mstr, target)
+    let is_head: bool = method == http.Method.Head
+    let fwd_tok: str = sanguine_core.compute_forward_request_mac(
+        secret_key,
+        mstr,
+        target,
+        orig_host,
+        passthrough_headers,
+        body,
+    )
     let hdrs: str = "x-sanguine-forwarded: 1\r\nx-sanguine-internal-auth: $fwd_tok\r\n"
     if !orig_host.is_empty() {
         hdrs.push("x-sanguine-orig-host: ")
@@ -1398,21 +1521,40 @@ pub fn forward_s3_to_leader(
         .None => return .None,
     }
 
-    let out: http.Response = if method == http.Method.Head {
-        if resp.status == 200u16 || resp.status == 206u16 {
-            let cl_len: u64 = if resp.headers.lookup("content-length") is .Some(cl_str) {
-                try { std.num.parse_u64(cl_str)? } catch {
-                    std.Malformed { .. } => 0u64,
-                    std.Overflow { .. } => 0u64,
-                }
-            } else {
-                0u64
+    // Verify end-to-end leader->follower response integrity MAC. Any wire corruption on either
+    // direction (including raw HTTP-parser 400s or rejected corrupted forwards) lacks a valid MAC
+    // and fails closed to 503 ServiceUnavailable instead of leaking corrupted data or bogus 4xx.
+    let .Some(resp_mac) = resp.headers.lookup("x-sanguine-resp-auth") else {
+        return .None
+    }
+    let head_cl: u64 = if is_head && (resp.status == 200u16 || resp.status == 206u16) {
+        if resp.headers.lookup("content-length") is .Some(cl_str) {
+            try { std.num.parse_u64(cl_str)? } catch {
+                std.Malformed { .. } => return .None,
+                std.Overflow { .. } => return .None,
             }
-            if cl_len > 0u64 {
-                http.Response.bytes(resp.status, head_placeholder_bytes(cl_len))
-            } else {
-                http.Response.empty(resp.status)
-            }
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+    let signed_resp_hdrs: Vec<(str, str)> =
+        extract_signed_forward_response_headers(resp.status, is_head, head_cl, resp.headers)
+    if !sanguine_core.verify_forward_response_mac(
+        secret_key,
+        fwd_tok,
+        resp.status,
+        signed_resp_hdrs,
+        resp.body.view_of(),
+        resp_mac,
+    ) {
+        return .None
+    }
+
+    let out: http.Response = if is_head {
+        if (resp.status == 200u16 || resp.status == 206u16) && head_cl > 0u64 {
+            http.Response.bytes(resp.status, head_placeholder_bytes(head_cl))
         } else {
             http.Response.empty(resp.status)
         }

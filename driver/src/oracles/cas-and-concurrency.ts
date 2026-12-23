@@ -1,0 +1,570 @@
+import {
+  CompleteMultipartUploadCommand,
+  CopyObjectCommand,
+  CreateMultipartUploadCommand,
+  GetObjectCommand,
+  GetObjectTaggingCommand,
+  HeadObjectCommand,
+  PutObjectCommand,
+  UploadPartCommand,
+} from "@aws-sdk/client-s3";
+import * as savescum from "@savescum/sdk";
+import { DATA_BUCKET } from "../config";
+import { activeNodes, nodes, pickNode, pickThreeNodes } from "../cluster";
+import { md5Etag } from "../crypto";
+import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError } from "../http-raw";
+import { buildPayload, verifyPayloadFraming } from "../payload";
+
+let casSeq = 0;
+let concStormSeq = 0;
+let selfCopySeq = 0;
+
+export async function doConditionalCasRace(): Promise<void> {
+  casSeq += 1;
+  const key = `cas/race-${casSeq}.dat`;
+
+  const attempts = await Promise.all(
+    nodes.map(async (node) => {
+      const payload = `CAS-WINNER|${key}|node=${node.index}`;
+      const expectedEtag = md5Etag(payload);
+      try {
+        const res = await node.client.send(
+          new PutObjectCommand({
+            Bucket: DATA_BUCKET,
+            Key: key,
+            Body: payload,
+            ContentType: "text/plain",
+            IfNoneMatch: "*",
+          }),
+          { abortSignal: abortSignal() }
+        );
+        return { kind: "won" as const, node, payload, etag: res.ETag ?? expectedEtag };
+      } catch (err) {
+        const status = httpStatusOf(err);
+        assertAllowedHttpStatus("PutObject(IfNoneMatch)", node, status, err);
+        return { kind: "lost" as const, node, status };
+      }
+    })
+  );
+
+  const winners = attempts.filter((a) => a.kind === "won");
+  savescum.always("s3_cas_if_none_match_unique_winner", winners.length <= 1, {
+    key,
+    winnerCount: winners.length,
+    winners: winners.map((w) => w.node.nodeId),
+  });
+
+  for (const a of attempts) {
+    if (a.kind === "lost" && a.status === 412) {
+      savescum.reachable("s3_cas_if_none_match_412");
+    }
+  }
+
+  if (winners.length === 1) {
+    const win = winners[0]!;
+    savescum.reachable("s3_cas_if_none_match_won");
+    const reader = pickNode(win.node.index);
+
+    // 1. Verify cross-node GET returns the exact winner payload (never a loser).
+    try {
+      const got = await reader.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+        { abortSignal: abortSignal() }
+      );
+      const body = (await got.Body?.transformToString()) ?? "";
+      savescum.always("s3_cas_winner_read_exact", body === win.payload && got.ETag === win.etag, {
+        key,
+        reader: reader.nodeId,
+        expected: win.payload,
+        got: body,
+      });
+    } catch (err) {
+      assertAllowedHttpStatus("GetObject(cas)", reader, httpStatusOf(err), err);
+    }
+
+    try {
+      await reader.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key, IfNoneMatch: win.etag }),
+        { abortSignal: abortSignal() }
+      );
+      savescum.always("s3_conditional_get_304", false, {
+        key,
+        reader: reader.nodeId,
+        reason: "GET with matching If-None-Match returned 200 instead of 304",
+      });
+    } catch (err) {
+      const status = httpStatusOf(err);
+      assertAllowedHttpStatus("GetObject(IfNoneMatch)", reader, status, err);
+      if (status === 304) {
+        savescum.reachable("s3_conditional_get_304_ok");
+      } else if (status !== undefined && status !== 503 && !isClockSkewError(err)) {
+        savescum.always("s3_conditional_get_304", false, {
+          key,
+          reader: reader.nodeId,
+          status,
+        });
+      }
+    }
+
+    const writer2 = pickNode();
+    try {
+      await writer2.client.send(
+        new PutObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: key,
+          Body: "wrong-etag-overwrite",
+          IfMatch: '"00000000000000000000000000000000"',
+        }),
+        { abortSignal: abortSignal() }
+      );
+      savescum.always("s3_cas_if_match_rejects_mismatch", false, {
+        key,
+        node: writer2.nodeId,
+      });
+    } catch (err) {
+      const status = httpStatusOf(err);
+      assertAllowedHttpStatus("PutObject(IfMatch-bad)", writer2, status, err);
+      if (status === 412) {
+        savescum.reachable("s3_cas_if_match_412");
+      }
+    }
+
+    const v2Body = `CAS-V2|${key}|updated`;
+    try {
+      const res2 = await writer2.client.send(
+        new PutObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: key,
+          Body: v2Body,
+          IfMatch: win.etag,
+        }),
+        { abortSignal: abortSignal() }
+      );
+      savescum.always("s3_cas_if_match_update_etag", res2.ETag === md5Etag(v2Body), {
+        key,
+        got: res2.ETag,
+        expected: md5Etag(v2Body),
+      });
+      savescum.reachable("s3_cas_if_match_ok");
+    } catch (err) {
+      assertAllowedHttpStatus("PutObject(IfMatch-good)", writer2, httpStatusOf(err), err);
+    }
+  }
+}
+
+interface LinWriteEvent {
+  seq: number;
+  etag: string;
+  invokeNs: number;
+  completeNs: number;
+  confirmed: boolean;
+}
+
+interface LinReadEvent {
+  nodeId: string;
+  invokeNs: number;
+  completeNs: number;
+  observedSeq: number | null; // null = 404
+  observedEtag: string | null;
+}
+
+export async function doConcurrentLinStorm(): Promise<void> {
+  concStormSeq += 1;
+  const key = `adv-lin/hot-${concStormSeq}.dat`;
+  const pool = activeNodes();
+  const baseSeq = concStormSeq * 100;
+
+  // Phase 1: Seed initial committed value v1 on a random node so we have a known baseline.
+  // Use monotonic `Bun.nanoseconds()` (CLOCK_MONOTONIC) so system `clock_jump` / `clock_skew`
+  // faults cannot invert happens-before intervals in the real-time linearizability oracle.
+  const seedNode = pickNode();
+  const v1Seq = baseSeq + 1;
+  const v1Body = buildPayload(key, v1Seq, 6);
+  const v1Etag = md5Etag(v1Body);
+  const t0 = Bun.nanoseconds();
+  try {
+    const r = await seedNode.client.send(
+      new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: v1Body }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_adv_conc_put_etag", r.ETag === v1Etag, {
+      node: seedNode.nodeId,
+      key,
+      got: r.ETag,
+      expected: v1Etag,
+    });
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(adv-lin-seed)", seedNode, httpStatusOf(err), err);
+    return;
+  }
+  const tSeedDone = Bun.nanoseconds();
+
+  const writes: LinWriteEvent[] = [
+    { seq: v1Seq, etag: v1Etag, invokeNs: t0, completeNs: tSeedDone, confirmed: true },
+  ];
+  const reads: LinReadEvent[] = [];
+
+  // Writers write monotonic strictly distinct sequences (baseSeq+2, baseSeq+3, baseSeq+4),
+  // followed by a second wave of readers starting STRICTLY AFTER the concurrent wave finishes.
+  const wave1Tasks: Array<Promise<void>> = [];
+  for (let wi = 0; wi < 3; wi++) {
+    const wNode = pool[wi % pool.length]!;
+    const seq = baseSeq + 2 + wi;
+    const payload = buildPayload(key, seq, 5 + wi * 3);
+    const etag = md5Etag(payload);
+    wave1Tasks.push(
+      (async () => {
+        const inv = Bun.nanoseconds();
+        try {
+          const res = await wNode.client.send(
+            new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: payload }),
+            { abortSignal: abortSignal() }
+          );
+          const done = Bun.nanoseconds();
+          savescum.always("s3_adv_conc_put_etag", res.ETag === etag, {
+            node: wNode.nodeId,
+            key,
+            got: res.ETag,
+            expected: etag,
+          });
+          writes.push({ seq, etag, invokeNs: inv, completeNs: done, confirmed: true });
+        } catch (err) {
+          const st = httpStatusOf(err);
+          assertAllowedHttpStatus("PutObject(adv-lin-conc)", wNode, st, err);
+          if (st === undefined || st >= 500) {
+            writes.push({ seq, etag, invokeNs: inv, completeNs: Bun.nanoseconds(), confirmed: false });
+          }
+        }
+      })()
+    );
+  }
+  for (let ri = 0; ri < 3; ri++) {
+    const rNode = pool[(ri + 1) % pool.length]!;
+    wave1Tasks.push(
+      (async () => {
+        const inv = Bun.nanoseconds();
+        try {
+          const got = await rNode.client.send(
+            new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+            { abortSignal: abortSignal() }
+          );
+          const body = (await got.Body?.transformToString()) ?? "";
+          const done = Bun.nanoseconds();
+          const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
+          savescum.always("s3_adv_conc_no_torn_read", framed, {
+            node: rNode.nodeId,
+            key,
+            gotEtag: got.ETag,
+          });
+          const seqNum = Number(body.split("|")[2] ?? "-1");
+          reads.push({
+            nodeId: rNode.nodeId,
+            invokeNs: inv,
+            completeNs: done,
+            observedSeq: seqNum,
+            observedEtag: got.ETag ?? null,
+          });
+        } catch (err) {
+          const st = httpStatusOf(err);
+          assertAllowedHttpStatus("GetObject(adv-lin-conc)", rNode, st, err);
+          if (st === 404) {
+            reads.push({
+              nodeId: rNode.nodeId,
+              invokeNs: inv,
+              completeNs: Bun.nanoseconds(),
+              observedSeq: null,
+              observedEtag: null,
+            });
+          }
+        }
+      })()
+    );
+  }
+  await Promise.all(wave1Tasks);
+
+  // Phase 3: Write a final post-wave value vFinal STRICTLY AFTER wave 1 completes,
+  const finalWriter = pickNode();
+  const finalSeq = baseSeq + 10;
+  const finalBody = buildPayload(key, finalSeq, 8);
+  const finalEtag = md5Etag(finalBody);
+  const invFinal = Bun.nanoseconds();
+  let finalCommitted = false;
+  try {
+    const r = await finalWriter.client.send(
+      new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: finalBody }),
+      { abortSignal: abortSignal() }
+    );
+    const doneFinal = Bun.nanoseconds();
+    savescum.always("s3_adv_conc_put_etag", r.ETag === finalEtag, {
+      node: finalWriter.nodeId,
+      key,
+      got: r.ETag,
+      expected: finalEtag,
+    });
+    writes.push({
+      seq: finalSeq,
+      etag: finalEtag,
+      invokeNs: invFinal,
+      completeNs: doneFinal,
+      confirmed: true,
+    });
+    finalCommitted = true;
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("PutObject(adv-lin-final)", finalWriter, st, err);
+    if (st === undefined || st >= 500) {
+      writes.push({
+        seq: finalSeq,
+        etag: finalEtag,
+        invokeNs: invFinal,
+        completeNs: Bun.nanoseconds(),
+        confirmed: false,
+      });
+    }
+  }
+
+  if (finalCommitted) {
+    await Promise.all(
+      pool.map(async (rNode) => {
+        const inv = Bun.nanoseconds();
+        try {
+          const got = await rNode.client.send(
+            new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+            { abortSignal: abortSignal() }
+          );
+          const body = (await got.Body?.transformToString()) ?? "";
+          const done = Bun.nanoseconds();
+          const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
+          savescum.always("s3_adv_conc_no_torn_read", framed, {
+            node: rNode.nodeId,
+            key,
+            gotEtag: got.ETag,
+          });
+          const seqNum = Number(body.split("|")[2] ?? "-1");
+          reads.push({
+            nodeId: rNode.nodeId,
+            invokeNs: inv,
+            completeNs: done,
+            observedSeq: seqNum,
+            observedEtag: got.ETag ?? null,
+          });
+        } catch (err) {
+          const st = httpStatusOf(err);
+          assertAllowedHttpStatus("GetObject(adv-lin-post)", rNode, st, err);
+          if (st === 404) {
+            reads.push({
+              nodeId: rNode.nodeId,
+              invokeNs: inv,
+              completeNs: Bun.nanoseconds(),
+              observedSeq: null,
+              observedEtag: null,
+            });
+          }
+        }
+      })
+    );
+  }
+
+  // Real-time linearizability check:
+  // For every read R:
+  //  2) R's observed write W must exist in `writes` and must have been invoked before R completed.
+  //  3) There cannot exist any confirmed write W2 that completed strictly BEFORE R was invoked AND
+  const writeBySeq = new Map(writes.map((w) => [w.seq, w]));
+  let allLinOk = true;
+  for (const r of reads) {
+    if (r.observedSeq === null) {
+      if (tSeedDone < r.invokeNs) {
+        allLinOk = false;
+        savescum.always("s3_adv_conc_lin_realtime", false, {
+          key,
+          node: r.nodeId,
+          reason: "Read returned 404 after confirmed PutObject completed!",
+        });
+      }
+      continue;
+    }
+    const obsW = writeBySeq.get(r.observedSeq);
+    if (!obsW) {
+      allLinOk = false;
+      savescum.always("s3_adv_conc_lin_realtime", false, {
+        key,
+        node: r.nodeId,
+        reason: "Read returned unknown seq never written!",
+        observedSeq: r.observedSeq,
+      });
+      continue;
+    }
+    const superseded = writes.some(
+      (w2) =>
+        w2.confirmed &&
+        w2.seq !== obsW.seq &&
+        w2.invokeNs > obsW.completeNs &&
+        w2.completeNs < r.invokeNs
+    );
+    if (superseded) {
+      allLinOk = false;
+      savescum.always("s3_adv_conc_lin_realtime", false, {
+        key,
+        node: r.nodeId,
+        observedSeq: r.observedSeq,
+        obsW,
+        readInvokeMs: r.invokeNs,
+        reason: "Stale read: observed write was strictly overwritten before read started!",
+      });
+    } else {
+      savescum.always("s3_adv_conc_lin_realtime", true, { key, node: r.nodeId });
+    }
+  }
+
+  if (allLinOk && reads.length >= 2) {
+    savescum.reachable("s3_adv_conc_storm_ok");
+    if (finalCommitted && new Set(reads.map((r) => r.nodeId)).size >= 2) {
+      savescum.reachable("s3_adv_conc_multinode_overlap_ok");
+    }
+  }
+}
+
+export async function doSelfCopyAndCasMultipart(): Promise<void> {
+  selfCopySeq += 1;
+  const selfKey = `adv-self/obj-${selfCopySeq}.txt`;
+  const casMpuKey = `adv-cas-mpu/race-${selfCopySeq}.bin`;
+  const body = `self-copy-payload-${selfCopySeq}`;
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+
+  try {
+    const put = await n1.client.send(
+      new PutObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: selfKey,
+        Body: body,
+        ContentType: "text/plain",
+        Metadata: { phase: "before" },
+        Tagging: "phase=before",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const etag = put.ETag;
+    if (etag) {
+      await n2.client.send(
+        new CopyObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: selfKey,
+          CopySource: `${DATA_BUCKET}/${selfKey}`,
+          CopySourceIfMatch: etag,
+          MetadataDirective: "REPLACE",
+          TaggingDirective: "REPLACE",
+          ContentType: "application/json",
+          CacheControl: "no-store",
+          Metadata: { phase: "after" },
+          Tagging: "phase=after",
+        }),
+        { abortSignal: abortSignal() }
+      );
+      const [got, tags] = await Promise.all([
+        n1.client.send(new GetObjectCommand({ Bucket: DATA_BUCKET, Key: selfKey }), { abortSignal: abortSignal() }),
+        n2.client.send(new GetObjectTaggingCommand({ Bucket: DATA_BUCKET, Key: selfKey }), { abortSignal: abortSignal() }),
+      ]);
+      const txt = (await got.Body?.transformToString()) ?? "";
+      const ok =
+        txt === body &&
+        got.ContentType === "application/json" &&
+        got.CacheControl === "no-store" &&
+        got.Metadata?.phase === "after" &&
+        tags.TagSet?.[0]?.Value === "after";
+      savescum.always("s3_adv_self_copy_replace_exact", ok, {
+        selfKey,
+        contentType: got.ContentType,
+        cacheControl: got.CacheControl,
+        metadata: got.Metadata,
+        tags: tags.TagSet,
+      });
+      if (ok) savescum.reachable("s3_adv_self_copy_ok");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("SelfCopy(adv)", n2, httpStatusOf(err), err);
+  }
+
+  const pool = activeNodes().slice(0, 3);
+  const prepared = await Promise.all(
+    pool.map(async (node, idx) => {
+      const partBody = Buffer.from(`CAS-MPU-WINNER|${casMpuKey}|node=${node.index}|idx=${idx}`, "utf8");
+      try {
+        const init = await node.client.send(
+          new CreateMultipartUploadCommand({ Bucket: DATA_BUCKET, Key: casMpuKey }),
+          { abortSignal: abortSignal() }
+        );
+        if (!init.UploadId) return null;
+        const up = await node.client.send(
+          new UploadPartCommand({
+            Bucket: DATA_BUCKET,
+            Key: casMpuKey,
+            UploadId: init.UploadId,
+            PartNumber: 1,
+            Body: partBody,
+          }),
+          { abortSignal: abortSignal() }
+        );
+        if (!up.ETag) return null;
+        return { node, uploadId: init.UploadId, etag: up.ETag, partBody };
+      } catch (err) {
+        assertAllowedHttpStatus("Prep(adv-cas-mpu)", node, httpStatusOf(err), err);
+        return null;
+      }
+    })
+  );
+  const ready = prepared.filter((x): x is NonNullable<typeof x> => x !== null);
+  if (ready.length < 2) return;
+
+  const outcomes = await Promise.all(
+    ready.map(async (item) => {
+      try {
+        const comp = await item.node.client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: DATA_BUCKET,
+            Key: casMpuKey,
+            UploadId: item.uploadId,
+            IfNoneMatch: "*",
+            MultipartUpload: { Parts: [{ PartNumber: 1, ETag: item.etag }] },
+          }),
+          { abortSignal: abortSignal() }
+        );
+        return { kind: "won" as const, item, compEtag: comp.ETag ?? "" };
+      } catch (err) {
+        const st = httpStatusOf(err);
+        assertAllowedHttpStatus("CompleteMultipart(adv-cas)", item.node, st, err);
+        return { kind: "lost" as const, item, status: st };
+      }
+    })
+  );
+
+  const winners = outcomes.filter((o) => o.kind === "won");
+  savescum.always("s3_adv_cas_mpu_unique_winner", winners.length <= 1, {
+    casMpuKey,
+    winnerCount: winners.length,
+    winners: winners.map((w) => w.item.node.nodeId),
+  });
+  for (const o of outcomes) {
+    if (o.kind === "lost" && o.status === 412) {
+      savescum.reachable("s3_adv_cas_mpu_412");
+    }
+  }
+  if (winners.length === 1) {
+    savescum.reachable("s3_adv_cas_mpu_won");
+    const win = winners[0]!;
+    const reader = pickNode(win.item.node.index);
+    try {
+      const got = await reader.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: casMpuKey }),
+        { abortSignal: abortSignal() }
+      );
+      const bytes = Buffer.from(await got.Body!.transformToByteArray());
+      savescum.always("s3_adv_cas_mpu_winner_exact", bytes.equals(win.item.partBody), {
+        node: reader.nodeId,
+        casMpuKey,
+      });
+    } catch (err) {
+      assertAllowedHttpStatus("GetObject(adv-cas-mpu)", reader, httpStatusOf(err), err);
+    }
+  }
+}

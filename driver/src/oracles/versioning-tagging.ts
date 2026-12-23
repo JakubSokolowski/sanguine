@@ -1,0 +1,716 @@
+import {
+  CopyObjectCommand,
+  CreateBucketCommand,
+  DeleteBucketCommand,
+  CreateMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
+  DeleteObjectCommand,
+  DeleteObjectTaggingCommand,
+  GetBucketVersioningCommand,
+  GetObjectCommand,
+  GetObjectTaggingCommand,
+  HeadObjectCommand,
+  ListObjectVersionsCommand,
+  PutBucketVersioningCommand,
+  PutObjectCommand,
+  PutObjectTaggingCommand,
+  UploadPartCopyCommand,
+} from "@aws-sdk/client-s3";
+import * as savescum from "@savescum/sdk";
+import { DATA_BUCKET, SUSPENDED_BUCKET, VERSIONED_BUCKET } from "../config";
+import { pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
+import { md5Etag } from "../crypto";
+import { abortSignal, assertAllowedHttpStatus, httpStatusOf } from "../http-raw";
+import { buildPayload } from "../payload";
+
+let verSeq = 0;
+let tagSeq = 0;
+let verUpcSeq = 0;
+let suspSeq = 0;
+let verBucketReady = false;
+let suspBucketReady = false;
+
+async function ensureVersionedBucket(node: NodeTarget): Promise<boolean> {
+  if (verBucketReady) return true;
+  try {
+    await node.client.send(new CreateBucketCommand({ Bucket: VERSIONED_BUCKET }), {
+      abortSignal: abortSignal(),
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("CreateBucket(ver)", node, st, err);
+    if (st !== 409) return false;
+  }
+  try {
+    await node.client.send(
+      new PutBucketVersioningCommand({
+        Bucket: VERSIONED_BUCKET,
+        VersioningConfiguration: { Status: "Enabled" },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const gv = await node.client.send(
+      new GetBucketVersioningCommand({ Bucket: VERSIONED_BUCKET }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_versioning_status_enabled", gv.Status === "Enabled", {
+      node: node.nodeId,
+      status: gv.Status ?? null,
+    });
+    if (gv.Status === "Enabled") {
+      verBucketReady = true;
+      savescum.reachable("s3_versioning_enabled_ok");
+      return true;
+    }
+    return false;
+  } catch (err) {
+    assertAllowedHttpStatus("Put/GetBucketVersioning", node, httpStatusOf(err), err);
+    return false;
+  }
+}
+
+export async function doBucketVersioningCheck(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  if (!(await ensureVersionedBucket(n1))) return;
+
+  verSeq += 1;
+  const key = `ver/obj-${verSeq}.dat`;
+  const body1 = buildPayload(key, verSeq * 10 + 1, 6);
+  const body2 = buildPayload(key, verSeq * 10 + 2, 10);
+
+  let v1: string | undefined;
+  let v2: string | undefined;
+  try {
+    const p1 = await n1.client.send(
+      new PutObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, Body: body1 }),
+      { abortSignal: abortSignal() }
+    );
+    v1 = p1.VersionId;
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(ver-v1)", n1, httpStatusOf(err), err);
+    return;
+  }
+  if (!v1 || v1 === "null") {
+    savescum.always("s3_versioning_generates_version_id", false, { node: n1.nodeId, key, v1: v1 ?? null });
+    return;
+  }
+
+  try {
+    const p2 = await n2.client.send(
+      new PutObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, Body: body2 }),
+      { abortSignal: abortSignal() }
+    );
+    v2 = p2.VersionId;
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(ver-v2)", n2, httpStatusOf(err), err);
+    return;
+  }
+  if (!v2 || v2 === "null") return;
+
+  savescum.always("s3_versioning_distinct_ids", v1 !== v2, { key, v1, v2 });
+  savescum.reachable("s3_versioning_put_ok");
+
+  // Cross-node GET of noncurrent v1 and current v2.
+  const n3 = pickNode(n2.index);
+  try {
+    const g1 = await n3.client.send(
+      new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, VersionId: v1 }),
+      { abortSignal: abortSignal() }
+    );
+    const t1 = (await g1.Body?.transformToString()) ?? "";
+    savescum.always("s3_versioning_get_exact", t1 === body1 && g1.VersionId === v1, {
+      node: n3.nodeId,
+      key,
+      wantVid: v1,
+      gotVid: g1.VersionId ?? null,
+    });
+    if (t1 === body1) savescum.reachable("s3_versioning_noncurrent_read_ok");
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(ver-v1)", n3, st, err);
+    if (st === 404) {
+      savescum.always("s3_versioning_noncurrent_durable", false, { node: n3.nodeId, key, v1 });
+    }
+  }
+
+  let dmVid: string | undefined;
+  try {
+    const dRes = await n1.client.send(
+      new DeleteObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    dmVid = dRes.VersionId;
+    savescum.always("s3_versioning_delete_creates_marker", dRes.DeleteMarker === true && !!dmVid, {
+      node: n1.nodeId,
+      key,
+      deleteMarker: dRes.DeleteMarker ?? null,
+      dmVid: dmVid ?? null,
+    });
+    if (dRes.DeleteMarker === true && dmVid) {
+      savescum.reachable("s3_versioning_delete_marker_created");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("DeleteObject(ver-dm)", n1, httpStatusOf(err), err);
+    return;
+  }
+  if (!dmVid) return;
+
+  try {
+    await n2.client.send(
+      new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_versioning_dm_hides_key", false, {
+      node: n2.nodeId,
+      key,
+      reason: "GET succeeded even though current version is a Delete Marker",
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(ver-dm-404)", n2, st, err);
+    if (st === 404) {
+      savescum.reachable("s3_versioning_dm_404_ok");
+    }
+  }
+
+  try {
+    const lv = await n2.client.send(
+      new ListObjectVersionsCommand({ Bucket: VERSIONED_BUCKET, Prefix: key }),
+      { abortSignal: abortSignal() }
+    );
+    const hasV1 = (lv.Versions ?? []).some((x) => x.Key === key && x.VersionId === v1);
+    const hasV2 = (lv.Versions ?? []).some((x) => x.Key === key && x.VersionId === v2);
+    const hasDm = (lv.DeleteMarkers ?? []).some((x) => x.Key === key && x.VersionId === dmVid && x.IsLatest === true);
+    savescum.always("s3_versioning_list_contains_all", hasV1 && hasV2 && hasDm, {
+      node: n2.nodeId,
+      key,
+      hasV1,
+      hasV2,
+      hasDm,
+    });
+    if (hasV1 && hasV2 && hasDm) {
+      savescum.reachable("s3_versioning_list_ok");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("ListObjectVersions", n2, httpStatusOf(err), err);
+  }
+
+  try {
+    await n1.client.send(new DeleteBucketCommand({ Bucket: VERSIONED_BUCKET }), {
+      abortSignal: abortSignal(),
+    });
+    savescum.always("s3_versioning_bucket_not_empty_enforced", false, { node: n1.nodeId });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("DeleteBucket(ver-nonempty)", n1, st, err);
+    if (st === 409) {
+      savescum.reachable("s3_versioning_bucket_not_empty_409");
+    }
+  }
+
+  try {
+    await n3.client.send(
+      new DeleteObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, VersionId: dmVid }),
+      { abortSignal: abortSignal() }
+    );
+  } catch (err) {
+    assertAllowedHttpStatus("DeleteObject(ver-remove-dm)", n3, httpStatusOf(err), err);
+    return;
+  }
+
+  try {
+    const gRestored = await n1.client.send(
+      new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    const txt = (await gRestored.Body?.transformToString()) ?? "";
+    const ok = txt === body2 && gRestored.VersionId === v2;
+    savescum.always("s3_versioning_dm_restore_exact", ok, {
+      node: n1.nodeId,
+      key,
+      gotVid: gRestored.VersionId ?? null,
+      wantVid: v2,
+    });
+    if (ok) savescum.reachable("s3_versioning_dm_restored_ok");
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(ver-restored)", n1, st, err);
+    if (st === 404) {
+      savescum.always("s3_versioning_dm_restore_durable", false, { node: n1.nodeId, key, v2 });
+    }
+  }
+}
+
+export async function doObjectTaggingCheck(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  const useVersioned = await ensureVersionedBucket(n1);
+  const bucket = useVersioned ? VERSIONED_BUCKET : DATA_BUCKET;
+
+  tagSeq += 1;
+  const key = `tags/obj-${tagSeq}.txt`;
+  let vid: string | undefined;
+
+  try {
+    const put = await n1.client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: `tagged-payload-${tagSeq}`,
+        Tagging: "env=chaos&tier=hot",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    vid = put.VersionId;
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(tagging)", n1, httpStatusOf(err), err);
+    return;
+  }
+
+  // Verify GetObjectTagging & HeadObject x-amz-tagging-count on a different node.
+  try {
+    const gt = await n2.client.send(
+      new GetObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
+      { abortSignal: abortSignal() }
+    );
+    const map = new Map((gt.TagSet ?? []).map((t) => [t.Key ?? "", t.Value ?? ""]));
+    const ok = map.size === 2 && map.get("env") === "chaos" && map.get("tier") === "hot";
+    savescum.always("s3_tagging_roundtrip_exact", ok, {
+      node: n2.nodeId,
+      key,
+      tags: gt.TagSet ?? [],
+    });
+    if (ok) savescum.reachable("s3_tagging_put_get_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("GetObjectTagging", n2, httpStatusOf(err), err);
+  }
+
+  // Update tags via PutObjectTagging.
+  try {
+    await n2.client.send(
+      new PutObjectTaggingCommand({
+        Bucket: bucket,
+        Key: key,
+        VersionId: vid,
+        Tagging: { TagSet: [{ Key: "env", Value: "updated" }] },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const gt2 = await n1.client.send(
+      new GetObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
+      { abortSignal: abortSignal() }
+    );
+    const ok =
+      (gt2.TagSet ?? []).length === 1 &&
+      gt2.TagSet?.[0]?.Key === "env" &&
+      gt2.TagSet?.[0]?.Value === "updated";
+    savescum.always("s3_tagging_update_exact", ok, {
+      node: n1.nodeId,
+      key,
+      tags: gt2.TagSet ?? [],
+    });
+    if (ok) savescum.reachable("s3_tagging_updated_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("PutObjectTagging", n2, httpStatusOf(err), err);
+  }
+
+  try {
+    await n1.client.send(
+      new PutObjectTaggingCommand({
+        Bucket: bucket,
+        Key: key,
+        VersionId: vid,
+        Tagging: {
+          TagSet: Array.from({ length: 11 }, (_, idx) => ({ Key: `k${idx}`, Value: `v${idx}` })),
+        },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_tagging_invalid_rejected", false, { node: n1.nodeId, key });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("PutObjectTagging(invalid)", n1, st, err);
+    if (st === 400) savescum.reachable("s3_tagging_invalid_400_ok");
+  }
+
+  // DeleteObjectTagging clears tags cleanly.
+  try {
+    await n1.client.send(
+      new DeleteObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
+      { abortSignal: abortSignal() }
+    );
+    const gt3 = await n2.client.send(
+      new GetObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
+      { abortSignal: abortSignal() }
+    );
+    const ok = (gt3.TagSet ?? []).length === 0;
+    savescum.always("s3_tagging_delete_exact", ok, {
+      node: n2.nodeId,
+      key,
+      tags: gt3.TagSet ?? [],
+    });
+    if (ok) savescum.reachable("s3_tagging_deleted_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("DeleteObjectTagging", n1, httpStatusOf(err), err);
+  }
+}
+
+export async function doVersioningCopyMetaStorm(): Promise<void> {
+  const [n1, n2, n3] = pickThreeNodes();
+  if (!(await ensureVersionedBucket(n1))) return;
+
+  verUpcSeq += 1;
+  const srcKey = `adv-ver/src-${verUpcSeq}.bin`;
+  const dstKey = `adv-ver/assembled-${verUpcSeq}.bin`;
+  const v1Buf = Buffer.from(`V1-${verUpcSeq}-`.repeat(512), "utf8").subarray(0, 4096);
+  const v2Buf = Buffer.from(`V2-${verUpcSeq}-`.repeat(512), "utf8").subarray(0, 4096);
+  const v3Buf = Buffer.from(`V3-${verUpcSeq}-`.repeat(512), "utf8").subarray(0, 4096);
+
+  let v1Id: string | undefined;
+  let v2Id: string | undefined;
+  try {
+    const p1 = await n1.client.send(
+      new PutObjectCommand({
+        Bucket: VERSIONED_BUCKET,
+        Key: srcKey,
+        Body: v1Buf,
+        Metadata: { gen: "v1", run: String(verUpcSeq) },
+        Tagging: "gen=v1",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    v1Id = p1.VersionId;
+    const p2 = await n2.client.send(
+      new PutObjectCommand({
+        Bucket: VERSIONED_BUCKET,
+        Key: srcKey,
+        Body: v2Buf,
+        Metadata: { gen: "v2", run: String(verUpcSeq) },
+        Tagging: "gen=v2",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    v2Id = p2.VersionId;
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(adv-ver-setup)", n1, httpStatusOf(err), err);
+    return;
+  }
+  if (!v1Id || !v2Id) return;
+
+  let uploadId: string | undefined;
+  try {
+    const init = await n3.client.send(
+      new CreateMultipartUploadCommand({
+        Bucket: VERSIONED_BUCKET,
+        Key: dstKey,
+        Metadata: { assembled: "cross-version" },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    uploadId = init.UploadId;
+  } catch (err) {
+    assertAllowedHttpStatus("CreateMultipartUpload(adv-ver-upc)", n3, httpStatusOf(err), err);
+    return;
+  }
+  if (!uploadId) return;
+
+  // CONCURRENTLY run 3 cross-version UploadPartCopy calls (v1[0..2047], v2[1024..4095], v1[2048..4095])
+  const [c1Res, c2Res, c3Res, dmRes] = await Promise.all([
+    n1.client
+      .send(
+        new UploadPartCopyCommand({
+          Bucket: VERSIONED_BUCKET,
+          Key: dstKey,
+          UploadId: uploadId,
+          PartNumber: 1,
+          CopySource: `${VERSIONED_BUCKET}/${srcKey}?versionId=${v1Id}`,
+          CopySourceRange: "bytes=0-2047",
+        }),
+        { abortSignal: abortSignal() }
+      )
+      .catch((err) => {
+        assertAllowedHttpStatus("UploadPartCopy(adv-ver-1)", n1, httpStatusOf(err), err);
+        return null;
+      }),
+    n2.client
+      .send(
+        new UploadPartCopyCommand({
+          Bucket: VERSIONED_BUCKET,
+          Key: dstKey,
+          UploadId: uploadId,
+          PartNumber: 2,
+          CopySource: `${VERSIONED_BUCKET}/${srcKey}?versionId=${v2Id}`,
+          CopySourceRange: "bytes=1024-4095",
+        }),
+        { abortSignal: abortSignal() }
+      )
+      .catch((err) => {
+        assertAllowedHttpStatus("UploadPartCopy(adv-ver-2)", n2, httpStatusOf(err), err);
+        return null;
+      }),
+    n3.client
+      .send(
+        new UploadPartCopyCommand({
+          Bucket: VERSIONED_BUCKET,
+          Key: dstKey,
+          UploadId: uploadId,
+          PartNumber: 3,
+          CopySource: `${VERSIONED_BUCKET}/${srcKey}?versionId=${v1Id}`,
+          CopySourceRange: "bytes=2048-4095",
+        }),
+        { abortSignal: abortSignal() }
+      )
+      .catch((err) => {
+        assertAllowedHttpStatus("UploadPartCopy(adv-ver-3)", n3, httpStatusOf(err), err);
+        return null;
+      }),
+    n2.client
+      .send(new DeleteObjectCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey }), {
+        abortSignal: abortSignal(),
+      })
+      .catch((err) => {
+        assertAllowedHttpStatus("DeleteObject(adv-ver-dm)", n2, httpStatusOf(err), err);
+        return null;
+      }),
+  ]);
+
+  const et1 = c1Res?.CopyPartResult?.ETag;
+  const et2 = c2Res?.CopyPartResult?.ETag;
+  const et3 = c3Res?.CopyPartResult?.ETag;
+  if (et1 && et2 && et3) {
+    try {
+      await n1.client.send(
+        new CompleteMultipartUploadCommand({
+          Bucket: VERSIONED_BUCKET,
+          Key: dstKey,
+          UploadId: uploadId,
+          MultipartUpload: {
+            Parts: [
+              { PartNumber: 1, ETag: et1 },
+              { PartNumber: 2, ETag: et2 },
+              { PartNumber: 3, ETag: et3 },
+            ],
+          },
+        }),
+        { abortSignal: abortSignal() }
+      );
+      const wantP1 = v1Buf.subarray(0, 2048);
+      const wantP2 = v2Buf.subarray(1024, 4096);
+      const wantP3 = v1Buf.subarray(2048, 4096);
+      const wantFull = Buffer.concat([wantP1, wantP2, wantP3]);
+
+      const fullGot = await n2.client.send(
+        new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: dstKey }),
+        { abortSignal: abortSignal() }
+      );
+      const fullBytes = Buffer.from(await fullGot.Body!.transformToByteArray());
+      const fullOk = fullBytes.equals(wantFull) && fullGot.Metadata?.assembled === "cross-version";
+      savescum.always("s3_adv_ver_upc_assembled_exact", fullOk, {
+        node: n2.nodeId,
+        dstKey,
+        gotLen: fullBytes.length,
+        wantLen: wantFull.length,
+      });
+
+      const p2Got = await n3.client.send(
+        new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: dstKey, PartNumber: 2 }),
+        { abortSignal: abortSignal() }
+      );
+      const p2Bytes = Buffer.from(await p2Got.Body!.transformToByteArray());
+      const p3Head = await n1.client.send(
+        new HeadObjectCommand({ Bucket: VERSIONED_BUCKET, Key: dstKey, PartNumber: 3 }),
+        { abortSignal: abortSignal() }
+      );
+      const partsOk =
+        p2Bytes.equals(wantP2) &&
+        p2Got.PartsCount === 3 &&
+        p3Head.ContentLength === wantP3.length &&
+        p3Head.PartsCount === 3;
+      savescum.always("s3_adv_ver_upc_parts_exact", partsOk, {
+        node: n3.nodeId,
+        dstKey,
+        p2Len: p2Bytes.length,
+        p2PartsCount: p2Got.PartsCount ?? null,
+        p3Len: p3Head.ContentLength ?? null,
+        p3PartsCount: p3Head.PartsCount ?? null,
+      });
+      if (fullOk && partsOk) {
+        savescum.reachable("s3_adv_ver_upc_cross_version_ok");
+      }
+    } catch (err) {
+      assertAllowedHttpStatus("Complete/Get(adv-ver-upc)", n1, httpStatusOf(err), err);
+    }
+  }
+
+  try {
+    const p3 = await n3.client.send(
+      new PutObjectCommand({
+        Bucket: VERSIONED_BUCKET,
+        Key: srcKey,
+        Body: v3Buf,
+        Metadata: { gen: "v3", run: String(verUpcSeq) },
+        Tagging: "gen=v3",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const v3Id = p3.VersionId;
+    if (v3Id) {
+      const [g1, g2, g3, t1, t2] = await Promise.all([
+        n1.client.send(new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v1Id }), { abortSignal: abortSignal() }),
+        n2.client.send(new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v2Id }), { abortSignal: abortSignal() }),
+        n3.client.send(new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v3Id }), { abortSignal: abortSignal() }),
+        n2.client.send(new GetObjectTaggingCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v1Id }), { abortSignal: abortSignal() }),
+        n3.client.send(new GetObjectTaggingCommand({ Bucket: VERSIONED_BUCKET, Key: srcKey, VersionId: v2Id }), { abortSignal: abortSignal() }),
+      ]);
+      const b1 = Buffer.from(await g1.Body!.transformToByteArray());
+      const b2 = Buffer.from(await g2.Body!.transformToByteArray());
+      const b3 = Buffer.from(await g3.Body!.transformToByteArray());
+      const isoOk =
+        b1.equals(v1Buf) &&
+        b2.equals(v2Buf) &&
+        b3.equals(v3Buf) &&
+        g1.Metadata?.gen === "v1" &&
+        g2.Metadata?.gen === "v2" &&
+        g3.Metadata?.gen === "v3" &&
+        t1.TagSet?.[0]?.Value === "v1" &&
+        t2.TagSet?.[0]?.Value === "v2";
+      savescum.always("s3_adv_ver_isolation_exact", isoOk, {
+        srcKey,
+        dmCreated: !!dmRes?.DeleteMarker,
+        m1: g1.Metadata,
+        m2: g2.Metadata,
+        m3: g3.Metadata,
+      });
+      if (isoOk) savescum.reachable("s3_adv_ver_isolation_ok");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("Verify(adv-ver-isolation)", n3, httpStatusOf(err), err);
+  }
+}
+
+async function ensureSuspendedBucket(node: NodeTarget): Promise<boolean> {
+  if (suspBucketReady) return true;
+  try {
+    await node.client.send(new CreateBucketCommand({ Bucket: SUSPENDED_BUCKET }), {
+      abortSignal: abortSignal(),
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("CreateBucket(susp)", node, st, err);
+    if (st !== 409) return false;
+  }
+  suspBucketReady = true;
+  return true;
+}
+
+export async function doSuspendedVersioningGauntlet(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  if (!(await ensureSuspendedBucket(n1))) return;
+
+  suspSeq += 1;
+  const key = `susp/k ${suspSeq}+x.txt`;
+  const v1Body = `enabled-v1-${suspSeq}`;
+  const nullBody1 = `suspended-null-1-${suspSeq}`;
+  const nullBody2 = `suspended-null-2-${suspSeq}`;
+
+  try {
+    // 1. Enabled -> write v1
+    await n1.client.send(
+      new PutBucketVersioningCommand({
+        Bucket: SUSPENDED_BUCKET,
+        VersioningConfiguration: { Status: "Enabled" },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const p1 = await n1.client.send(
+      new PutObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, Body: v1Body }),
+      { abortSignal: abortSignal() }
+    );
+    const v1Id = p1.VersionId;
+    if (!v1Id || v1Id === "null") return;
+
+    await n2.client.send(
+      new PutBucketVersioningCommand({
+        Bucket: SUSPENDED_BUCKET,
+        VersioningConfiguration: { Status: "Suspended" },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    await n2.client.send(
+      new PutObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, Body: nullBody1 }),
+      { abortSignal: abortSignal() }
+    );
+    await n1.client.send(
+      new PutObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, Body: nullBody2 }),
+      { abortSignal: abortSignal() }
+    );
+
+    const [gCur, gV1] = await Promise.all([
+      n2.client.send(new GetObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key }), { abortSignal: abortSignal() }),
+      n1.client.send(new GetObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, VersionId: v1Id }), { abortSignal: abortSignal() }),
+    ]);
+    const curTxt = (await gCur.Body?.transformToString()) ?? "";
+    const v1Txt = (await gV1.Body?.transformToString()) ?? "";
+    const nullOk = curTxt === nullBody2 && gCur.VersionId === "null" && v1Txt === v1Body;
+    savescum.always("s3_adv_susp_null_replaces_null_keeps_v1", nullOk, {
+      key,
+      curVid: gCur.VersionId,
+      v1Id,
+    });
+
+    const del = await n2.client.send(
+      new DeleteObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    const gV1After = await n1.client.send(
+      new GetObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key, VersionId: v1Id }),
+      { abortSignal: abortSignal() }
+    );
+    const v1AfterTxt = (await gV1After.Body?.transformToString()) ?? "";
+    const dmOk = del.DeleteMarker === true && del.VersionId === "null" && v1AfterTxt === v1Body;
+    savescum.always("s3_adv_susp_dm_null_keeps_v1", dmOk, {
+      key,
+      delDm: del.DeleteMarker,
+      delVid: del.VersionId,
+    });
+    if (nullOk && dmOk) savescum.reachable("s3_adv_susp_versioning_ok");
+
+    let keyMarker: string | undefined;
+    let vidMarker: string | undefined;
+    let foundV1 = false;
+    let foundNullDm = false;
+    for (let page = 0; page < 8; page++) {
+      const lv = await n2.client.send(
+        new ListObjectVersionsCommand({
+          Bucket: SUSPENDED_BUCKET,
+          Prefix: key,
+          MaxKeys: 1,
+          EncodingType: "url",
+          KeyMarker: keyMarker,
+          VersionIdMarker: vidMarker,
+        }),
+        { abortSignal: abortSignal() }
+      );
+      for (const v of lv.Versions ?? []) {
+        if (v.VersionId === v1Id) foundV1 = true;
+      }
+      for (const dm of lv.DeleteMarkers ?? []) {
+        if (dm.VersionId === "null" && dm.IsLatest) foundNullDm = true;
+      }
+      if (!lv.IsTruncated) break;
+      keyMarker = lv.NextKeyMarker ? decodeURIComponent(lv.NextKeyMarker) : undefined;
+      vidMarker = lv.NextVersionIdMarker;
+    }
+    const pagOk = foundV1 && foundNullDm;
+    savescum.always("s3_adv_susp_list_versions_paginated_exact", pagOk, {
+      key,
+      foundV1,
+      foundNullDm,
+    });
+    if (pagOk) savescum.reachable("s3_adv_susp_list_paginated_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("SuspendedGauntlet(adv)", n1, httpStatusOf(err), err);
+  }
+}

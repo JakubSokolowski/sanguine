@@ -9,14 +9,22 @@ import {
   DeleteBucketCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
+  DeleteObjectTaggingCommand,
+  GetBucketLifecycleConfigurationCommand,
+  GetBucketVersioningCommand,
   GetObjectCommand,
+  GetObjectTaggingCommand,
   HeadBucketCommand,
   HeadObjectCommand,
   ListBucketsCommand,
   ListMultipartUploadsCommand,
   ListObjectsV2Command,
+  ListObjectVersionsCommand,
   ListPartsCommand,
+  PutBucketLifecycleConfigurationCommand,
+  PutBucketVersioningCommand,
   PutObjectCommand,
+  PutObjectTaggingCommand,
   S3Client,
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
@@ -60,6 +68,8 @@ const LARGE_TIMEOUT_MS = Number(process.env.DRIVER_LARGE_TIMEOUT_MS ?? "6000");
 
 const DATA_BUCKET = "sanguine-data";
 const EPHEM_BUCKET = "sanguine-ephem";
+const VERSIONED_BUCKET = "sanguine-ver";
+const LIFECYCLE_BUCKET = "sanguine-lc";
 const SENTINEL_KEY = "sentinel/keep.txt";
 const SENTINEL_BODY = "sanguine-data-bucket-guard";
 const KEY_SLOTS = 8;
@@ -382,6 +392,7 @@ interface HealthzInfo {
   voterCount?: number;
   isJoint?: boolean;
   jointConfigsCommitted?: number;
+  lifecycleExpired?: number;
 }
 
 async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true): Promise<HealthzInfo> {
@@ -420,6 +431,7 @@ async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true):
       voter_count?: unknown;
       is_joint?: unknown;
       joint_configs_committed?: unknown;
+      lifecycle_expired?: unknown;
     };
     const valid =
       body.status === "ok" &&
@@ -451,8 +463,13 @@ async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true):
       isJoint: typeof body.is_joint === "boolean" ? body.is_joint : false,
       jointConfigsCommitted:
         typeof body.joint_configs_committed === "number" ? body.joint_configs_committed : 0,
+      lifecycleExpired:
+        typeof body.lifecycle_expired === "number" ? body.lifecycle_expired : 0,
     };
     if (valid && recordPostSetupAssertions) {
+      if ((info.lifecycleExpired ?? 0) > 0) {
+        savescum.reachable("s3_lifecycle_sweeper_expired");
+      }
       if ((info.ecEncoded ?? 0) > 0) {
         savescum.reachable("ec_object_committed");
       }
@@ -591,7 +608,13 @@ let copySeq = 0;
 let batchSeq = 0;
 let churnSeq = 0;
 let gcRaceSeq = 0;
+let verSeq = 0;
+let tagSeq = 0;
+let lcSeq = 0;
 let largeDone = false;
+let verBucketReady = false;
+let lcBucketReady = false;
+let lcPending: { expKey: string; keepKey: string; ncKey: string; ncV1: string; ncV2: string; ncV2Body: string } | null = null;
 let ephemExists: "absent" | "present" | "indeterminate" = "absent";
 let lastLeaderSeen: number | null = null;
 // Tracks active Raft voters (starts as {1, 2, 3}; expands/rotates live across {1, 2, 3, 4}!).
@@ -867,7 +890,7 @@ async function doListObjectsAndVerify(node: NodeTarget): Promise<void> {
         });
       }
     }
-    savescum.reachable("s3_list_v2_consistent");
+    savescum.reachable("s3_list_v2_ok");
   } catch (err) {
     const status = httpStatusOf(err);
     assertAllowedHttpStatus("ListObjectsV2", node, status, err);
@@ -1090,7 +1113,7 @@ async function doConditionalCasRace(): Promise<void> {
       const status = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(IfNoneMatch)", reader, status, err);
       if (status === 304) {
-        savescum.reachable("s3_conditional_get_304");
+        savescum.reachable("s3_conditional_get_304_ok");
       } else if (status !== undefined && status !== 503 && !isClockSkewError(err)) {
         savescum.always("s3_conditional_get_304", false, {
           key,
@@ -1945,7 +1968,7 @@ async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
         preview: text.slice(0, 240),
       });
       if (valid) {
-        savescum.reachable("metrics_endpoint_valid");
+        savescum.reachable("metrics_endpoint_scraped");
       }
     } else {
       savescum.always("metrics_no_5xx", res.status < 500, {
@@ -2276,6 +2299,544 @@ async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<void> {
 }
 
 // ============================================================================
+// Milestone 6 Oracles: Bucket Versioning, Delete Markers, Object Tagging,
+// and Raft-Replicated Bucket Lifecycle Expiration + GC Reclamation
+// ============================================================================
+
+async function ensureVersionedBucket(node: NodeTarget): Promise<boolean> {
+  if (verBucketReady) return true;
+  try {
+    await node.client.send(new CreateBucketCommand({ Bucket: VERSIONED_BUCKET }), {
+      abortSignal: abortSignal(),
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("CreateBucket(ver)", node, st, err);
+    if (st !== 409) return false;
+  }
+  try {
+    await node.client.send(
+      new PutBucketVersioningCommand({
+        Bucket: VERSIONED_BUCKET,
+        VersioningConfiguration: { Status: "Enabled" },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const gv = await node.client.send(
+      new GetBucketVersioningCommand({ Bucket: VERSIONED_BUCKET }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_versioning_status_enabled", gv.Status === "Enabled", {
+      node: node.nodeId,
+      status: gv.Status ?? null,
+    });
+    if (gv.Status === "Enabled") {
+      verBucketReady = true;
+      savescum.reachable("s3_versioning_enabled_ok");
+      return true;
+    }
+    return false;
+  } catch (err) {
+    assertAllowedHttpStatus("Put/GetBucketVersioning", node, httpStatusOf(err), err);
+    return false;
+  }
+}
+
+async function doBucketVersioningCheck(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  if (!(await ensureVersionedBucket(n1))) return;
+
+  verSeq += 1;
+  const key = `ver/obj-${verSeq}.dat`;
+  const body1 = buildPayload(key, verSeq * 10 + 1, 6);
+  const body2 = buildPayload(key, verSeq * 10 + 2, 10);
+
+  let v1: string | undefined;
+  let v2: string | undefined;
+  try {
+    const p1 = await n1.client.send(
+      new PutObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, Body: body1 }),
+      { abortSignal: abortSignal() }
+    );
+    v1 = p1.VersionId;
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(ver-v1)", n1, httpStatusOf(err), err);
+    return;
+  }
+  if (!v1 || v1 === "null") {
+    savescum.always("s3_versioning_generates_version_id", false, { node: n1.nodeId, key, v1: v1 ?? null });
+    return;
+  }
+
+  try {
+    const p2 = await n2.client.send(
+      new PutObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, Body: body2 }),
+      { abortSignal: abortSignal() }
+    );
+    v2 = p2.VersionId;
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(ver-v2)", n2, httpStatusOf(err), err);
+    return;
+  }
+  if (!v2 || v2 === "null") return;
+
+  savescum.always("s3_versioning_distinct_ids", v1 !== v2, { key, v1, v2 });
+  savescum.reachable("s3_versioning_put_ok");
+
+  // Cross-node GET of noncurrent v1 and current v2.
+  const n3 = pickNode(n2.index);
+  try {
+    const g1 = await n3.client.send(
+      new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, VersionId: v1 }),
+      { abortSignal: abortSignal() }
+    );
+    const t1 = (await g1.Body?.transformToString()) ?? "";
+    savescum.always("s3_versioning_get_exact", t1 === body1 && g1.VersionId === v1, {
+      node: n3.nodeId,
+      key,
+      wantVid: v1,
+      gotVid: g1.VersionId ?? null,
+    });
+    if (t1 === body1) savescum.reachable("s3_versioning_noncurrent_read_ok");
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(ver-v1)", n3, st, err);
+    if (st === 404) {
+      savescum.always("s3_versioning_noncurrent_durable", false, { node: n3.nodeId, key, v1 });
+    }
+  }
+
+  // Delete without VersionId -> inserts Delete Marker!
+  let dmVid: string | undefined;
+  try {
+    const dRes = await n1.client.send(
+      new DeleteObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    dmVid = dRes.VersionId;
+    savescum.always("s3_versioning_delete_creates_marker", dRes.DeleteMarker === true && !!dmVid, {
+      node: n1.nodeId,
+      key,
+      deleteMarker: dRes.DeleteMarker ?? null,
+      dmVid: dmVid ?? null,
+    });
+    if (dRes.DeleteMarker === true && dmVid) {
+      savescum.reachable("s3_versioning_delete_marker_created");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("DeleteObject(ver-dm)", n1, httpStatusOf(err), err);
+    return;
+  }
+  if (!dmVid) return;
+
+  // GET without VersionId MUST return 404 NoSuchKey while Delete Marker is latest!
+  try {
+    await n2.client.send(
+      new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_versioning_dm_hides_key", false, {
+      node: n2.nodeId,
+      key,
+      reason: "GET succeeded even though current version is a Delete Marker",
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(ver-dm-404)", n2, st, err);
+    if (st === 404) {
+      savescum.reachable("s3_versioning_dm_404_ok");
+    }
+  }
+
+  // ListObjectVersions must include v1, v2, and the Delete Marker!
+  try {
+    const lv = await n2.client.send(
+      new ListObjectVersionsCommand({ Bucket: VERSIONED_BUCKET, Prefix: key }),
+      { abortSignal: abortSignal() }
+    );
+    const hasV1 = (lv.Versions ?? []).some((x) => x.Key === key && x.VersionId === v1);
+    const hasV2 = (lv.Versions ?? []).some((x) => x.Key === key && x.VersionId === v2);
+    const hasDm = (lv.DeleteMarkers ?? []).some((x) => x.Key === key && x.VersionId === dmVid && x.IsLatest === true);
+    savescum.always("s3_versioning_list_contains_all", hasV1 && hasV2 && hasDm, {
+      node: n2.nodeId,
+      key,
+      hasV1,
+      hasV2,
+      hasDm,
+    });
+    if (hasV1 && hasV2 && hasDm) {
+      savescum.reachable("s3_versioning_list_ok");
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("ListObjectVersions", n2, httpStatusOf(err), err);
+  }
+
+  // DeleteBucket on non-empty versioned bucket MUST fail with 409!
+  try {
+    await n1.client.send(new DeleteBucketCommand({ Bucket: VERSIONED_BUCKET }), {
+      abortSignal: abortSignal(),
+    });
+    savescum.always("s3_versioning_bucket_not_empty_enforced", false, { node: n1.nodeId });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("DeleteBucket(ver-nonempty)", n1, st, err);
+    if (st === 409) {
+      savescum.reachable("s3_versioning_bucket_not_empty_409");
+    }
+  }
+
+  // Permanently delete the Delete Marker -> MUST restore v2 as current immediately!
+  try {
+    await n3.client.send(
+      new DeleteObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, VersionId: dmVid }),
+      { abortSignal: abortSignal() }
+    );
+  } catch (err) {
+    assertAllowedHttpStatus("DeleteObject(ver-remove-dm)", n3, httpStatusOf(err), err);
+    return;
+  }
+
+  try {
+    const gRestored = await n1.client.send(
+      new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    const txt = (await gRestored.Body?.transformToString()) ?? "";
+    const ok = txt === body2 && gRestored.VersionId === v2;
+    savescum.always("s3_versioning_dm_restore_exact", ok, {
+      node: n1.nodeId,
+      key,
+      gotVid: gRestored.VersionId ?? null,
+      wantVid: v2,
+    });
+    if (ok) savescum.reachable("s3_versioning_dm_restored_ok");
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(ver-restored)", n1, st, err);
+    if (st === 404) {
+      savescum.always("s3_versioning_dm_restore_durable", false, { node: n1.nodeId, key, v2 });
+    }
+  }
+}
+
+async function doObjectTaggingCheck(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  const useVersioned = await ensureVersionedBucket(n1);
+  const bucket = useVersioned ? VERSIONED_BUCKET : DATA_BUCKET;
+
+  tagSeq += 1;
+  const key = `tags/obj-${tagSeq}.txt`;
+  let vid: string | undefined;
+
+  try {
+    const put = await n1.client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: `tagged-payload-${tagSeq}`,
+        Tagging: "env=chaos&tier=hot",
+      }),
+      { abortSignal: abortSignal() }
+    );
+    vid = put.VersionId;
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(tagging)", n1, httpStatusOf(err), err);
+    return;
+  }
+
+  // Verify GetObjectTagging & HeadObject x-amz-tagging-count on a different node.
+  try {
+    const gt = await n2.client.send(
+      new GetObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
+      { abortSignal: abortSignal() }
+    );
+    const map = new Map((gt.TagSet ?? []).map((t) => [t.Key ?? "", t.Value ?? ""]));
+    const ok = map.size === 2 && map.get("env") === "chaos" && map.get("tier") === "hot";
+    savescum.always("s3_tagging_roundtrip_exact", ok, {
+      node: n2.nodeId,
+      key,
+      tags: gt.TagSet ?? [],
+    });
+    if (ok) savescum.reachable("s3_tagging_put_get_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("GetObjectTagging", n2, httpStatusOf(err), err);
+  }
+
+  // Update tags via PutObjectTagging.
+  try {
+    await n2.client.send(
+      new PutObjectTaggingCommand({
+        Bucket: bucket,
+        Key: key,
+        VersionId: vid,
+        Tagging: { TagSet: [{ Key: "env", Value: "updated" }] },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const gt2 = await n1.client.send(
+      new GetObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
+      { abortSignal: abortSignal() }
+    );
+    const ok =
+      (gt2.TagSet ?? []).length === 1 &&
+      gt2.TagSet?.[0]?.Key === "env" &&
+      gt2.TagSet?.[0]?.Value === "updated";
+    savescum.always("s3_tagging_update_exact", ok, {
+      node: n1.nodeId,
+      key,
+      tags: gt2.TagSet ?? [],
+    });
+    if (ok) savescum.reachable("s3_tagging_updated_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("PutObjectTagging", n2, httpStatusOf(err), err);
+  }
+
+  // >10 tags MUST be rejected with 400 InvalidTag!
+  try {
+    await n1.client.send(
+      new PutObjectTaggingCommand({
+        Bucket: bucket,
+        Key: key,
+        VersionId: vid,
+        Tagging: {
+          TagSet: Array.from({ length: 11 }, (_, idx) => ({ Key: `k${idx}`, Value: `v${idx}` })),
+        },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always("s3_tagging_invalid_rejected", false, { node: n1.nodeId, key });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("PutObjectTagging(invalid)", n1, st, err);
+    if (st === 400) savescum.reachable("s3_tagging_invalid_400_ok");
+  }
+
+  // DeleteObjectTagging clears tags cleanly.
+  try {
+    await n1.client.send(
+      new DeleteObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
+      { abortSignal: abortSignal() }
+    );
+    const gt3 = await n2.client.send(
+      new GetObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
+      { abortSignal: abortSignal() }
+    );
+    const ok = (gt3.TagSet ?? []).length === 0;
+    savescum.always("s3_tagging_delete_exact", ok, {
+      node: n2.nodeId,
+      key,
+      tags: gt3.TagSet ?? [],
+    });
+    if (ok) savescum.reachable("s3_tagging_deleted_ok");
+  } catch (err) {
+    assertAllowedHttpStatus("DeleteObjectTagging", n1, httpStatusOf(err), err);
+  }
+}
+
+async function ensureLifecycleBucket(node: NodeTarget): Promise<boolean> {
+  if (lcBucketReady) return true;
+  try {
+    await node.client.send(new CreateBucketCommand({ Bucket: LIFECYCLE_BUCKET }), {
+      abortSignal: abortSignal(),
+    });
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("CreateBucket(lc)", node, st, err);
+    if (st !== 409) return false;
+  }
+  try {
+    await node.client.send(
+      new PutBucketVersioningCommand({
+        Bucket: LIFECYCLE_BUCKET,
+        VersioningConfiguration: { Status: "Enabled" },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    await node.client.send(
+      new PutBucketLifecycleConfigurationCommand({
+        Bucket: LIFECYCLE_BUCKET,
+        LifecycleConfiguration: {
+          Rules: [
+            {
+              ID: "expire-tagged-past-date",
+              Status: "Enabled",
+              Filter: {
+                And: {
+                  Prefix: "exp/",
+                  Tags: [{ Key: "ttl", Value: "now" }],
+                },
+              },
+              Expiration: { Date: new Date("2020-01-01T00:00:00Z") },
+            },
+            {
+              ID: "expire-noncurrent-fast",
+              Status: "Enabled",
+              Filter: { Prefix: "nc/" },
+              NoncurrentVersionExpiration: { NoncurrentDays: 1 },
+            },
+            {
+              ID: "abort-mpu-fast",
+              Status: "Enabled",
+              Filter: { Prefix: "mpu/" },
+              AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
+            },
+          ],
+        },
+      }),
+      { abortSignal: abortSignal() }
+    );
+    const glc = await node.client.send(
+      new GetBucketLifecycleConfigurationCommand({ Bucket: LIFECYCLE_BUCKET }),
+      { abortSignal: abortSignal() }
+    );
+    const ok = (glc.Rules ?? []).length === 3;
+    savescum.always("s3_lifecycle_config_roundtrip", ok, {
+      node: node.nodeId,
+      ruleCount: (glc.Rules ?? []).length,
+    });
+    if (ok) {
+      lcBucketReady = true;
+      savescum.reachable("s3_lifecycle_config_ok");
+      return true;
+    }
+    return false;
+  } catch (err) {
+    assertAllowedHttpStatus("Put/GetBucketLifecycle", node, httpStatusOf(err), err);
+    return false;
+  }
+}
+
+async function doBucketLifecycleCheck(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+  if (!(await ensureLifecycleBucket(n1))) return;
+
+  // If we have pending objects from an earlier round, verify expiration & preservation!
+  if (lcPending !== null) {
+    const p = lcPending;
+    let expGone = false;
+    let ncV1Gone = false;
+
+    try {
+      await n2.client.send(
+        new GetObjectCommand({ Bucket: LIFECYCLE_BUCKET, Key: p.expKey }),
+        { abortSignal: abortSignal() }
+      );
+    } catch (err) {
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("GetObject(lc-exp)", n2, st, err);
+      if (st === 404) {
+        expGone = true;
+        savescum.reachable("s3_lifecycle_current_expired_ok");
+      }
+    }
+
+    // Non-matching tagged keeper MUST NEVER be expired by the tag-filtered rule!
+    try {
+      const gk = await n1.client.send(
+        new GetObjectCommand({ Bucket: LIFECYCLE_BUCKET, Key: p.keepKey }),
+        { abortSignal: abortSignal() }
+      );
+      const kt = (await gk.Body?.transformToString()) ?? "";
+      savescum.always("s3_lifecycle_keeper_preserved", kt.startsWith("keep-"), {
+        node: n1.nodeId,
+        key: p.keepKey,
+      });
+    } catch (err) {
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("GetObject(lc-keep)", n1, st, err);
+      if (st === 404) {
+        savescum.always("s3_lifecycle_keeper_preserved", false, {
+          node: n1.nodeId,
+          key: p.keepKey,
+          reason: "Non-matching keeper object was wrongly expired!",
+        });
+      }
+    }
+
+    // Check noncurrent version expiration & latest version preservation.
+    try {
+      await n2.client.send(
+        new GetObjectCommand({ Bucket: LIFECYCLE_BUCKET, Key: p.ncKey, VersionId: p.ncV1 }),
+        { abortSignal: abortSignal() }
+      );
+    } catch (err) {
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("GetObject(lc-nc-v1)", n2, st, err);
+      if (st === 404) {
+        ncV1Gone = true;
+        savescum.reachable("s3_lifecycle_noncurrent_expired_ok");
+      }
+    }
+
+    try {
+      const gl = await n1.client.send(
+        new GetObjectCommand({ Bucket: LIFECYCLE_BUCKET, Key: p.ncKey }),
+        { abortSignal: abortSignal() }
+      );
+      const lt = (await gl.Body?.transformToString()) ?? "";
+      savescum.always("s3_lifecycle_noncurrent_preserved_latest", lt === p.ncV2Body && gl.VersionId === p.ncV2, {
+        node: n1.nodeId,
+        key: p.ncKey,
+        gotVid: gl.VersionId ?? null,
+        wantVid: p.ncV2,
+      });
+    } catch (err) {
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("GetObject(lc-nc-latest)", n1, st, err);
+      if (st === 404) {
+        savescum.always("s3_lifecycle_noncurrent_preserved_latest", false, {
+          node: n1.nodeId,
+          key: p.ncKey,
+        });
+      }
+    }
+
+    if (expGone && ncV1Gone) {
+      lcPending = null;
+    }
+    return;
+  }
+
+  // Otherwise seed a fresh lifecycle batch (tagged expirable + non-matching keeper + 2-version nc key + incomplete mpu).
+  lcSeq += 1;
+  const expKey = `exp/item-${lcSeq}.txt`;
+  const keepKey = `exp/keep-${lcSeq}.txt`;
+  const ncKey = `nc/ver-${lcSeq}.txt`;
+  const ncV2Body = `nc-v2-latest-${lcSeq}`;
+
+  try {
+    await n1.client.send(
+      new PutObjectCommand({ Bucket: LIFECYCLE_BUCKET, Key: expKey, Body: `expire-${lcSeq}`, Tagging: "ttl=now" }),
+      { abortSignal: abortSignal() }
+    );
+    await n1.client.send(
+      new PutObjectCommand({ Bucket: LIFECYCLE_BUCKET, Key: keepKey, Body: `keep-${lcSeq}`, Tagging: "ttl=forever" }),
+      { abortSignal: abortSignal() }
+    );
+    const p1 = await n1.client.send(
+      new PutObjectCommand({ Bucket: LIFECYCLE_BUCKET, Key: ncKey, Body: `nc-v1-old-${lcSeq}` }),
+      { abortSignal: abortSignal() }
+    );
+    const p2 = await n2.client.send(
+      new PutObjectCommand({ Bucket: LIFECYCLE_BUCKET, Key: ncKey, Body: ncV2Body }),
+      { abortSignal: abortSignal() }
+    );
+    await n1.client.send(
+      new CreateMultipartUploadCommand({ Bucket: LIFECYCLE_BUCKET, Key: `mpu/stale-${lcSeq}.bin` }),
+      { abortSignal: abortSignal() }
+    );
+    if (p1.VersionId && p2.VersionId) {
+      lcPending = { expKey, keepKey, ncKey, ncV1: p1.VersionId, ncV2: p2.VersionId, ncV2Body };
+    }
+  } catch (err) {
+    assertAllowedHttpStatus("Seed(lifecycle)", n1, httpStatusOf(err), err);
+  }
+}
+
+// ============================================================================
 // Main Driver Entrypoint with Swarm Feature Subsetting
 // ============================================================================
 
@@ -2301,11 +2862,14 @@ const features = savescum.swarmFeatures(
     "gc_read_race",
     "metrics_and_otel",
     "admin_cluster_membership",
+    "bucket_versioning",
+    "object_tagging",
+    "bucket_lifecycle",
   ] as const,
-  { minActive: 6, defaultProbability: 0.78, allOnProbability: 0.35 }
+  { minActive: 8, defaultProbability: 0.78, allOnProbability: 0.35 }
 );
 console.log(
-  `driver: setupComplete sent; active M5 swarm features=${JSON.stringify(features)}`
+  `driver: setupComplete sent; active M6 swarm features=${JSON.stringify(features)}`
 );
 
 let round = 0;
@@ -2397,6 +2961,17 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
   if (features.admin_cluster_membership) {
     actions.push(async () => doAdminClusterAndJointReconfig(pickNode()));
     actions.push(async () => doAdminClusterAndJointReconfig(pickNode()));
+  }
+  if (features.bucket_versioning) {
+    actions.push(async () => doBucketVersioningCheck());
+    actions.push(async () => doBucketVersioningCheck());
+  }
+  if (features.object_tagging) {
+    actions.push(async () => doObjectTaggingCheck());
+  }
+  if (features.bucket_lifecycle) {
+    actions.push(async () => doBucketLifecycleCheck());
+    actions.push(async () => doBucketLifecycleCheck());
   }
 
   if (actions.length > 0) {

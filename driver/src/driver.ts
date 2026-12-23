@@ -48,7 +48,7 @@ interface KeyTracker {
 
 const rawEndpoints =
   process.env.SANGUINE_ENDPOINTS ??
-  "http://sanguine-1:9000,http://sanguine-2:9000,http://sanguine-3:9000";
+  "http://sanguine-1:9000,http://sanguine-2:9000,http://sanguine-3:9000,http://sanguine-4:9000";
 
 const ACCESS_KEY = process.env.SANGUINE_ACCESS_KEY ?? "sanguine-dev";
 const SECRET_KEY = process.env.SANGUINE_SECRET_KEY ?? "sanguine-dev-secret";
@@ -505,19 +505,20 @@ async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true):
 }
 
 async function waitForClusterReady(): Promise<void> {
+  const initialVoters = nodes.slice(0, Math.min(3, nodes.length));
   console.log(
-    `driver: waiting for ${nodes.length} sanguine nodes & Raft leader: ${nodes
+    `driver: waiting for ${nodes.length} sanguine nodes (${initialVoters.length} initial voters + ${nodes.length - initialVoters.length} standby): ${nodes
       .map((n) => n.endpoint)
       .join(", ")}`
   );
   for (let attempt = 1; attempt <= 300; attempt++) {
     const healths = await Promise.all(nodes.map((n) => probeHealthz(n, false)));
     const allOk = healths.every((h) => h.ok);
-    const hasLeader = healths.some((h) => h.role === "Leader");
+    const hasLeader = healths.slice(0, initialVoters.length).some((h) => h.role === "Leader");
     if (allOk && hasLeader) {
       let bucketReady = false;
       try {
-        await nodes[0]!.client.send(
+        await initialVoters[0]!.client.send(
           new CreateBucketCommand({ Bucket: DATA_BUCKET }),
           { abortSignal: abortSignal(1500) }
         );
@@ -530,7 +531,7 @@ async function waitForClusterReady(): Promise<void> {
       if (bucketReady) {
         let sentinelReady = false;
         try {
-          await nodes[0]!.client.send(
+          await initialVoters[0]!.client.send(
             new PutObjectCommand({
               Bucket: DATA_BUCKET,
               Key: SENTINEL_KEY,
@@ -545,7 +546,7 @@ async function waitForClusterReady(): Promise<void> {
         }
         const listChecks = sentinelReady
           ? await Promise.all(
-              nodes.map(async (node) => {
+              initialVoters.map(async (node) => {
                 try {
                   const res = await node.client.send(new ListBucketsCommand({}), {
                     abortSignal: abortSignal(1500),
@@ -567,7 +568,7 @@ async function waitForClusterReady(): Promise<void> {
     }
     await Bun.sleep(100);
   }
-  throw new Error("timed out waiting for 3-node sanguine Raft cluster to become ready");
+  throw new Error("timed out waiting for sanguine Raft cluster to become ready");
 }
 
 // Per-key linearizable model with indeterminate-set tracking.
@@ -593,13 +594,21 @@ let gcRaceSeq = 0;
 let largeDone = false;
 let ephemExists: "absent" | "present" | "indeterminate" = "absent";
 let lastLeaderSeen: number | null = null;
+// Tracks active Raft voters (starts as {1, 2, 3}; expands/rotates live across {1, 2, 3, 4}!).
+let activeVoterIds = new Set<number>(nodes.slice(0, Math.min(3, nodes.length)).map((n) => n.index));
+
+function activeNodes(): NodeTarget[] {
+  const act = nodes.filter((n) => activeVoterIds.has(n.index));
+  return act.length > 0 ? act : nodes;
+}
 
 function pickNode(excludeIndex?: number): NodeTarget {
-  if (excludeIndex !== undefined && nodes.length > 1) {
-    const candidates = nodes.filter((n) => n.index !== excludeIndex);
+  const pool = activeNodes();
+  if (excludeIndex !== undefined && pool.length > 1) {
+    const candidates = pool.filter((n) => n.index !== excludeIndex);
     return candidates[savescum.randomInt(candidates.length)]!;
   }
-  return nodes[savescum.randomInt(nodes.length)]!;
+  return pool[savescum.randomInt(pool.length)]!;
 }
 
 async function doPutObject(node: NodeTarget, key: string): Promise<boolean> {
@@ -1145,7 +1154,7 @@ async function doMultipartUploadFlow(): Promise<void> {
   const abortKey = `mpu/abort-${mpuSeq}.bin`;
   const n1 = pickNode();
   const n2 = pickNode(n1.index);
-  const n3 = nodes.find((n) => n.index !== n1.index && n.index !== n2.index) ?? n1;
+  const n3 = activeNodes().find((n) => n.index !== n1.index && n.index !== n2.index) ?? n1;
 
   // 1. Full Create -> UploadPart x2 (across different nodes) -> ListParts -> ListMultipartUploads -> Complete -> Get + Cross-Part Range.
   let uploadId: string | undefined;
@@ -1848,7 +1857,7 @@ async function doGcConcurrentReadRace(): Promise<void> {
 
   const n1 = pickNode();
   const n2 = pickNode(n1.index);
-  const n3 = nodes.find((n) => n.index !== n1.index && n.index !== n2.index) ?? n1;
+  const n3 = activeNodes().find((n) => n.index !== n1.index && n.index !== n2.index) ?? n1;
 
   try {
     await n1.client.send(
@@ -1990,7 +1999,7 @@ async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
 }
 
 async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<void> {
-  // 1. Inspect GET /_admin/cluster (SigV4 authenticated).
+  // 1. Inspect GET /_admin/cluster (SigV4 authenticated) to read live Raft voter set & leader.
   const getHdrs = buildSigV4Headers({
     method: "GET",
     path: "/_admin/cluster",
@@ -2004,19 +2013,24 @@ async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<void> {
     target: "/_admin/cluster",
     headers: getHdrs,
   });
+
+  let curVoters: number[] | null = null;
+  let curLeaderId: number | null = null;
+  let isJoint = false;
+
   if (getRes !== null && getRes.status === 200) {
     try {
       const parsed = JSON.parse(getRes.body.toString("utf8")) as {
         voters?: unknown;
+        is_joint?: unknown;
+        leader_id?: unknown;
         storage_mode?: unknown;
         joint_configs_committed?: unknown;
       };
-      const votersOk =
-        Array.isArray(parsed.voters) &&
-        parsed.voters.length === 3 &&
-        parsed.voters[0] === 1 &&
-        parsed.voters[1] === 2 &&
-        parsed.voters[2] === 3;
+      const votersArr = Array.isArray(parsed.voters)
+        ? parsed.voters.filter((x): x is number => typeof x === "number")
+        : [];
+      const votersOk = votersArr.length >= 3 && votersArr.length <= nodes.length;
       const modeOk = parsed.storage_mode === "ec-2+1";
       savescum.always("admin_cluster_json_valid", votersOk && modeOk, {
         node: node.nodeId,
@@ -2024,6 +2038,12 @@ async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<void> {
       });
       if (votersOk && modeOk) {
         savescum.reachable("admin_cluster_inspected");
+        curVoters = votersArr;
+        isJoint = parsed.is_joint === true;
+        curLeaderId = typeof parsed.leader_id === "number" ? parsed.leader_id : null;
+        if (!isJoint) {
+          activeVoterIds = new Set(votersArr);
+        }
       }
       if (typeof parsed.joint_configs_committed === "number" && parsed.joint_configs_committed > 0) {
         savescum.reachable("raft_joint_config_committed");
@@ -2036,59 +2056,221 @@ async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<void> {
     }
   }
 
-  // 2. Propose a safe Raft §6 Joint Consensus transition (`C_old,new -> C_new`) via POST /_admin/cluster/members.
-  const body = Buffer.from(JSON.stringify({ action: "reconfigure", voters: [1, 2, 3] }), "utf8");
-  const postHdrs = {
-    ...buildSigV4Headers({
+  if (curVoters === null || isJoint || nodes.length < 4) {
+    return;
+  }
+
+  // 2. Jepsen-style live membership chaos via POST /_admin/cluster/members:
+  //    - When at 3 voters: ADD the 4th standby node (3 -> 4), then immediately serve linearizable
+  //      S3 traffic directly through the newly joined node!
+  //    - When at 4 voters: REMOVE either the current Raft leader (50%: tests live leader self-removal
+  //      & step-down!) or a follower (50%: tests live follower removal!) back to 3 voters (4 -> 3),
+  //      then verify surviving voters continue serving linearizably without data loss!
+  if (curVoters.length === 3) {
+    const standby = nodes.find((n) => !curVoters!.includes(n.index));
+    if (!standby) return;
+
+    const payload = {
+      action: "add",
+      node_id: standby.nodeId,
+      endpoint: `${standby.host}:${standby.port}`,
+    };
+    const body = Buffer.from(JSON.stringify(payload), "utf8");
+    const postHdrs = {
+      ...buildSigV4Headers({
+        method: "POST",
+        path: "/_admin/cluster/members",
+        hostHeader: node.hostHeader,
+        body,
+        date: new Date(),
+      }),
+      "Content-Type": "application/json",
+    };
+    const postRes = await rawHttpRequest({
+      host: node.host,
+      port: node.port,
       method: "POST",
-      path: "/_admin/cluster/members",
-      hostHeader: node.hostHeader,
+      target: "/_admin/cluster/members",
+      headers: postHdrs,
       body,
-      date: new Date(),
-    }),
-    "Content-Type": "application/json",
-  };
-  const postRes = await rawHttpRequest({
-    host: node.host,
-    port: node.port,
-    method: "POST",
-    target: "/_admin/cluster/members",
-    headers: postHdrs,
-    body,
-    timeoutMs: 3500,
-  });
-  if (postRes !== null) {
-    if (postRes.status === 200) {
-      try {
-        const parsed = JSON.parse(postRes.body.toString("utf8")) as {
-          voters?: unknown;
-          is_joint?: unknown;
-          joint_configs_committed?: unknown;
-        };
-        const ok =
-          Array.isArray(parsed.voters) &&
-          parsed.voters.length === 3 &&
-          parsed.is_joint === false &&
-          typeof parsed.joint_configs_committed === "number" &&
-          parsed.joint_configs_committed >= 1;
-        savescum.always("raft_joint_reconfig_valid", ok, {
-          node: node.nodeId,
-          parsed,
-        });
-        if (ok) {
-          savescum.reachable("raft_joint_config_committed");
+      timeoutMs: 4000,
+    });
+    if (postRes !== null) {
+      if (postRes.status === 200) {
+        try {
+          const parsed = JSON.parse(postRes.body.toString("utf8")) as {
+            voters?: unknown;
+            is_joint?: unknown;
+            joint_configs_committed?: unknown;
+          };
+          const newVoters = Array.isArray(parsed.voters)
+            ? parsed.voters.filter((x): x is number => typeof x === "number")
+            : [];
+          const ok =
+            newVoters.length === 4 &&
+            newVoters.includes(standby.index) &&
+            parsed.is_joint === false &&
+            typeof parsed.joint_configs_committed === "number" &&
+            parsed.joint_configs_committed >= 1;
+          savescum.always("raft_member_add_valid", ok, {
+            node: node.nodeId,
+            added: standby.nodeId,
+            parsed,
+          });
+          if (ok) {
+            activeVoterIds = new Set(newVoters);
+            savescum.reachable("raft_member_added");
+            savescum.reachable("raft_joint_config_committed");
+            if (standby.index === 4) {
+              savescum.reachable("raft_node_4_joined");
+            }
+            // Immediately read sentinel through the newly joined member to prove linearizable catch-up!
+            try {
+              const got = await standby.client.send(
+                new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
+                { abortSignal: abortSignal() }
+              );
+              const txt = (await got.Body?.transformToString()) ?? "";
+              savescum.always("s3_joined_node_linearizable_get", txt === SENTINEL_BODY, {
+                node: standby.nodeId,
+                got: txt,
+              });
+              if (txt === SENTINEL_BODY) {
+                savescum.reachable("s3_joined_member_served");
+                savescum.reachable(`s3_node_${standby.index}_served`);
+              }
+            } catch (err) {
+              const st = httpStatusOf(err);
+              assertAllowedHttpStatus("GetObject(joined-node)", standby, st, err);
+              if (st === 404) {
+                savescum.always("s3_joined_node_durable", false, {
+                  node: standby.nodeId,
+                  key: SENTINEL_KEY,
+                });
+              }
+            }
+          }
+        } catch {
+          savescum.always("raft_member_add_valid", false, {
+            node: node.nodeId,
+            body: postRes.body.toString("utf8").slice(0, 200),
+          });
         }
-      } catch {
-        savescum.always("raft_joint_reconfig_valid", false, {
+      } else if (postRes.status !== 409 && postRes.status !== 503 && postRes.status !== 403) {
+        savescum.always("admin_members_no_unexpected_error", postRes.status < 500, {
           node: node.nodeId,
-          body: postRes.body.toString("utf8").slice(0, 200),
+          op: "add",
+          status: postRes.status,
         });
       }
-    } else if (postRes.status !== 409 && postRes.status !== 503 && postRes.status !== 403) {
-      savescum.always("admin_members_no_unexpected_error", postRes.status < 500, {
-        node: node.nodeId,
-        status: postRes.status,
-      });
+    }
+  } else if (curVoters.length === 4) {
+    // 50% remove the current Raft leader (live leader step-down!), 50% remove a follower!
+    const removeLeader = curLeaderId !== null && curVoters.includes(curLeaderId) && savescum.randomInt(2) === 0;
+    const victimId = removeLeader
+      ? curLeaderId!
+      : curVoters.filter((id) => id !== curLeaderId)[
+          savescum.randomInt(Math.max(1, curVoters.filter((id) => id !== curLeaderId).length))
+        ] ?? curVoters[curVoters.length - 1]!;
+    const victim = nodes.find((n) => n.index === victimId);
+    if (!victim) return;
+
+    const targetNode =
+      nodes.find((n) => curVoters!.includes(n.index) && n.index !== victimId) ?? node;
+
+    const payload = { action: "remove", node_id: victim.nodeId };
+    const body = Buffer.from(JSON.stringify(payload), "utf8");
+    const postHdrs = {
+      ...buildSigV4Headers({
+        method: "POST",
+        path: "/_admin/cluster/members",
+        hostHeader: targetNode.hostHeader,
+        body,
+        date: new Date(),
+      }),
+      "Content-Type": "application/json",
+    };
+    const postRes = await rawHttpRequest({
+      host: targetNode.host,
+      port: targetNode.port,
+      method: "POST",
+      target: "/_admin/cluster/members",
+      headers: postHdrs,
+      body,
+      timeoutMs: 4000,
+    });
+    if (postRes !== null) {
+      if (postRes.status === 200) {
+        try {
+          const parsed = JSON.parse(postRes.body.toString("utf8")) as {
+            voters?: unknown;
+            is_joint?: unknown;
+            joint_configs_committed?: unknown;
+          };
+          const newVoters = Array.isArray(parsed.voters)
+            ? parsed.voters.filter((x): x is number => typeof x === "number")
+            : [];
+          const ok =
+            newVoters.length === 3 &&
+            !newVoters.includes(victimId) &&
+            parsed.is_joint === false &&
+            typeof parsed.joint_configs_committed === "number" &&
+            parsed.joint_configs_committed >= 1;
+          savescum.always("raft_member_remove_valid", ok, {
+            node: targetNode.nodeId,
+            removed: victim.nodeId,
+            removeLeader,
+            parsed,
+          });
+          if (ok) {
+            activeVoterIds = new Set(newVoters);
+            savescum.reachable("raft_member_removed");
+            savescum.reachable("raft_joint_config_committed");
+            if (removeLeader) {
+              savescum.reachable("raft_leader_removed_stepdown");
+            }
+            // Verify surviving cluster continues serving linearizable S3 reads intact!
+            const survivor = nodes.find((n) => newVoters.includes(n.index));
+            if (survivor) {
+              try {
+                const got = await survivor.client.send(
+                  new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
+                  { abortSignal: abortSignal() }
+                );
+                const txt = (await got.Body?.transformToString()) ?? "";
+                savescum.always("s3_post_remove_linearizable_get", txt === SENTINEL_BODY, {
+                  node: survivor.nodeId,
+                  removed: victim.nodeId,
+                  got: txt,
+                });
+                if (txt === SENTINEL_BODY) {
+                  savescum.reachable("s3_post_remove_served");
+                }
+              } catch (err) {
+                const st = httpStatusOf(err);
+                assertAllowedHttpStatus("GetObject(post-remove)", survivor, st, err);
+                if (st === 404) {
+                  savescum.always("s3_post_remove_durable", false, {
+                    node: survivor.nodeId,
+                    removed: victim.nodeId,
+                  });
+                }
+              }
+            }
+          }
+        } catch {
+          savescum.always("raft_member_remove_valid", false, {
+            node: targetNode.nodeId,
+            body: postRes.body.toString("utf8").slice(0, 200),
+          });
+        }
+      } else if (postRes.status !== 409 && postRes.status !== 503 && postRes.status !== 403) {
+        savescum.always("admin_members_no_unexpected_error", postRes.status < 500, {
+          node: targetNode.nodeId,
+          op: "remove",
+          status: postRes.status,
+        });
+      }
     }
   }
 }
@@ -2213,6 +2395,7 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
     actions.push(async () => doMetricsAndOtelCheck(pickNode()));
   }
   if (features.admin_cluster_membership) {
+    actions.push(async () => doAdminClusterAndJointReconfig(pickNode()));
     actions.push(async () => doAdminClusterAndJointReconfig(pickNode()));
   }
 

@@ -1,0 +1,602 @@
+namespace sanguine_server
+
+priv struct BlobPutJob {
+    host: str,
+    cached_ip: Option<std.sys.Ipv4Addr>,
+    port: u16,
+    digest: str,
+}
+
+// metadata to Raft: persists locally AND replicates in parallel to peers using a single
+pub fn replicate_blob_quorum_shared(
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    payload_shared: std.sync.Shared<Vec<u8>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<sanguine_store.BlobMeta, sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let (digest, etag, size): (str, str, u64) =
+        std.sync.Shared.with<Vec<u8>, (str, str, u64)>(payload_shared, { bytes =>
+            (
+                sanguine_core.sha256_hex(bytes.view_of()),
+                sanguine_core.etag_from_bytes(bytes.view_of()),
+                bytes.len(),
+            )
+        })
+    let cluster_size: u64 = peers.len() + 1u64
+    let need_acks: u64 = sanguine_raft.quorum_size(cluster_size)
+
+    let acks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    let initial_jobs: Vec<BlobPutJob> = []
+    for p in peers {
+        initial_jobs.push(BlobPutJob {
+            host: p.host.clone(),
+            cached_ip: p.cached_ip,
+            port: p.port,
+            digest: digest.clone(),
+        })
+    }
+    let job_count: u64 = initial_jobs.len()
+    let jobs_shared: std.sync.Shared<std.sync.Mutex<Vec<BlobPutJob>>> =
+        std.sync.Shared.new_mutex<Vec<BlobPutJob>>(move initial_jobs)
+    defer { std.sync.Shared.release_mutex<Vec<BlobPutJob>>(move jobs_shared) }
+
+    scope {
+        let peer_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for _ in 0..job_count {
+            let t: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let h: std.sync.Shared<std.sync.Mutex<Vec<BlobPutJob>>> = jobs_shared.share()
+                defer { std.sync.Shared.release_mutex<Vec<BlobPutJob>>(move h) }
+                let ps: std.sync.Shared<Vec<u8>> = payload_shared.share()
+                defer { std.sync.Shared.release<Vec<u8>>(move ps) }
+                let sd: std.sync.Shared<std.sync.Atomic<bool>> = shutdown.share()
+                defer { std.sync.Shared.release_atomic<bool>(move sd) }
+                let taken: Option<BlobPutJob> =
+                    std.sync.Shared.with_mutex<Vec<BlobPutJob>, Option<BlobPutJob>>(h, { mut q =>
+                        try { .Some(q.pop()?) } catch { NotFound { .. } => .None }
+                    })
+                match move taken {
+                    .Some(BlobPutJob { host, cached_ip, port, digest: d }) =>
+                        std.sync.Shared.with<Vec<u8>, bool>(ps, { bytes =>
+                            put_blob_to_peer(host, cached_ip, port, d, bytes.view_of(), sd)
+                        }),
+                    .None => false,
+                }
+            }
+            peer_tasks.push_linear(move t)
+        }
+
+        let local_ok: bool = std.sync.Shared.with<Vec<u8>, bool>(payload_shared, { bytes =>
+            try {
+                let _ = sanguine_store.put_blob_at(blobs_dir, bytes.view_of())?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+        })
+        if local_ok {
+            let _ = acks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+
+        for t in move peer_tasks {
+            if std.tasks.Task.join_ok<bool>(move t) {
+                let _ = acks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+        }
+    }
+
+    let total_acks: u64 = acks.load(std.sync.Ordering.Acquire)
+    if total_acks >= need_acks {
+        .Ok(sanguine_store.BlobMeta { digest, size, etag })
+    } else {
+        .Err(.ServiceUnavailable)
+    }
+}
+
+pub fn fetch_blob_with_read_repair(
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    digest: str,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<Vec<u8>, sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if !sanguine_core.is_valid_digest(digest) {
+        return .Err(.InternalError)
+    }
+
+    let local_res: Result<Vec<u8>, sanguine_store.StoreError> = try {
+        .Ok(sanguine_store.get_blob_at(blobs_dir, digest)?)
+    } catch {
+        err => .Err(err),
+    }
+    if local_res is .Ok(bytes) {
+        return .Ok(move bytes)
+    }
+
+    for p in peers {
+        if is_shutdown(shutdown) {
+            return .Err(.ServiceUnavailable)
+        }
+        let resp_opt: Option<PeerHttpResponse> = peer_http_exchange_with_ip(
+            p.host,
+            p.cached_ip,
+            p.port,
+            http.Method.Get,
+            "/_internal/blob/$digest",
+            "",
+            [],
+            500u64,
+            2400u64,
+            shutdown,
+        )
+        if resp_opt is .Some(resp) {
+            if resp.status == 200u16 && sanguine_core.sha256_hex(resp.body.view_of()) == digest {
+                let _ = try {
+                    let _ = sanguine_store.put_blob_verified_at(blobs_dir, digest, resp.body.view_of())?
+                    true
+                } catch {
+                    err => {
+                        let _ = err
+                        false
+                    },
+                }
+                return .Ok(move resp.body)
+            }
+        }
+    }
+
+    .Err(.ServiceUnavailable)
+}
+
+priv fn store_shard_on_node(
+    self_id: u64,
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    target_id: u64,
+    digest: str,
+    data: [u8],
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if target_id == self_id {
+        try {
+            let _ = sanguine_store.put_blob_verified_at(blobs_dir, digest, data)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+    } else if find_peer_info(peers, target_id) is .Some(p) {
+        put_blob_to_peer(p.host, p.cached_ip, p.port, digest, data, shutdown)
+    } else {
+        false
+    }
+}
+
+pub fn replicate_ec_quorum_shared(
+    self_id: u64,
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    data_shards: u8,
+    parity_shards: u8,
+    payload_shared: std.sync.Shared<Vec<u8>>,
+    pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(sanguine_core.EcShardManifest, str), sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let encoded_res: Result<sanguine_core.EcEncoded, sanguine_core.EcError> =
+        std.sync.Shared.with<Vec<u8>, Result<sanguine_core.EcEncoded, sanguine_core.EcError>>(payload_shared, { bytes =>
+            sanguine_core.rs_encode(bytes.view_of(), data_shards, parity_shards)
+        })
+    let encoded: sanguine_core.EcEncoded = match move encoded_res {
+        .Ok(e) => move e,
+        .Err(_) => return .Err(.InternalError),
+    }
+
+    let pin_digests: Vec<str> = encoded.manifest.shard_digests.clone()
+    let now_ns: u64 = std.sys.Clock.now()
+    for i in 0u64..pin_digests.len() {
+        pin_write_digest(pins, pin_digests[i], now_ns)
+    }
+    defer {
+        let done_ns: u64 = std.sys.Clock.now()
+        for i in 0u64..pin_digests.len() {
+            unpin_write_digest(pins, pin_digests[i], done_ns)
+        }
+    }
+
+    let k: u64 = data_shards.to_u64()
+    let total_shards: u64 = encoded.shards.len()
+    let node_ids: Vec<u64> = sorted_cluster_ids(self_id, peers)
+    let n_nodes: u64 = node_ids.len()
+    let quorum: u64 = sanguine_raft.quorum_size(n_nodes)
+
+    let node_shards: Vec<Set<u64>> = []
+    for _ in 0u64..n_nodes {
+        node_shards.push(Set.new())
+    }
+    let shard_stored_anywhere: Vec<bool> = []
+    for _ in 0u64..total_shards {
+        shard_stored_anywhere.push(false)
+    }
+
+    let placement_count: u64 = std.num.max<u64>(total_shards, n_nodes)
+    for pi in 0u64..placement_count {
+        if is_shutdown(shutdown) {
+            return .Err(.ServiceUnavailable)
+        }
+        let sh_idx: u64 = pi % total_shards
+        let target_idx: u64 = pi % n_nodes
+        let target_id: u64 = node_ids[target_idx]
+        if node_shards[target_idx].contains(sh_idx) {
+            continue
+        }
+        let ok: bool = store_shard_on_node(
+            self_id,
+            blobs_dir,
+            peers,
+            target_id,
+            encoded.manifest.shard_digests[sh_idx],
+            encoded.shards[sh_idx].view_of(),
+            shutdown,
+        )
+        if ok {
+            let _ = node_shards[target_idx].insert(sh_idx)
+            shard_stored_anywhere[sh_idx] = true
+        }
+    }
+
+    let all_primary_ok: bool = n_nodes >= total_shards
+    if all_primary_ok {
+        for i in 0u64..total_shards {
+            if !shard_stored_anywhere[i] {
+                all_primary_ok = false
+                break
+            }
+        }
+    }
+
+    // Phase 2 (Degraded / small-cluster spillover): if any primary failed OR cluster has < k+m nodes,
+    if !all_primary_ok {
+        for i in 0u64..total_shards {
+            if is_shutdown(shutdown) {
+                return .Err(.ServiceUnavailable)
+            }
+            for ni in 0u64..n_nodes {
+                if node_shards[ni].contains(i) || node_shards[ni].len() >= k {
+                    continue
+                }
+                let ok: bool = store_shard_on_node(
+                    self_id,
+                    blobs_dir,
+                    peers,
+                    node_ids[ni],
+                    encoded.manifest.shard_digests[i],
+                    encoded.shards[i].view_of(),
+                    shutdown,
+                )
+                if ok {
+                    let _ = node_shards[ni].insert(i)
+                    shard_stored_anywhere[i] = true
+                }
+            }
+        }
+    }
+
+    if all_primary_ok {
+        return .Ok((encoded.manifest, encoded.etag))
+    }
+
+    let strong_nodes: u64 = 0u64
+    for ni in 0u64..n_nodes {
+        if node_shards[ni].len() >= k {
+            strong_nodes += 1u64
+        }
+    }
+    if strong_nodes >= quorum {
+        .Ok((encoded.manifest, encoded.etag))
+    } else {
+        .Err(.ServiceUnavailable)
+    }
+}
+
+priv fn fetch_verified_shard_from_peer(
+    p: PeerInfo,
+    digest: str,
+    expected_len: u64,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if is_shutdown(shutdown) {
+        return .None
+    }
+    let resp_opt: Option<PeerHttpResponse> = peer_http_exchange_with_ip(
+        p.host,
+        p.cached_ip,
+        p.port,
+        http.Method.Get,
+        "/_internal/blob/$digest",
+        "",
+        [],
+        400u64,
+        2000u64,
+        shutdown,
+    )
+    if resp_opt is .Some(resp) {
+        if resp.status == 200u16
+            && resp.body.len() == expected_len
+            && sanguine_core.sha256_hex(resp.body.view_of()) == digest
+        {
+            return .Some(move resp.body)
+        }
+    }
+    .None
+}
+
+priv fn fetch_verified_shard_readonly(
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    preferred_peer_id: Option<u64>,
+    digest: str,
+    expected_len: u64,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let local_res: Result<Vec<u8>, sanguine_store.StoreError> = try {
+        .Ok(sanguine_store.get_blob_at(blobs_dir, digest)?)
+    } catch {
+        err => .Err(err),
+    }
+    if local_res is .Ok(bytes) {
+        if bytes.len() == expected_len {
+            return .Some(move bytes)
+        }
+    }
+
+    if preferred_peer_id is .Some(pref_id) {
+        if find_peer_info(peers, pref_id) is .Some(p) {
+            if fetch_verified_shard_from_peer(p, digest, expected_len, shutdown) is .Some(bytes) {
+                return .Some(move bytes)
+            }
+        }
+    }
+
+    for p in peers {
+        if preferred_peer_id == .Some(p.id) {
+            continue
+        }
+        if is_shutdown(shutdown) {
+            return .None
+        }
+        if fetch_verified_shard_from_peer(p, digest, expected_len, shutdown) is .Some(bytes) {
+            return .Some(move bytes)
+        }
+    }
+    .None
+}
+
+pub fn fetch_ec_bytes_with_repair(
+    self_id: u64,
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    manifest: sanguine_core.EcShardManifest,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(Vec<u8>, bool), sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if !manifest.is_valid() {
+        return .Err(.InternalError)
+    }
+    if manifest.orig_size == 0u64 {
+        return .Ok(([], false))
+    }
+
+    let k: u64 = manifest.data_shards.to_u64()
+    let total: u64 = manifest.total_shards()
+    let node_ids: Vec<u64> = sorted_cluster_ids(self_id, peers)
+    let n_nodes: u64 = node_ids.len()
+    let present: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(total)
+    for _ in 0u64..total {
+        present.push(.None)
+    }
+    let valid_count: u64 = 0u64
+    let used_parity: bool = false
+
+    for i in 0u64..total {
+        if valid_count >= k {
+            break
+        }
+        if is_shutdown(shutdown) {
+            return .Err(.ServiceUnavailable)
+        }
+        let pref_peer: Option<u64> = if n_nodes > 0u64 {
+            let owner_id: u64 = node_ids[i % n_nodes]
+            if owner_id != self_id { .Some(owner_id) } else { .None }
+        } else {
+            .None
+        }
+        if fetch_verified_shard_readonly(blobs_dir, peers, pref_peer, manifest.shard_digests[i], manifest.shard_size, shutdown) is .Some(sh) {
+            present[i] = .Some(move sh)
+            valid_count += 1u64
+            if i >= k {
+                used_parity = true
+            }
+        }
+    }
+
+    if valid_count < k {
+        return .Err(.ServiceUnavailable)
+    }
+
+    match sanguine_core.rs_decode(manifest, present) {
+        .Ok(bytes) => .Ok((move bytes, used_parity)),
+        .Err(_) => .Err(.ServiceUnavailable),
+    }
+}
+
+// persisting durably with SHA-256 verification.
+pub fn heal_ec_shard_local(
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    manifest: sanguine_core.EcShardManifest,
+    target_shard_idx: u64,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if !manifest.is_valid() || target_shard_idx >= manifest.total_shards() {
+        return false
+    }
+    let target_digest: str = manifest.shard_digests[target_shard_idx]
+
+    // Fast path: check if a peer already has an exact spillover copy of this shard.
+    if fetch_verified_shard_readonly(blobs_dir, peers, .None, target_digest, manifest.shard_size, shutdown) is .Some(direct) {
+        return try {
+            let _ = sanguine_store.put_blob_verified_at(blobs_dir, target_digest, direct.view_of())?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+    }
+
+    let k: u64 = manifest.data_shards.to_u64()
+    let total: u64 = manifest.total_shards()
+    let present: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(total)
+    for _ in 0u64..total {
+        present.push(.None)
+    }
+    let found: u64 = 0u64
+    for i in 0u64..total {
+        if found >= k || is_shutdown(shutdown) {
+            break
+        }
+        if i == target_shard_idx {
+            continue
+        }
+        if fetch_verified_shard_readonly(blobs_dir, peers, .None, manifest.shard_digests[i], manifest.shard_size, shutdown) is .Some(sh) {
+            present[i] = .Some(move sh)
+            found += 1u64
+        }
+    }
+    if found < k {
+        return false
+    }
+    match sanguine_core.rs_reconstruct_all(manifest, present) {
+        .Ok(all_shards) => try {
+            let _ = sanguine_store.put_blob_verified_at(blobs_dir, target_digest, all_shards[target_shard_idx].view_of())?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn fetch_object_bytes_with_ec_repair(
+    self_id: u64,
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    entry: sanguine_core.ObjectEntry,
+    range_opt: Option<sanguine_core.ByteRange>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(Vec<u8>, u64), sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if entry.digest.is_empty() && entry.ec.is_none() && entry.parts.is_empty() {
+        return match range_opt {
+            .Some(r) => {
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.length())
+                out.push_bytes(entry.body.view_of()[r.start..r.end + 1u64])
+                .Ok((std.bytes.Bytes.into_vec(move out), 0u64))
+            },
+            .None => .Ok((entry.body.clone(), 0u64)),
+        }
+    }
+
+    if entry.ec is .Some(manifest) {
+        let (full, used_parity) = match fetch_ec_bytes_with_repair(self_id, blobs_dir, peers, manifest, shutdown) {
+            .Ok(pair) => move pair,
+            .Err(e) => return .Err(e),
+        }
+        let rec_cnt: u64 = if used_parity { 1u64 } else { 0u64 }
+        return match range_opt {
+            .Some(r) => {
+                if r.end >= full.len() {
+                    return .Err(.InternalError)
+                }
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.length())
+                out.push_bytes(full.view_of()[r.start..r.end + 1u64])
+                .Ok((std.bytes.Bytes.into_vec(move out), rec_cnt))
+            },
+            .None => .Ok((move full, rec_cnt)),
+        }
+    }
+
+    if !entry.digest.is_empty() {
+        let full: Vec<u8> = match fetch_blob_with_read_repair(blobs_dir, peers, entry.digest, shutdown) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        return match range_opt {
+            .Some(r) => {
+                if r.end >= full.len() {
+                    return .Err(.InternalError)
+                }
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.length())
+                out.push_bytes(full.view_of()[r.start..r.end + 1u64])
+                .Ok((std.bytes.Bytes.into_vec(move out), 0u64))
+            },
+            .None => .Ok((move full, 0u64)),
+        }
+    }
+
+    let total_sz: u64 = entry.size
+    let (want_start, want_end): (u64, u64) = match range_opt {
+        .Some(r) => (r.start, r.end),
+        .None => {
+            if total_sz == 0u64 {
+                return .Ok(([], 0u64))
+            }
+            (0u64, total_sz - 1u64)
+        },
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want_end - want_start + 1u64)
+    let cursor: u64 = 0u64
+    let rec_total: u64 = 0u64
+    for part in entry.parts {
+        let part_start: u64 = cursor
+        let part_end_excl: u64 = cursor + part.size
+        cursor = part_end_excl
+        if part.size == 0u64 {
+            continue
+        }
+        let part_end: u64 = part_end_excl - 1u64
+        if part_end < want_start || part_start > want_end {
+            continue
+        }
+        let part_bytes: Vec<u8> = if part.ec is .Some(pm) {
+            match fetch_ec_bytes_with_repair(self_id, blobs_dir, peers, pm, shutdown) {
+                .Ok((b, used_p)) => {
+                    if used_p {
+                        rec_total += 1u64
+                    }
+                    move b
+                },
+                .Err(e) => return .Err(e),
+            }
+        } else {
+            match fetch_blob_with_read_repair(blobs_dir, peers, part.digest, shutdown) {
+                .Ok(b) => move b,
+                .Err(e) => return .Err(e),
+            }
+        }
+        if part_bytes.len() != part.size {
+            return .Err(.InternalError)
+        }
+        let lo: u64 = if want_start > part_start { want_start - part_start } else { 0u64 }
+        let hi_incl: u64 = if want_end < part_end { want_end - part_start } else { part.size - 1u64 }
+        out.push_bytes(part_bytes.view_of()[lo..hi_incl + 1u64])
+    }
+    .Ok((std.bytes.Bytes.into_vec(move out), rec_total))
+}

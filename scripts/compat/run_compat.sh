@@ -122,25 +122,21 @@ EOF
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 mb "s3://$AWS_BKT"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 cp "$TMPDIR_WORK/aws-src/hello.txt" "s3://$AWS_BKT/hello.txt"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 cp "$TMPDIR_WORK/aws-big.bin" "s3://$AWS_BKT/big.bin"
-  # M7: >5 MiB server-side copy via UploadPartCopy!
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 cp "s3://$AWS_BKT/big.bin" "s3://$AWS_BKT/big-copy.bin"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 cp "s3://$AWS_BKT/big-copy.bin" "$TMPDIR_WORK/aws-big-dl.bin"
   cmp -s "$TMPDIR_WORK/aws-big.bin" "$TMPDIR_WORK/aws-big-dl.bin"
 
-  # M7: get-object --part-number 1 on 6 MiB multipart object (2 parts: 5 MiB + 1 MiB)
   PART1_JSON="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api get-object \
     --bucket "$AWS_BKT" --key big.bin --part-number 1 "$TMPDIR_WORK/aws-big-p1.bin")"
   echo "$PART1_JSON" | grep -q '"PartsCount": 2'
   dd if="$TMPDIR_WORK/aws-big.bin" of="$TMPDIR_WORK/aws-big-p1-want.bin" bs=1048576 count=5 2>/dev/null
   cmp -s "$TMPDIR_WORK/aws-big-p1.bin" "$TMPDIR_WORK/aws-big-p1-want.bin"
 
-  # M7: Custom user metadata (x-amz-meta-*), standard HTTP headers, CopyObject REPLACE,
-  #     encoding-type=url + fetch-owner, and response-content-disposition override!
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-object \
     --bucket "$AWS_BKT" --key "meta/hello world+1.txt" --body "$TMPDIR_WORK/aws-src/hello.txt" \
     --content-type "text/plain" --cache-control "max-age=600" \
     --content-disposition 'inline; filename="orig.txt"' \
-    --metadata "author=sanguine,stage=m7" >/dev/null
+    --metadata "author=sanguine,stage=compat" >/dev/null
   META_HEAD="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api head-object \
     --bucket "$AWS_BKT" --key "meta/hello world+1.txt")"
   echo "$META_HEAD" | grep -q '"author": "sanguine"'
@@ -168,8 +164,6 @@ EOF
     "$TMPDIR_WORK/aws-ov.txt")"
   echo "$OV_GET" | grep -q 'custom.txt'
 
-  # M8: End-to-end flexible checksums (CRC32C, SHA256), HeadObject --checksum-mode ENABLED,
-  #     multipart composite checksums, GetObjectAttributes & BadDigest rejection!
   printf "123456789" > "$TMPDIR_WORK/ck9.txt"
   PUT_CRC32C="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-object \
     --bucket "$AWS_BKT" --key "ck/crc32c.txt" --body "$TMPDIR_WORK/ck9.txt" \
@@ -333,35 +327,36 @@ printf "rclone nested\n" > "$TMPDIR_WORK/rc-src/dir1/beta.txt"
 dd if=/dev/urandom of="$TMPDIR_WORK/rc-src/multipart-6m.bin" bs=1048576 count=6 2>/dev/null
 
 run_rclone() {
+  local target_ep="$SANGUINE_ENDPOINT"
   if command -v rclone >/dev/null 2>&1; then
-    RCLONE_CONFIG_SANG_TYPE=s3 \
-    RCLONE_CONFIG_SANG_PROVIDER=Other \
-    RCLONE_CONFIG_SANG_ACCESS_KEY_ID="$AK" \
-    RCLONE_CONFIG_SANG_SECRET_ACCESS_KEY="$SK" \
-    RCLONE_CONFIG_SANG_ENDPOINT="$SANGUINE_ENDPOINT" \
-    RCLONE_CONFIG_SANG_REGION=us-east-1 \
-    RCLONE_CONFIG_SANG_FORCE_PATH_STYLE=true \
-    RCLONE_CONFIG_SANG_UPLOAD_CUTOFF=5M \
-    RCLONE_CONFIG_SANG_COPY_CUTOFF=5M \
-    RCLONE_CONFIG_SANG_CHUNK_SIZE=5M \
+    env \
+      RCLONE_CONFIG_SANG_TYPE=s3 \
+      RCLONE_CONFIG_SANG_PROVIDER=Other \
+      RCLONE_CONFIG_SANG_ACCESS_KEY_ID="$AK" \
+      RCLONE_CONFIG_SANG_SECRET_ACCESS_KEY="$SK" \
+      RCLONE_CONFIG_SANG_ENDPOINT="$target_ep" \
+      RCLONE_CONFIG_SANG_REGION=us-east-1 \
+      RCLONE_CONFIG_SANG_FORCE_PATH_STYLE=true \
+      RCLONE_CONFIG_SANG_UPLOAD_CUTOFF=5M \
+      RCLONE_CONFIG_SANG_COPY_CUTOFF=5M \
+      RCLONE_CONFIG_SANG_CHUNK_SIZE=5M \
       rclone "$@"
   else
-    # Run official rclone container pointing at host loopback endpoint
-    local docker_ep="${SANGUINE_ENDPOINT/127.0.0.1/host.docker.internal}"
-    docker_ep="${docker_ep/localhost/host.docker.internal}"
-    docker run --rm \
-      -v "$TMPDIR_WORK:/work" \
-      -e RCLONE_CONFIG_SANG_TYPE=s3 \
-      -e RCLONE_CONFIG_SANG_PROVIDER=Other \
-      -e RCLONE_CONFIG_SANG_ACCESS_KEY_ID="$AK" \
-      -e RCLONE_CONFIG_SANG_SECRET_ACCESS_KEY="$SK" \
-      -e RCLONE_CONFIG_SANG_ENDPOINT="$docker_ep" \
-      -e RCLONE_CONFIG_SANG_REGION=us-east-1 \
-      -e RCLONE_CONFIG_SANG_FORCE_PATH_STYLE=true \
-      -e RCLONE_CONFIG_SANG_UPLOAD_CUTOFF=5M \
-      -e RCLONE_CONFIG_SANG_COPY_CUTOFF=5M \
-      -e RCLONE_CONFIG_SANG_CHUNK_SIZE=5M \
-      rclone/rclone:latest "$@"
+    target_ep="${target_ep/127.0.0.1/host.docker.internal}"
+    target_ep="${target_ep/localhost/host.docker.internal}"
+    local env_flags=(
+      -e RCLONE_CONFIG_SANG_TYPE=s3
+      -e RCLONE_CONFIG_SANG_PROVIDER=Other
+      -e "RCLONE_CONFIG_SANG_ACCESS_KEY_ID=$AK"
+      -e "RCLONE_CONFIG_SANG_SECRET_ACCESS_KEY=$SK"
+      -e "RCLONE_CONFIG_SANG_ENDPOINT=$target_ep"
+      -e RCLONE_CONFIG_SANG_REGION=us-east-1
+      -e RCLONE_CONFIG_SANG_FORCE_PATH_STYLE=true
+      -e RCLONE_CONFIG_SANG_UPLOAD_CUTOFF=5M
+      -e RCLONE_CONFIG_SANG_COPY_CUTOFF=5M
+      -e RCLONE_CONFIG_SANG_CHUNK_SIZE=5M
+    )
+    docker run --rm -v "$TMPDIR_WORK:/work" "${env_flags[@]}" rclone/rclone:latest "$@"
   fi
 }
 
@@ -382,7 +377,6 @@ if [[ "$HAS_RCLONE" == "1" ]]; then
   run_rclone lsd "sang:" | grep -q "$RCLONE_BKT"
   run_rclone copy "$RC_SRC" "sang:$RCLONE_BKT/tree"
   run_rclone ls "sang:$RCLONE_BKT/tree"
-  # M7: rclone check MUST verify 100% of hashes (including 6 MiB multipart via x-amz-meta-md5chksum!)
   RC_CHECK_OUT="$(run_rclone check "$RC_SRC" "sang:$RCLONE_BKT/tree" -v 2>&1)"
   echo "$RC_CHECK_OUT"
   if echo "$RC_CHECK_OUT" | grep -q "hashes could not be checked"; then

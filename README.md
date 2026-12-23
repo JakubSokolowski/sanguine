@@ -23,7 +23,9 @@ blood test
 BLOOD_CPU=generic blood build sanguine_server.main -o ./sanguine
 ```
 
-## 3-Node Cluster (Docker Compose / Savescum)
+## Local Cluster (Docker Compose / Savescum)
+
+`docker-compose.yml` launches a 4-node cluster (3 initial voters + 1 standby) with `2+1` Reed-Solomon erasure coding and the Bun Savescum workload driver. See [docs/deployment.md](docs/deployment.md) for deployment details and `scripts/compat/run_compat.sh` for S3 compatibility suites.
 
 ```sh
 docker compose up --build

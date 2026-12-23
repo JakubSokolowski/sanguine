@@ -13,7 +13,7 @@ Sanguine supports two content-addressed blob storage modes per node (configurabl
 
 | Topology | Env Configuration | Storage Overhead | Fault Tolerance |
 |---|---|---|---|
-| **3-node EC (default)** | `SANGUINE_STORAGE_MODE=ec`<br>`SANGUINE_EC_DATA_SHARDS=2`<br>`SANGUINE_EC_PARITY_SHARDS=1` | **1.5x** | Any 1 node/disk failure |
+| **3-node EC** | `SANGUINE_STORAGE_MODE=ec`<br>`SANGUINE_EC_DATA_SHARDS=2`<br>`SANGUINE_EC_PARITY_SHARDS=1` | **1.5x** | Any 1 node/disk failure |
 | **6-node EC (high efficiency)** | `SANGUINE_STORAGE_MODE=ec`<br>`SANGUINE_EC_DATA_SHARDS=4`<br>`SANGUINE_EC_PARITY_SHARDS=2` | **1.5x** | Any 2 shard losses; Raft tolerates `f=2` (quorum 4/6) |
 | **3-node Replicated** | `SANGUINE_STORAGE_MODE=replicated` | **3.0x** (W=2 durable quorum) | Any 1 node/disk failure |
 
@@ -36,6 +36,8 @@ Sanguine supports two content-addressed blob storage modes per node (configurabl
 | `SANGUINE_GC_GRACE_MS` | `3000` | Grace window before unreferenced blobs are unlinked |
 | `SANGUINE_REPAIR_INTERVAL_MS` | `500` | Background anti-entropy pull/push + EC shard reconstruction interval |
 | `SANGUINE_UPLOAD_TTL_SECS` | `30` | TTL before abandoned multipart uploads are deterministically reaped |
+| `SANGUINE_INITIAL_VOTERS` | *(all peers)* | Comma-separated initial Raft voting node IDs (allows booting non-voting standbys) |
+| `SANGUINE_LIFECYCLE_DAY_MS` | `86400000` | Duration of one lifecycle expiration day in milliseconds (lower in tests) |
 
 ### Example: 6-Node (`4+2` EC) Node Environment
 

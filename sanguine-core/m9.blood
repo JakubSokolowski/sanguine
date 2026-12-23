@@ -1,0 +1,1196 @@
+namespace sanguine_core
+
+// ============================================================================
+// Milestone 9: Browser & App Compat (`caps: []`)
+//   - M9.1: Bucket CORS Configuration (`?cors`), XML codecs & OPTIONS preflight
+//   - M9.2: Browser Presigned POST (`multipart/form-data` + SigV4 Policy)
+//   - M9.3: Multi-Range (`multipart/byteranges`) parser & RFC 7233 framing
+// ============================================================================
+
+/// Maximum number of CORS rules permitted per S3 bucket.
+pub const MAX_CORS_RULES: u64 = 100u64
+
+/// Maximum number of byte ranges permitted in a single multi-range `Range` request.
+pub const MAX_BYTE_RANGES: u64 = 100u64
+
+// ============================================================================
+// M9.1: Bucket CORS Configuration & Evaluation
+// ============================================================================
+
+/// Single S3 `<CORSRule>` configuration persisted per bucket and replicated via Raft.
+@derive(Eq, Show)
+pub struct CorsRule {
+    pub id: str = "",
+    pub allowed_origins: Vec<str> = [],
+    pub allowed_methods: Vec<str> = [],
+    pub allowed_headers: Vec<str> = [],
+    pub expose_headers: Vec<str> = [],
+    pub max_age_seconds: Option<u64> = .None,
+}
+
+/// Computed CORS response headers returned on preflight `OPTIONS` or matching live requests.
+@derive(Eq, Show)
+pub struct CorsEvaluation {
+    pub allow_origin: str,
+    pub allow_methods: str,
+    pub allow_headers: Option<str> = .None,
+    pub expose_headers: Option<str> = .None,
+    pub max_age_seconds: Option<u64> = .None,
+    pub vary: str,
+}
+
+priv fn ascii_uppercase(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.to_str(out.view_of()) ?? s.clone()
+}
+
+priv fn count_asterisks(s: str) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..s.len() {
+        if s.byte(i) == '*' {
+            c += 1u64
+        }
+    }
+    c
+}
+
+priv fn is_valid_cors_method(m: str) -> bool {
+    m == "GET" || m == "PUT" || m == "HEAD" || m == "POST" || m == "DELETE"
+}
+
+/// Validates and normalizes a bucket's CORS rules (1..=100 rules, valid HTTP methods,
+/// at most one `*` wildcard per `AllowedOrigin` / `AllowedHeader`).
+pub fn validate_and_normalize_cors_rules(rules: Vec<CorsRule>) -> Result<Vec<CorsRule>, S3Error> {
+    if rules.is_empty() || rules.len() > MAX_CORS_RULES {
+        return .Err(.MalformedXML)
+    }
+    let out: Vec<CorsRule> = Vec.with_capacity<CorsRule>(rules.len())
+    for r in rules {
+        let id: str = r.id.trim()
+        if id.len() > 255u64 {
+            return .Err(.InvalidArgument)
+        }
+        if r.allowed_origins.is_empty() || r.allowed_methods.is_empty() {
+            return .Err(.MalformedXML)
+        }
+        let origins: Vec<str> = Vec.with_capacity<str>(r.allowed_origins.len())
+        for raw_o in r.allowed_origins {
+            let o: str = raw_o.trim()
+            if o.is_empty() || count_asterisks(o) > 1u64 {
+                return .Err(.MalformedXML)
+            }
+            origins.push(o)
+        }
+        let methods: Vec<str> = Vec.with_capacity<str>(r.allowed_methods.len())
+        for raw_m in r.allowed_methods {
+            let m: str = ascii_uppercase(raw_m.trim())
+            if !is_valid_cors_method(m) {
+                return .Err(.MalformedXML)
+            }
+            if !methods.contains(m) {
+                methods.push(m)
+            }
+        }
+        let allowed_hdrs: Vec<str> = Vec.with_capacity<str>(r.allowed_headers.len())
+        for raw_h in r.allowed_headers {
+            let h: str = raw_h.trim()
+            if h.is_empty() || count_asterisks(h) > 1u64 {
+                return .Err(.MalformedXML)
+            }
+            allowed_hdrs.push(h)
+        }
+        let expose_hdrs: Vec<str> = Vec.with_capacity<str>(r.expose_headers.len())
+        for raw_e in r.expose_headers {
+            let e: str = raw_e.trim()
+            if e.is_empty() {
+                return .Err(.MalformedXML)
+            }
+            expose_hdrs.push(e)
+        }
+        out.push(CorsRule {
+            id,
+            allowed_origins: move origins,
+            allowed_methods: move methods,
+            allowed_headers: move allowed_hdrs,
+            expose_headers: move expose_hdrs,
+            max_age_seconds: r.max_age_seconds,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn m9_find_xml_element(xml: str, tag: str, from: u64) -> Option<(str, u64)> {
+    let open_exact: str = "<$tag>"
+    let open_prefix: str = "<$tag "
+    let close_tag: str = "</$tag>"
+
+    let p_exact: Option<u64> = try { .Some(xml.find_from(open_exact, from)?) } catch { NotFound { .. } => .None }
+    let p_pref: Option<u64> = try { .Some(xml.find_from(open_prefix, from)?) } catch { NotFound { .. } => .None }
+
+    let start_pos: u64 = match (p_exact, p_pref) {
+        (.Some(a), .Some(b)) => if a <= b { a } else { b },
+        (.Some(a), .None) => a,
+        (.None, .Some(b)) => b,
+        (.None, .None) => return .None,
+    }
+    let gt_opt: Option<u64> = try { .Some(xml.find_from(">", start_pos)?) } catch { NotFound { .. } => .None }
+    let .Some(gt) = gt_opt else { return .None }
+    let close_opt: Option<u64> = try { .Some(xml.find_from(close_tag, gt + 1u64)?) } catch { NotFound { .. } => .None }
+    let .Some(cl) = close_opt else { return .None }
+    let inner: str = xml[gt + 1u64..cl].clone()
+    .Some((inner, cl + close_tag.len()))
+}
+
+priv fn m9_collect_xml_elements(xml: str, tag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0u64
+    loop {
+        let .Some((inner, next_pos)) = m9_find_xml_element(xml, tag, pos) else {
+            break
+        }
+        pos = next_pos
+        out.push(xml_unescape(inner))
+    }
+    out
+}
+
+/// Parses S3 `PutBucketCors` XML (`<CORSConfiguration><CORSRule>...</CORSRule></CORSConfiguration>`).
+pub fn parse_cors_xml(raw: str) -> Result<Vec<CorsRule>, S3Error> {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() {
+        return .Err(.MalformedXML)
+    }
+    let .Some((root_inner, _)) = m9_find_xml_element(trimmed, "CORSConfiguration", 0u64) else {
+        return .Err(.MalformedXML)
+    }
+    let rules: Vec<CorsRule> = []
+    let pos: u64 = 0u64
+    loop {
+        let .Some((rule_inner, next_pos)) = m9_find_xml_element(root_inner, "CORSRule", pos) else {
+            break
+        }
+        pos = next_pos
+        let id: str = match m9_find_xml_element(rule_inner, "ID", 0u64) {
+            .Some((raw_id, _)) => xml_unescape(raw_id).trim(),
+            .None => "",
+        }
+        let origins: Vec<str> = m9_collect_xml_elements(rule_inner, "AllowedOrigin")
+        let methods: Vec<str> = m9_collect_xml_elements(rule_inner, "AllowedMethod")
+        let headers: Vec<str> = m9_collect_xml_elements(rule_inner, "AllowedHeader")
+        let expose: Vec<str> = m9_collect_xml_elements(rule_inner, "ExposeHeader")
+        let max_age: Option<u64> = if m9_find_xml_element(rule_inner, "MaxAgeSeconds", 0u64) is .Some((ma_raw, _)) {
+            let v: u64 = try {
+                std.num.parse_u64(xml_unescape(ma_raw).trim())?
+            } catch {
+                std.Malformed { .. } => return .Err(.MalformedXML),
+                std.Overflow { .. } => return .Err(.MalformedXML),
+            }
+            .Some(v)
+        } else {
+            .None
+        }
+        rules.push(CorsRule {
+            id,
+            allowed_origins: move origins,
+            allowed_methods: move methods,
+            allowed_headers: move headers,
+            expose_headers: move expose,
+            max_age_seconds: max_age,
+        })
+    }
+    validate_and_normalize_cors_rules(rules)
+}
+
+/// Renders `<CORSConfiguration>` XML for `GetBucketCors`.
+pub fn bucket_cors_xml(rules: Vec<CorsRule>) -> str {
+    let out: str = std.text.with_capacity(256u64)
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    out.push("<CORSConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">")
+    for r in rules {
+        out.push("<CORSRule>")
+        if !r.id.is_empty() {
+            out.push("<ID>")
+            out.push(xml_escape(r.id))
+            out.push("</ID>")
+        }
+        for o in r.allowed_origins {
+            out.push("<AllowedOrigin>")
+            out.push(xml_escape(o))
+            out.push("</AllowedOrigin>")
+        }
+        for m in r.allowed_methods {
+            out.push("<AllowedMethod>")
+            out.push(xml_escape(m))
+            out.push("</AllowedMethod>")
+        }
+        for h in r.allowed_headers {
+            out.push("<AllowedHeader>")
+            out.push(xml_escape(h))
+            out.push("</AllowedHeader>")
+        }
+        for e in r.expose_headers {
+            out.push("<ExposeHeader>")
+            out.push(xml_escape(e))
+            out.push("</ExposeHeader>")
+        }
+        if r.max_age_seconds is .Some(ma) {
+            out.push("<MaxAgeSeconds>")
+            std.text.push_u64(mut out, ma)
+            out.push("</MaxAgeSeconds>")
+        }
+        out.push("</CORSRule>")
+    }
+    out.push("</CORSConfiguration>")
+    out
+}
+
+/// Matches a CORS wildcard pattern (supporting at most one `*`) against `value`.
+pub fn cors_pattern_matches(pattern: str, value: str, case_insensitive: bool) -> bool {
+    let p: str = if case_insensitive { ascii_lowercase(pattern.trim()) } else { pattern.trim() }
+    let v: str = if case_insensitive { ascii_lowercase(value.trim()) } else { value.trim() }
+    if p == "*" {
+        return true
+    }
+    let star_opt: Option<u64> = try { .Some(p.find("*")?) } catch { NotFound { .. } => .None }
+    match star_opt {
+        .Some(sp) => {
+            let prefix: str = p[0u64..sp].clone()
+            let suffix: str = p[sp + 1u64..p.len()].clone()
+            v.len() >= prefix.len() + suffix.len() && v.starts_with(prefix) && v.ends_with(suffix)
+        },
+        .None => p == v,
+    }
+}
+
+priv fn match_rule_origin(allowed_origins: Vec<str>, origin: str) -> Option<str> {
+    let matched_star: bool = false
+    for ao in allowed_origins {
+        if ao == "*" {
+            matched_star = true
+        } else if cors_pattern_matches(ao, origin, false) {
+            return .Some(origin.clone())
+        }
+    }
+    if matched_star {
+        .Some("*")
+    } else {
+        .None
+    }
+}
+
+priv fn match_rule_headers(allowed_headers: Vec<str>, req_headers: Vec<str>) -> bool {
+    if req_headers.is_empty() {
+        return true
+    }
+    if allowed_headers.is_empty() {
+        return false
+    }
+    for rh in req_headers {
+        let ok: bool = for ah in allowed_headers {
+            if cors_pattern_matches(ah, rh, true) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Evaluates an unauthenticated CORS `OPTIONS` preflight request against bucket `rules`.
+/// Returns `Ok(CorsEvaluation)` for the first matching rule, `InvalidRequest` (400) if
+/// `Origin` or `Access-Control-Request-Method` is absent, or `AccessDenied` (403) if
+/// CORS is not configured or no rule permits the origin/method/headers.
+pub fn evaluate_cors_preflight(
+    rules: Vec<CorsRule>,
+    origin_raw: str,
+    req_method_raw: str,
+    req_headers_opt: Option<str>,
+) -> Result<CorsEvaluation, S3Error> {
+    let origin: str = origin_raw.trim()
+    let req_method: str = ascii_uppercase(req_method_raw.trim())
+    if origin.is_empty() || req_method.is_empty() {
+        return .Err(.InvalidRequest)
+    }
+    if rules.is_empty() {
+        return .Err(.AccessDenied)
+    }
+    let req_hdrs: Vec<str> = []
+    if req_headers_opt is .Some(raw_h) {
+        for part in raw_h.split(",") {
+            let t: str = part.trim()
+            if !t.is_empty() {
+                req_hdrs.push(t)
+            }
+        }
+    }
+
+    for r in rules {
+        let .Some(allow_origin) = match_rule_origin(r.allowed_origins, origin) else {
+            continue
+        }
+        if !r.allowed_methods.contains(req_method) {
+            continue
+        }
+        if !match_rule_headers(r.allowed_headers, req_hdrs.clone()) {
+            continue
+        }
+        let allow_methods: str = std.text.join(r.allowed_methods, ", ")
+        let allow_headers: Option<str> = if req_hdrs.is_empty() {
+            .None
+        } else {
+            .Some(std.text.join(req_hdrs, ", "))
+        }
+        let expose_headers: Option<str> = if r.expose_headers.is_empty() {
+            .None
+        } else {
+            .Some(std.text.join(r.expose_headers, ", "))
+        }
+        return .Ok(CorsEvaluation {
+            allow_origin,
+            allow_methods,
+            allow_headers,
+            expose_headers,
+            max_age_seconds: r.max_age_seconds,
+            vary: "Origin, Access-Control-Request-Headers, Access-Control-Request-Method",
+        })
+    }
+
+    .Err(.AccessDenied)
+}
+
+/// Evaluates an actual S3 request (`GET`/`HEAD`/`PUT`/`POST`/`DELETE`) carrying an `Origin`
+/// header against bucket `rules`. Returns `.Some(CorsEvaluation)` if a rule matches, or `.None`
+/// if no rule matches (the S3 response still succeeds normally without CORS headers).
+pub fn evaluate_cors_actual(
+    rules: Vec<CorsRule>,
+    origin_raw: str,
+    method_raw: str,
+) -> Option<CorsEvaluation> {
+    let origin: str = origin_raw.trim()
+    let method: str = ascii_uppercase(method_raw.trim())
+    if origin.is_empty() || method.is_empty() || rules.is_empty() {
+        return .None
+    }
+    for r in rules {
+        let .Some(allow_origin) = match_rule_origin(r.allowed_origins, origin) else {
+            continue
+        }
+        if !r.allowed_methods.contains(method) {
+            continue
+        }
+        let allow_methods: str = std.text.join(r.allowed_methods, ", ")
+        let expose_headers: Option<str> = if r.expose_headers.is_empty() {
+            .None
+        } else {
+            .Some(std.text.join(r.expose_headers, ", "))
+        }
+        return .Some(CorsEvaluation {
+            allow_origin,
+            allow_methods,
+            allow_headers: .None,
+            expose_headers,
+            max_age_seconds: r.max_age_seconds,
+            vary: "Origin",
+        })
+    }
+    .None
+}
+
+/// Installs or replaces the CORS configuration for `bucket`.
+pub fn S3State.put_bucket_cors(
+    mut s: S3State,
+    bucket: str,
+    rules: Vec<CorsRule>,
+) -> Result<(), S3Error> {
+    let clean: Vec<CorsRule> = match validate_and_normalize_cors_rules(rules) {
+        .Ok(rs) => rs,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(b) = s.buckets.remove(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    b.cors = move clean
+    s.buckets.insert(bucket.clone(), move b)
+    .Ok(())
+}
+
+/// Retrieves the CORS configuration for `bucket`, returning `NoSuchCORSConfiguration` (404) when absent.
+pub fn S3State.get_bucket_cors(s: S3State, bucket: str) -> Result<Vec<CorsRule>, S3Error> {
+    let .Some(b) = s.buckets.get_view(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    if b.cors.is_empty() {
+        return .Err(.NoSuchCORSConfiguration)
+    }
+    .Ok(b.cors.clone())
+}
+
+/// Removes the CORS configuration for `bucket` (idempotent if none was configured).
+pub fn S3State.delete_bucket_cors(mut s: S3State, bucket: str) -> Result<(), S3Error> {
+    let .Some(b) = s.buckets.remove(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    b.cors = []
+    s.buckets.insert(bucket.clone(), move b)
+    .Ok(())
+}
+
+// ============================================================================
+// M9.2: Browser Presigned POST (`multipart/form-data` + SigV4 Policy)
+// ============================================================================
+
+/// Parsed parts of a browser `multipart/form-data` POST upload.
+@derive(Eq, Show)
+pub struct ParsedPostForm {
+    pub fields: Vec<(str, str)>,
+    pub file_bytes: Vec<u8>,
+    pub file_filename: Option<str> = .None,
+    pub file_content_type: Option<str> = .None,
+}
+
+/// Verified browser Presigned POST upload ready for EC/quorum blob storage and Raft commit.
+@derive(Eq, Show)
+pub struct VerifiedPresignedPost {
+    pub bucket: str,
+    pub key: str,
+    pub content_type: str,
+    pub metadata: ObjectMetadata,
+    pub file_bytes: Vec<u8>,
+    pub success_action_status: u16,
+    pub success_action_redirect: Option<str>,
+}
+
+/// Returns whether `content_type` indicates a `multipart/form-data` request.
+pub fn is_multipart_form_data(content_type: str) -> bool {
+    let lc: str = ascii_lowercase(content_type.trim())
+    lc.starts_with("multipart/form-data")
+}
+
+/// Extracts the `boundary` parameter from a `Content-Type: multipart/form-data; boundary=...` header.
+pub fn extract_multipart_boundary(content_type: str) -> Option<str> {
+    if !is_multipart_form_data(content_type) {
+        return .None
+    }
+    for seg in content_type.split(";") {
+        let s: str = seg.trim()
+        let ls: str = ascii_lowercase(s)
+        if ls.starts_with("boundary=") {
+            let val: str = s[9u64..s.len()].trim()
+            if val.len() >= 2u64 && val.byte(0u64) == '"' && val.byte(val.len() - 1u64) == '"' {
+                val = val[1u64..val.len() - 1u64].clone()
+            }
+            if !val.is_empty() && val.len() <= 200u64 {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_subslice(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() || from + needle.len() > haystack.len() {
+        return .None
+    }
+    let limit: u64 = haystack.len() - needle.len()
+    let i: u64 = from
+    while i <= limit {
+        let ok: bool = for j in 0u64..needle.len() {
+            if haystack[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_content_disposition_params(header_val: str) -> (Option<str>, Option<str>) {
+    let name_opt: Option<str> = .None
+    let filename_opt: Option<str> = .None
+    for seg in header_val.split(";") {
+        let s: str = seg.trim()
+        let ls: str = ascii_lowercase(s)
+        if ls.starts_with("name=") {
+            let v: str = s[5u64..s.len()].trim()
+            if v.len() >= 2u64 && v.byte(0u64) == '"' && v.byte(v.len() - 1u64) == '"' {
+                v = v[1u64..v.len() - 1u64].clone()
+            }
+            name_opt = .Some(v)
+        } else if ls.starts_with("filename=") {
+            let v: str = s[9u64..s.len()].trim()
+            if v.len() >= 2u64 && v.byte(0u64) == '"' && v.byte(v.len() - 1u64) == '"' {
+                v = v[1u64..v.len() - 1u64].clone()
+            }
+            filename_opt = .Some(v)
+        }
+    }
+    (name_opt, filename_opt)
+}
+
+/// Binary-safe RFC 7578 `multipart/form-data` parser for S3 Presigned POST uploads.
+pub fn parse_multipart_form_data(content_type: str, body: [u8]) -> Result<ParsedPostForm, S3Error> {
+    let .Some(boundary) = extract_multipart_boundary(content_type) else {
+        return .Err(.MalformedPOSTRequest)
+    }
+    let first_delim: Vec<u8> = std.bytes.of_str("--$boundary")
+    let next_delim: Vec<u8> = std.bytes.of_str("\r\n--$boundary")
+    let hdr_sep: Vec<u8> = std.bytes.of_str("\r\n\r\n")
+
+    let .Some(first_pos) = find_subslice(body, first_delim.view_of(), 0u64) else {
+        return .Err(.MalformedPOSTRequest)
+    }
+    let pos: u64 = first_pos + first_delim.len()
+    let fields: Vec<(str, str)> = []
+    let has_file: bool = false
+    let file_bytes: Vec<u8> = []
+    let file_filename: Option<str> = .None
+    let file_content_type: Option<str> = .None
+    let saw_close: bool = false
+
+    loop {
+        if pos + 2u64 > body.len() {
+            return .Err(.MalformedPOSTRequest)
+        }
+        // Closing boundary "--"
+        if body[pos] == '-' && body[pos + 1u64] == '-' {
+            saw_close = true
+            break
+        }
+        // Part header starts after "\r\n"
+        if body[pos] != 13u8 || body[pos + 1u64] != 10u8 {
+            return .Err(.MalformedPOSTRequest)
+        }
+        pos += 2u64
+
+        let .Some(sep_pos) = find_subslice(body, hdr_sep.view_of(), pos) else {
+            return .Err(.MalformedPOSTRequest)
+        }
+        let hdr_str: str = try {
+            std.text.from_utf8_slice(body[pos..sep_pos])?
+        } catch {
+            std.Malformed { .. } => return .Err(.MalformedPOSTRequest),
+        }
+        let data_start: u64 = sep_pos + 4u64
+        let .Some(next_pos) = find_subslice(body, next_delim.view_of(), data_start) else {
+            return .Err(.MalformedPOSTRequest)
+        }
+        let part_slice: [u8] = body[data_start..next_pos]
+        pos = next_pos + next_delim.len()
+
+        let disp_name: Option<str> = .None
+        let disp_filename: Option<str> = .None
+        let part_ct: Option<str> = .None
+        for line in hdr_str.split("\r\n") {
+            let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+            if colon_opt is .Some(cp) {
+                let hk: str = ascii_lowercase(line[0u64..cp].trim())
+                let hv: str = line[cp + 1u64..line.len()].trim()
+                if hk == "content-disposition" {
+                    let (n_opt, fn_opt) = parse_content_disposition_params(hv)
+                    disp_name = n_opt
+                    disp_filename = fn_opt
+                } else if hk == "content-type" {
+                    part_ct = .Some(hv)
+                }
+            }
+        }
+        let .Some(pname) = disp_name else {
+            return .Err(.MalformedPOSTRequest)
+        }
+        if ascii_lowercase(pname) == "file" {
+            if has_file {
+                return .Err(.MalformedPOSTRequest)
+            }
+            has_file = true
+            let fb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(part_slice.len())
+            fb.push_bytes(part_slice)
+            file_bytes = std.bytes.Bytes.into_vec(move fb)
+            file_filename = disp_filename
+            file_content_type = part_ct
+        } else {
+            let val_str: str = try {
+                std.text.from_utf8_slice(part_slice)?
+            } catch {
+                std.Malformed { .. } => return .Err(.MalformedPOSTRequest),
+            }
+            fields.push((pname, val_str))
+        }
+    }
+
+    if !saw_close || !has_file {
+        return .Err(.MalformedPOSTRequest)
+    }
+
+    .Ok(ParsedPostForm {
+        fields: move fields,
+        file_bytes: move file_bytes,
+        file_filename,
+        file_content_type,
+    })
+}
+
+priv fn post_parse_credential_scope(cred: str) -> Option<(str, str, str, str)> {
+    let parts: Vec<str> = cred.split("/")
+    if parts.len() != 5u64 {
+        return .None
+    }
+    if parts[4] != "aws4_request" || parts[1].len() != 8u64 {
+        return .None
+    }
+    if parts[0].is_empty() || parts[2].is_empty() || parts[3].is_empty() {
+        return .None
+    }
+    .Some((parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[3].clone()))
+}
+
+priv fn post_ct_hex_eq(a: str, b: str) -> bool {
+    let ab: Vec<u8> = std.bytes.of_str(ascii_lowercase(a))
+    let bb: Vec<u8> = std.bytes.of_str(ascii_lowercase(b))
+    std.crypto.ct_eq(ab.view_of(), bb.view_of())
+}
+
+priv fn parse_policy_expiration_rfc3339(raw: str) -> Option<u64> {
+    let s: str = raw.trim()
+    // Require RFC 3339 extended UTC format: YYYY-MM-DDTHH:MM:SS[.frac]Z (or +00:00)
+    if s.len() < 20u64 || s.byte(4u64) != '-' || s.byte(7u64) != '-' || s.byte(10u64) != 'T' {
+        return .None
+    }
+    if !s.ends_with("Z") && !s.ends_with("z") && !s.ends_with("+00:00") {
+        return .None
+    }
+    parse_http_date(s)
+}
+
+priv fn is_exempt_post_field(lk: str) -> bool {
+    lk == "policy"
+        || lk == "x-amz-signature"
+        || lk == "signature"
+        || lk == "awsaccesskeyid"
+        || lk == "file"
+        || lk == "submit"
+        || lk.starts_with("x-ignore-")
+}
+
+priv fn build_post_metadata(fields: Vec<(str, str)>) -> Result<ObjectMetadata, S3Error> {
+    let cc: Option<str> = .None
+    let cd: Option<str> = .None
+    let ce: Option<str> = .None
+    let cl: Option<str> = .None
+    let exp: Option<str> = .None
+    let user_meta: Vec<(str, str)> = []
+    for (k, v) in fields {
+        let lk: str = ascii_lowercase(k.trim())
+        if lk == "cache-control" {
+            cc = .Some(v.clone())
+        } else if lk == "content-disposition" {
+            cd = .Some(v.clone())
+        } else if lk == "content-encoding" {
+            ce = .Some(v.clone())
+        } else if lk == "content-language" {
+            cl = .Some(v.clone())
+        } else if lk == "expires" {
+            exp = .Some(v.clone())
+        } else if lk.starts_with("x-amz-meta-") {
+            user_meta.push((lk, v.clone()))
+        }
+    }
+    normalize_and_validate_metadata(ObjectMetadata {
+        cache_control: cc,
+        content_disposition: cd,
+        content_encoding: ce,
+        content_language: cl,
+        expires: exp,
+        user_metadata: move user_meta,
+    })
+}
+
+priv fn finalize_parsed_post(
+    bucket: str,
+    move form: ParsedPostForm,
+) -> Result<VerifiedPresignedPost, S3Error> {
+    let fmap: Map<str, str> = Map.new()
+    for (k, v) in form.fields {
+        let lk: str = ascii_lowercase(k.trim())
+        fmap.insert(move lk, v.clone())
+    }
+    let .Some(raw_key) = fmap.lookup("key") else {
+        return .Err(.InvalidArgument)
+    }
+    let fname: str = form.file_filename ?? ""
+    let resolved_key: str = raw_key.replace(r"${filename}", fname)
+    if resolved_key.is_empty() {
+        return .Err(.InvalidArgument)
+    }
+    let eff_ct: str = match fmap.lookup("content-type") {
+        .Some(v) => if v.trim().is_empty() {
+            form.file_content_type ?? "application/octet-stream"
+        } else {
+            v.trim()
+        },
+        .None => form.file_content_type ?? "application/octet-stream",
+    }
+    let meta: ObjectMetadata = match build_post_metadata(form.fields) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let redirect: Option<str> = match fmap.lookup("success_action_redirect") {
+        .Some(r) => if r.trim().is_empty() { .None } else { .Some(r.trim()) },
+        .None => match fmap.lookup("redirect") {
+            .Some(r) => if r.trim().is_empty() { .None } else { .Some(r.trim()) },
+            .None => .None,
+        },
+    }
+    let status: u16 = match fmap.lookup("success_action_status") {
+        .Some(st) => {
+            let t: str = st.trim()
+            if t == "200" {
+                200u16
+            } else if t == "201" {
+                201u16
+            } else {
+                204u16
+            }
+        },
+        .None => 204u16,
+    }
+    .Ok(VerifiedPresignedPost {
+        bucket: bucket.clone(),
+        key: resolved_key,
+        content_type: eff_ct,
+        metadata: move meta,
+        file_bytes: move form.file_bytes,
+        success_action_status: status,
+        success_action_redirect: redirect,
+    })
+}
+
+/// Parses a Presigned POST `multipart/form-data` body without re-running SigV4 verification
+/// (used when auth is disabled or on the Raft leader after edge HMAC-verified follower forwarding).
+pub fn extract_presigned_post_unverified(
+    bucket: str,
+    content_type: str,
+    body: [u8],
+) -> Result<VerifiedPresignedPost, S3Error> {
+    let form: ParsedPostForm = match parse_multipart_form_data(content_type, body) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err(e),
+    }
+    finalize_parsed_post(bucket, move form)
+}
+
+/// Verifies a browser Presigned POST upload (`POST /{bucket}` with `multipart/form-data`):
+/// 1. Parses multipart fields and binary `file` payload.
+/// 2. Verifies `X-Amz-Algorithm` (`AWS4-HMAC-SHA256`), `X-Amz-Credential`, `X-Amz-Date`,
+///    and `X-Amz-Signature` (`HMAC-SHA256(signing_key, base64_policy)`).
+/// 3. Decodes and parses the base64 JSON `Policy` document and enforces `expiration`
+///    against `now_epoch_s` (`403 AccessDenied` when expired).
+/// 4. Substitutes `${filename}` in `key` and evaluates all policy `conditions`
+///    (`{"field": "val"}`, `["eq", "$field", "val"]`, `["starts-with", "$field", "prefix"]`,
+///    `["content-length-range", min, max]` -> `400 EntityTooSmall`/`EntityTooLarge`).
+/// 5. Enforces the S3 security rule rejecting any unknown/unsigned form field not covered
+///    by the signed policy conditions (`403 AccessDenied`).
+pub fn verify_presigned_post(
+    bucket: str,
+    content_type: str,
+    body: [u8],
+    creds: SigV4Credentials,
+    now_epoch_s: u64,
+    bugs: S3Bugs = S3Bugs.none(),
+) -> Result<VerifiedPresignedPost, S3Error> {
+    let form: ParsedPostForm = match parse_multipart_form_data(content_type, body) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err(e),
+    }
+    let fmap: Map<str, str> = Map.new()
+    for (k, v) in form.fields {
+        let lk: str = ascii_lowercase(k.trim())
+        if fmap.contains(lk) && !is_exempt_post_field(lk) {
+            return .Err(.MalformedPOSTRequest)
+        }
+        fmap.insert(move lk, v.clone())
+    }
+
+    let .Some(policy_b64) = fmap.lookup("policy") else {
+        return .Err(.AccessDenied)
+    }
+    let .Some(algo) = fmap.lookup("x-amz-algorithm") else {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    if algo != "AWS4-HMAC-SHA256" {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    let .Some(cred_raw) = fmap.lookup("x-amz-credential") else {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    let .Some(amz_date) = fmap.lookup("x-amz-date") else {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    let .Some(got_sig) = fmap.lookup("x-amz-signature") else {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    let .Some((ak, date_stamp, aws_region, service)) = post_parse_credential_scope(cred_raw) else {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(ak).view_of(), std.bytes.of_str(creds.access_key).view_of()) {
+        return .Err(.InvalidAccessKeyId)
+    }
+    if parse_amz_date(amz_date).is_none() || !amz_date.starts_with(date_stamp) {
+        return .Err(.AuthorizationHeaderMalformed)
+    }
+
+    // S3 POST signs the base64-encoded policy string directly!
+    let skey: [u8; 32] = sigv4_signing_key(creds.secret_key, date_stamp, aws_region, service)
+    let expected_mac: [u8; 32] = std.crypto.hmac_sha256(skey, std.bytes.of_str(policy_b64).view_of())
+    let expected_hex: str = bytes_to_hex(expected_mac)
+    if !post_ct_hex_eq(expected_hex, got_sig) {
+        return .Err(.SignatureDoesNotMatch)
+    }
+
+    let .Some(policy_raw) = base64_decode(policy_b64) else {
+        return .Err(.InvalidPolicyDocument)
+    }
+    let policy_str: str = try {
+        std.text.from_utf8(policy_raw)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidPolicyDocument),
+    }
+    let policy_val: std.json.Value = try {
+        std.json.Value.parse(policy_str)?
+    } catch {
+        std.json.Bad { .. } => return .Err(.InvalidPolicyDocument),
+    }
+    if !policy_val.is_object() {
+        return .Err(.InvalidPolicyDocument)
+    }
+
+    // Enforce RFC 3339 policy expiration.
+    let .Some(exp_val) = policy_val.get_view("expiration") else {
+        return .Err(.InvalidPolicyDocument)
+    }
+    let .Some(exp_str) = exp_val.as_str() else {
+        return .Err(.InvalidPolicyDocument)
+    }
+    let .Some(exp_epoch_s) = parse_policy_expiration_rfc3339(exp_str) else {
+        return .Err(.InvalidPolicyDocument)
+    }
+    if !bugs.skip_post_policy_expiration && now_epoch_s >= exp_epoch_s {
+        return .Err(.AccessDenied)
+    }
+
+    // Resolve `${filename}` before evaluating policy conditions on `$key`.
+    let .Some(raw_key) = fmap.lookup("key") else {
+        return .Err(.InvalidArgument)
+    }
+    let fname: str = form.file_filename ?? ""
+    let resolved_key: str = raw_key.replace(r"${filename}", fname)
+    if resolved_key.is_empty() {
+        return .Err(.InvalidArgument)
+    }
+
+    // Build effective field map for policy condition evaluation.
+    let eval_map: Map<str, str> = Map.new()
+    for (k, v) in form.fields {
+        eval_map.insert(ascii_lowercase(k.trim()), v.clone())
+    }
+    eval_map.insert("bucket", bucket.clone())
+    eval_map.insert("key", resolved_key.clone())
+    if !eval_map.contains("content-type") {
+        if form.file_content_type is .Some(fct) {
+            eval_map.insert("content-type", fct.clone())
+        }
+    }
+
+    let .Some(conds_val) = policy_val.get_view("conditions") else {
+        return .Err(.InvalidPolicyDocument)
+    }
+    if !conds_val.is_array() {
+        return .Err(.InvalidPolicyDocument)
+    }
+
+    let file_len: u64 = form.file_bytes.len()
+    let covered: Set<str> = Set.new()
+
+    if !bugs.skip_post_policy_conditions {
+        let cond_count: u64 = conds_val.len()
+        for ci in 0u64..cond_count {
+            let .Some(item) = conds_val.at_view(ci) else {
+                return .Err(.InvalidPolicyDocument)
+            }
+            match item {
+                .Object { keys, values } => {
+                    if keys.len() != 1u64 || values.len() != 1u64 {
+                        return .Err(.InvalidPolicyDocument)
+                    }
+                    let fk: str = ascii_lowercase(keys[0].trim())
+                    let .Some(want_v) = values[0].as_str() else {
+                        return .Err(.InvalidPolicyDocument)
+                    }
+                    let .Some(actual_v) = eval_map.lookup(fk) else {
+                        return .Err(.AccessDenied)
+                    }
+                    if actual_v != want_v {
+                        return .Err(.AccessDenied)
+                    }
+                    let _ = covered.insert(move fk)
+                },
+                .List { items } => {
+                    if items.len() != 3u64 {
+                        return .Err(.InvalidPolicyDocument)
+                    }
+                    let .Some(op_raw) = items[0].as_str() else {
+                        return .Err(.InvalidPolicyDocument)
+                    }
+                    let op: str = ascii_lowercase(op_raw.trim())
+                    if op == "eq" || op == "starts-with" {
+                        let .Some(field_ref) = items[1].as_str() else {
+                            return .Err(.InvalidPolicyDocument)
+                        }
+                        if !field_ref.starts_with("$") || field_ref.len() < 2u64 {
+                            return .Err(.InvalidPolicyDocument)
+                        }
+                        let fk: str = ascii_lowercase(field_ref[1u64..field_ref.len()].trim())
+                        let .Some(want_v) = items[2].as_str() else {
+                            return .Err(.InvalidPolicyDocument)
+                        }
+                        let .Some(actual_v) = eval_map.lookup(fk) else {
+                            return .Err(.AccessDenied)
+                        }
+                        if op == "eq" {
+                            if actual_v != want_v {
+                                return .Err(.AccessDenied)
+                            }
+                        } else {
+                            if !actual_v.starts_with(want_v) {
+                                return .Err(.AccessDenied)
+                            }
+                        }
+                        let _ = covered.insert(move fk)
+                    } else if op == "content-length-range" {
+                        let .Some(min_len) = items[1].as_u64() else {
+                            return .Err(.InvalidPolicyDocument)
+                        }
+                        let .Some(max_len) = items[2].as_u64() else {
+                            return .Err(.InvalidPolicyDocument)
+                        }
+                        if min_len > max_len {
+                            return .Err(.InvalidPolicyDocument)
+                        }
+                        if file_len < min_len {
+                            return .Err(.EntityTooSmall)
+                        }
+                        if file_len > max_len {
+                            return .Err(.EntityTooLarge)
+                        }
+                    } else {
+                        return .Err(.InvalidPolicyDocument)
+                    }
+                },
+                _ => return .Err(.InvalidPolicyDocument),
+            }
+        }
+
+        // Standard S3 POST policy security rule: every non-exempt form field MUST be covered by a policy condition,
+        // and the policy MUST explicitly bind `bucket`.
+        if !covered.contains("bucket") {
+            return .Err(.AccessDenied)
+        }
+        for (k, _) in form.fields {
+            let lk: str = ascii_lowercase(k.trim())
+            if !is_exempt_post_field(lk) && !covered.contains(lk) {
+                return .Err(.AccessDenied)
+            }
+        }
+    }
+
+    finalize_parsed_post(bucket, move form)
+}
+
+/// Pure helper that Base64-encodes `policy_json` and computes its AWS SigV4 POST signature
+/// (`(policy_b64, signature_hex)`) for deterministic tests.
+pub fn sign_presigned_post_policy(
+    policy_json: str,
+    creds: SigV4Credentials,
+    date_stamp: str,
+    aws_region: str,
+) -> (str, str) {
+    let policy_b64: str = base64_encode(std.bytes.of_str(policy_json).view_of())
+    let skey: [u8; 32] = sigv4_signing_key(creds.secret_key, date_stamp, aws_region, "s3")
+    let mac: [u8; 32] = std.crypto.hmac_sha256(skey, std.bytes.of_str(policy_b64).view_of())
+    (policy_b64, bytes_to_hex(mac))
+}
+
+/// Renders `<PostResponse>` XML returned for Presigned POST when `success_action_status=201`.
+pub fn post_object_response_xml(location: str, bucket: str, key: str, etag: str) -> str {
+    let out: str = std.text.with_capacity(256u64)
+    out.push("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+    out.push("<PostResponse>")
+    out.push("<Location>")
+    out.push(xml_escape(location))
+    out.push("</Location><Bucket>")
+    out.push(xml_escape(bucket))
+    out.push("</Bucket><Key>")
+    out.push(xml_escape(key))
+    out.push("</Key><ETag>")
+    out.push(xml_escape(etag))
+    out.push("</ETag></PostResponse>")
+    out
+}
+
+/// Builds the `303 See Other` redirect `Location` URL for Presigned POST `success_action_redirect`.
+pub fn build_post_redirect_location(base_url: str, bucket: str, key: str, etag: str) -> str {
+    let sep: str = if base_url.contains("?") { "&" } else { "?" }
+    let eb: str = sigv4_uri_encode(bucket, true)
+    let ek: str = sigv4_uri_encode(key, true)
+    let ee: str = sigv4_uri_encode(etag, true)
+    "$base_url${sep}bucket=$eb&key=$ek&etag=$ee"
+}
+
+// ============================================================================
+// M9.3: Multi-Range (`Range: bytes=r1, r2, ...`) & `multipart/byteranges`
+// ============================================================================
+
+priv fn parse_single_range_spec(spec: str, total_size: u64) -> Result<Option<ByteRange>, S3Error> {
+    let s: str = spec.trim()
+    if s.is_empty() {
+        return .Err(.InvalidRange)
+    }
+    let dash_opt: Option<u64> = try { .Some(s.find("-")?) } catch { NotFound { .. } => .None }
+    let .Some(dash) = dash_opt else {
+        return .Err(.InvalidRange)
+    }
+    let start_s: str = s[0u64..dash].trim()
+    let end_s: str = s[dash + 1u64..s.len()].trim()
+    if start_s.is_empty() && end_s.is_empty() {
+        return .Err(.InvalidRange)
+    }
+    if start_s.is_empty() {
+        let suffix: u64 = try {
+            std.num.parse_u64(end_s)?
+        } catch {
+            std.Malformed { .. } => return .Err(.InvalidRange),
+            std.Overflow { .. } => return .Err(.InvalidRange),
+        }
+        if suffix == 0u64 || total_size == 0u64 {
+            return .Ok(.None)
+        }
+        let start: u64 = if suffix >= total_size { 0u64 } else { total_size - suffix }
+        return .Ok(.Some(ByteRange { start, end: total_size - 1u64, total: total_size }))
+    }
+
+    let start: u64 = try {
+        std.num.parse_u64(start_s)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidRange),
+        std.Overflow { .. } => return .Err(.InvalidRange),
+    }
+
+    if end_s.is_empty() {
+        if start >= total_size {
+            return .Ok(.None)
+        }
+        return .Ok(.Some(ByteRange { start, end: total_size - 1u64, total: total_size }))
+    }
+
+    let raw_end: u64 = try {
+        std.num.parse_u64(end_s)?
+    } catch {
+        std.Malformed { .. } => return .Err(.InvalidRange),
+        std.Overflow { .. } => return .Err(.InvalidRange),
+    }
+    if raw_end < start {
+        return .Err(.InvalidRange)
+    }
+    if start >= total_size {
+        return .Ok(.None)
+    }
+    let end: u64 = if raw_end >= total_size { total_size - 1u64 } else { raw_end }
+    .Ok(.Some(ByteRange { start, end, total: total_size }))
+}
+
+/// Parses single- or multi-range HTTP `Range: bytes=...` headers (e.g. `bytes=0-9, 20-29, -5`)
+/// against `total_size` per RFC 7233 §4.1.
+/// Returns `S3Error.InvalidRange` (416) if malformed, exceeding `MAX_BYTE_RANGES`, or if no
+/// ranges are satisfiable.
+pub fn parse_byte_ranges(header: str, total_size: u64) -> Result<Vec<ByteRange>, S3Error> {
+    let h: str = header.trim()
+    let lower: str = ascii_lowercase(h)
+    if !lower.starts_with("bytes=") {
+        return .Err(.InvalidRange)
+    }
+    let rest: str = h[6u64..h.len()].trim()
+    if rest.is_empty() {
+        return .Err(.InvalidRange)
+    }
+    let parts: Vec<str> = rest.split(",")
+    if parts.len() > MAX_BYTE_RANGES {
+        return .Err(.InvalidRange)
+    }
+    let out: Vec<ByteRange> = []
+    for p in parts {
+        match parse_single_range_spec(p, total_size) {
+            .Ok(.Some(r)) => out.push(r),
+            .Ok(.None) => (),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if out.is_empty() {
+        return .Err(.InvalidRange)
+    }
+    .Ok(out)
+}
+
+/// Computes a deterministic RFC 2046 multipart boundary for `multipart/byteranges` responses.
+pub fn byteranges_boundary(etag: str, content_type: str) -> str {
+    let h: str = sha256_hex(std.bytes.of_str("sanguine-byteranges:$etag:$content_type").view_of())
+    let short_h: str = h[0u64..24u64].clone()
+    "sanguine_br_$short_h"
+}
+
+/// Encodes an RFC 7233 §4.1 `multipart/byteranges` response body from resolved `ranges` and `slices`.
+pub fn build_multipart_byteranges(
+    ranges: Vec<ByteRange>,
+    slices: Vec<Vec<u8>>,
+    content_type: str,
+    boundary: str,
+) -> Vec<u8> {
+    let ct: str = if content_type.is_empty() { "application/octet-stream" } else { content_type.clone() }
+    let est: u64 = boundary.len() * (ranges.len() + 2u64) + ranges.len() * 96u64
+    for sl in slices {
+        est += sl.len()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    let count: u64 = if ranges.len() < slices.len() { ranges.len() } else { slices.len() }
+    for i in 0u64..count {
+        let r: ByteRange = ranges[i]
+        out.push_str("--")
+        out.push_str(boundary)
+        out.push_str("\r\nContent-Type: ")
+        out.push_str(ct)
+        out.push_str("\r\nContent-Range: ")
+        out.push_str(r.content_range_header())
+        out.push_str("\r\n\r\n")
+        out.push_bytes(slices[i].view_of())
+        out.push_str("\r\n")
+    }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}

@@ -1,0 +1,724 @@
+namespace sanguine_server
+
+priv const RAFT_TICK_NS: u64 = 50_000_000u64 // 50 ms logical Raft tick
+priv const RAFT_PROPOSE_TIMEOUT_NS: u64 = 3_000_000_000u64
+priv const RAFT_READ_TIMEOUT_NS: u64 = 2_500_000_000u64
+
+/// Snapshot of live Raft consensus state exposed lock-free to `/healthz` and forwarding checks.
+@derive(Copy, Eq, Show)
+pub struct RaftStatus {
+    pub raft_id: u64,
+    pub role: sanguine_raft.Role,
+    pub term: u64,
+    pub commit_index: u64,
+    pub applied_index: u64,
+    pub leader_id: Option<u64>,
+}
+
+pub fn role_to_str(role: sanguine_raft.Role) -> str {
+    match role {
+        .Follower => "Follower",
+        .Candidate => "Candidate",
+        .Leader => "Leader",
+    }
+}
+
+/// Linearizable S3 metadata read operations executed strictly after Raft `ReadIndex` confirmation.
+pub enum S3ReadOp {
+    ListBuckets,
+    HeadBucket { bucket: str },
+    ListObjectsV2 { bucket: str, opts: sanguine_core.ListObjectsV2Options },
+    HeadObject { bucket: str, key: str },
+    GetObjectMeta { bucket: str, key: str },
+}
+
+/// Outcome returned from a linearizable `ReadIndex` operation.
+pub enum S3ReadOutcome {
+    Buckets(Vec<str>),
+    Unit,
+    ListV2(sanguine_core.ListObjectsV2Result),
+    Head(sanguine_core.ObjectMeta),
+    ObjMeta(sanguine_core.ObjectEntry),
+    S3Err(sanguine_core.S3Error),
+    NotLeader { leader_hint: Option<u64> },
+    Unavailable,
+}
+
+/// Outcome returned from a Raft write proposal once committed & applied (or rejected).
+pub enum ProposeOutcome {
+    Applied(Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>),
+    NotLeader { leader_hint: Option<u64> },
+    Unavailable,
+}
+
+/// Events delivered to the dedicated Raft consensus engine loop.
+pub linear enum RaftEvent {
+    RecvEnvelope(sanguine_raft.Envelope),
+    Propose { cmd_bytes: Vec<u8>, reply: std.sync.Sink<ProposeOutcome> },
+    Read { op: S3ReadOp, reply: std.sync.Sink<S3ReadOutcome> },
+    Shutdown,
+}
+
+pub fn release_raft_event(move ev: RaftEvent) {
+    match move ev {
+        .RecvEnvelope(_) => (),
+        .Propose { cmd_bytes: _, reply } => {
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<ProposeOutcome>(move reply)
+        },
+        .Read { op: _, reply } => {
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<S3ReadOutcome>(move reply)
+        },
+        .Shutdown => (),
+    }
+}
+
+priv linear struct PendingWrite {
+    log_index: u64,
+    term: u64,
+    reply: std.sync.Sink<ProposeOutcome>,
+}
+
+priv linear struct PendingRead {
+    read_id: u64,
+    op: S3ReadOp,
+    reply: std.sync.Sink<S3ReadOutcome>,
+}
+
+/// Outbound per-peer Raft RPC sender channel handle owned by the Raft engine loop.
+pub linear struct PeerOutbound {
+    pub peer_id: u64,
+    pub sink: std.sync.Sink<sanguine_raft.Envelope>,
+}
+
+/// Immutable node cluster metadata held inside a `Shared<Mutex<NodeMeta>>` for `Shareable` workers.
+pub struct NodeMeta {
+    pub raft_id: u64,
+    pub cfg: sanguine_core.NodeConfig,
+    pub blobs_dir: str,
+    pub peers: Vec<PeerInfo>,
+}
+
+/// Shareable + Portable handle used by HTTP reactor and concurrent worker tasks to talk to the Raft engine.
+pub linear struct RaftHandle {
+    pub meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
+    pub tx: std.sync.Sink<RaftEvent>,
+    pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
+    pub req_seq: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+pub fn RaftHandle.share(h: RaftHandle) -> RaftHandle {
+    RaftHandle {
+        meta: h.meta.share(),
+        tx: h.tx.share(),
+        status: h.status.share(),
+        req_seq: h.req_seq.share(),
+    }
+}
+
+pub fn RaftHandle.release(move h: RaftHandle) {
+    let RaftHandle { meta, tx, status, req_seq } = move h
+    std.sync.Shared.release_mutex<NodeMeta>(move meta)
+    std.sync.Sink.release<RaftEvent>(move tx)
+    std.sync.Shared.release_mutex<RaftStatus>(move status)
+    std.sync.Shared.release_atomic<u64>(move req_seq)
+}
+
+pub fn RaftHandle.node_meta(h: RaftHandle) -> NodeMeta {
+    std.sync.Shared.with_mutex<NodeMeta, NodeMeta>(h.meta, { mut m => m.clone() })
+}
+
+pub fn RaftHandle.next_req_id(h: RaftHandle) -> str {
+    let node_id: str = std.sync.Shared.with_mutex<NodeMeta, str>(h.meta, { mut m => m.cfg.node_id.clone() })
+    let seq: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(h.req_seq, { a =>
+        a.fetch_add(1u64, std.sync.Ordering.Relaxed) + 1u64
+    })
+    "$node_id-$seq"
+}
+
+pub fn RaftHandle.snapshot(h: RaftHandle) -> RaftStatus {
+    std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(h.status, { mut st => st })
+}
+
+/// Non-blocking enqueue of an incoming peer Raft RPC envelope (called on HTTP reactor thread).
+pub fn RaftHandle.deliver_envelope(h: RaftHandle, move env: sanguine_raft.Envelope) -> bool {
+    match h.tx.try_send(.RecvEnvelope(move env)) {
+        .Ok(_) => true,
+        .Err(.Full { item }) => {
+            release_raft_event(move item)
+            false
+        },
+        .Err(.Closed { item }) => {
+            release_raft_event(move item)
+            false
+        },
+    }
+}
+
+/// Submits a write command to the Raft engine and waits up to `RAFT_PROPOSE_TIMEOUT_NS` for commit & apply.
+pub fn RaftHandle.propose(h: RaftHandle, move cmd: sanguine_core.S3Command) -> ProposeOutcome {
+    let cmd_bytes: Vec<u8> = sanguine_core.encode_s3_command(cmd)
+    let ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
+    defer { std.sync.Channel.release<ProposeOutcome>(move ch) }
+    let sink: std.sync.Sink<ProposeOutcome> = ch.sink()
+    match h.tx.try_send(.Propose { cmd_bytes: move cmd_bytes, reply: move sink }) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => {
+            release_raft_event(move item)
+            return .Unavailable
+        },
+        .Err(.Closed { item }) => {
+            release_raft_event(move item)
+            return .Unavailable
+        },
+    }
+    match ch.recv_timeout(RAFT_PROPOSE_TIMEOUT_NS) {
+        .Ok(outcome) => outcome,
+        .Err(_) => .Unavailable,
+    }
+}
+
+/// Submits a linearizable `ReadIndex` query to the Raft engine and waits for quorum confirmation.
+pub fn RaftHandle.read_linearizable(h: RaftHandle, move op: S3ReadOp) -> S3ReadOutcome {
+    let ch: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
+    defer { std.sync.Channel.release<S3ReadOutcome>(move ch) }
+    let sink: std.sync.Sink<S3ReadOutcome> = ch.sink()
+    match h.tx.try_send(.Read { op: move op, reply: move sink }) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => {
+            release_raft_event(move item)
+            return .Unavailable
+        },
+        .Err(.Closed { item }) => {
+            release_raft_event(move item)
+            return .Unavailable
+        },
+    }
+    match ch.recv_timeout(RAFT_READ_TIMEOUT_NS) {
+        .Ok(outcome) => outcome,
+        .Err(_) => .Unavailable,
+    }
+}
+
+priv fn make_raft_config(raft_id: u64) -> sanguine_raft.RaftConfig {
+    sanguine_raft.RaftConfig {
+        id: raft_id,
+        election_timeout_min: 6u64,
+        election_timeout_max: 12u64,
+        heartbeat_interval: 2u64,
+        max_entries_per_append: 64u64,
+        bugs: sanguine_raft.RaftBugs.none(),
+    }
+}
+
+@overflow(wrap)
+priv fn seed_rng(now_ns: u64, raft_id: u64) -> u64 {
+    (now_ns ^ (raft_id * 0x9e3779b97f4a7c15u64)) | 1u64
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x: u64 = if state == 0u64 { 0x9e3779b97f4a7c15u64 } else { state }
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn eval_read_op(s3: sanguine_core.S3State, op: S3ReadOp) -> S3ReadOutcome {
+    match op {
+        .ListBuckets => .Buckets(s3.list_buckets()),
+        .HeadBucket { bucket } => {
+            match s3.head_bucket(bucket) {
+                .Ok(_) => .Unit,
+                .Err(e) => .S3Err(e),
+            }
+        },
+        .ListObjectsV2 { bucket, opts } => {
+            match s3.list_objects_v2(bucket, opts) {
+                .Ok(res) => .ListV2(move res),
+                .Err(e) => .S3Err(e),
+            }
+        },
+        .HeadObject { bucket, key } => {
+            match s3.head_object(bucket, key) {
+                .Ok(meta) => .Head(move meta),
+                .Err(e) => .S3Err(e),
+            }
+        },
+        .GetObjectMeta { bucket, key } => {
+            match s3.get_object(bucket, key) {
+                .Ok(entry) => .ObjMeta(move entry),
+                .Err(e) => .S3Err(e),
+            }
+        },
+    }
+}
+
+priv fn abort_all_pending_writes(
+    mut pending: Vec<PendingWrite>,
+    outcome_kind: u8, // 0 = Unavailable, 1 = NotLeader
+    leader_hint: Option<u64>,
+) {
+    let old: Vec<PendingWrite> = std.mem.replace<Vec<PendingWrite>>(mut pending, Vec.new_linear<PendingWrite>())
+    for w in move old {
+        let PendingWrite { log_index: _, term: _, reply } = move w
+        let res: ProposeOutcome = if outcome_kind == 1u8 {
+            .NotLeader { leader_hint }
+        } else {
+            .Unavailable
+        }
+        let _ = reply.try_send(move res)
+        std.sync.Sink.release<ProposeOutcome>(move reply)
+    }
+}
+
+priv fn abort_all_pending_reads(
+    mut pending: Vec<PendingRead>,
+    outcome_kind: u8,
+    leader_hint: Option<u64>,
+) {
+    let old: Vec<PendingRead> = std.mem.replace<Vec<PendingRead>>(mut pending, Vec.new_linear<PendingRead>())
+    for r in move old {
+        let PendingRead { read_id: _, op: _, reply } = move r
+        let res: S3ReadOutcome = if outcome_kind == 1u8 {
+            .NotLeader { leader_hint }
+        } else {
+            .Unavailable
+        }
+        let _ = reply.try_send(move res)
+        std.sync.Sink.release<S3ReadOutcome>(move reply)
+    }
+}
+
+priv fn send_envelopes_to_peers(
+    peers_out: Vec<PeerOutbound>,
+    move messages: Vec<sanguine_raft.Envelope>,
+) {
+    for env in move messages {
+        let target_id: u64 = env.to
+        for p in peers_out {
+            if p.peer_id == target_id {
+                let _ = p.sink.try_send(env.clone())
+                break
+            }
+        }
+    }
+}
+
+priv fn update_status_snapshot(
+    status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
+    raft: sanguine_raft.RaftNode,
+) {
+    let snap: RaftStatus = RaftStatus {
+        raft_id: raft.cfg.id,
+        role: raft.role,
+        term: raft.current_term,
+        commit_index: raft.commit_index,
+        applied_index: raft.applied_index,
+        leader_id: raft.leader_id,
+    }
+    std.sync.Shared.with_mutex<RaftStatus, ()>(status, { mut st =>
+        st = snap
+    })
+}
+
+priv fn replace_pending_writes(mut dst: Vec<PendingWrite>, move src: Vec<PendingWrite>) {
+    let old: Vec<PendingWrite> = std.mem.replace<Vec<PendingWrite>>(mut dst, move src)
+    old.drain_with { move w =>
+        let PendingWrite { log_index: _, term: _, reply } = move w
+        let _ = reply.try_send(.Unavailable)
+        std.sync.Sink.release<ProposeOutcome>(move reply)
+    }
+}
+
+priv fn replace_pending_reads(mut dst: Vec<PendingRead>, move src: Vec<PendingRead>) {
+    let old: Vec<PendingRead> = std.mem.replace<Vec<PendingRead>>(mut dst, move src)
+    old.drain_with { move r =>
+        let PendingRead { read_id: _, op: _, reply } = move r
+        let _ = reply.try_send(.Unavailable)
+        std.sync.Sink.release<S3ReadOutcome>(move reply)
+    }
+}
+
+/// Processes a `StepOutput` fail-closed:
+/// 1. Persists `HardState` and WAL with `SyncMode.Stable` BEFORE sending any Raft RPCs.
+/// 2. On disk failure (`EIO`/`ENOSPC`), rolls back volatile state to durable disk image and emits NO RPCs.
+/// 3. On success, dispatches outbound RPCs, applies committed entries, and wakes write/read waiters.
+priv fn process_step_output(
+    mut raft: sanguine_raft.RaftNode,
+    mut s3: sanguine_core.S3State,
+    mut store: sanguine_store.LocalStore,
+    peer_ids: Vec<u64>,
+    peers_out: Vec<PeerOutbound>,
+    mut pending_writes: Vec<PendingWrite>,
+    mut pending_reads: Vec<PendingRead>,
+    mut rng_state: u64,
+    move out: sanguine_raft.StepOutput,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    // 1. Fail-closed durable persistence before any outbound message or client ACK.
+    let persist_ok: bool = true
+    if out.persist_hard_state is .Some(hs) {
+        let hs_ok: bool = try {
+            store.save_hard_state(hs)?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: fail-closed HardState persist error: $err")
+                false
+            },
+        }
+        if !hs_ok {
+            persist_ok = false
+        }
+    }
+    if persist_ok {
+        if out.persist_log_from is .Some(from_idx) {
+            let log_ok: bool = try {
+                store.persist_log(raft.log, from_idx)?
+                true
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: fail-closed WAL persist error: $err")
+                    false
+                },
+            }
+            if !log_ok {
+                persist_ok = false
+            }
+        }
+    }
+
+    if !persist_ok {
+        // Disk write failed: emit ZERO outbound messages, abort in-flight client waiters,
+        // and reload volatile Raft + S3 state from durable disk if readable.
+        abort_all_pending_writes(mut pending_writes, 0u8, .None)
+        abort_all_pending_reads(mut pending_reads, 0u8, .None)
+        let reopened: Option<(sanguine_store.LocalStore, sanguine_store.RecoveredRaftState)> = try {
+            .Some(sanguine_store.LocalStore.open(store.data_dir)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: fail-closed reopen error: $err")
+                .None
+            },
+        }
+        if reopened is .Some((fresh_store, rec)) {
+            store = move fresh_store
+            let rand_seed: u64 = xorshift64(mut rng_state)
+            raft = sanguine_raft.RaftNode.recover(
+                make_raft_config(raft.cfg.id),
+                peer_ids,
+                rec.hard_state,
+                move rec.log,
+                rand_seed,
+            )
+            s3 = sanguine_core.S3State.new()
+        }
+        return
+    }
+
+    // 2. Dispatch outbound Raft RPC envelopes asynchronously via per-peer bounded channels.
+    send_envelopes_to_peers(peers_out, move out.messages)
+
+    // 3. Apply committed entries in order and wake matching pending client writes.
+    let max_applied: u64 = raft.applied_index
+    for entry in out.committed_entries {
+        if entry.index <= raft.applied_index {
+            continue
+        }
+        if entry.index > max_applied {
+            max_applied = entry.index
+        }
+        let apply_res_opt: Option<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>> =
+            if entry.data.len() > 0u64 {
+                let cmd_opt: Option<sanguine_core.S3Command> = try {
+                    .Some(sanguine_core.decode_s3_command(entry.data.view_of())?)
+                } catch {
+                    sanguine_core.CommandCodecError.Truncated => .None,
+                    sanguine_core.CommandCodecError.InvalidTag => .None,
+                    sanguine_core.CommandCodecError.InvalidUtf8 => .None,
+                }
+                if cmd_opt is .Some(cmd) {
+                    .Some(s3.apply(move cmd))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+
+        let kept_w: Vec<PendingWrite> = Vec.new_linear<PendingWrite>()
+        let old_w: Vec<PendingWrite> =
+            std.mem.replace<Vec<PendingWrite>>(mut pending_writes, Vec.new_linear<PendingWrite>())
+        for w in move old_w {
+            let PendingWrite { log_index, term, reply } = move w
+            if log_index == entry.index {
+                let outcome: ProposeOutcome = if term == entry.term {
+                    match apply_res_opt {
+                        .Some(r) => .Applied(r.clone()),
+                        .None => .Unavailable,
+                    }
+                } else {
+                    .NotLeader { leader_hint: raft.leader_id }
+                }
+                let _ = reply.try_send(move outcome)
+                std.sync.Sink.release<ProposeOutcome>(move reply)
+            } else {
+                kept_w.push_linear(PendingWrite { log_index, term, reply: move reply })
+            }
+        }
+        replace_pending_writes(mut pending_writes, move kept_w)
+    }
+
+    // If we lost leadership, fail remaining uncommitted pending writes promptly so clients retry/forward.
+    if raft.role != .Leader && !pending_writes.is_empty() {
+        abort_all_pending_writes(mut pending_writes, 1u8, raft.leader_id)
+    }
+
+    // 4. Advance applied_index and serve all quorum-confirmed ReadIndex barriers.
+    let ready_after_apply: Vec<sanguine_raft.ReadState> = raft.mark_applied(max_applied)
+    let all_ready: Vec<sanguine_raft.ReadState> = out.ready_reads
+    for r in ready_after_apply {
+        all_ready.push(r)
+    }
+
+    for rs in all_ready {
+        let kept_r: Vec<PendingRead> = Vec.new_linear<PendingRead>()
+        let old_r: Vec<PendingRead> =
+            std.mem.replace<Vec<PendingRead>>(mut pending_reads, Vec.new_linear<PendingRead>())
+        for pr in move old_r {
+            let PendingRead { read_id, op, reply } = move pr
+            if read_id == rs.read_id {
+                let res: S3ReadOutcome = eval_read_op(s3, op)
+                let _ = reply.try_send(move res)
+                std.sync.Sink.release<S3ReadOutcome>(move reply)
+            } else {
+                kept_r.push_linear(PendingRead { read_id, op: move op, reply: move reply })
+            }
+        }
+        replace_pending_reads(mut pending_reads, move kept_r)
+    }
+
+    if !out.aborted_reads.is_empty() {
+        let kept_r: Vec<PendingRead> = Vec.new_linear<PendingRead>()
+        let old_r: Vec<PendingRead> =
+            std.mem.replace<Vec<PendingRead>>(mut pending_reads, Vec.new_linear<PendingRead>())
+        for pr in move old_r {
+            let PendingRead { read_id, op, reply } = move pr
+            if out.aborted_reads.contains(read_id) {
+                let _ = reply.try_send(.NotLeader { leader_hint: raft.leader_id })
+                std.sync.Sink.release<S3ReadOutcome>(move reply)
+            } else {
+                kept_r.push_linear(PendingRead { read_id, op: move op, reply: move reply })
+            }
+        }
+        replace_pending_reads(mut pending_reads, move kept_r)
+    }
+}
+
+/// Owned startup bundle transferred into the Raft engine task via `Shared<Mutex<Option<...>>>`.
+pub linear struct RaftEngineStart {
+    pub raft_id: u64,
+    pub peer_ids: Vec<u64>,
+    pub store: sanguine_store.LocalStore,
+    pub recovered: sanguine_store.RecoveredRaftState,
+    pub inbox: std.sync.Channel<RaftEvent>,
+    pub peers_out: Vec<PeerOutbound>,
+    pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
+}
+
+/// Owned startup bundle transferred into a peer Raft RPC sender task.
+pub linear struct PeerSenderStart {
+    pub peer_url: str,
+    pub rx: std.sync.Channel<sanguine_raft.Envelope>,
+}
+
+pub fn release_raft_engine_start(move s: RaftEngineStart) {
+    let RaftEngineStart { raft_id: _, peer_ids: _, store: _, recovered: _, inbox, peers_out, status } = move s
+    std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
+    peers_out.drain_with { move po =>
+        let PeerOutbound { peer_id: _, sink } = move po
+        std.sync.Sink.close<sanguine_raft.Envelope>(sink)
+        std.sync.Sink.release<sanguine_raft.Envelope>(move sink)
+    }
+    std.sync.Shared.release_mutex<RaftStatus>(move status)
+}
+
+pub fn release_peer_sender_start(move s: PeerSenderStart) {
+    let PeerSenderStart { peer_url: _, rx } = move s
+    std.sync.Channel.release<sanguine_raft.Envelope>(move rx)
+}
+
+/// Dedicated single-owner Raft consensus engine loop.
+pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let RaftEngineStart { raft_id, peer_ids, store, recovered, inbox, peers_out, status } = move start
+    defer {
+        std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
+        peers_out.drain_with { move po =>
+            let PeerOutbound { peer_id: _, sink } = move po
+            std.sync.Sink.close<sanguine_raft.Envelope>(sink)
+            std.sync.Sink.release<sanguine_raft.Envelope>(move sink)
+        }
+        std.sync.Shared.release_mutex<RaftStatus>(move status)
+    }
+
+    let rng_state: u64 = seed_rng(std.sys.Clock.now(), raft_id)
+    let init_rand: u64 = xorshift64(mut rng_state)
+    let raft: sanguine_raft.RaftNode = sanguine_raft.RaftNode.recover(
+        make_raft_config(raft_id),
+        peer_ids,
+        recovered.hard_state,
+        move recovered.log,
+        init_rand,
+    )
+    let s3: sanguine_core.S3State = sanguine_core.S3State.new()
+    let pending_writes: Vec<PendingWrite> = Vec.new_linear<PendingWrite>()
+    let pending_reads: Vec<PendingRead> = Vec.new_linear<PendingRead>()
+    defer {
+        pending_writes.drain_with { move w =>
+            let PendingWrite { log_index: _, term: _, reply } = move w
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<ProposeOutcome>(move reply)
+        }
+        pending_reads.drain_with { move r =>
+            let PendingRead { read_id: _, op: _, reply } = move r
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<S3ReadOutcome>(move reply)
+        }
+    }
+
+    let next_read_id: u64 = 1u64
+    let last_tick_ns: u64 = std.sys.Clock.now()
+    update_status_snapshot(status, raft)
+
+    let running: bool = true
+    while running {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = if now_ns >= last_tick_ns { now_ns - last_tick_ns } else { RAFT_TICK_NS }
+        let wait_ns: u64 = if elapsed_ns >= RAFT_TICK_NS { 1_000_000u64 } else { RAFT_TICK_NS - elapsed_ns }
+
+        match inbox.recv_timeout(wait_ns) {
+            .Ok(ev) => {
+                match move ev {
+                    .Shutdown => {
+                        running = false
+                    },
+                    .RecvEnvelope(env) => {
+                        let out: sanguine_raft.StepOutput = raft.step(move env)
+                        process_step_output(
+                            mut raft,
+                            mut s3,
+                            mut store,
+                            peer_ids,
+                            peers_out,
+                            mut pending_writes,
+                            mut pending_reads,
+                            mut rng_state,
+                            move out,
+                        )
+                    },
+                    .Propose { cmd_bytes, reply } => {
+                        match raft.propose(move cmd_bytes) {
+                            .Ok((idx, out)) => {
+                                pending_writes.push_linear(PendingWrite {
+                                    log_index: idx,
+                                    term: raft.current_term,
+                                    reply: move reply,
+                                })
+                                process_step_output(
+                                    mut raft,
+                                    mut s3,
+                                    mut store,
+                                    peer_ids,
+                                    peers_out,
+                                    mut pending_writes,
+                                    mut pending_reads,
+                                    mut rng_state,
+                                    out.clone(),
+                                )
+                            },
+                            .Err(.NotLeader { leader_hint }) => {
+                                let _ = reply.try_send(.NotLeader { leader_hint })
+                                std.sync.Sink.release<ProposeOutcome>(move reply)
+                            },
+                        }
+                    },
+                    .Read { op, reply } => {
+                        let rid: u64 = next_read_id
+                        next_read_id += 1u64
+                        let rr: Result<sanguine_raft.StepOutput, sanguine_raft.NotLeaderError> = raft.request_read(rid)
+                        match move rr {
+                            .Ok(out) => {
+                                pending_reads.push_linear(PendingRead {
+                                    read_id: rid,
+                                    op: move op,
+                                    reply: move reply,
+                                })
+                                process_step_output(
+                                    mut raft,
+                                    mut s3,
+                                    mut store,
+                                    peer_ids,
+                                    peers_out,
+                                    mut pending_writes,
+                                    mut pending_reads,
+                                    mut rng_state,
+                                    out.clone(),
+                                )
+                            },
+                            .Err(.NotLeader { leader_hint }) => {
+                                let _ = reply.try_send(.NotLeader { leader_hint })
+                                std.sync.Sink.release<S3ReadOutcome>(move reply)
+                            },
+                        }
+                    },
+                }
+            },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => {
+                running = false
+            },
+        }
+
+        // Advance Raft logical tick whenever >= RAFT_TICK_NS has elapsed (clock-jump safe!).
+        let after_ns: u64 = std.sys.Clock.now()
+        let since_tick: u64 = if after_ns >= last_tick_ns { after_ns - last_tick_ns } else { RAFT_TICK_NS }
+        if running && since_tick >= RAFT_TICK_NS {
+            last_tick_ns = after_ns
+            let r_tick: u64 = xorshift64(mut rng_state)
+            let out: sanguine_raft.StepOutput = raft.tick(r_tick)
+            process_step_output(
+                mut raft,
+                mut s3,
+                mut store,
+                peer_ids,
+                peers_out,
+                mut pending_writes,
+                mut pending_reads,
+                mut rng_state,
+                move out,
+            )
+        }
+
+        update_status_snapshot(status, raft)
+    }
+}
+
+/// Outbound per-peer Raft RPC sender task loop.
+pub fn run_peer_raft_sender(
+    peer_url: str,
+    move rx: std.sync.Channel<sanguine_raft.Envelope>,
+) needs { http.Client } {
+    defer { std.sync.Channel.release<sanguine_raft.Envelope>(move rx) }
+    loop {
+        match rx.recv_timeout(200_000_000u64) {
+            .Ok(env) => {
+                let _ = send_raft_envelope_http(peer_url, env)
+            },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => { break },
+        }
+    }
+}

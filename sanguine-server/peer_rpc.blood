@@ -1,0 +1,349 @@
+namespace sanguine_server
+
+/// Peer descriptor mapping a numeric Raft node ID to its HTTP base URL.
+@derive(Eq, Show)
+pub struct PeerInfo {
+    pub id: u64,
+    pub base_url: str,
+}
+
+/// Builds the sorted list of remote peers (excluding `self_id`) from `NodeConfig`.
+pub fn build_peer_infos(cfg: sanguine_core.NodeConfig, self_id: u64) -> Vec<PeerInfo> {
+    let out: Vec<PeerInfo> = []
+    for raw_peer in cfg.peers {
+        let pid: u64 = sanguine_core.derive_node_numeric_id(raw_peer)
+        if pid == self_id {
+            continue
+        }
+        let dup: bool = false
+        for existing in out {
+            if existing.id == pid {
+                dup = true
+                break
+            }
+        }
+        if !dup {
+            out.push(PeerInfo {
+                id: pid,
+                base_url: sanguine_core.peer_http_base(raw_peer),
+            })
+        }
+    }
+    out
+}
+
+/// Looks up the HTTP base URL for `peer_id`.
+pub fn find_peer_url(peers: Vec<PeerInfo>, peer_id: u64) -> Option<str> {
+    for p in peers {
+        if p.id == peer_id {
+            return .Some(p.base_url.clone())
+        }
+    }
+    .None
+}
+
+/// Builds `http.ClientFetchConfig` permitting cleartext HTTP on private container networks.
+pub fn internal_client_config() -> http.ClientFetchConfig {
+    http.ClientFetchConfig {
+        allow_http: true,
+        allow_private_ips: true,
+    }
+}
+
+/// Sends one encoded Raft `Envelope` over HTTP `POST /_internal/raft` with tight timeouts.
+pub fn send_raft_envelope_http(peer_url: str, env: sanguine_raft.Envelope) -> bool needs { http.Client } {
+    let wire: Vec<u8> = sanguine_raft.encode_envelope(env)
+    let url: str = "$peer_url/_internal/raft"
+    let req_base: http.ClientRequest = http.ClientRequest.post(url)
+        .with_bytes_body(move wire)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 400u64,
+            headers_ms: 400u64,
+            total_ms: 800u64,
+            idle_ms: 400u64,
+        })
+    let req: http.ClientRequest = try {
+        req_base.with_header("content-type", "application/octet-stream")?
+            .with_header("connection", "close")?
+    } catch {
+        err => {
+            let _ = err
+            return false
+        },
+    }
+    try {
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        resp.status >= 200u16 && resp.status < 300u16
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+}
+
+/// Replicates a single immutable blob to one peer via `PUT /_internal/blob/<digest>`.
+priv fn put_blob_to_peer(peer_url: str, digest: str, move data: Vec<u8>) -> bool needs { http.Client } {
+    let url: str = "$peer_url/_internal/blob/$digest"
+    let req_base: http.ClientRequest = http.ClientRequest.put(url)
+        .with_bytes_body(move data)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 500u64,
+            headers_ms: 1200u64,
+            total_ms: 1800u64,
+            idle_ms: 800u64,
+        })
+    let req: http.ClientRequest = try {
+        req_base.with_header("content-type", "application/octet-stream")?
+            .with_header("connection", "close")?
+    } catch {
+        err => {
+            let _ = err
+            return false
+        },
+    }
+    try {
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        resp.status == 200u16
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+}
+
+priv struct BlobPutJob {
+    url: str,
+    digest: str,
+    data: Vec<u8>,
+}
+
+/// Writes an immutable blob with `W=2` (quorum of cluster) durable ACKs BEFORE proposing
+/// metadata to Raft: persists locally AND replicates in parallel to peers.
+/// Fails closed with `S3Error.ServiceUnavailable` if durable ACKs < quorum.
+pub fn replicate_blob_quorum(
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    data: Vec<u8>,
+) -> Result<sanguine_store.BlobMeta, sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } {
+    let digest: str = sanguine_core.sha256_hex(data.view_of())
+    let etag: str = sanguine_core.etag_from_bytes(data.view_of())
+    let size: u64 = data.len()
+    let cluster_size: u64 = peers.len() + 1u64
+    let need_acks: u64 = sanguine_raft.quorum_size(cluster_size)
+
+    let acks: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    let initial_jobs: Vec<BlobPutJob> = []
+    for p in peers {
+        initial_jobs.push(BlobPutJob {
+            url: p.base_url.clone(),
+            digest: digest.clone(),
+            data: data.clone(),
+        })
+    }
+    let job_count: u64 = initial_jobs.len()
+    let jobs_shared: std.sync.Shared<std.sync.Mutex<Vec<BlobPutJob>>> =
+        std.sync.Shared.new_mutex<Vec<BlobPutJob>>(move initial_jobs)
+    defer { std.sync.Shared.release_mutex<Vec<BlobPutJob>>(move jobs_shared) }
+
+    scope {
+        let peer_tasks: Vec<std.tasks.Task<bool, std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for _ in 0..job_count {
+            let t: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                let h: std.sync.Shared<std.sync.Mutex<Vec<BlobPutJob>>> = jobs_shared.share()
+                defer { std.sync.Shared.release_mutex<Vec<BlobPutJob>>(move h) }
+                let taken: Option<BlobPutJob> =
+                    std.sync.Shared.with_mutex<Vec<BlobPutJob>, Option<BlobPutJob>>(h, { mut q =>
+                        try { .Some(q.pop()?) } catch { NotFound { .. } => .None }
+                    })
+                match move taken {
+                    .Some(BlobPutJob { url, digest: d, data: bytes }) => put_blob_to_peer(url, d, move bytes),
+                    .None => false,
+                }
+            }
+            peer_tasks.push_linear(move t)
+        }
+
+        // Persist locally durably (tmp -> fsync(.Stable) -> rename -> sync_dir).
+        let local_ok: bool = try {
+            let _ = sanguine_store.put_blob_at(blobs_dir, data.view_of())?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        if local_ok {
+            let _ = acks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+
+        for t in move peer_tasks {
+            if std.tasks.Task.join_ok<bool>(move t) {
+                let _ = acks.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            }
+        }
+    }
+
+    let total_acks: u64 = acks.load(std.sync.Ordering.Acquire)
+    if total_acks >= need_acks {
+        .Ok(sanguine_store.BlobMeta { digest, size, etag })
+    } else {
+        .Err(.ServiceUnavailable)
+    }
+}
+
+/// Fetches a committed blob by `digest`: tries local durable storage first (verifying SHA-256);
+/// on local miss or corruption, fetches from peers, verifies SHA-256, repairs local storage
+/// durably, and returns the verified payload. Never returns a spurious 404 for committed metadata.
+pub fn fetch_blob_with_read_repair(
+    blobs_dir: str,
+    peers: Vec<PeerInfo>,
+    digest: str,
+) -> Result<Vec<u8>, sanguine_core.S3Error> needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    if !sanguine_core.is_valid_digest(digest) {
+        return .Err(.InternalError)
+    }
+
+    let local_res: Result<Vec<u8>, sanguine_store.StoreError> = try {
+        .Ok(sanguine_store.get_blob_at(blobs_dir, digest)?)
+    } catch {
+        err => .Err(err),
+    }
+    if local_res is .Ok(bytes) {
+        return .Ok(move bytes)
+    }
+
+    // Peer read-repair on local miss or local blob corruption.
+    for p in peers {
+        let url: str = "${p.base_url}/_internal/blob/$digest"
+        let req_base: http.ClientRequest = http.ClientRequest.get(url)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: 500u64,
+                headers_ms: 1000u64,
+                total_ms: 1800u64,
+                idle_ms: 800u64,
+            })
+        let req: http.ClientRequest = try {
+            req_base.with_header("connection", "close")?
+        } catch {
+            err => {
+                let _ = err
+                continue
+            },
+        }
+        let fetched_opt: Option<Vec<u8>> = try {
+            let resp: http.ClientResponse = http.Client.execute(req)?
+            if resp.status == 200u16 {
+                .Some(move resp.body)
+            } else {
+                .None
+            }
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        if fetched_opt is .Some(raw) {
+            if sanguine_core.sha256_hex(raw.view_of()) == digest {
+                // Best-effort durable local repair so future reads hit local disk.
+                let _ = try {
+                    let _ = sanguine_store.put_blob_verified_at(blobs_dir, digest, raw.view_of())?
+                    true
+                } catch {
+                    err => {
+                        let _ = err
+                        false
+                    },
+                }
+                return .Ok(move raw)
+            }
+        }
+    }
+
+    .Err(.ServiceUnavailable)
+}
+
+/// Transparently forwards a client S3 HTTP request to the current Raft leader with a
+/// loop-prevention header (`x-sanguine-forwarded: 1`) and `connection: close`.
+pub fn forward_s3_to_leader(
+    leader_url: str,
+    method: http.Method,
+    path: str,
+    query: str,
+    content_type: Option<str>,
+    move body: Vec<u8>,
+) -> Option<http.Response> needs { http.Client } {
+    let full_url: str = if query.is_empty() {
+        "$leader_url$path"
+    } else {
+        "$leader_url$path?$query"
+    }
+    let req: http.ClientRequest = http.ClientRequest.new(method, full_url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 500u64,
+            headers_ms: 2500u64,
+            total_ms: 3500u64,
+            idle_ms: 1000u64,
+        })
+    if !body.is_empty() {
+        req = req.with_bytes_body(move body)
+    }
+    let req_hdrs: http.ClientRequest = try {
+        let r1: http.ClientRequest = req
+            .with_header("x-sanguine-forwarded", "1")?
+            .with_header("connection", "close")?
+        if content_type is .Some(ct) {
+            r1.with_header("content-type", ct)?
+        } else {
+            r1
+        }
+    } catch {
+        err => {
+            let _ = err
+            return .None
+        },
+    }
+
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req_hdrs)?
+    } catch {
+        err => {
+            let _ = err
+            return .None
+        },
+    }
+
+    let out: http.Response = if method == http.Method.Head || resp.status == 204u16 {
+        http.Response.empty(resp.status)
+    } else {
+        let body_bytes: Vec<u8> = resp.body
+        http.Response.bytes(resp.status, move body_bytes)
+    }
+
+    if resp.headers.get("content-type") is .Some(ct) {
+        out = out.with_content_type(ct)
+    }
+    if resp.headers.get("etag") is .Some(etag) {
+        out = out.with_header("ETag", etag)
+    }
+    if resp.headers.get("location") is .Some(loc) {
+        out = out.with_header("Location", loc)
+    }
+    if resp.headers.get("x-amz-request-id") is .Some(rid) {
+        out = out.with_header("x-amz-request-id", rid)
+    }
+    if resp.headers.get("x-amz-bucket-region") is .Some(reg) {
+        out = out.with_header("x-amz-bucket-region", reg)
+    }
+    if method == http.Method.Head {
+        if resp.headers.get("content-length") is .Some(cl) {
+            out = out.with_header("Content-Length", cl)
+        }
+    }
+    .Some(move out)
+}

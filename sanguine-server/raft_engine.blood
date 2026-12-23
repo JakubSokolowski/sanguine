@@ -13,6 +13,21 @@ pub struct RaftStatus {
     pub commit_index: u64,
     pub applied_index: u64,
     pub leader_id: Option<u64>,
+    pub snapshot_index: u64 = 0u64,
+    pub snapshot_term: u64 = 0u64,
+    pub snapshots_taken: u64 = 0u64,
+    pub snapshots_installed: u64 = 0u64,
+    pub log_len: u64 = 0u64,
+}
+
+/// Lightweight local state snapshot returned to the background maintenance loop.
+pub struct MaintenanceSnapshot {
+    pub role: sanguine_raft.Role,
+    pub leader_id: Option<u64>,
+    pub commit_index: u64,
+    pub applied_index: u64,
+    pub has_stale_uploads: bool,
+    pub referenced_digests: Vec<str>,
 }
 
 pub fn role_to_str(role: sanguine_raft.Role) -> str {
@@ -60,6 +75,7 @@ pub linear enum RaftEvent {
     RecvEnvelope(sanguine_raft.Envelope),
     Propose { cmd_bytes: Vec<u8>, reply: std.sync.Sink<ProposeOutcome> },
     Read { op: S3ReadOp, reply: std.sync.Sink<S3ReadOutcome> },
+    GetMaintenanceState { stale_cutoff_s: u64, reply: std.sync.Sink<MaintenanceSnapshot> },
     Shutdown,
 }
 
@@ -73,6 +89,9 @@ pub fn release_raft_event(move ev: RaftEvent) {
         .Read { op: _, reply } => {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<S3ReadOutcome>(move reply)
+        },
+        .GetMaintenanceState { stale_cutoff_s: _, reply } => {
+            std.sync.Sink.release<MaintenanceSnapshot>(move reply)
         },
         .Shutdown => (),
     }
@@ -115,6 +134,8 @@ pub linear struct RaftHandle {
     pub meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
     pub tx: std.sync.Sink<RaftEvent>,
     pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
+    pub bg_stats: std.sync.Shared<std.sync.Mutex<BgStats>>,
+    pub pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
     pub req_seq: std.sync.Shared<std.sync.Atomic<u64>>,
     pub shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
 }
@@ -124,18 +145,49 @@ pub fn RaftHandle.share(h: RaftHandle) -> RaftHandle {
         meta: h.meta.share(),
         tx: h.tx.share(),
         status: h.status.share(),
+        bg_stats: h.bg_stats.share(),
+        pins: h.pins.share(),
         req_seq: h.req_seq.share(),
         shutdown: h.shutdown.share(),
     }
 }
 
 pub fn RaftHandle.release(move h: RaftHandle) {
-    let RaftHandle { meta, tx, status, req_seq, shutdown } = move h
+    let RaftHandle { meta, tx, status, bg_stats, pins, req_seq, shutdown } = move h
     std.sync.Shared.release_mutex<NodeMeta>(move meta)
     std.sync.Sink.release<RaftEvent>(move tx)
     std.sync.Shared.release_mutex<RaftStatus>(move status)
+    std.sync.Shared.release_mutex<BgStats>(move bg_stats)
+    std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
     std.sync.Shared.release_atomic<u64>(move req_seq)
     std.sync.Shared.release_atomic<bool>(move shutdown)
+}
+
+pub fn RaftHandle.bg_stats_snapshot(h: RaftHandle) -> BgStats {
+    std.sync.Shared.with_mutex<BgStats, BgStats>(h.bg_stats, { mut bs => bs })
+}
+
+/// Fetches a lightweight local maintenance snapshot (live referenced blob digests & commit indices)
+/// directly from the single-owner Raft engine without any network round-trip.
+pub fn RaftHandle.get_maintenance_snapshot(h: RaftHandle, stale_cutoff_s: u64) -> Option<MaintenanceSnapshot> {
+    let ch: std.sync.Channel<MaintenanceSnapshot> = std.sync.Channel.new<MaintenanceSnapshot>(1u64)
+    defer { std.sync.Channel.release<MaintenanceSnapshot>(move ch) }
+    let sink: std.sync.Sink<MaintenanceSnapshot> = ch.sink()
+    match h.tx.try_send(.GetMaintenanceState { stale_cutoff_s, reply: move sink }) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => {
+            release_raft_event(move item)
+            return .None
+        },
+        .Err(.Closed { item }) => {
+            release_raft_event(move item)
+            return .None
+        },
+    }
+    match ch.recv_timeout(200_000_000u64) {
+        .Ok(snap) => .Some(move snap),
+        .Err(_) => .None,
+    }
 }
 
 pub fn RaftHandle.node_meta(h: RaftHandle) -> NodeMeta {
@@ -342,6 +394,8 @@ priv fn send_envelopes_to_peers(
 priv fn update_status_snapshot(
     status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
     raft: sanguine_raft.RaftNode,
+    snapshots_taken: u64,
+    snapshots_installed: u64,
 ) {
     let snap: RaftStatus = RaftStatus {
         raft_id: raft.cfg.id,
@@ -350,10 +404,32 @@ priv fn update_status_snapshot(
         commit_index: raft.commit_index,
         applied_index: raft.applied_index,
         leader_id: raft.leader_id,
+        snapshot_index: raft.snapshot_index,
+        snapshot_term: raft.snapshot_term,
+        snapshots_taken,
+        snapshots_installed,
+        log_len: raft.log.len(),
     }
     std.sync.Shared.with_mutex<RaftStatus, ()>(status, { mut st =>
         st = snap
     })
+}
+
+priv fn restore_s3_from_snapshot(snap_opt: Option<sanguine_raft.Snapshot>) -> Option<sanguine_core.S3State> {
+    match snap_opt {
+        .Some(snap) => {
+            try {
+                .Some(sanguine_core.decode_s3_state_snapshot(snap.data.view_of())?)
+            } catch {
+                sanguine_core.SnapshotCodecError.Truncated => .None,
+                sanguine_core.SnapshotCodecError.BadMagic => .None,
+                sanguine_core.SnapshotCodecError.UnsupportedVersion => .None,
+                sanguine_core.SnapshotCodecError.ChecksumMismatch => .None,
+                sanguine_core.SnapshotCodecError.InvalidUtf8 => .None,
+            }
+        },
+        .None => .Some(sanguine_core.S3State.new()),
+    }
 }
 
 priv fn replace_pending_writes(mut dst: Vec<PendingWrite>, move src: Vec<PendingWrite>) {
@@ -375,23 +451,32 @@ priv fn replace_pending_reads(mut dst: Vec<PendingRead>, move src: Vec<PendingRe
 }
 
 /// Processes a `StepOutput` fail-closed:
-/// 1. Persists `HardState` and WAL with `SyncMode.Stable` BEFORE sending any Raft RPCs.
+/// 1. Persists `HardState`, incoming `InstallSnapshot`, and WAL with `SyncMode.Stable` BEFORE
+///    sending any Raft RPCs.
 /// 2. On disk failure (`EIO`/`ENOSPC`), emits NO RPCs, aborts client waiters, and attempts
 ///    `LocalStore.open` rollback. If `LocalStore.open` ALSO fails, returns `true` (`needs_reopen`)
 ///    so the engine stays fenced until reopen succeeds.
-/// 3. On success, dispatches outbound RPCs, applies committed entries, and wakes write/read waiters.
+/// 3. On success, dispatches outbound RPCs, applies committed entries, triggers automatic
+///    log compaction when `raft.log.len() >= snapshot_threshold`, and wakes write/read waiters
+///    (atomically acquiring read-pins for `GetObjectMeta` before replying!).
 priv fn process_step_output(
     mut raft: sanguine_raft.RaftNode,
     mut s3: sanguine_core.S3State,
     mut store: sanguine_store.LocalStore,
     peer_ids: Vec<u64>,
     peers_out: Vec<PeerOutbound>,
+    pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    snapshot_threshold: u64,
+    mut snapshots_taken: u64,
+    mut snapshots_installed: u64,
     mut pending_writes: Vec<PendingWrite>,
     mut pending_reads: Vec<PendingRead>,
     mut rng_state: u64,
     move out: sanguine_raft.StepOutput,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let persist_ok: bool = true
+    let installed_s3_opt: Option<sanguine_core.S3State> = .None
+
     if out.persist_hard_state is .Some(hs) {
         let hs_ok: bool = try {
             store.save_hard_state(hs)?
@@ -406,8 +491,30 @@ priv fn process_step_output(
             persist_ok = false
         }
     }
+
     if persist_ok {
-        if out.persist_log_from is .Some(from_idx) {
+        if out.install_snapshot is .Some(snap) {
+            if restore_s3_from_snapshot(.Some(snap.clone())) is .Some(decoded_s3) {
+                let snap_ok: bool = try {
+                    store.save_snapshot_and_compact(snap.clone(), raft.log)?
+                    true
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("sanguine: fail-closed InstallSnapshot persist error: $err")
+                        false
+                    },
+                }
+                if snap_ok {
+                    installed_s3_opt = .Some(move decoded_s3)
+                    snapshots_installed += 1u64
+                } else {
+                    persist_ok = false
+                }
+            } else {
+                std.sys.Stdio.eprintln("sanguine: rejecting corrupt InstallSnapshot payload")
+                persist_ok = false
+            }
+        } else if out.persist_log_from is .Some(from_idx) {
             let log_ok: bool = try {
                 store.persist_log(raft.log, from_idx)?
                 true
@@ -435,19 +542,26 @@ priv fn process_step_output(
             },
         }
         if reopened is .Some((fresh_store, rec)) {
-            store = move fresh_store
-            let rand_seed: u64 = xorshift64(mut rng_state)
-            raft = sanguine_raft.RaftNode.recover(
-                make_raft_config(raft.cfg.id),
-                peer_ids,
-                rec.hard_state,
-                move rec.log,
-                rand_seed,
-            )
-            s3 = sanguine_core.S3State.new()
-            return false
+            if restore_s3_from_snapshot(rec.snapshot.clone()) is .Some(restored_s3) {
+                store = move fresh_store
+                let rand_seed: u64 = xorshift64(mut rng_state)
+                raft = sanguine_raft.RaftNode.recover_with_snapshot(
+                    make_raft_config(raft.cfg.id),
+                    peer_ids,
+                    rec.hard_state,
+                    move rec.snapshot,
+                    move rec.log,
+                    rand_seed,
+                )
+                s3 = move restored_s3
+                return false
+            }
         }
         return true
+    }
+
+    if move installed_s3_opt is .Some(new_s3) {
+        s3 = move new_s3
     }
 
     send_envelopes_to_peers(peers_out, move out.messages)
@@ -519,7 +633,21 @@ priv fn process_step_output(
             let PendingRead { read_id, op, reply } = move pr
             if read_id == rs.read_id {
                 let res: S3ReadOutcome = eval_read_op(s3, op)
-                let _ = reply.try_send(move res)
+                let pinned: Vec<str> = match res {
+                    .ObjMeta(entry) => {
+                        let digs: Vec<str> = extract_entry_digests(entry)
+                        pin_read_digests(pins, digs.clone())
+                        digs
+                    },
+                    _ => [],
+                }
+                let sent_ok: bool = match reply.try_send(move res) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                if !sent_ok && !pinned.is_empty() {
+                    unpin_read_digests(pins, pinned)
+                }
                 std.sync.Sink.release<S3ReadOutcome>(move reply)
             } else {
                 kept_r.push_linear(PendingRead { read_id, op: move op, reply: move reply })
@@ -543,6 +671,42 @@ priv fn process_step_output(
         }
         replace_pending_reads(mut pending_reads, move kept_r)
     }
+
+    // Automatic Raft log compaction when uncompacted applied entries reach `snapshot_threshold`.
+    if snapshot_threshold > 0u64
+        && raft.log.len() >= snapshot_threshold
+        && raft.applied_index > raft.snapshot_index
+        && (raft.applied_index - raft.snapshot_index) >= snapshot_threshold
+    {
+        let snap_bytes: Vec<u8> = sanguine_core.encode_s3_state_snapshot(s3)
+        let snap_idx: u64 = raft.applied_index
+        let snap_term: u64 = raft.term_at(snap_idx)
+        let tail_start: u64 = snap_idx - raft.snapshot_index
+        let next_tail: Vec<sanguine_raft.LogEntry> = if tail_start < raft.log.len() {
+            raft.log.slice(tail_start, raft.log.len())
+        } else {
+            []
+        }
+        let candidate_snap: sanguine_raft.Snapshot = sanguine_raft.Snapshot {
+            last_included_index: snap_idx,
+            last_included_term: snap_term,
+            data: snap_bytes.clone(),
+        }
+        let compact_persisted: bool = try {
+            store.save_snapshot_and_compact(candidate_snap, next_tail)?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: fail-closed compaction persist error: $err")
+                false
+            },
+        }
+        if compact_persisted {
+            let _ = raft.compact_to(snap_idx, move snap_bytes)
+            snapshots_taken += 1u64
+        }
+    }
+
     false
 }
 
@@ -550,11 +714,13 @@ priv fn process_step_output(
 pub linear struct RaftEngineStart {
     pub raft_id: u64,
     pub peer_ids: Vec<u64>,
+    pub snapshot_threshold: u64,
     pub store: sanguine_store.LocalStore,
     pub recovered: sanguine_store.RecoveredRaftState,
     pub inbox: std.sync.Channel<RaftEvent>,
     pub peers_out: Vec<PeerOutbound>,
     pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
+    pub pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
 }
 
 /// Owned startup bundle transferred into a peer Raft RPC sender task.
@@ -567,7 +733,17 @@ pub linear struct PeerSenderStart {
 }
 
 pub fn release_raft_engine_start(move s: RaftEngineStart) {
-    let RaftEngineStart { raft_id: _, peer_ids: _, store: _, recovered: _, inbox, peers_out, status } = move s
+    let RaftEngineStart {
+        raft_id: _,
+        peer_ids: _,
+        snapshot_threshold: _,
+        store: _,
+        recovered: _,
+        inbox,
+        peers_out,
+        status,
+        pins,
+    } = move s
     std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
     peers_out.drain_with { move po =>
         let PeerOutbound { peer_id: _, sink } = move po
@@ -575,6 +751,7 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
         std.sync.Sink.release<sanguine_raft.Envelope>(move sink)
     }
     std.sync.Shared.release_mutex<RaftStatus>(move status)
+    std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
 }
 
 pub fn release_peer_sender_start(move s: PeerSenderStart) {
@@ -585,7 +762,17 @@ pub fn release_peer_sender_start(move s: PeerSenderStart) {
 
 /// Dedicated single-owner Raft consensus engine loop.
 pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let RaftEngineStart { raft_id, peer_ids, store, recovered, inbox, peers_out, status } = move start
+    let RaftEngineStart {
+        raft_id,
+        peer_ids,
+        snapshot_threshold,
+        store,
+        recovered,
+        inbox,
+        peers_out,
+        status,
+        pins,
+    } = move start
     defer {
         std.sync.Channel.close_drain<RaftEvent>(move inbox, { move ev => release_raft_event(move ev) })
         peers_out.drain_with { move po =>
@@ -594,18 +781,23 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
             std.sync.Sink.release<sanguine_raft.Envelope>(move sink)
         }
         std.sync.Shared.release_mutex<RaftStatus>(move status)
+        std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
     }
 
     let rng_state: u64 = seed_rng(std.sys.Clock.now(), raft_id)
     let init_rand: u64 = xorshift64(mut rng_state)
-    let raft: sanguine_raft.RaftNode = sanguine_raft.RaftNode.recover(
+    let s3: sanguine_core.S3State = match restore_s3_from_snapshot(recovered.snapshot.clone()) {
+        .Some(restored) => move restored,
+        .None => sanguine_core.S3State.new(),
+    }
+    let raft: sanguine_raft.RaftNode = sanguine_raft.RaftNode.recover_with_snapshot(
         make_raft_config(raft_id),
         peer_ids,
         recovered.hard_state,
+        move recovered.snapshot,
         move recovered.log,
         init_rand,
     )
-    let s3: sanguine_core.S3State = sanguine_core.S3State.new()
     let pending_writes: Vec<PendingWrite> = Vec.new_linear<PendingWrite>()
     let pending_reads: Vec<PendingRead> = Vec.new_linear<PendingRead>()
     defer {
@@ -622,9 +814,11 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
     }
 
     let next_read_id: u64 = 1u64
+    let snapshots_taken: u64 = 0u64
+    let snapshots_installed: u64 = 0u64
     let last_tick_ns: u64 = std.sys.Clock.now()
     let needs_reopen: bool = false
-    update_status_snapshot(status, raft)
+    update_status_snapshot(status, raft, snapshots_taken, snapshots_installed)
 
     let running: bool = true
     while running {
@@ -638,6 +832,24 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                     .Shutdown => {
                         running = false
                     },
+                    .GetMaintenanceState { stale_cutoff_s, reply } => {
+                        let ref_set: Set<str> = s3.referenced_blob_digests()
+                        let ref_vec: Vec<str> = Vec.with_capacity<str>(ref_set.len())
+                        for d in ref_set.items_view() {
+                            ref_vec.push(d.clone())
+                        }
+                        let has_stale: bool = stale_cutoff_s > 0u64 && s3.has_stale_multipart_uploads(stale_cutoff_s)
+                        let msnap: MaintenanceSnapshot = MaintenanceSnapshot {
+                            role: raft.role,
+                            leader_id: raft.leader_id,
+                            commit_index: raft.commit_index,
+                            applied_index: raft.applied_index,
+                            has_stale_uploads: has_stale,
+                            referenced_digests: move ref_vec,
+                        }
+                        let _ = reply.try_send(move msnap)
+                        std.sync.Sink.release<MaintenanceSnapshot>(move reply)
+                    },
                     .RecvEnvelope(env) => {
                         if !needs_reopen {
                             let out: sanguine_raft.StepOutput = raft.step(move env)
@@ -647,6 +859,10 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                 mut store,
                                 peer_ids,
                                 peers_out,
+                                pins,
+                                snapshot_threshold,
+                                mut snapshots_taken,
+                                mut snapshots_installed,
                                 mut pending_writes,
                                 mut pending_reads,
                                 mut rng_state,
@@ -672,6 +888,10 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                         mut store,
                                         peer_ids,
                                         peers_out,
+                                        pins,
+                                        snapshot_threshold,
+                                        mut snapshots_taken,
+                                        mut snapshots_installed,
                                         mut pending_writes,
                                         mut pending_reads,
                                         mut rng_state,
@@ -706,6 +926,10 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                                         mut store,
                                         peer_ids,
                                         peers_out,
+                                        pins,
+                                        snapshot_threshold,
+                                        mut snapshots_taken,
+                                        mut snapshots_installed,
                                         mut pending_writes,
                                         mut pending_reads,
                                         mut rng_state,
@@ -741,17 +965,20 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                     },
                 }
                 if reopened is .Some((fresh_store, rec)) {
-                    store = move fresh_store
-                    let rand_seed: u64 = xorshift64(mut rng_state)
-                    raft = sanguine_raft.RaftNode.recover(
-                        make_raft_config(raft.cfg.id),
-                        peer_ids,
-                        rec.hard_state,
-                        move rec.log,
-                        rand_seed,
-                    )
-                    s3 = sanguine_core.S3State.new()
-                    needs_reopen = false
+                    if restore_s3_from_snapshot(rec.snapshot.clone()) is .Some(restored_s3) {
+                        store = move fresh_store
+                        let rand_seed: u64 = xorshift64(mut rng_state)
+                        raft = sanguine_raft.RaftNode.recover_with_snapshot(
+                            make_raft_config(raft.cfg.id),
+                            peer_ids,
+                            rec.hard_state,
+                            move rec.snapshot,
+                            move rec.log,
+                            rand_seed,
+                        )
+                        s3 = move restored_s3
+                        needs_reopen = false
+                    }
                 }
             } else {
                 let r_tick: u64 = xorshift64(mut rng_state)
@@ -762,6 +989,10 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                     mut store,
                     peer_ids,
                     peers_out,
+                    pins,
+                    snapshot_threshold,
+                    mut snapshots_taken,
+                    mut snapshots_installed,
                     mut pending_writes,
                     mut pending_reads,
                     mut rng_state,
@@ -776,7 +1007,7 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                 st.leader_id = .None
             })
         } else {
-            update_status_snapshot(status, raft)
+            update_status_snapshot(status, raft, snapshots_taken, snapshots_installed)
         }
     }
 }

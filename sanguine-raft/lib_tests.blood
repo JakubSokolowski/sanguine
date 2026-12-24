@@ -601,3 +601,164 @@ test "partitioned leader stops ignoring RequestVote after losing quorum for elec
     assert rv.messages.len() == 1u64
     assert rv.messages[0].msg == .RequestVoteResponse { term: 2u64, vote_granted: true }
 }
+
+test "chunked InstallSnapshot streams across multiple chunks and recovers from duplicates/reordering" {
+    let nodes: Vec<RaftNode> = [
+        RaftNode.new(
+            RaftConfig {
+                id: 0u64,
+                election_timeout_min: 5u64,
+                election_timeout_max: 8u64,
+                heartbeat_interval: 1u64,
+                max_snapshot_chunk_bytes: 32u64,
+            },
+            [1u64, 2u64],
+            1u64,
+        ),
+        RaftNode.new(
+            RaftConfig {
+                id: 1u64,
+                election_timeout_min: 5u64,
+                election_timeout_max: 8u64,
+                heartbeat_interval: 1u64,
+                max_snapshot_chunk_bytes: 32u64,
+            },
+            [0u64, 2u64],
+            2u64,
+        ),
+        RaftNode.new(
+            RaftConfig {
+                id: 2u64,
+                election_timeout_min: 5u64,
+                election_timeout_max: 8u64,
+                heartbeat_interval: 1u64,
+                max_snapshot_chunk_bytes: 32u64,
+            },
+            [0u64, 1u64],
+            3u64,
+        ),
+    ]
+
+    let e0: StepOutput = nodes[0].trigger_election(1u64)
+    route_messages(mut nodes, move e0.messages, true)
+    assert nodes[0].role == .Leader
+
+    // Commit entries on leader + node 1, then replace node 2 with a fresh lagging follower
+    // so the leader must send a snapshot to catch node 2 up.
+    for k in 0u64..4u64 {
+        let .Ok((_, pout)) = nodes[0].propose([k.to_u8(), 1u8, 2u8, 3u8]) else { assert false; return }
+        route_messages(mut nodes, move pout.messages, true)
+    }
+    let _ = nodes[0].mark_applied(nodes[0].commit_index)
+    let _ = nodes[1].mark_applied(nodes[1].commit_index)
+
+    // Compact leader with a 150-byte payload (> 4 chunks of 32 bytes).
+    let snap_payload: Vec<u8> = []
+    for i in 0u64..150u64 {
+        snap_payload.push(((i * 31u64 + 7u64) % 251u64).to_u8())
+    }
+    let snap_opt: Option<Snapshot> = nodes[0].compact_to(nodes[0].commit_index, snap_payload.clone())
+    assert snap_opt.is_some()
+
+    // Replace node 2 with a fresh empty node (wiped disk) and let leader discover conflict -> InstallSnapshot.
+    nodes[2] = RaftNode.new(
+        RaftConfig {
+            id: 2u64,
+            election_timeout_min: 5u64,
+            election_timeout_max: 8u64,
+            heartbeat_interval: 1u64,
+            max_snapshot_chunk_bytes: 32u64,
+        },
+        [0u64, 1u64],
+        3u64,
+    )
+    // One heartbeat round trips AppendEntries -> conflict_index=1 -> leader backs next_index[2] to 1 -> emits chunk 0.
+    let hb0: StepOutput = nodes[0].tick(9u64)
+    let first_chunk_opt: Option<Envelope> = .None
+    for m in move hb0.messages {
+        if m.to == 2u64 {
+            let rej: StepOutput = nodes[2].step(move m)
+            for rm in move rej.messages {
+                if rm.to == 0u64 {
+                    let retry_out: StepOutput = nodes[0].step(move rm)
+                    for sm in move retry_out.messages {
+                        if sm.to == 2u64 {
+                            first_chunk_opt = .Some(move sm)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let .Some(first_chunk) = move first_chunk_opt else { assert false; return }
+    // Verify codec roundtrip of chunked InstallSnapshot frame.
+    let enc: Vec<u8> = encode_envelope(first_chunk.clone())
+    let dec: Envelope = decode_envelope(enc.view_of())?
+    assert dec == first_chunk
+    match first_chunk.msg {
+        .InstallSnapshot { offset, done, data, .. } => {
+            assert offset == 0u64
+            assert !done
+            assert data.len() == 32u64
+        },
+        _ => { assert false },
+    }
+
+    // Deliver chunk 0 twice (duplicate) and also inject an out-of-order chunk at offset 64!
+    let r0: StepOutput = nodes[2].step(first_chunk.clone())
+    assert r0.install_snapshot.is_none()
+    assert r0.messages.len() == 1u64
+    let resp0_enc: Vec<u8> = encode_envelope(r0.messages[0u64].clone())
+    let resp0_dec: Envelope = decode_envelope(resp0_enc.view_of())?
+    assert resp0_dec == r0.messages[0u64]
+    match r0.messages[0u64].msg {
+        .InstallSnapshotResponse { success, next_offset, .. } => {
+            assert success
+            assert next_offset == 32u64
+        },
+        _ => { assert false },
+    }
+
+    // Duplicate chunk 0 must be rejected with next_offset=32 without corrupting staging!
+    let r_dup: StepOutput = nodes[2].step(first_chunk.clone())
+    assert r_dup.install_snapshot.is_none()
+    match r_dup.messages[0u64].msg {
+        .InstallSnapshotResponse { success, next_offset, .. } => {
+            assert !success
+            assert next_offset == 32u64
+        },
+        _ => { assert false },
+    }
+
+    // Out-of-order chunk at offset 64 must be rejected with next_offset=32!
+    let ooo: StepOutput = nodes[2].step(Envelope {
+        from: 0u64,
+        to: 2u64,
+        msg: .InstallSnapshot {
+            term: nodes[0].current_term,
+            leader_id: 0u64,
+            last_included_index: nodes[0].snapshot_index,
+            last_included_term: nodes[0].snapshot_term,
+            offset: 64u64,
+            done: false,
+            data: snap_payload.slice(64u64, 96u64),
+            config: .None,
+            read_seq: 1u64,
+        },
+    })
+    assert ooo.install_snapshot.is_none()
+    match ooo.messages[0u64].msg {
+        .InstallSnapshotResponse { success, next_offset, .. } => {
+            assert !success
+            assert next_offset == 32u64
+        },
+        _ => { assert false },
+    }
+
+    // Now drive the full chunked stream to completion via normal routing!
+    route_messages(mut nodes, move r0.messages, true)
+    assert nodes[2].snapshot_index == nodes[0].snapshot_index
+    assert nodes[2].snapshot_term == nodes[0].snapshot_term
+    assert nodes[2].snapshot_data == snap_payload
+    assert nodes[0].peer_match_index(2u64) >= nodes[0].snapshot_index
+}

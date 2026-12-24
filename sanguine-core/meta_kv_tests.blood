@@ -1,0 +1,234 @@
+namespace sanguine_core
+
+priv fn pad_num_6(n: u64) -> str {
+    let s: str = std.text.show<u64>(n)
+    let out: str = ""
+    let pad: u64 = if s.len() < 6u64 { 6u64 - s.len() } else { 0u64 }
+    for _ in 0u64..pad {
+        out.push("0")
+    }
+    out.push(s)
+    out
+}
+
+test "meta_kv O(page_size) ListObjectsV2 & ListObjectVersions equivalence and prefix-jump" {
+    let kv_box: std.sync.Shared<std.sync.Mutex<MemMetaKvStore>> =
+        std.sync.Shared.new_mutex<MemMetaKvStore>(MemMetaKvStore.new())
+    defer std.sync.Shared.release_mutex<MemMetaKvStore>(move kv_box)
+
+    let state: S3State = S3State.new()
+    assert state.create_bucket("scale-b", "owner-1").is_ok()
+    assert state.put_bucket_versioning("scale-b", .Enabled).is_ok()
+
+    // Populate 600 keys across 3 folders + root keys + versions + delete markers.
+    for i in 0u64..200u64 {
+        let idx: str = pad_num_6(i)
+        let _ = state.put_object_full("scale-b", "dir-a/item-$idx", [1u8, 2u8], "text/plain", 100u64 + i, WritePreconditions {}, [], ObjectMetadata {}, ObjectChecksums {})
+        let _ = state.put_object_full("scale-b", "dir-b/item-$idx", [3u8, 4u8], "text/plain", 200u64 + i, WritePreconditions {}, [], ObjectMetadata {}, ObjectChecksums {})
+        let _ = state.put_object_full("scale-b", "root-$idx", [5u8], "application/octet-stream", 300u64 + i, WritePreconditions {}, [], ObjectMetadata {}, ObjectChecksums {})
+    }
+    // Add extra versions & a delete marker on root-000001 and root-000002.
+    let _ = state.put_object_full("scale-b", "root-000001", [9u8, 9u8], "text/plain", 900u64, WritePreconditions {}, [], ObjectMetadata {}, ObjectChecksums {})
+    let _ = state.delete_object_full("scale-b", "root-000002", .None, 950u64, WritePreconditions {})
+
+    provide { MemMetaKv(kv_box) } {
+        meta_kv_sync_from_state(state)?
+
+        // Reset scan counters and run a delimited root listing with max_keys=5.
+        // Because dir-a/ and dir-b/ each have 200 keys, prefix-jump MUST skip all 400 keys in O(1) seeks!
+        std.sync.Shared.with_mutex<MemMetaKvStore, ()>(kv_box, { mut st => st.reset_counters() })
+        let opts_delim: ListObjectsV2Options = ListObjectsV2Options {
+            prefix: "",
+            delimiter: "/",
+            max_keys: 5u64,
+        }
+        let .Ok(want_delim) = state.list_objects_v2("scale-b", opts_delim) else { assert false; return }
+        let .Ok(got_delim) = meta_kv_list_objects_v2("scale-b", opts_delim)? else { assert false; return }
+        assert got_delim == want_delim
+        assert got_delim.common_prefixes == ["dir-a/", "dir-b/"]
+        assert got_delim.contents.len() == 3u64
+        assert got_delim.is_truncated
+
+        let scanned_delim: u64 = std.sync.Shared.with_mutex<MemMetaKvStore, u64>(kv_box, { mut st => st.scan_keys_read })
+        // Strict O(page_size) bound: must read far fewer than 600 keys!
+        assert scanned_delim < 64u64
+
+        // Paginate via continuation_token through a prefix and verify exact match with S3State.
+        let tok: str = ""
+        let collected: Vec<str> = []
+        loop {
+            let opts: ListObjectsV2Options = ListObjectsV2Options {
+                prefix: "dir-b/",
+                max_keys: 25u64,
+                continuation_token: tok.clone(),
+            }
+            let .Ok(w) = state.list_objects_v2("scale-b", opts) else { assert false; return }
+            let .Ok(g) = meta_kv_list_objects_v2("scale-b", opts)? else { assert false; return }
+            assert g == w
+            for c in g.contents {
+                collected.push(c.key.clone())
+            }
+            if !g.is_truncated {
+                break
+            }
+            let .Some(nt) = g.next_continuation_token else { assert false; return }
+            tok = nt
+        }
+        assert collected.len() == 200u64
+
+        // Verify ListObjectVersions pagination with key_marker + version_id_marker matches S3State!
+        let km: str = ""
+        let vm: str = ""
+        let total_vers: u64 = 0u64
+        let total_dms: u64 = 0u64
+        loop {
+            let vopts: ListObjectVersionsOptions = ListObjectVersionsOptions {
+                prefix: "root-00000",
+                max_keys: 3u64,
+                key_marker: km.clone(),
+                version_id_marker: vm.clone(),
+            }
+            let .Ok(wv) = state.list_object_versions("scale-b", vopts) else { assert false; return }
+            let .Ok(gv) = meta_kv_list_object_versions("scale-b", vopts)? else { assert false; return }
+            assert gv == wv
+            total_vers += gv.versions.len()
+            total_dms += gv.delete_markers.len()
+            if !gv.is_truncated {
+                break
+            }
+            km = gv.next_key_marker
+            vm = gv.next_version_id_marker
+        }
+        assert total_vers == 11u64
+        assert total_dms == 1u64
+    }
+}
+
+test "meta_kv SS3K chunked streaming snapshot roundtrip and corruption rejection" {
+    let src_box: std.sync.Shared<std.sync.Mutex<MemMetaKvStore>> =
+        std.sync.Shared.new_mutex<MemMetaKvStore>(MemMetaKvStore.new())
+    defer std.sync.Shared.release_mutex<MemMetaKvStore>(move src_box)
+    let dst_box: std.sync.Shared<std.sync.Mutex<MemMetaKvStore>> =
+        std.sync.Shared.new_mutex<MemMetaKvStore>(MemMetaKvStore.new())
+    defer std.sync.Shared.release_mutex<MemMetaKvStore>(move dst_box)
+
+    let state: S3State = S3State.new()
+    state.owned_range = .Some((0u64, 1000u64))
+    assert state.create_bucket("snap-b", "alice").is_ok()
+    assert state.put_bucket_versioning("snap-b", .Enabled).is_ok()
+    assert state.put_bucket_cors("snap-b", [CorsRule { id: "r1", allowed_origins: ["*"], allowed_methods: ["GET"] }]).is_ok()
+    assert state.put_bucket_lifecycle("snap-b", [LifecycleRule { id: "lc1", status: .Enabled, filter: LifecycleFilter { prefix: "tmp/" }, expiration: .Some(LifecycleExpiration { days: .Some(7u64) }) }]).is_ok()
+    let _ = state.put_object_chunked_full(
+        "snap-b",
+        "big.bin",
+        [ChunkRef { digest: sha256_hex([1u8]), size: 4u64 }],
+        4u64,
+        "\"etag-big\"",
+        "application/octet-stream",
+        500u64,
+        WritePreconditions {},
+        [ObjectTag { key: "env", value: "prod" }],
+        ObjectMetadata {},
+        ObjectChecksums {},
+    )
+    let _ = state.create_multipart_upload_with_tags("snap-b", "mp.bin", "up-1", "application/octet-stream", 600u64, [], ObjectMetadata {}, .None)
+    let _ = state.upload_part_chunked_full(
+        "snap-b",
+        "mp.bin",
+        "up-1",
+        1u32,
+        [ChunkRef { digest: sha256_hex([2u8]), size: 8u64 }],
+        8u64,
+        "\"p1\"",
+        601u64,
+        ObjectChecksums {},
+    )
+
+    // Export in tiny 128-byte chunks from src_box.
+    let chunks: Vec<Vec<u8>> = []
+    let full_stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    provide { MemMetaKv(src_box) } {
+        meta_kv_sync_from_state(state)?
+        let cur: KvSnapshotCursor = KvSnapshotCursor.new()
+        loop {
+            let (ch, done) = meta_kv_export_snapshot_chunk(mut cur, 128u64)?
+            full_stream.push_bytes(ch.view_of())
+            chunks.push(move ch)
+            if done {
+                break
+            }
+        }
+    }
+    assert chunks.len() > 3u64
+
+    // Feed chunks split at arbitrary 19-byte boundaries into dst_box!
+    let full_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move full_stream)
+    provide { MemMetaKv(dst_box) } {
+        let ap: KvSnapshotApplier = KvSnapshotApplier.new()
+        let off: u64 = 0u64
+        let finished: bool = false
+        while off < full_bytes.len() {
+            let end: u64 = std.num.min<u64>(off + 19u64, full_bytes.len())
+            finished = meta_kv_apply_snapshot_chunk(mut ap, full_bytes.view_of()[off..end])?
+            off = end
+        }
+        assert finished
+        let loaded: S3State = meta_kv_load_state()?
+        assert loaded.check_invariants()
+        assert loaded.owned_range == state.owned_range
+        assert loaded.list_buckets() == state.list_buckets()
+        assert loaded.get_object("snap-b", "big.bin") == state.get_object("snap-b", "big.bin")
+        assert loaded.list_multipart_uploads("snap-b", ListMultipartUploadsOptions {}) == state.list_multipart_uploads("snap-b", ListMultipartUploadsOptions {})
+    }
+
+    // Verify decode_s3_state_snapshot seamlessly decodes SS3K directly AND detects corruption!
+    let decoded: S3State = decode_s3_state_snapshot(full_bytes.view_of())?
+    assert decoded.get_object("snap-b", "big.bin") == state.get_object("snap-b", "big.bin")
+    assert decoded.owned_range == state.owned_range
+
+    let corrupted: Vec<u8> = full_bytes.clone()
+    corrupted[20u64] = corrupted[20u64] ^ 0xffu8
+    let bad: bool = try {
+        let _ = decode_s3_state_snapshot(corrupted.view_of())?
+        false
+    } catch {
+        SnapshotCodecError.Truncated => true,
+        SnapshotCodecError.BadMagic => true,
+        SnapshotCodecError.UnsupportedVersion => true,
+        SnapshotCodecError.ChecksumMismatch => true,
+        SnapshotCodecError.InvalidUtf8 => true,
+    }
+    assert bad
+}
+
+test "meta_kv incremental command delta matches full S3State" {
+    let kv_box: std.sync.Shared<std.sync.Mutex<MemMetaKvStore>> =
+        std.sync.Shared.new_mutex<MemMetaKvStore>(MemMetaKvStore.new())
+    defer std.sync.Shared.release_mutex<MemMetaKvStore>(move kv_box)
+
+    let state: S3State = S3State.new()
+    let cmds: Vec<S3Command> = [
+        .CreateBucket { bucket: "delta-b", owner: "u1" },
+        .PutBucketVersioning { bucket: "delta-b", status: .Enabled },
+        .PutObject { bucket: "delta-b", key: "a/1", body: [1u8, 2u8], content_type: "text/plain", last_modified_s: 10u64 },
+        .PutObject { bucket: "delta-b", key: "a/2", body: [3u8, 4u8], content_type: "text/plain", last_modified_s: 11u64 },
+        .PutObjectTagging { bucket: "delta-b", key: "a/1", tags: [ObjectTag { key: "k", value: "v" }] },
+        .CreateMultipartUpload { bucket: "delta-b", key: "mp/x", upload_id: "u-99", content_type: "application/octet-stream", initiated_s: 12u64 },
+        .UploadPart { bucket: "delta-b", key: "mp/x", upload_id: "u-99", part_number: 1u32, body: [7u8, 8u8], last_modified_s: 13u64 },
+        .DeleteObject { bucket: "delta-b", key: "a/2", last_modified_s: 14u64 },
+    ]
+
+    provide { MemMetaKv(kv_box) } {
+        meta_kv_sync_from_state(state)?
+        for cmd in cmds {
+            assert state.apply(cmd.clone()).is_ok()
+            meta_kv_sync_command_delta(state, cmd)?
+        }
+        let reloaded: S3State = meta_kv_load_state()?
+        assert reloaded.list_buckets() == state.list_buckets()
+        assert reloaded.list_objects_v2("delta-b", ListObjectsV2Options {}) == state.list_objects_v2("delta-b", ListObjectsV2Options {})
+        assert reloaded.list_object_versions("delta-b", ListObjectVersionsOptions {}) == state.list_object_versions("delta-b", ListObjectVersionsOptions {})
+        assert reloaded.list_multipart_uploads("delta-b", ListMultipartUploadsOptions {}) == state.list_multipart_uploads("delta-b", ListMultipartUploadsOptions {})
+        assert reloaded.get_object("delta-b", "a/1") == state.get_object("delta-b", "a/1")
+    }
+}

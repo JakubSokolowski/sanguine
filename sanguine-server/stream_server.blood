@@ -1,0 +1,868 @@
+namespace sanguine_server
+
+priv const STREAM_MAX_BUFFERED_BODY: u64 = 33_554_432u64 // 32 MiB cap for non-streaming buffered requests
+priv const STREAM_IDLE_TIMEOUT_NS: u64 = 15_000_000_000u64 // 15s idle keep-alive timeout
+priv const STREAM_LISTENER_TOKEN: u64 = 0u64
+priv const STREAM_WAKER_TOKEN: u64 = 1u64
+priv const STREAM_MAX_CONNS: u64 = 1024u64
+
+priv fn wake_stream_reactor(waker_box: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    std.sync.Shared.with_mutex<Option<std.sys.Waker>, ()>(waker_box, { mut slot =>
+        if slot is .Some(w) {
+            w.wake()
+        }
+    })
+}
+
+priv fn clear_stream_waker(waker_box: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>) {
+    let old: Option<std.sys.Waker> =
+        std.sync.Shared.with_mutex<Option<std.sys.Waker>, Option<std.sys.Waker>>(waker_box, { mut slot =>
+            std.mem.replace<Option<std.sys.Waker>>(mut slot, .None)
+        })
+    if move old is .Some(w) {
+        w.release()
+    }
+}
+
+pub linear struct StreamConnJob {
+    fd: std.os.Fd,
+    head: http.RequestHead,
+    head_end: u64,
+    rx: std.bytes.Bytes,
+}
+
+pub fn release_stream_conn_job(move job: StreamConnJob) needs { std.sys.Net } {
+    let StreamConnJob { fd, head: _, head_end: _, rx: _ } = move job
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub linear struct ReturnedConn {
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+}
+
+pub fn release_returned_conn(move rc: ReturnedConn) needs { std.sys.Net } {
+    let ReturnedConn { fd, rx: _ } = move rc
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv linear struct ReactorConnSlot {
+    id: u64,
+    fd: std.os.Fd,
+    rx: std.bytes.Bytes,
+    scan: u64,
+    deadline_ns: u64,
+}
+
+priv fn close_reactor_slot(move slot: ReactorConnSlot) needs { std.sys.Net } {
+    let ReactorConnSlot { id: _, fd, rx: _, scan: _, deadline_ns: _ } = move slot
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn build_routed_http_request(
+    router: http.Router,
+    head: http.RequestHead,
+    body_span: std.bytes.Span,
+    move rx: std.bytes.Bytes,
+) -> http.Request {
+    let raw_target: [u8] = rx.view_range(
+        head.target.off.to_u64(),
+        head.target.off.to_u64() + head.target.len.to_u64(),
+    )
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let m: http.TargetMatch = router.match_target_bytes(head.method, raw_target, mut spans)
+    let route_id: u32 = http.NO_ROUTE
+    let match_status: u16 = 200u16
+    let allow: str = ""
+    let param_count: u8 = 0u8
+    let params: [std.bytes.Span; 16] = [std.bytes.Span { off: 0u32, len: 0u32 }; 16]
+    let base_off: u32 = head.target.off
+
+    match m {
+        .Found { index, param_count: pc, .. } => {
+            route_id = index.to_u32()
+            param_count = pc
+            let lim: u64 = std.num.min<u64>(pc.to_u64(), 16u64)
+            for i in 0u64..lim {
+                params[i] = std.bytes.Span {
+                    off: base_off + spans[i].off,
+                    len: spans[i].len,
+                }
+            }
+        },
+        .OptionsStar { allow: a } => {
+            match_status = 204u16
+            allow = a.to_owned()
+        },
+        .WrongMethod { allow: a } => {
+            match_status = 405u16
+            allow = a.to_owned()
+        },
+        .NotFound => {
+            match_status = 404u16
+        },
+        .BadTarget => {
+            match_status = 400u16
+        },
+    }
+
+    http.Request {
+        head,
+        body_span,
+        trailers: std.bytes.Span { off: 0u32, len: 0u32 },
+        params,
+        param_count,
+        route_id,
+        match_status,
+        allow,
+        pattern: "",
+        rx,
+    }
+}
+
+priv fn should_keep_alive(head: http.RequestHead) -> bool {
+    head.keep_alive
+}
+
+// Reads a standard buffered request body (up to `STREAM_MAX_BUFFERED_BODY`) from `fd` into `rx`.
+// Returns `Ok((body_span, leftover_bytes))` on success, or `Err(http_status)` on framing/limit/EOF error.
+priv fn read_buffered_request_body(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    head: http.RequestHead,
+    head_end: u64,
+    mut rx: std.bytes.Bytes,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(std.bytes.Span, std.bytes.Bytes), u16> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if head.expect_continue {
+        if !stream_send_all(fd, mut poller_opt, b"HTTP/1.1 100 Continue\r\n\r\n", shutdown) {
+            return .Err(400u16)
+        }
+    }
+    if head.chunked {
+        let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+        let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+        if rx.len() > head_end {
+            wire.push_bytes(rx.view_range(head_end, rx.len()))
+        }
+        rx.truncate(head_end)
+        let body_start: u64 = rx.len()
+        let wire_off: u64 = 0u64
+        loop {
+            if wire_off < wire.len() {
+                let used: u64 = try {
+                    dec.feed_bounded(
+                        wire.view_range(wire_off, wire.len()),
+                        mut rx,
+                        body_start + STREAM_MAX_BUFFERED_BODY,
+                    )?
+                } catch {
+                    http.BadReply { .. } => return .Err(400u16),
+                    http.BodyTooLarge { .. } => return .Err(413u16),
+                }
+                wire_off += used
+            }
+            if dec.is_done() {
+                let leftover: std.bytes.Bytes = std.bytes.Bytes.new()
+                if wire_off < wire.len() {
+                    leftover.push_bytes(wire.view_range(wire_off, wire.len()))
+                }
+                let blen: u64 = rx.len() - body_start
+                return .Ok((
+                    std.bytes.Span { off: body_start.to_u32(), len: blen.to_u32() },
+                    move leftover,
+                ))
+            }
+            wire.consume(wire_off)
+            wire_off = 0u64
+            match stream_recv_some(fd, mut poller_opt, mut wire, STREAM_IO_CHUNK_BYTES, shutdown) {
+                .Ok(0u64) => return .Err(400u16),
+                .Ok(_) => (),
+                .Err(_) => return .Err(408u16),
+            }
+        }
+    }
+
+    if head.content_length > STREAM_MAX_BUFFERED_BODY {
+        return .Err(413u16)
+    }
+    let need_total: u64 = head_end + head.content_length
+    while rx.len() < need_total {
+        let want: u64 = std.num.min<u64>(need_total - rx.len(), STREAM_IO_CHUNK_BYTES)
+        match stream_recv_some(fd, mut poller_opt, mut rx, want, shutdown) {
+            .Ok(0u64) => return .Err(400u16),
+            .Ok(_) => (),
+            .Err(_) => return .Err(408u16),
+        }
+    }
+    let leftover: std.bytes.Bytes = std.bytes.Bytes.new()
+    if rx.len() > need_total {
+        leftover.push_bytes(rx.view_range(need_total, rx.len()))
+        rx.truncate(need_total)
+    }
+    .Ok((
+        std.bytes.Span { off: head_end.to_u32(), len: head.content_length.to_u32() },
+        move leftover,
+    ))
+}
+
+priv fn handle_inline_reactor_route(
+    r: ReactorHandle,
+    rid: u32,
+    req: http.Request,
+) -> http.Response {
+    if rid == ROUTE_HEALTHZ {
+        let (st, _, _) = r.aggregated_health_status()
+        let bs: BgStats = r.bg_stats_snapshot()
+        let meta: NodeMeta = r.node_meta()
+        let body: str = sanguine_core.healthz_full_json(
+            meta.cfg,
+            sanguine_core.NodeHealthStats {
+                raft_id: st.raft_id,
+                role: role_to_str(st.role),
+                term: st.term,
+                commit_index: st.commit_index,
+                applied_index: st.applied_index,
+                leader_id: st.leader_id,
+                snapshot_index: st.snapshot_index,
+                snapshot_term: st.snapshot_term,
+                snapshots_taken: st.snapshots_taken,
+                snapshots_installed: st.snapshots_installed,
+                log_len: st.log_len,
+                blob_count: bs.blob_count,
+                live_blob_count: bs.live_blob_count,
+                gc_reclaimed: bs.gc_reclaimed,
+                repaired_blobs: bs.repaired_blobs,
+                ec_encoded: bs.ec_encoded,
+                ec_reconstructed: bs.ec_reconstructed,
+                ec_shards_repaired: bs.ec_shards_repaired,
+                voter_count: st.voter_count,
+                is_joint: st.is_joint,
+                joint_configs_committed: st.joint_configs_committed,
+                lifecycle_expired: bs.lifecycle_expired,
+                drives_total: bs.drives_total,
+                drives_healthy: bs.drives_healthy,
+                drives_offline: bs.drives_offline,
+                drive_faults: bs.drive_faults,
+            },
+        )
+        return http.Response.text(200u16, move body)
+            .with_content_type("application/json")
+            .with_header("x-sanguine-node", meta.cfg.node_id)
+    }
+    if rid == ROUTE_METRICS {
+        let (st, grp_cnt, sm_ep) = r.aggregated_health_status()
+        let bs: BgStats = r.bg_stats_snapshot()
+        r.obs.sync_gauges(st, bs, grp_cnt, sm_ep)
+        let body: str = r.obs.export_prometheus()
+        return http.Response.text(200u16, move body)
+            .with_content_type("text/plain; version=0.0.4; charset=utf-8")
+    }
+    if rid == ROUTE_INTERNAL_RAFT {
+        let meta: NodeMeta = r.node_meta()
+        if !verify_internal_rpc_auth(meta.creds.secret_key, http.Method.Post, "/_internal/raft", req) {
+            return http.Response.empty(403u16)
+        }
+        let env_opt: Option<sanguine_raft.Envelope> = try {
+            .Some(sanguine_raft.decode_envelope(req.body_bytes())?)
+        } catch {
+            sanguine_raft.CodecError.Truncated => .None,
+            sanguine_raft.CodecError.BadMagic => .None,
+            sanguine_raft.CodecError.ChecksumMismatch => .None,
+            sanguine_raft.CodecError.InvalidTag => .None,
+        }
+        if env_opt is .Some(env) {
+            let _ = r.deliver_envelope(move env)
+            return http.Response.empty(200u16)
+        }
+        return http.Response.empty(400u16)
+    }
+    http.Response.empty(500u16)
+}
+
+pub linear struct StreamWorkerStart {
+    pub handle: RaftHandle,
+    pub reactor: ReactorHandle,
+    pub work_rx: std.sync.Channel<StreamConnJob>,
+    pub return_tx: std.sync.Sink<ReturnedConn>,
+    pub reactor_waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    pub shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    pub chunk_size: u64,
+    pub max_object_bytes: u64,
+}
+
+pub fn release_stream_worker_start(move s: StreamWorkerStart) needs { std.sys.Fs, std.sys.Net } {
+    let StreamWorkerStart { handle, reactor, work_rx, return_tx, reactor_waker, shutdown, chunk_size: _, max_object_bytes: _ } = move s
+    handle.release()
+    reactor.release()
+    std.sync.Channel.close_drain<StreamConnJob>(move work_rx, { move j => release_stream_conn_job(move j) })
+    std.sync.Sink.release<ReturnedConn>(move return_tx)
+    std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move reactor_waker, { move opt =>
+        if move opt is .Some(w) { w.release() }
+    })
+    std.sync.Shared.release_atomic<bool>(move shutdown)
+}
+
+priv fn compile_sanguine_router() -> http.Router fails { http.RouteConflict } {
+    let b: http.RouterBuilder = http.RouterBuilder.new()
+    register_routes(mut b)?
+    b.compile()?
+}
+
+priv fn process_one_stream_job(
+    h: RaftHandle,
+    reactor: ReactorHandle,
+    router: http.Router,
+    move job: StreamConnJob,
+    return_tx: std.sync.Sink<ReturnedConn>,
+    reactor_waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    chunk_size: u64,
+    max_object_bytes: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let StreamConnJob { fd, head, head_end, rx } = move job
+    let keep_alive: bool = should_keep_alive(head)
+    let is_head: bool = head.method == http.Method.Head
+
+    // Build header-only view of request first to classify route & check Expect/streaming!
+    let head_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_end)
+    head_rx.push_bytes(rx.view_range(0u64, head_end))
+    let head_req: http.Request = build_routed_http_request(
+        router,
+        head,
+        std.bytes.Span { off: 0u32, len: 0u32 },
+        move head_rx,
+    )
+
+    if head_req.header("expect") is .Some(raw_exp) {
+        let low: str = sanguine_core.ascii_lowercase(raw_exp.trim())
+        if !low.is_empty() && low != "100-continue" {
+            let p_opt: Option<std.sys.Poller> = .None
+            defer { close_opt_poller(mut p_opt) }
+            let _ = write_http_response_to_fd(fd, mut p_opt, http.Response.empty(417u16), is_head, false, h.shutdown)
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+    }
+
+    let rid: u32 = head_req.route_id()
+    let meta: StaticNodeMeta = std.sync.Shared.with<StaticNodeMeta, StaticNodeMeta>(h.static_meta, { m => m.clone() })
+
+    // Path 1: Multi-GB Streaming Upload (`PutObject` / `UploadPart`) — O(chunk_size) RAM!
+    if should_stream_upload(head_req, rid, chunk_size) {
+        let prefix: [u8] = if rx.len() > head_end {
+            rx.view_range(head_end, rx.len())
+        } else {
+            b""
+        }
+        let reusable: bool = handle_streaming_upload(
+            h,
+            meta,
+            fd,
+            head_req,
+            prefix,
+            chunk_size,
+            max_object_bytes,
+            keep_alive,
+        )
+        if reusable && !is_shutdown(h.shutdown) {
+            match return_tx.try_send(ReturnedConn { fd: move fd, rx: std.bytes.Bytes.new() }) {
+                .Ok(_) => {
+                    wake_stream_reactor(reactor_waker)
+                    return
+                },
+                .Err(.Full { item }) => { release_returned_conn(move item); return },
+                .Err(.Closed { item }) => { release_returned_conn(move item); return },
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+
+    // Path 2: Streaming Download (`GetObject` / `Range` / Multi-Range) — O(chunk_size) RAM!
+    if head.content_length == 0u64 && !head.chunked && should_stream_download(head_req, meta, rid) {
+        let leftover: std.bytes.Bytes = std.bytes.Bytes.new()
+        if rx.len() > head_end {
+            leftover.push_bytes(rx.view_range(head_end, rx.len()))
+        }
+        let reusable: bool = handle_streaming_get_object(h, meta, fd, head_req, keep_alive)
+        if reusable && !is_shutdown(h.shutdown) {
+            match return_tx.try_send(ReturnedConn { fd: move fd, rx: move leftover }) {
+                .Ok(_) => {
+                    wake_stream_reactor(reactor_waker)
+                    return
+                },
+                .Err(.Full { item }) => { release_returned_conn(move item); return },
+                .Err(.Closed { item }) => { release_returned_conn(move item); return },
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+
+    // Path 3: Standard buffered request (`handle_worker_request` or inline `/_internal/raft`, `/healthz`, `/metrics`).
+    let p_opt: Option<std.sys.Poller> = .None
+    defer { close_opt_poller(mut p_opt) }
+    let (body_span, leftover) = match read_buffered_request_body(fd, mut p_opt, head, head_end, mut rx, h.shutdown) {
+        .Ok(pair) => move pair,
+        .Err(status) => {
+            let _ = write_http_response_to_fd(fd, mut p_opt, http.Response.empty(status), is_head, false, h.shutdown)
+            std.sys.Net.close_quiet(move fd)
+            return
+        },
+    }
+    let full_req: http.Request = build_routed_http_request(router, head, body_span, move rx)
+    let resp: http.Response = if rid == ROUTE_HEALTHZ || rid == ROUTE_METRICS || rid == ROUTE_INTERNAL_RAFT {
+        handle_inline_reactor_route(reactor, rid, full_req)
+    } else {
+        handle_worker_request(h, full_req)
+    }
+    let wrote_ok: bool = write_http_response_to_fd(fd, mut p_opt, resp, is_head, keep_alive, h.shutdown)
+    if wrote_ok && keep_alive && !is_shutdown(h.shutdown) {
+        match return_tx.try_send(ReturnedConn { fd: move fd, rx: move leftover }) {
+            .Ok(_) => {
+                wake_stream_reactor(reactor_waker)
+                return
+            },
+            .Err(.Full { item }) => { release_returned_conn(move item); return },
+            .Err(.Closed { item }) => { release_returned_conn(move item); return },
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn run_stream_worker_pool(
+    n_workers: u64,
+    handle: RaftHandle,
+    reactor: ReactorHandle,
+    move work_rx: std.sync.Channel<StreamConnJob>,
+    return_tx: std.sync.Sink<ReturnedConn>,
+    reactor_waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    chunk_size: u64,
+    max_object_bytes: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let shared_rx: std.sync.Shared<std.sync.Channel<StreamConnJob>> =
+        std.sync.Shared.new<std.sync.Channel<StreamConnJob>>(move work_rx)
+    defer {
+        std.sync.Shared.release_with<std.sync.Channel<StreamConnJob>>(move shared_rx, { move ch =>
+            std.sync.Channel.close_drain<StreamConnJob>(move ch, { move j => release_stream_conn_job(move j) })
+        })
+    }
+    let worker_starts: Vec<StreamWorkerStart> = Vec.new_linear<StreamWorkerStart>()
+    for _ in 0u64..n_workers {
+        let dummy_ch: std.sync.Channel<StreamConnJob> = std.sync.Channel.new<StreamConnJob>(1u64)
+        worker_starts.push_linear(StreamWorkerStart {
+            handle: handle.share(),
+            reactor: reactor.share(),
+            work_rx: move dummy_ch,
+            return_tx: return_tx.share(),
+            reactor_waker: reactor_waker.share(),
+            shutdown: shutdown.share(),
+            chunk_size,
+            max_object_bytes,
+        })
+    }
+    let starts_box: std.sync.Shared<std.sync.Mutex<Vec<StreamWorkerStart>>> =
+        std.sync.Shared.new_mutex<Vec<StreamWorkerStart>>(move worker_starts)
+    defer {
+        std.sync.Shared.release_mutex_with<Vec<StreamWorkerStart>>(move starts_box, { move v =>
+            v.drain_with { move s => release_stream_worker_start(move s) }
+        })
+    }
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..n_workers {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let srx: std.sync.Shared<std.sync.Channel<StreamConnJob>> = shared_rx.share()
+                defer {
+                    std.sync.Shared.release_with<std.sync.Channel<StreamConnJob>>(move srx, { move ch =>
+                        std.sync.Channel.close_drain<StreamConnJob>(move ch, { move j => release_stream_conn_job(move j) })
+                    })
+                }
+                let sb: std.sync.Shared<std.sync.Mutex<Vec<StreamWorkerStart>>> = starts_box.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Vec<StreamWorkerStart>>(move sb, { move v =>
+                        v.drain_with { move s => release_stream_worker_start(move s) }
+                    })
+                }
+                let st_opt: Option<StreamWorkerStart> =
+                    std.sync.Shared.with_mutex<Vec<StreamWorkerStart>, Option<StreamWorkerStart>>(sb, { mut q =>
+                        try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
+                    })
+                if move st_opt is .Some(st) {
+                    let StreamWorkerStart {
+                        handle: wh,
+                        reactor: wr,
+                        work_rx: unused_ch,
+                        return_tx: wret,
+                        reactor_waker: wwaker,
+                        shutdown: wsd,
+                        chunk_size: wcs,
+                        max_object_bytes: wmax,
+                    } = move st
+                    std.sync.Channel.close_drain<StreamConnJob>(move unused_ch, { move j => release_stream_conn_job(move j) })
+                    defer {
+                        wh.release()
+                        wr.release()
+                        std.sync.Sink.release<ReturnedConn>(move wret)
+                        std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move wwaker, { move opt =>
+                            if move opt is .Some(w) { w.release() }
+                        })
+                        std.sync.Shared.release_atomic<bool>(move wsd)
+                    }
+                    let router_opt: Option<http.Router> = try {
+                        .Some(compile_sanguine_router()?)
+                    } catch {
+                        err => {
+                            let _ = err
+                            .None
+                        },
+                    }
+                    if router_opt is .Some(router) {
+                        loop {
+                            if is_shutdown(wsd) {
+                                break
+                            }
+                            let got: Result<StreamConnJob, std.sync.RecvTimeoutError> =
+                                std.sync.Shared.with<std.sync.Channel<StreamConnJob>, Result<StreamConnJob, std.sync.RecvTimeoutError>>(
+                                    srx,
+                                    { ch => ch.recv_timeout(20_000_000u64) },
+                                )
+                            match move got {
+                                .Ok(job) => process_one_stream_job(wh, wr, router, move job, wret, wwaker, wcs, wmax),
+                                .Err(.Timeout) => (),
+                                .Err(.Closed) => break,
+                            }
+                        }
+                    }
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+    }
+}
+
+priv fn take_slot_by_id(mut slots: Vec<ReactorConnSlot>, target_id: u64) -> Option<ReactorConnSlot> needs { std.sys.Net } {
+    let old: Vec<ReactorConnSlot> =
+        std.mem.replace<Vec<ReactorConnSlot>>(mut slots, Vec.new_linear<ReactorConnSlot>())
+    let found: Option<ReactorConnSlot> = .None
+    let kept: Vec<ReactorConnSlot> = Vec.new_linear<ReactorConnSlot>()
+    for sl in move old {
+        if sl.id == target_id {
+            match move found {
+                .None => { found = .Some(move sl) },
+                .Some(prev) => {
+                    found = .Some(move prev)
+                    kept.push_linear(move sl)
+                },
+            }
+        } else {
+            kept.push_linear(move sl)
+        }
+    }
+    let prev: Vec<ReactorConnSlot> = std.mem.replace<Vec<ReactorConnSlot>>(mut slots, move kept)
+    prev.drain_with { move s => close_reactor_slot(move s) }
+    found
+}
+
+priv fn try_dispatch_ready_slot(
+    mut poller: std.sys.Poller,
+    reactor: ReactorHandle,
+    router: http.Router,
+    work_tx: std.sync.Sink<StreamConnJob>,
+    move slot: ReactorConnSlot,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<ReactorConnSlot> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let limits: http.ConnLimits = http.ConnLimits { max_head: http.MAX_HEAD, max_body: 0u64, max_headers: 64u64 }
+    let step: http.HeadStep = http.next_head(slot.rx.view_of(), mut slot.scan, limits)
+    match step {
+        .More => {
+            if slot.rx.len() > http.MAX_HEAD {
+                let _ = try { std.sys.Poll.deregister_fd(mut poller, slot.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Net.send(slot.fd, b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?; true } catch { std.sys.IoError { .. } => false }
+                close_reactor_slot(move slot)
+                return .None
+            }
+            .Some(move slot)
+        },
+        .Refused { status, .. } => {
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, slot.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+            let p_opt: Option<std.sys.Poller> = .None
+            defer { close_opt_poller(mut p_opt) }
+            let _ = write_http_response_to_fd(slot.fd, mut p_opt, http.Response.empty(status), false, false, shutdown)
+            close_reactor_slot(move slot)
+            .None
+        },
+        .Whole { head, end } => {
+            // Fast inline path for /healthz and /metrics (no body, never blocked by saturated workers!)
+            if !head.chunked && head.content_length == 0u64 && head.method == http.Method.Get {
+                let raw_t: [u8] = slot.rx.view_range(head.target.off.to_u64(), head.target.off.to_u64() + head.target.len.to_u64())
+                if raw_t == b"/healthz" || raw_t == b"/metrics" {
+                    let rid: u32 = if raw_t == b"/healthz" { ROUTE_HEALTHZ } else { ROUTE_METRICS }
+                    let keep_a: bool = should_keep_alive(head)
+                    let req_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end)
+                    req_rx.push_bytes(slot.rx.view_range(0u64, end))
+                    let req: http.Request = build_routed_http_request(router, head, std.bytes.Span { off: 0u32, len: 0u32 }, move req_rx)
+                    let resp: http.Response = handle_inline_reactor_route(reactor, rid, req)
+                    let p_opt: Option<std.sys.Poller> = .None
+                    defer { close_opt_poller(mut p_opt) }
+                    let wrote_ok: bool = write_http_response_to_fd(slot.fd, mut p_opt, resp, false, keep_a, shutdown)
+                    if wrote_ok && keep_a {
+                        slot.rx.consume(end)
+                        slot.scan = 0u64
+                        slot.deadline_ns = std.sys.Clock.now() + STREAM_IDLE_TIMEOUT_NS
+                        return .Some(move slot)
+                    }
+                    let _ = try { std.sys.Poll.deregister_fd(mut poller, slot.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+                    close_reactor_slot(move slot)
+                    return .None
+                }
+            }
+
+            // Detach fd from reactor poller and dispatch to bounded worker pool.
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, slot.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+            let ReactorConnSlot { id: _, fd, rx, scan: _, deadline_ns: _ } = move slot
+            match work_tx.try_send(StreamConnJob { fd: move fd, head, head_end: end, rx: move rx }) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => {
+                    let StreamConnJob { fd: rfd, .. } = move item
+                    let _ = try {
+                        std.sys.Net.send(rfd, b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    std.sys.Net.close_quiet(move rfd)
+                },
+                .Err(.Closed { item }) => release_stream_conn_job(move item),
+            }
+            .None
+        },
+    }
+}
+
+pub fn run_streaming_accept_reactor(
+    move listener: std.os.Fd,
+    reactor: ReactorHandle,
+    work_tx: std.sync.Sink<StreamConnJob>,
+    move return_rx: std.sync.Channel<ReturnedConn>,
+    reactor_waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer {
+        clear_stream_waker(reactor_waker)
+        std.sys.Net.close_quiet(move listener)
+        std.sync.Channel.close_drain<ReturnedConn>(move return_rx, { move rc => release_returned_conn(move rc) })
+    }
+    let router: http.Router = try {
+        compile_sanguine_router()?
+    } catch {
+        err => {
+            let _ = err
+            return false
+        },
+    }
+    let poller: std.sys.Poller = try {
+        std.sys.Poll.open()?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer {
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let waker_opt: Option<std.sys.Waker> = try {
+        .Some(poller.waker(std.sys.Token { raw: STREAM_WAKER_TOKEN })?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if move waker_opt is .Some(w) {
+        let prev_w: Option<std.sys.Waker> =
+            std.sync.Shared.with_mutex<Option<std.sys.Waker>, Option<std.sys.Waker>>(reactor_waker, { mut slot =>
+                std.mem.replace<Option<std.sys.Waker>>(mut slot, .Some(move w))
+            })
+        if move prev_w is .Some(pw) {
+            pw.release()
+        }
+    }
+    let reg_l: bool = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            listener.borrow(),
+            std.sys.Token { raw: STREAM_LISTENER_TOKEN },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_l {
+        return false
+    }
+
+    let slots: Vec<ReactorConnSlot> = Vec.new_linear<ReactorConnSlot>()
+    defer {
+        slots.drain_with { move sl => close_reactor_slot(move sl) }
+    }
+
+    let next_id: u64 = 2u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
+
+    while !is_shutdown(shutdown) {
+        // Re-register any keep-alive connections returned by workers.
+        loop {
+            match return_rx.try_recv() {
+                .Ok(ReturnedConn { fd, rx }) => {
+                    if slots.len() >= STREAM_MAX_CONNS {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    let cid: u64 = next_id
+                    next_id += 1u64
+                    let reg_ok: bool = try {
+                        std.sys.Poll.register_fd(
+                            mut poller,
+                            fd.borrow(),
+                            std.sys.Token { raw: cid },
+                            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                        )?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !reg_ok {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    let sl: ReactorConnSlot = ReactorConnSlot {
+                        id: cid,
+                        fd: move fd,
+                        rx: move rx,
+                        scan: 0u64,
+                        deadline_ns: std.sys.Clock.now() + STREAM_IDLE_TIMEOUT_NS,
+                    }
+                    // If pipelined bytes are already buffered, try dispatching immediately!
+                    if !sl.rx.is_empty() {
+                        if try_dispatch_ready_slot(mut poller, reactor, router, work_tx, move sl, shutdown) is .Some(rem) {
+                            slots.push_linear(move rem)
+                        }
+                    } else {
+                        slots.push_linear(move sl)
+                    }
+                },
+                .Err(_) => break,
+            }
+        }
+
+        events.clear()
+        let _ = try {
+            std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => 0u64,
+        }
+        if is_shutdown(shutdown) {
+            break
+        }
+
+        for ev in events {
+            let tok: u64 = ev.token.raw
+            if tok == STREAM_WAKER_TOKEN {
+                continue
+            }
+            if tok == STREAM_LISTENER_TOKEN {
+                loop {
+                    let acc: Result<std.os.Fd, std.sys.IoError> = try {
+                        .Ok(std.sys.Net.accept_nonblocking(listener)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match move acc {
+                        .Ok(cfd) => {
+                            if slots.len() >= STREAM_MAX_CONNS {
+                                std.sys.Net.close_quiet(move cfd)
+                                continue
+                            }
+                            let cid: u64 = next_id
+                            next_id += 1u64
+                            let reg_ok: bool = try {
+                                std.sys.Poll.register_fd(
+                                    mut poller,
+                                    cfd.borrow(),
+                                    std.sys.Token { raw: cid },
+                                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                                )?
+                                true
+                            } catch {
+                                std.sys.IoError { .. } => false,
+                            }
+                            if reg_ok {
+                                slots.push_linear(ReactorConnSlot {
+                                    id: cid,
+                                    fd: move cfd,
+                                    rx: std.bytes.Bytes.with_capacity(4096u64),
+                                    scan: 0u64,
+                                    deadline_ns: std.sys.Clock.now() + STREAM_IDLE_TIMEOUT_NS,
+                                })
+                            } else {
+                                std.sys.Net.close_quiet(move cfd)
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                continue
+            }
+
+            let .Some(sl) = take_slot_by_id(mut slots, tok) else {
+                continue
+            }
+            let r_res: Result<u64, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_upto(sl.fd, mut sl.rx, 8192u64)?)
+            } catch {
+                err => .Err(err),
+            }
+            match r_res {
+                .Ok(0u64) => {
+                    let _ = try { std.sys.Poll.deregister_fd(mut poller, sl.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+                    close_reactor_slot(move sl)
+                },
+                .Ok(_) => {
+                    sl.deadline_ns = std.sys.Clock.now() + STREAM_IDLE_TIMEOUT_NS
+                    if try_dispatch_ready_slot(mut poller, reactor, router, work_tx, move sl, shutdown) is .Some(rem) {
+                        slots.push_linear(move rem)
+                    }
+                },
+                .Err(err) => {
+                    if err.kind == .WouldBlock {
+                        slots.push_linear(move sl)
+                    } else {
+                        let _ = try { std.sys.Poll.deregister_fd(mut poller, sl.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+                        close_reactor_slot(move sl)
+                    }
+                },
+            }
+        }
+
+        // Reap idle expired connections.
+        let now_ns: u64 = std.sys.Clock.now()
+        let old_slots: Vec<ReactorConnSlot> =
+            std.mem.replace<Vec<ReactorConnSlot>>(mut slots, Vec.new_linear<ReactorConnSlot>())
+        let alive: Vec<ReactorConnSlot> = Vec.new_linear<ReactorConnSlot>()
+        for sl in move old_slots {
+            if now_ns >= sl.deadline_ns {
+                let _ = try { std.sys.Poll.deregister_fd(mut poller, sl.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+                close_reactor_slot(move sl)
+            } else {
+                alive.push_linear(move sl)
+            }
+        }
+        let drop_empty: Vec<ReactorConnSlot> = std.mem.replace<Vec<ReactorConnSlot>>(mut slots, move alive)
+        drop_empty.drain_with { move sl => close_reactor_slot(move sl) }
+    }
+
+    true
+}

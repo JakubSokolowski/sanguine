@@ -79,9 +79,66 @@ WORKLOADS: dict[str, dict[str, Any]] = {
         "desc": "Mixed 45% GET / 30% STAT / 15% PUT / 10% DEL (64 KiB, c=16)",
         "primary_op": "Total",
     },
+    # M12.1: Streaming Chunked Large-Object I/O (>32 MiB, Bounded RAM)
+    "put-64m": {
+        "cmd": "put",
+        "args": ["--disable-multipart", "--obj.size", "64MiB", "--concurrent", "4"],
+        "duration": "20s",
+        "desc": "M12.1 Streaming single-PUT (64 MiB, 16x4 MiB chunks, c=4)",
+        "primary_op": "PUT",
+    },
+    "get-64m": {
+        "cmd": "get",
+        "args": ["--disable-multipart", "--obj.size", "64MiB", "--objects", "8", "--concurrent", "4"],
+        "duration": "20s",
+        "desc": "M12.1 Streaming full GET (64 MiB, 8 objs, c=4)",
+        "primary_op": "GET",
+    },
+    "range-64m": {
+        "cmd": "get",
+        "args": [
+            "--disable-multipart",
+            "--obj.size",
+            "64MiB",
+            "--objects",
+            "8",
+            "--range",
+            "--range-size",
+            "256KiB",
+            "--concurrent",
+            "8",
+        ],
+        "duration": "15s",
+        "desc": "M12.1 Random 256 KiB Range GET on 64 MiB chunked objects (c=8)",
+        "primary_op": "GET",
+    },
+    "multipart-64m": {
+        "cmd": "multipart-put",
+        "args": ["--parts", "8", "--part.size", "8MiB", "--part.concurrent", "4", "--concurrent", "2"],
+        "duration": "20s",
+        "desc": "M12.1 Streaming Multipart PUT (64 MiB = 8x8 MiB parts, c=2x4)",
+        "primary_op": "PUT",
+    },
+    # M12.3: On-Disk Metadata Store (pkg/kv) Large-Namespace Paginated Listing
+    "list-5k": {
+        "cmd": "list",
+        "args": ["--obj.size", "1KiB", "--objects", "5000", "--max-keys", "100", "--concurrent", "8"],
+        "duration": "15s",
+        "desc": "M12.3 Large-namespace ListObjectsV2 (5000 objs, max-keys=100, c=8)",
+        "primary_op": "LIST",
+    },
+    "list-versions-4k": {
+        "cmd": "list",
+        "args": ["--obj.size", "1KiB", "--objects", "2000", "--versions", "2", "--max-keys", "100", "--concurrent", "8"],
+        "duration": "15s",
+        "desc": "M12.3 Versioned ListObjectVersions (2000 objs x 2 versions, max-keys=100, c=8)",
+        "primary_op": "LIST",
+    },
 }
 
 DEFAULT_SUITE = ["put-4k", "get-4k", "put-1m", "get-1m", "stat-4k", "list-1k", "mixed-64k"]
+M12_SUITE = ["put-64m", "get-64m", "range-64m", "multipart-64m", "list-5k", "list-versions-4k"]
+JBOD_SUITE = ["put-1m", "get-1m", "put-64m", "get-64m", "range-64m", "mixed-64k"]
 
 
 def parse_duration_ms(token: str) -> float | None:
@@ -281,10 +338,10 @@ def start_target(
     log_files: list[Path] = []
 
     try:
-        if target == "sanguine":
+        if target in ("sanguine", "sanguine-jbod4"):
             data_dir = work_dir / "data"
             data_dir.mkdir()
-            log_path = work_dir / "sanguine.log"
+            log_path = work_dir / f"{target}.log"
             log_files.append(log_path)
             env = os.environ.copy()
             env.update(
@@ -299,6 +356,13 @@ def start_target(
                     "SANGUINE_STORAGE_MODE": "replicated",
                 }
             )
+            if target == "sanguine-jbod4":
+                drives = []
+                for di in range(4):
+                    dd = work_dir / f"disk{di}"
+                    dd.mkdir()
+                    drives.append(str(dd))
+                env["DATA_DIRS"] = ",".join(drives)
             env.update(extra_sanguine_env)
             lf = open(log_path, "wb")
             p = subprocess.Popen([str(sanguine_bin)], env=env, stdout=lf, stderr=subprocess.STDOUT)
@@ -364,10 +428,8 @@ def start_target(
                 hosts = [f"127.0.0.1:{leader_port}"]
             return RunningTarget(target, hosts, procs, work_dir, log_files)
 
-        if target == "rustfs":
-            data_dir = work_dir / "data"
-            data_dir.mkdir()
-            log_path = work_dir / "rustfs.log"
+        if target in ("rustfs", "rustfs-jbod4"):
+            log_path = work_dir / f"{target}.log"
             log_files.append(log_path)
             env = os.environ.copy()
             env.update(
@@ -376,9 +438,20 @@ def start_target(
                     "RUSTFS_SECRET_KEY": SECRET_KEY,
                 }
             )
+            if target == "rustfs-jbod4":
+                env["RUSTFS_UNSAFE_BYPASS_DISK_CHECK"] = "true"
+                vol_args = []
+                for di in range(4):
+                    dd = work_dir / f"disk{di}"
+                    dd.mkdir()
+                    vol_args.append(str(dd))
+            else:
+                data_dir = work_dir / "data"
+                data_dir.mkdir()
+                vol_args = [str(data_dir)]
             lf = open(log_path, "wb")
             p = subprocess.Popen(
-                [str(rustfs_bin), "server", "--address", f"127.0.0.1:{base_port}", str(data_dir)],
+                [str(rustfs_bin), "server", "--address", f"127.0.0.1:{base_port}", *vol_args],
                 env=env,
                 stdout=lf,
                 stderr=subprocess.STDOUT,
@@ -480,6 +553,12 @@ def run_one_benchmark(
         parsed_ops = parse_warp_analyze(analyze.stdout)
         err_match = re.findall(r"Errs:(\d+)", proc.stdout)
         errors = max((int(x) for x in err_match), default=0)
+        primary_op = spec["primary_op"]
+        if primary_op not in parsed_ops:
+            if "Total" in parsed_ops:
+                primary_op = "Total"
+            elif parsed_ops:
+                primary_op = next(iter(parsed_ops))
 
         return {
             "target": target,
@@ -490,7 +569,7 @@ def run_one_benchmark(
             "errors": errors,
             "peak_rss_total_mib": peak_total_mib,
             "peak_rss_node_mib": peak_node_mib,
-            "primary_op": spec["primary_op"],
+            "primary_op": primary_op,
             "ops": parsed_ops,
             "benchdata": str(data_file.name),
         }
@@ -571,33 +650,47 @@ def build_markdown(
     lines.append("")
 
     has_pair = "sanguine" in targets and "rustfs" in targets
+    has_jbod_pair = "sanguine-jbod4" in targets and "rustfs-jbod4" in targets
 
-    lines.append("## Summary Comparison")
-    lines.append("")
-    if has_pair:
+    def _emit_pair_table(title: str, left_t: str, right_t: str, left_lbl: str, right_lbl: str) -> None:
+        lines.append(f"## {title}")
+        lines.append("")
         lines.append(
-            "| Benchmark | Sanguine (obj/s) | RustFS (obj/s) | Ratio (S/R) | "
-            "Sanguine (MiB/s) | RustFS (MiB/s) | Sanguine p50 / p99 | RustFS p50 / p99 | Peak RSS (S / R) |"
+            f"| Benchmark | {left_lbl} (obj/s) | {right_lbl} (obj/s) | Ratio (S/R) | "
+            f"{left_lbl} (MiB/s) | {right_lbl} (MiB/s) | {left_lbl} p50 / p99 | {right_lbl} p50 / p99 | Peak RSS (S / R) |"
         )
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         for bench in suite:
-            s_res = results.get("sanguine", {}).get(bench)
-            r_res = results.get("rustfs", {}).get(bench)
+            s_res = results.get(left_t, {}).get(bench)
+            r_res = results.get(right_t, {}).get(bench)
             if not s_res or not r_res:
                 continue
-            op = s_res["primary_op"]
-            s_op = s_res["ops"].get(op, {})
-            r_op = r_res["ops"].get(op, {})
+            s_op = s_res["ops"].get(s_res["primary_op"], {})
+            r_op = r_res["ops"].get(r_res["primary_op"], {})
             s_lat = f"{fmt_num(s_op.get('p50_ms'), 'ms')} / {fmt_num(s_op.get('p99_ms'), 'ms')}"
             r_lat = f"{fmt_num(r_op.get('p50_ms'), 'ms')} / {fmt_num(r_op.get('p99_ms'), 'ms')}"
             rss_col = f"{s_res['peak_rss_node_mib']:.1f} / {r_res['peak_rss_node_mib']:.1f} MiB"
+            ratio = fmt_ratio(s_op.get("obj_s"), r_op.get("obj_s"))
+            if ratio == "—" and s_op.get("mib_s") and r_op.get("mib_s"):
+                ratio = fmt_ratio(s_op.get("mib_s"), r_op.get("mib_s"))
             lines.append(
                 f"| `{bench}` | {fmt_num(s_op.get('obj_s'))} | {fmt_num(r_op.get('obj_s'))} | "
-                f"**{fmt_ratio(s_op.get('obj_s'), r_op.get('obj_s'))}** | "
+                f"**{ratio}** | "
                 f"{fmt_num(s_op.get('mib_s'))} | {fmt_num(r_op.get('mib_s'))} | "
                 f"{s_lat} | {r_lat} | {rss_col} |"
             )
         lines.append("")
+
+    if has_pair:
+        _emit_pair_table("Summary Comparison", "sanguine", "rustfs", "Sanguine", "RustFS")
+    if has_jbod_pair:
+        _emit_pair_table(
+            "4-Drive JBOD Comparison (`sanguine-jbod4` vs `rustfs-jbod4`)",
+            "sanguine-jbod4",
+            "rustfs-jbod4",
+            "Sanguine JBOD4",
+            "RustFS JBOD4",
+        )
 
     if "mixed-64k" in suite and has_pair:
         s_mix = results.get("sanguine", {}).get("mixed-64k")
@@ -693,8 +786,16 @@ def main() -> int:
     default_rustfs = shutil.which("rustfs") or "/tmp/sanguine-bench-tools/rustfs"
 
     ap = argparse.ArgumentParser(description="Run Sanguine vs RustFS S3 benchmarks using warp.")
-    ap.add_argument("--targets", default="sanguine,rustfs", help="Comma-separated targets: sanguine,rustfs,sanguine-3node,sanguine-3node-leader")
-    ap.add_argument("--suite", default=",".join(DEFAULT_SUITE), help=f"Comma-separated workloads: {','.join(WORKLOADS)}")
+    ap.add_argument(
+        "--targets",
+        default="sanguine,rustfs",
+        help="Comma-separated targets: sanguine,rustfs,sanguine-jbod4,rustfs-jbod4,sanguine-3node,sanguine-3node-leader",
+    )
+    ap.add_argument(
+        "--suite",
+        default=",".join(DEFAULT_SUITE),
+        help=f"Suite preset (default,m12,jbod,all) or comma-separated workloads: {','.join(WORKLOADS)}",
+    )
     ap.add_argument("--duration", default=None, help="Override duration for all workloads (e.g. 10s, 30s)")
     ap.add_argument("--sanguine-bin", default=str(root / "sanguine"), help="Path to Sanguine release binary")
     ap.add_argument("--rustfs-bin", default=default_rustfs, help="Path to RustFS binary")
@@ -711,7 +812,17 @@ def main() -> int:
     args = ap.parse_args()
 
     targets = [t.strip() for t in args.targets.split(",") if t.strip()]
-    suite = [w.strip() for w in args.suite.split(",") if w.strip()]
+    suite_presets = {
+        "default": DEFAULT_SUITE,
+        "m12": M12_SUITE,
+        "jbod": JBOD_SUITE,
+        "all": DEFAULT_SUITE + M12_SUITE,
+    }
+    raw_suite = args.suite.strip()
+    if raw_suite in suite_presets:
+        suite = list(suite_presets[raw_suite])
+    else:
+        suite = [w.strip() for w in raw_suite.split(",") if w.strip()]
     for w in suite:
         if w not in WORKLOADS:
             print(f"ERROR: unknown workload '{w}'. Valid: {', '.join(WORKLOADS)}", file=sys.stderr)
@@ -727,7 +838,7 @@ def main() -> int:
     if any(t.startswith("sanguine") for t in targets) and not sanguine_bin.exists():
         print(f"ERROR: sanguine binary not found at {sanguine_bin}", file=sys.stderr)
         return 2
-    if "rustfs" in targets and not rustfs_bin.exists():
+    if any(t.startswith("rustfs") for t in targets) and not rustfs_bin.exists():
         print(f"ERROR: rustfs binary not found at {rustfs_bin}", file=sys.stderr)
         return 2
 

@@ -13,13 +13,12 @@ import { pickThreeNodes } from "../cluster";
 import {
   compositeSha256Base64,
   crc32cBase64,
-  hmacSha256,
   sha256Base64,
   sha256Hex,
 } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { createHmac } from "node:crypto";
-import { formatAmzDate, sigv4Encode } from "../sigv4";
+import { deriveSigningKey, formatAmzDate, sigv4Encode } from "../sigv4";
 
 let ckSeq = 0;
 let attrSeq = 0;
@@ -142,10 +141,7 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
     "content-encoding;host;x-amz-content-sha256;x-amz-date;x-amz-decoded-content-length;x-amz-trailer";
   const canonReq = `PUT\n${sigv4Encode(trailerPath, false)}\n\n${canonHdrs}\n${signedHdrs}\n${modeHdr}`;
   const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonReq)}`;
-  const kDate = hmacSha256(`AWS4${SECRET_KEY}`, dateStamp);
-  const kRegion = hmacSha256(kDate, REGION);
-  const kService = hmacSha256(kRegion, "s3");
-  const kSigning = hmacSha256(kService, "aws4_request");
+  const kSigning = deriveSigningKey(SECRET_KEY, dateStamp);
   const seedSig = createHmac("sha256", kSigning).update(sts, "utf8").digest("hex");
   const emptyHash = sha256Hex(Buffer.alloc(0));
   const c1Sts = `AWS4-HMAC-SHA256-PAYLOAD\n${amzDate}\n${scope}\n${seedSig}\n${emptyHash}\n${sha256Hex(payload)}`;

@@ -54,10 +54,7 @@ export function buildSigV4Headers(opts: {
   const canonReq = `${opts.method}\n${canonUri}\n${canonQuery}\n${canonHdrs}\n${signedHdrs}\n${payloadHash}`;
   const scope = `${dateStamp}/${REGION}/s3/aws4_request`;
   const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonReq)}`;
-  const kDate = hmacSha256(`AWS4${sk}`, dateStamp);
-  const kRegion = hmacSha256(kDate, REGION);
-  const kService = hmacSha256(kRegion, "s3");
-  const kSigning = hmacSha256(kService, "aws4_request");
+  const kSigning = deriveSigningKey(sk, dateStamp);
   const sig = createHmac("sha256", kSigning).update(sts, "utf8").digest("hex");
   return {
     Host: opts.hostHeader,
@@ -98,10 +95,7 @@ export function buildPresignedQuery(opts: {
   const canonUri = sigv4Encode(opts.path, false);
   const canonReq = `${opts.method}\n${canonUri}\n${canonQuery}\nhost:${opts.hostHeader}\n\nhost\nUNSIGNED-PAYLOAD`;
   const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonReq)}`;
-  const kDate = hmacSha256(`AWS4${sk}`, dateStamp);
-  const kRegion = hmacSha256(kDate, REGION);
-  const kService = hmacSha256(kRegion, "s3");
-  const kSigning = hmacSha256(kService, "aws4_request");
+  const kSigning = deriveSigningKey(sk, dateStamp);
   const sig = createHmac("sha256", kSigning).update(sts, "utf8").digest("hex");
   return `${canonQuery}&X-Amz-Signature=${sig}`;
 }

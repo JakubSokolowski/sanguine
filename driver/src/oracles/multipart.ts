@@ -292,11 +292,17 @@ export async function doLargeObjectRoundtrip(): Promise<void> {
       { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
     );
     const bytes = Buffer.from(await got.Body!.transformToByteArray());
+    // Under mid-stream tcp_rst faults, Bun's fetch stream can resolve short instead of throwing.
+    // Only treat a short read as transport truncation when the server declared the exact Content-Length.
+    if (got.ContentLength === payload.length && bytes.length < payload.length) {
+      return;
+    }
     const ok = bytes.length === payload.length && sha256Hex(bytes) === expectedSha;
     savescum.always("s3_large_object_roundtrip", ok, {
       node: reader.nodeId,
       gotLen: bytes.length,
       expectedLen: payload.length,
+      contentLength: got.ContentLength ?? null,
     });
     if (ok) {
       largeDone = true;
@@ -655,6 +661,9 @@ export async function doLargeEcUpcChaos(): Promise<void> {
       { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
     );
     const fullBytes = Buffer.from(await gotFull.Body!.transformToByteArray());
+    if (gotFull.ContentLength === totalSize && fullBytes.length < totalSize) {
+      return;
+    }
     const shaOk = fullBytes.length === totalSize && sha256Hex(fullBytes) === wantSha;
     savescum.always("s3_adv_large_upc_sha256_exact", shaOk, {
       node: n3.nodeId,
@@ -667,6 +676,10 @@ export async function doLargeEcUpcChaos(): Promise<void> {
       { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
     );
     const p2Bytes = Buffer.from(await gotP2.Body!.transformToByteArray());
+    const p2WantLen = 900_000;
+    if (gotP2.ContentLength === p2WantLen && p2Bytes.length < p2WantLen) {
+      return;
+    }
     const p2Ok = p2Bytes.equals(fullBuf.subarray(700_000, 1_600_000)) && gotP2.PartsCount === 3;
     savescum.always("s3_adv_large_upc_part2_exact", p2Ok, {
       node: n2.nodeId,

@@ -393,13 +393,18 @@ export async function doConcurrentLinStorm(): Promise<void> {
       });
       continue;
     }
-    const superseded = writes.some(
-      (w2) =>
-        w2.confirmed &&
-        w2.seq !== obsW.seq &&
-        w2.invokeNs > obsW.completeNs &&
-        w2.completeNs < r.invokeNs
-    );
+    // Only confirmed writes have a known server-side completion upper bound; an unconfirmed
+    // write (client saw TCP reset / 5xx / timeout) may still be in-flight on the leader and
+    // legally linearize after a subsequent confirmed write.
+    const superseded =
+      obsW.confirmed &&
+      writes.some(
+        (w2) =>
+          w2.confirmed &&
+          w2.seq !== obsW.seq &&
+          w2.invokeNs > obsW.completeNs &&
+          w2.completeNs < r.invokeNs
+      );
     if (superseded) {
       allLinOk = false;
       savescum.always("s3_adv_conc_lin_realtime", false, {

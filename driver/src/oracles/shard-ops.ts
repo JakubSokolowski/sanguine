@@ -239,21 +239,31 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
     }
 
     // Also check ListObjectsV2 across the split shards returns valid results without error.
-    try {
-      const lr = await reader.client.send(
-        new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: "split-probe/" }),
-        { abortSignal: abortSignal(2500) }
-      );
-      if (wrotePre) {
-        const found = (lr.Contents ?? []).some((o) => o.Key === preKey);
-        savescum.always("s3_post_split_list_contains_key", found, {
-          node: reader.nodeId,
-          key: preKey,
-          keys: (lr.Contents ?? []).map((o) => o.Key),
-        });
+    // Retry briefly on 503 while the newly spawned right-hand shard finishes its initial election.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const lr = await reader.client.send(
+          new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: "split-probe/" }),
+          { abortSignal: abortSignal(2500) }
+        );
+        if (wrotePre) {
+          const found = (lr.Contents ?? []).some((o) => o.Key === preKey);
+          savescum.always("s3_post_split_list_contains_key", found, {
+            node: reader.nodeId,
+            key: preKey,
+            keys: (lr.Contents ?? []).map((o) => o.Key),
+          });
+        }
+        break;
+      } catch (err) {
+        const st = httpStatusOf(err);
+        assertAllowedHttpStatus("ListObjectsV2(post-split)", reader, st, err);
+        if (st === 503 && attempt < 3) {
+          await Bun.sleep(180);
+          continue;
+        }
+        break;
       }
-    } catch (err) {
-      assertAllowedHttpStatus("ListObjectsV2(post-split)", reader, httpStatusOf(err), err);
     }
     return;
   }

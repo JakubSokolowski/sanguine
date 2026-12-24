@@ -495,6 +495,104 @@ priv fn read_cgroup_pids_headroom() -> Option<u64> needs { std.sys.Fs } {
     .Some(if max_v >= cur_v { max_v - cur_v } else { 0u64 })
 }
 
+// Sleeps up to `wait_ms` milliseconds while polling `signals` every 10 ms.
+// Returns `false` immediately if `SIGTERM` or `SIGINT` arrives during the wait.
+priv fn sleep_ms_or_signal(signals: std.sys.SignalWatcher, wait_ms: u64) -> bool needs { std.sys.Signals } {
+    let steps: u64 = (wait_ms + 9u64) / 10u64
+    for _ in 0u64..steps {
+        let sig_opt: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(signals, .Some(10_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if sig_opt.is_some() {
+            return false
+        }
+    }
+    true
+}
+
+priv enum GroupRecoverOutcome {
+    Ready { store: sanguine_store.LocalStore, recovered: sanguine_store.RecoveredRaftState },
+    Sigterm,
+    Fatal(str),
+}
+
+// Recovers a Raft group across redundant mirror slots (`0 = .bin`, `1 = .bak`, `2 = .bak2`)
+// with a 250 ms signal-aware backoff between slots so transient read-path bitrot windows heal
+// before reading an untouched backup inode (avoiding Linux page-cache poisoning). Also retries
+// transient boot `StoreError.Io` errors.
+priv fn open_group_with_recovery(
+    data_dir: str,
+    gid: u64,
+    signals: std.sys.SignalWatcher,
+) -> GroupRecoverOutcome needs { std.sys.Fs, std.sys.Signals } {
+    let last_err: str = "unknown"
+    let slot: u8 = 0u8
+    while slot < 3u8 {
+        let io_tries: u64 = 0u64
+        while io_tries < 8u64 {
+            let res: Result<(sanguine_store.LocalStore, sanguine_store.RecoveredRaftState), sanguine_store.StoreError> = try {
+                .Ok(sanguine_store.LocalStore.open_group_slot(data_dir, gid, slot)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move res {
+                .Ok((store, recovered)) => return .Ready { store: move store, recovered: move recovered },
+                .Err(.CorruptLog) => {
+                    last_err = "StoreError.CorruptLog"
+                    break
+                },
+                .Err(.CorruptHardState) => {
+                    last_err = "StoreError.CorruptHardState"
+                    break
+                },
+                .Err(.Io(ioe)) => {
+                    last_err = "StoreError.Io($ioe)"
+                    io_tries += 1u64
+                    if io_tries < 8u64 && !sleep_ms_or_signal(signals, 100u64) {
+                        return .Sigterm
+                    }
+                },
+                .Err(other) => {
+                    return .Fatal("$other")
+                },
+            }
+        }
+        slot += 1u8
+        if slot < 3u8 && !sleep_ms_or_signal(signals, 250u64) {
+            return .Sigterm
+        }
+    }
+    .Fatal(last_err)
+}
+
+priv fn open_pack_store_with_recovery(
+    blobs_dir: str,
+    signals: std.sys.SignalWatcher,
+    mut got_sigterm: bool,
+) -> Result<(sanguine_store.PackIndex, sanguine_store.PackWriterState), str> needs { std.sys.Fs, std.sys.Signals } {
+    let last_err: str = "unknown"
+    for attempt in 0u64..8u64 {
+        let res: Result<(sanguine_store.PackIndex, sanguine_store.PackWriterState), sanguine_store.StoreError> = try {
+            .Ok(sanguine_store.open_pack_store(blobs_dir)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move res {
+            .Ok((idx, pw)) => return .Ok((move idx, move pw)),
+            .Err(err) => {
+                last_err = "$err"
+                if attempt + 1u64 < 8u64 && !sleep_ms_or_signal(signals, 100u64) {
+                    got_sigterm = true
+                    return .Err("sigterm")
+                }
+            },
+        }
+    }
+    .Err(last_err)
+}
+
 // Waits before initializing `std.tasks.PoolTasks` if Linux cgroup v2 `pids.max` is transiently
 // exhausted (e.g. a container restart during `pids_exhaust`), so `PoolTasks` does not freeze.
 // Polls `signals` every 10ms so `SIGTERM` exits cleanly within <10ms if received while waiting.
@@ -636,16 +734,31 @@ priv fn run_server() -> u8 needs {
     let boot_sm_epoch: u64 = shard_map.epoch
     let num_groups: u64 = boot_group_ids.len()
 
+    let signals: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("sanguine: failed to open signal watcher: $err")
+            return 1u8
+        },
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let shutdown_msg: str = "sanguine: graceful shutdown complete node_id=${cfg.node_id}"
+
     let marker_note: str = try {
         sanguine_store.init_data_dir(cfg.data_dir, cfg.node_id)?
     } catch {
         std.sys.IoError { .. } => "unavailable",
     }
 
-    let (store, recovered) = try {
-        sanguine_store.LocalStore.open_group(cfg.data_dir, 0u64)?
-    } catch {
-        err => {
+    let g0_rec: GroupRecoverOutcome = open_group_with_recovery(cfg.data_dir, 0u64, signals)
+    let (store, recovered) = match move g0_rec {
+        .Ready { store: s0, recovered: r0 } => (move s0, move r0),
+        .Sigterm => {
+            std.sys.Stdio.eprintln(shutdown_msg)
+            return 0u8
+        },
+        .Fatal(err) => {
             std.sys.Stdio.eprintln("sanguine: fatal storage recovery error on ${cfg.data_dir}: $err")
             return 1u8
         },
@@ -656,10 +769,14 @@ priv fn run_server() -> u8 needs {
         if gid == 0u64 {
             continue
         }
-        let (gst, grec) = try {
-            sanguine_store.LocalStore.open_group(cfg.data_dir, gid)?
-        } catch {
-            err => {
+        let g_rec: GroupRecoverOutcome = open_group_with_recovery(cfg.data_dir, gid, signals)
+        let (gst, grec) = match move g_rec {
+            .Ready { store: sg, recovered: rg } => (move sg, move rg),
+            .Sigterm => {
+                std.sys.Stdio.eprintln(shutdown_msg)
+                return 0u8
+            },
+            .Fatal(err) => {
                 std.sys.Stdio.eprintln("sanguine: fatal storage recovery error on ${cfg.data_dir} group=$gid: $err")
                 return 1u8
             },
@@ -668,12 +785,14 @@ priv fn run_server() -> u8 needs {
     }
 
     let blobs_dir: str = store.blobs_dir.clone()
-    let pack_open: Result<(sanguine_store.PackIndex, sanguine_store.PackWriterState), sanguine_store.StoreError> = try {
-        .Ok(sanguine_store.open_pack_store(blobs_dir)?)
-    } catch {
-        err => .Err(err),
-    }
-    let .Ok((pack_index, pack_writer_state)) = move pack_open else {
+    let pack_sigterm: bool = false
+    let pack_res: Result<(sanguine_store.PackIndex, sanguine_store.PackWriterState), str> =
+        open_pack_store_with_recovery(blobs_dir, signals, mut pack_sigterm)
+    let .Ok((pack_index, pack_writer_state)) = move pack_res else {
+        if pack_sigterm {
+            std.sys.Stdio.eprintln(shutdown_msg)
+            return 0u8
+        }
         std.sys.Stdio.eprintln("sanguine: fatal pack store recovery error on ${cfg.data_dir}")
         return 1u8
     }
@@ -709,17 +828,6 @@ priv fn run_server() -> u8 needs {
         "sanguine: starting node_id=${cfg.node_id} raft_id=$raft_id groups=$num_groups port=${cfg.port} peers=${peers.len()} data_dir=${cfg.data_dir} auth=$auth_enabled marker=$marker_note recovered_term=${recovered.hard_state.current_term} recovered_log=${recovered.log.len()} orphans_swept=${recovered.orphans_swept}"
     )
 
-    let signals: std.sys.SignalWatcher = try {
-        std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("sanguine: failed to open signal watcher: $err")
-            return 1u8
-        },
-    }
-    defer { std.sys.Signals.close(move signals) ?? () }
-
-    let shutdown_msg: str = "sanguine: graceful shutdown complete node_id=${cfg.node_id}"
     if !wait_for_cgroup_thread_budget(signals) {
         std.sys.Stdio.eprintln(shutdown_msg)
         return 0u8
@@ -947,6 +1055,7 @@ priv fn run_server() -> u8 needs {
             fast_read_until_ns: move g_fast_ns,
             shard_epoch: shared_shard_epoch.share(),
             dyn_shards: shared_dyn_shards.share(),
+            shutdown: shared_shutdown.share(),
         })
     }
 
@@ -969,6 +1078,7 @@ priv fn run_server() -> u8 needs {
         fast_read_until_ns: shared_fast_read_until_ns.share(),
         shard_epoch: shared_shard_epoch.share(),
         dyn_shards: shared_dyn_shards.share(),
+        shutdown: shared_shutdown.share(),
     })
 
     let reactor_box: std.sync.Shared<std.sync.Mutex<ReactorHandle>> =
@@ -1450,9 +1560,14 @@ priv fn run_server() -> u8 needs {
             pool.close()
             let _ = try_send_raft_event(raft_tx, .Shutdown)
             std.sync.Sink.close<RaftEvent>(raft_tx)
-            std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(shared_dyn_shards, { mut reg =>
-                reg.shutdown_all()
-            })
+            // On SIGTERM, avoid blocking on `shared_dyn_shards` mutex (which could be held by
+            // a thread stalled in Linux `memory.high` throttling) before the bounded 25 ms drain;
+            // all Raft group loops observe `shared_shutdown` atomically within <= 5 ms.
+            if !got_signal {
+                std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(shared_dyn_shards, { mut reg =>
+                    reg.shutdown_all()
+                })
+            }
             std.sync.Sink.close<RaftEngineStart>(spawn_tx)
             match pack_tx.try_send(.Shutdown) {
                 .Ok(_) => (),

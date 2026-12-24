@@ -48,6 +48,7 @@ import {
   doObjectMetadataCheck,
 } from "./oracles/metadata-listing";
 import { doFlexibleChecksumCheck, doGetObjectAttributesCheck } from "./oracles/checksums-attrs";
+import { doMultiTenantAuthAndPolicyCheck } from "./oracles/multi-tenant-auth";
 
 await waitForClusterReady();
 savescum.setupComplete();
@@ -87,6 +88,7 @@ const features = savescum.swarmFeatures(
     "multipart_overwrite_and_lifecycle_nc",
     "flexible_checksums",
     "object_attributes",
+    "multi_tenant_auth_policy",
   ] as const,
   { minActive: 16, defaultProbability: 0.78, allOnProbability: 0.35 }
 );
@@ -214,6 +216,11 @@ const weightedActions: WeightedAction[] = [
   },
   { enabled: () => features.flexible_checksums, weight: 2, run: doFlexibleChecksumCheck },
   { enabled: () => features.object_attributes, weight: 2, run: doGetObjectAttributesCheck },
+  {
+    enabled: () => features.multi_tenant_auth_policy,
+    weight: 2,
+    run: doMultiTenantAuthAndPolicyCheck,
+  },
 ];
 
 let lastLeaderSeen: number | null = null;

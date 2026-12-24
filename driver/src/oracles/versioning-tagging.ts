@@ -172,6 +172,7 @@ export async function doBucketVersioningCheck(): Promise<void> {
     }
   }
 
+  const dmVidsToRemove = new Set<string>([dmVid]);
   try {
     const lv = await n2.client.send(
       new ListObjectVersionsCommand({ Bucket: VERSIONED_BUCKET, Prefix: key }),
@@ -179,7 +180,11 @@ export async function doBucketVersioningCheck(): Promise<void> {
     );
     const hasV1 = (lv.Versions ?? []).some((x) => x.Key === key && x.VersionId === v1);
     const hasV2 = (lv.Versions ?? []).some((x) => x.Key === key && x.VersionId === v2);
-    const hasDm = (lv.DeleteMarkers ?? []).some((x) => x.Key === key && x.VersionId === dmVid && x.IsLatest === true);
+    const keyDms = (lv.DeleteMarkers ?? []).filter((x) => x.Key === key);
+    for (const dm of keyDms) {
+      if (dm.VersionId) dmVidsToRemove.add(dm.VersionId);
+    }
+    const hasDm = keyDms.some((x) => x.VersionId === dmVid && x.IsLatest === true);
     savescum.always("s3_versioning_list_contains_all", hasV1 && hasV2 && hasDm, {
       node: n2.nodeId,
       key,
@@ -192,6 +197,9 @@ export async function doBucketVersioningCheck(): Promise<void> {
     }
   } catch (err) {
     assertAllowedHttpStatus("ListObjectVersions", n2, httpStatusOf(err), err);
+    // Without ListObjectVersions we cannot be sure an indeterminate DELETE retry did not
+    // leave an additional delete marker beneath dmVid, so skip the restore check cleanly.
+    return;
   }
 
   try {
@@ -207,14 +215,16 @@ export async function doBucketVersioningCheck(): Promise<void> {
     }
   }
 
-  try {
-    await n3.client.send(
-      new DeleteObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, VersionId: dmVid }),
-      { abortSignal: abortSignal() }
-    );
-  } catch (err) {
-    assertAllowedHttpStatus("DeleteObject(ver-remove-dm)", n3, httpStatusOf(err), err);
-    return;
+  for (const vidToDel of dmVidsToRemove) {
+    try {
+      await n3.client.send(
+        new DeleteObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, VersionId: vidToDel }),
+        { abortSignal: abortSignal() }
+      );
+    } catch (err) {
+      assertAllowedHttpStatus("DeleteObject(ver-remove-dm)", n3, httpStatusOf(err), err);
+      return;
+    }
   }
 
   try {

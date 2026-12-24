@@ -49,6 +49,10 @@ import {
 } from "./oracles/metadata-listing";
 import { doFlexibleChecksumCheck, doGetObjectAttributesCheck } from "./oracles/checksums-attrs";
 import { doMultiTenantAuthAndPolicyCheck } from "./oracles/multi-tenant-auth";
+import {
+  doBucketNotificationCheck,
+  doObjectLockWormCheck,
+} from "./oracles/object-lock-notifications";
 
 await waitForClusterReady();
 savescum.setupComplete();
@@ -89,6 +93,8 @@ const features = savescum.swarmFeatures(
     "flexible_checksums",
     "object_attributes",
     "multi_tenant_auth_policy",
+    "object_lock_worm",
+    "bucket_notifications",
   ] as const,
   { minActive: 16, defaultProbability: 0.78, allOnProbability: 0.35 }
 );
@@ -220,6 +226,16 @@ const weightedActions: WeightedAction[] = [
     enabled: () => features.multi_tenant_auth_policy,
     weight: 2,
     run: doMultiTenantAuthAndPolicyCheck,
+  },
+  {
+    enabled: () => features.object_lock_worm,
+    weight: 2,
+    run: doObjectLockWormCheck,
+  },
+  {
+    enabled: () => features.bucket_notifications,
+    weight: 2,
+    run: doBucketNotificationCheck,
   },
 ];
 

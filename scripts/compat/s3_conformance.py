@@ -20,10 +20,12 @@ import datetime
 import hashlib
 import hmac
 import http.client
+import http.server
 import json
 import os
 import struct
 import sys
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -1222,6 +1224,274 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     purge_versioned_bucket(c0, mt_bkt)
 
 
+def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
+    print("  [8/8] Object Lock (WORM Compliance, Governance, Legal Hold) & Bucket Event Notifications...")
+    suffix = f"{int(time.time())}-{os.getpid()}"
+    ol_bkt = f"s3-worm-{suffix}"
+
+    # 8a. Create bucket with Object Lock enabled (auto-enables versioning, forbids suspension).
+    st, _, _ = c0.request("PUT", f"/{ol_bkt}", headers={"x-amz-bucket-object-lock-enabled": "true"})
+    assert_eq(st, 200, "CreateBucket with x-amz-bucket-object-lock-enabled: true")
+
+    st, _, b_ver = c_alt.request("GET", f"/{ol_bkt}", query="versioning=")
+    assert_eq(st, 200, "GET versioning on object-lock bucket via follower")
+    assert_eq(parse_xml(b_ver).findtext("s3:Status", namespaces=NS), "Enabled", "Object Lock auto-enables versioning")
+
+    # Suspending versioning must be rejected with 409 InvalidBucketState
+    susp_xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>'
+    st, _, b_susp = c0.request("PUT", f"/{ol_bkt}", query="versioning=", body=susp_xml)
+    assert_eq(st, 409, "Suspend versioning on object-lock bucket -> 409")
+    assert_eq(parse_xml(b_susp).findtext("Code"), "InvalidBucketState", "InvalidBucketState error code")
+
+    # Configure default GOVERNANCE 1-day retention via follower
+    ol_xml = (
+        b'<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        b"<ObjectLockEnabled>Enabled</ObjectLockEnabled>"
+        b"<Rule><DefaultRetention><Mode>GOVERNANCE</Mode><Days>1</Days></DefaultRetention></Rule>"
+        b"</ObjectLockConfiguration>"
+    )
+    st, _, _ = c_alt.request("PUT", f"/{ol_bkt}", query="object-lock=", body=ol_xml)
+    assert_eq(st, 200, "PUT bucket object-lock config via follower")
+
+    st, _, b_ol = c0.request("GET", f"/{ol_bkt}", query="object-lock=")
+    assert_eq(st, 200, "GET bucket object-lock config")
+    ol_root = parse_xml(b_ol)
+    assert_eq(ol_root.findtext("s3:ObjectLockEnabled", namespaces=NS), "Enabled", "ObjectLockEnabled")
+    assert_eq(ol_root.findtext("s3:Rule/s3:DefaultRetention/s3:Mode", namespaces=NS), "GOVERNANCE", "Default mode")
+    assert_eq(ol_root.findtext("s3:Rule/s3:DefaultRetention/s3:Days", namespaces=NS), "1", "Default days")
+
+    # Put object inheriting default GOVERNANCE retention
+    st, h_gov, _ = c0.request("PUT", f"/{ol_bkt}/gov.txt", body=b"gov-worm-payload")
+    assert_eq(st, 200, "PUT object inheriting default GOVERNANCE retention")
+    vid_gov = h_gov.get("x-amz-version-id", "")
+    assert vid_gov, "gov.txt got VersionId"
+
+    st, h_head, _ = c_alt.request("HEAD", f"/{ol_bkt}/gov.txt", query=f"versionId={vid_gov}")
+    assert_eq(st, 200, "HEAD gov.txt via follower")
+    assert_eq(h_head.get("x-amz-object-lock-mode"), "GOVERNANCE", "HEAD echoes GOVERNANCE mode")
+    assert h_head.get("x-amz-object-lock-retain-until-date"), "HEAD echoes RetainUntilDate"
+
+    st, _, b_ret = c0.request("GET", f"/{ol_bkt}/gov.txt", query=f"retention=&versionId={vid_gov}")
+    assert_eq(st, 200, "GET ?retention on gov.txt")
+    assert_eq(parse_xml(b_ret).findtext("s3:Mode", namespaces=NS), "GOVERNANCE", "GET ?retention mode")
+
+    # Deleting GOVERNANCE version without bypass -> 403; with bypass -> 204
+    st, _, b_del_deny = c0.request("DELETE", f"/{ol_bkt}/gov.txt", query=f"versionId={vid_gov}")
+    assert_eq(st, 403, "DELETE GOVERNANCE version without bypass -> 403")
+    assert_eq(parse_xml(b_del_deny).findtext("Code"), "AccessDenied", "AccessDenied on locked version")
+
+    st, _, _ = c_alt.request(
+        "DELETE",
+        f"/{ol_bkt}/gov.txt",
+        query=f"versionId={vid_gov}",
+        headers={"x-amz-bypass-governance-retention": "true"},
+    )
+    assert_eq(st, 204, "DELETE GOVERNANCE version with bypass via follower -> 204")
+
+    # Explicit COMPLIANCE retention + LegalHold=ON (use +3600s future date)
+    future_1 = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    future_2 = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=4)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    shorter_1 = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+    st, h_comp, _ = c0.request(
+        "PUT",
+        f"/{ol_bkt}/comp.txt",
+        body=b"compliance-immutable",
+        headers={
+            "x-amz-object-lock-mode": "COMPLIANCE",
+            "x-amz-object-lock-retain-until-date": future_1,
+            "x-amz-object-lock-legal-hold": "ON",
+        },
+    )
+    assert_eq(st, 200, "PUT COMPLIANCE + LegalHold=ON object")
+    vid_comp = h_comp.get("x-amz-version-id", "")
+    assert vid_comp, "comp.txt got VersionId"
+
+    st, h_get_c, b_get_c = c_alt.request("GET", f"/{ol_bkt}/comp.txt")
+    assert_eq(st, 200, "GET comp.txt via follower")
+    assert_eq(b_get_c, b"compliance-immutable", "comp.txt body exact")
+    assert_eq(h_get_c.get("x-amz-object-lock-mode"), "COMPLIANCE", "GET echoes COMPLIANCE")
+    assert_eq(h_get_c.get("x-amz-object-lock-legal-hold"), "ON", "GET echoes LegalHold=ON")
+
+    st, _, b_lh = c0.request("GET", f"/{ol_bkt}/comp.txt", query=f"legal-hold=&versionId={vid_comp}")
+    assert_eq(st, 200, "GET ?legal-hold")
+    assert_eq(parse_xml(b_lh).findtext("s3:Status", namespaces=NS), "ON", "LegalHold status ON")
+
+    # Shortening COMPLIANCE must fail 403 even with bypass; extending must succeed 200
+    short_xml = f'<Retention xmlns="{S3_NS}"><Mode>COMPLIANCE</Mode><RetainUntilDate>{shorter_1}</RetainUntilDate></Retention>'.encode()
+    st, _, _ = c0.request(
+        "PUT",
+        f"/{ol_bkt}/comp.txt",
+        query=f"retention=&versionId={vid_comp}",
+        body=short_xml,
+        headers={"x-amz-bypass-governance-retention": "true"},
+    )
+    assert_eq(st, 403, "Shorten COMPLIANCE retention -> 403")
+
+    ext_xml = f'<Retention xmlns="{S3_NS}"><Mode>COMPLIANCE</Mode><RetainUntilDate>{future_2}</RetainUntilDate></Retention>'.encode()
+    st, _, _ = c_alt.request(
+        "PUT",
+        f"/{ol_bkt}/comp.txt",
+        query=f"retention=&versionId={vid_comp}",
+        body=ext_xml,
+    )
+    assert_eq(st, 200, "Extend COMPLIANCE retention -> 200")
+
+    # Deleting COMPLIANCE + LegalHold=ON version fails 403 even with bypass, both single and batch
+    st, _, _ = c0.request(
+        "DELETE",
+        f"/{ol_bkt}/comp.txt",
+        query=f"versionId={vid_comp}",
+        headers={"x-amz-bypass-governance-retention": "true"},
+    )
+    assert_eq(st, 403, "DELETE COMPLIANCE version with bypass -> 403")
+
+    del_batch = f'<Delete><Object><Key>comp.txt</Key><VersionId>{vid_comp}</VersionId></Object></Delete>'.encode()
+    st, _, b_db = c0.request(
+        "POST",
+        f"/{ol_bkt}",
+        query="delete=",
+        body=del_batch,
+        headers={"Content-MD5": md5_b64(del_batch), "x-amz-bypass-governance-retention": "true"},
+    )
+    assert_eq(st, 200, "Batch DeleteObjects on COMPLIANCE version returns 200 with Error")
+    db_root = parse_xml(b_db)
+    assert_eq(len(db_root.findall("s3:Deleted", NS)), 0, "COMPLIANCE version not in Deleted")
+    assert_eq(db_root.findtext("s3:Error/s3:Code", namespaces=NS), "AccessDenied", "Batch reports AccessDenied")
+
+    # Unversioned DELETE creates a delete marker while keeping the COMPLIANCE version intact
+    st, h_dm, _ = c0.request("DELETE", f"/{ol_bkt}/comp.txt")
+    assert_eq(st, 204, "Unversioned DELETE creates delete marker")
+    assert_eq(h_dm.get("x-amz-delete-marker"), "true", "x-amz-delete-marker=true")
+    st, _, b_still = c0.request("GET", f"/{ol_bkt}/comp.txt", query=f"versionId={vid_comp}")
+    assert_eq(st, 200, "COMPLIANCE version still readable by versionId")
+    assert_eq(b_still, b"compliance-immutable", "COMPLIANCE body intact")
+
+    # Toggle LegalHold OFF via ?legal-hold (note: COMPLIANCE retention still protects it!)
+    lh_off = f'<LegalHold xmlns="{S3_NS}"><Status>OFF</Status></LegalHold>'.encode()
+    st, _, _ = c_alt.request("PUT", f"/{ol_bkt}/comp.txt", query=f"legal-hold=&versionId={vid_comp}", body=lh_off)
+    assert_eq(st, 200, "PUT ?legal-hold OFF")
+    st, _, b_lh2 = c0.request("GET", f"/{ol_bkt}/comp.txt", query=f"legal-hold=&versionId={vid_comp}")
+    assert_eq(parse_xml(b_lh2).findtext("s3:Status", namespaces=NS), "OFF", "LegalHold status OFF")
+
+    # 8b. Bucket Event Notifications (?notification) with real HTTP webhook receiver + retry proof
+    notif_bkt = f"s3-notif-{suffix}"
+    st, _, _ = c0.request("PUT", f"/{notif_bkt}")
+    assert_eq(st, 200, "CreateBucket for notification tests")
+
+    received_lock = threading.Lock()
+    received_events: list[dict] = []
+    seen_ids_attempts: dict[str, int] = {}
+    fail_first_done = [False]
+
+    class WebhookHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            cl = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(cl) if cl > 0 else b""
+            eid = self.headers.get("X-Sanguine-Event-Id", "")
+            with received_lock:
+                seen_ids_attempts[eid] = seen_ids_attempts.get(eid, 0) + 1
+                # Inject a single transient 500 on the very first webhook delivery to verify idempotent retry!
+                if not fail_first_done[0]:
+                    fail_first_done[0] = True
+                    self.send_response(500)
+                    self.send_header("Content-Length", "4")
+                    self.end_headers()
+                    self.wfile.write(b"busy")
+                    return
+                received_events.append({"event_id": eid, "payload": json.loads(raw.decode("utf-8"))})
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), WebhookHandler)
+    hook_port = srv.server_address[1]
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        hook_url = f"http://127.0.0.1:{hook_port}/s3-events"
+        notif_xml = (
+            f'<NotificationConfiguration xmlns="{S3_NS}">'
+            f"<TopicConfiguration>"
+            f"<Id>events-hook</Id>"
+            f"<Topic>{hook_url}</Topic>"
+            f"<Event>s3:ObjectCreated:*</Event>"
+            f"<Event>s3:ObjectRemoved:*</Event>"
+            f"<Filter><S3Key>"
+            f"<FilterRule><Name>prefix</Name><Value>incoming/</Value></FilterRule>"
+            f"<FilterRule><Name>suffix</Name><Value>.json</Value></FilterRule>"
+            f"</S3Key></Filter>"
+            f"</TopicConfiguration>"
+            f"</NotificationConfiguration>"
+        ).encode()
+
+        st, _, _ = c_alt.request("PUT", f"/{notif_bkt}", query="notification=", body=notif_xml)
+        assert_eq(st, 200, "PUT ?notification via follower")
+
+        st, _, b_ncfg = c0.request("GET", f"/{notif_bkt}", query="notification=")
+        assert_eq(st, 200, "GET ?notification")
+        assert hook_url.encode() in b_ncfg, "GET ?notification echoes endpoint"
+
+        # Non-matching key should NOT fire webhook
+        st, _, _ = c0.request("PUT", f"/{notif_bkt}/ignored/a.txt", body=b"skip")
+        assert_eq(st, 200, "PUT non-matching key")
+
+        # Matching PutObject + CopyObject + DeleteObject should fire 3 events (with retry on 1st)
+        st, _, _ = c0.request("PUT", f"/{notif_bkt}/incoming/order-1.json", body=b'{"id":1}')
+        assert_eq(st, 200, "PUT matching notification key")
+        st, _, _ = c0.request(
+            "PUT",
+            f"/{notif_bkt}/incoming/order-2.json",
+            headers={"x-amz-copy-source": f"/{notif_bkt}/incoming/order-1.json"},
+        )
+        assert_eq(st, 200, "CopyObject matching notification key")
+        st, _, _ = c_alt.request("DELETE", f"/{notif_bkt}/incoming/order-1.json")
+        assert_eq(st, 204, "DeleteObject matching notification key")
+
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            with received_lock:
+                if len(received_events) >= 3:
+                    break
+            time.sleep(0.15)
+
+        with received_lock:
+            got_names = sorted(e["payload"]["Records"][0]["eventName"] for e in received_events)
+            got_keys = sorted(e["payload"]["Records"][0]["s3"]["object"]["key"] for e in received_events)
+            retried_any = any(cnt >= 2 for cnt in seen_ids_attempts.values())
+            for e in received_events:
+                rec = e["payload"]["Records"][0]
+                assert_eq(rec["s3"]["bucket"]["name"], notif_bkt, "event bucket name")
+                assert_eq(rec["s3"]["configurationId"], "events-hook", "event rule id")
+                assert_eq(rec["eventId"], e["event_id"], "header and JSON eventId match")
+        assert_eq(
+            got_names,
+            ["ObjectCreated:Copy", "ObjectCreated:Put", "ObjectRemoved:Delete"],
+            "Webhook delivered exact Put, Copy & Delete events",
+        )
+        assert all(k.startswith("incoming/") and k.endswith(".json") for k in got_keys), "Only matching keys delivered"
+        assert retried_any, "Transient 500 webhook delivery retried with identical eventId"
+
+        # Clear notification config with empty <NotificationConfiguration/>
+        st, _, _ = c0.request("PUT", f"/{notif_bkt}", query="notification=", body=b"<NotificationConfiguration/>")
+        assert_eq(st, 200, "Clear ?notification config")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    purge_versioned_bucket(c0, notif_bkt)
+
+
 def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     c0 = S3Client(endpoints[0], ak, sk)
     c_alt = S3Client(endpoints[1] if len(endpoints) > 1 else endpoints[0], ak, sk)
@@ -1231,6 +1501,7 @@ def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     test_metadata_and_upload_part_copy(c0, c_alt)
     test_checksums_and_attributes(c0, c_alt)
     test_multi_tenant_auth_policy_acl_tagging(c0, c_alt)
+    test_object_lock_and_notifications(c0, c_alt)
     print("PASS: s3_conformance.py")
 
 

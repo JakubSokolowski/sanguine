@@ -270,7 +270,18 @@ priv fn handle_s3_request(
         key,
         resource,
     )
-    maybe_attach_live_cors_headers(h, meta, req, bucket, method, move resp)
+    maybe_attach_live_cors_headers(
+        h,
+        meta,
+        req,
+        bucket,
+        method,
+        is_verified_internal_fwd,
+        resource,
+        req_id,
+        is_head,
+        move resp,
+    )
 }
 
 priv fn handle_s3_request_inner(
@@ -646,17 +657,67 @@ priv fn read_cgroup_pids_headroom() -> Option<u64> needs { std.sys.Fs } {
     .Some(if max_v >= cur_v { max_v - cur_v } else { 0u64 })
 }
 
-// Sleeps up to `wait_ms` milliseconds while polling `signals` every 10 ms.
-// Returns `false` immediately if `SIGTERM` or `SIGINT` arrives during the wait.
-priv fn sleep_ms_or_signal(signals: std.sys.SignalWatcher, wait_ms: u64) -> bool needs { std.sys.Signals } {
-    let steps: u64 = (wait_ms + 9u64) / 10u64
-    for _ in 0u64..steps {
-        let sig_opt: Option<std.sys.Signal> = try {
-            std.sys.Signals.wait(signals, .Some(10_000_000u64))?
-        } catch {
-            std.sys.IoError { .. } => .None,
+// Returns remaining Linux cgroup v2 `memory.high - memory.current` headroom in bytes,
+// or `.None` when unlimited/unavailable.
+priv fn read_cgroup_memory_high_headroom() -> Option<u64> needs { std.sys.Fs } {
+    let high_raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/sys/fs/cgroup/memory.high")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(high_raw) = high_raw_opt else {
+        return .None
+    }
+    let high_s: str = high_raw.trim()
+    if high_s.is_empty() || high_s == "max" {
+        return .None
+    }
+    let .Some(high_v) = parse_u64_opt_str(high_s) else {
+        return .None
+    }
+    let cur_raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/sys/fs/cgroup/memory.current")?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let cur_v: u64 = match cur_raw_opt {
+        .Some(cr) => parse_u64_opt_str(cr.trim()) ?? 0u64,
+        .None => 0u64,
+    }
+    .Some(if high_v >= cur_v { high_v - cur_v } else { 0u64 })
+}
+
+priv fn cgroup_has_startup_budget() -> bool needs { std.sys.Fs } {
+    if read_cgroup_pids_headroom() is .Some(pids_headroom) {
+        if pids_headroom < 16u64 {
+            return false
         }
-        if sig_opt.is_some() {
+    }
+    if read_cgroup_memory_high_headroom() is .Some(mem_headroom) {
+        if mem_headroom < 16_777_216u64 {
+            return false
+        }
+    }
+    true
+}
+
+// Sleeps up to `wait_ms` milliseconds in 20 ms chunks while checking `shutdown`.
+// Returns `false` immediately if shutdown is requested during the wait.
+priv fn sleep_ms_or_shutdown(
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    wait_ms: u64,
+) -> bool {
+    let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer { wf.close() }
+    let steps: u64 = (wait_ms + 19u64) / 20u64
+    for _ in 0u64..steps {
+        if is_shutdown(shutdown) {
+            return false
+        }
+        let _ = wf.wait_timeout(20_000_000u64)
+        if is_shutdown(shutdown) {
             return false
         }
     }
@@ -670,61 +731,78 @@ priv enum GroupRecoverOutcome {
 }
 
 // Recovers a Raft group across redundant mirror slots (`0 = .bin`, `1 = .bak`, `2 = .bak2`)
-// with a 250 ms signal-aware backoff between slots so transient read-path bitrot windows heal
-// before reading an untouched backup inode (avoiding Linux page-cache poisoning). Also retries
-// transient boot `StoreError.Io` errors.
+// in two passes:
+// - Pass 0 (`allow_wal_repair = false`, slots 0..1): verifies mirrors without mutating `wal.bin`
+//   so transient read-path bitrot windows heal during backoff.
+// - Pass 1 (`allow_wal_repair = true`, slots 0..2): repairs persistent torn/corrupt `wal.bin`
+//   starting from slot 0 (which is already verified and clean in Linux page cache if intact)
+//   so a bitrot fault on `.bak2` cannot defeat WAL repair.
 priv fn open_group_with_recovery(
     data_dir: str,
     gid: u64,
-    signals: std.sys.SignalWatcher,
-) -> GroupRecoverOutcome needs { std.sys.Fs, std.sys.Signals } {
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> GroupRecoverOutcome needs { std.sys.Fs } {
     let last_err: str = "unknown"
-    let slot: u8 = 0u8
-    while slot < 3u8 {
-        let io_tries: u64 = 0u64
-        while io_tries < 8u64 {
-            let res: Result<(sanguine_store.LocalStore, sanguine_store.RecoveredRaftState), sanguine_store.StoreError> = try {
-                .Ok(sanguine_store.LocalStore.open_group_slot(data_dir, gid, slot)?)
-            } catch {
-                err => .Err(err),
+    let pass: u8 = 0u8
+    while pass < 2u8 {
+        let allow_wal_repair: bool = pass == 1u8
+        let max_slot: u8 = if allow_wal_repair { 3u8 } else { 2u8 }
+        let slot: u8 = 0u8
+        while slot < max_slot {
+            if is_shutdown(shutdown) {
+                return .Sigterm
             }
-            match move res {
-                .Ok((store, recovered)) => return .Ready { store: move store, recovered: move recovered },
-                .Err(.CorruptLog) => {
-                    last_err = "StoreError.CorruptLog"
-                    break
-                },
-                .Err(.CorruptHardState) => {
-                    last_err = "StoreError.CorruptHardState"
-                    break
-                },
-                .Err(.Io(ioe)) => {
-                    last_err = "StoreError.Io($ioe)"
-                    io_tries += 1u64
-                    if io_tries < 8u64 && !sleep_ms_or_signal(signals, 100u64) {
-                        return .Sigterm
-                    }
-                },
-                .Err(other) => {
-                    return .Fatal("$other")
-                },
+            let io_tries: u64 = 0u64
+            while io_tries < 8u64 {
+                let res: Result<(sanguine_store.LocalStore, sanguine_store.RecoveredRaftState), sanguine_store.StoreError> = try {
+                    .Ok(sanguine_store.LocalStore.open_group_slot_with_repair(data_dir, gid, slot, allow_wal_repair)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match move res {
+                    .Ok((store, recovered)) => return .Ready { store: move store, recovered: move recovered },
+                    .Err(.CorruptLog) => {
+                        last_err = "StoreError.CorruptLog"
+                        break
+                    },
+                    .Err(.CorruptHardState) => {
+                        last_err = "StoreError.CorruptHardState"
+                        break
+                    },
+                    .Err(.Io(ioe)) => {
+                        last_err = "StoreError.Io($ioe)"
+                        io_tries += 1u64
+                        if io_tries < 8u64 && !sleep_ms_or_shutdown(shutdown, 100u64) {
+                            return .Sigterm
+                        }
+                    },
+                    .Err(other) => {
+                        return .Fatal("$other")
+                    },
+                }
+            }
+            slot += 1u8
+            let has_more_attempts: bool = slot < max_slot || pass == 0u8
+            if has_more_attempts && !sleep_ms_or_shutdown(shutdown, 250u64) {
+                return .Sigterm
             }
         }
-        slot += 1u8
-        if slot < 3u8 && !sleep_ms_or_signal(signals, 250u64) {
-            return .Sigterm
-        }
+        pass += 1u8
     }
     .Fatal(last_err)
 }
 
 priv fn open_pack_store_with_recovery(
     blobs_dir: str,
-    signals: std.sys.SignalWatcher,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     mut got_sigterm: bool,
-) -> Result<(sanguine_store.PackIndex, sanguine_store.PackWriterState), str> needs { std.sys.Fs, std.sys.Signals } {
+) -> Result<(sanguine_store.PackIndex, sanguine_store.PackWriterState), str> needs { std.sys.Fs } {
     let last_err: str = "unknown"
     for attempt in 0u64..8u64 {
+        if is_shutdown(shutdown) {
+            got_sigterm = true
+            return .Err("sigterm")
+        }
         let res: Result<(sanguine_store.PackIndex, sanguine_store.PackWriterState), sanguine_store.StoreError> = try {
             .Ok(sanguine_store.open_pack_store(blobs_dir)?)
         } catch {
@@ -734,7 +812,7 @@ priv fn open_pack_store_with_recovery(
             .Ok((idx, pw)) => return .Ok((move idx, move pw)),
             .Err(err) => {
                 last_err = "$err"
-                if attempt + 1u64 < 8u64 && !sleep_ms_or_signal(signals, 100u64) {
+                if attempt + 1u64 < 8u64 && !sleep_ms_or_shutdown(shutdown, 100u64) {
                     got_sigterm = true
                     return .Err("sigterm")
                 }
@@ -744,15 +822,13 @@ priv fn open_pack_store_with_recovery(
     .Err(last_err)
 }
 
-// Waits before initializing `std.tasks.PoolTasks` if Linux cgroup v2 `pids.max` is transiently
-// exhausted (e.g. a container restart during `pids_exhaust`), so `PoolTasks` does not freeze.
-// Polls `signals` every 10ms so `SIGTERM` exits cleanly within <10ms if received while waiting.
-priv fn wait_for_cgroup_thread_budget(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Signals } {
+// Waits before heavy allocations or `PoolTasks` forks if Linux cgroup v2 `pids.max` or
+// `memory.high` is transiently tight (e.g. a container restart during `pids_exhaust` or
+// `memory_pressure`), preventing `__mem_cgroup_handle_over_high` D-state throttling on the
+// signal-owning thread. Polls `signals` every 10ms so `SIGTERM` exits cleanly in <10ms.
+priv fn wait_for_cgroup_startup_budget(signals: std.sys.SignalWatcher) -> bool needs { std.sys.Fs, std.sys.Signals } {
     for _ in 0u64..200u64 {
-        let .Some(headroom) = read_cgroup_pids_headroom() else {
-            return true
-        }
-        if headroom >= 16u64 {
+        if cgroup_has_startup_budget() {
             return true
         }
         let sig_opt: Option<std.sys.Signal> = try {
@@ -765,6 +841,23 @@ priv fn wait_for_cgroup_thread_budget(signals: std.sys.SignalWatcher) -> bool ne
         }
     }
     true
+}
+
+priv fn wait_for_cgroup_startup_budget_shutdown(
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { std.sys.Fs } {
+    let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer { wf.close() }
+    for _ in 0u64..200u64 {
+        if is_shutdown(shutdown) {
+            return false
+        }
+        if cgroup_has_startup_budget() {
+            return true
+        }
+        let _ = wf.wait_timeout(10_000_000u64)
+    }
+    !is_shutdown(shutdown)
 }
 
 priv fn choose_http_workers(max_w: u64, override_w: u64, is_multi_node: bool) -> u64 needs { std.sys.Fs } {
@@ -842,18 +935,21 @@ priv fn run_dynamic_group_spawner(
     }
 }
 
-priv fn run_server() -> u8 needs {
-    std.sys.Env,
-    std.sys.Stdio,
-    std.sys.Fs,
-    std.sys.Clock,
-    std.sys.Net,
-    std.sys.Poll,
-    std.sys.Signals,
-    std.sys.Process,
-    std.sys.Dns,
-    std.tasks.Tasks,
-} fails { std.sys.IoError } {
+priv struct BootEnvConfig {
+    cfg: sanguine_core.NodeConfig,
+    creds: sanguine_core.SigV4Credentials,
+    auth_enabled: bool,
+    vhost_domains: Vec<str>,
+    maint_cfg: MaintenanceConfig,
+    storage_mode: StorageMode,
+    raft_id: u64,
+    peers: Vec<PeerInfo>,
+    initial_config: sanguine_raft.ClusterConfig,
+    default_groups: u64,
+    http_workers_override: u64,
+}
+
+priv fn load_boot_env_config() -> BootEnvConfig needs { std.sys.Env } {
     let cfg: sanguine_core.NodeConfig = load_config()
     let creds: sanguine_core.SigV4Credentials = load_sigv4_credentials()
     let auth_enabled: bool = load_auth_enabled()
@@ -862,13 +958,59 @@ priv fn run_server() -> u8 needs {
     let storage_mode: StorageMode = load_storage_mode()
     let raft_id: u64 = sanguine_core.derive_node_numeric_id(cfg.node_id)
     let peers: Vec<PeerInfo> = build_peer_infos(cfg, raft_id)
-    resolve_peer_infos(mut peers)
     let peer_ids: Vec<u64> = []
     for p in peers {
         peer_ids.push(p.id)
     }
     let initial_config: sanguine_raft.ClusterConfig = load_initial_cluster_config(raft_id, peer_ids)
     let default_groups: u64 = load_raft_groups(initial_config.all_voters().len())
+    let http_workers_override: u64 = load_http_workers_override()
+    BootEnvConfig {
+        cfg: move cfg,
+        creds: move creds,
+        auth_enabled,
+        vhost_domains: move vhost_domains,
+        maint_cfg,
+        storage_mode,
+        raft_id,
+        peers: move peers,
+        initial_config: move initial_config,
+        default_groups,
+        http_workers_override,
+    }
+}
+
+priv fn run_server_body(
+    boot: BootEnvConfig,
+    move shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    defer { std.sync.Shared.release_atomic<bool>(move shared_shutdown) }
+    if is_shutdown(shared_shutdown) {
+        return 0u8
+    }
+    let cfg: sanguine_core.NodeConfig = boot.cfg.clone()
+    let creds: sanguine_core.SigV4Credentials = boot.creds.clone()
+    let auth_enabled: bool = boot.auth_enabled
+    let vhost_domains: Vec<str> = boot.vhost_domains.clone()
+    let maint_cfg: MaintenanceConfig = boot.maint_cfg
+    let storage_mode: StorageMode = boot.storage_mode
+    let raft_id: u64 = boot.raft_id
+    let peers: Vec<PeerInfo> = boot.peers.clone()
+    resolve_peer_infos(mut peers)
+    if is_shutdown(shared_shutdown) {
+        return 0u8
+    }
+    let initial_config: sanguine_raft.ClusterConfig = boot.initial_config.clone()
+    let default_groups: u64 = boot.default_groups
+    let http_workers_override: u64 = boot.http_workers_override
     let persisted_sm_opt: Option<sanguine_raft.ShardMap> = try {
         sanguine_store.load_shard_map(cfg.data_dir)?
     } catch {
@@ -885,30 +1027,16 @@ priv fn run_server() -> u8 needs {
     let boot_sm_epoch: u64 = shard_map.epoch
     let num_groups: u64 = boot_group_ids.len()
 
-    let signals: std.sys.SignalWatcher = try {
-        std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("sanguine: failed to open signal watcher: $err")
-            return 1u8
-        },
-    }
-    defer { std.sys.Signals.close(move signals) ?? () }
-    let shutdown_msg: str = "sanguine: graceful shutdown complete node_id=${cfg.node_id}"
-
     let marker_note: str = try {
         sanguine_store.init_data_dir(cfg.data_dir, cfg.node_id)?
     } catch {
         std.sys.IoError { .. } => "unavailable",
     }
 
-    let g0_rec: GroupRecoverOutcome = open_group_with_recovery(cfg.data_dir, 0u64, signals)
+    let g0_rec: GroupRecoverOutcome = open_group_with_recovery(cfg.data_dir, 0u64, shared_shutdown)
     let (store, recovered) = match move g0_rec {
         .Ready { store: s0, recovered: r0 } => (move s0, move r0),
-        .Sigterm => {
-            std.sys.Stdio.eprintln(shutdown_msg)
-            return 0u8
-        },
+        .Sigterm => return 0u8,
         .Fatal(err) => {
             std.sys.Stdio.eprintln("sanguine: fatal storage recovery error on ${cfg.data_dir}: $err")
             return 1u8
@@ -920,13 +1048,10 @@ priv fn run_server() -> u8 needs {
         if gid == 0u64 {
             continue
         }
-        let g_rec: GroupRecoverOutcome = open_group_with_recovery(cfg.data_dir, gid, signals)
+        let g_rec: GroupRecoverOutcome = open_group_with_recovery(cfg.data_dir, gid, shared_shutdown)
         let (gst, grec) = match move g_rec {
             .Ready { store: sg, recovered: rg } => (move sg, move rg),
-            .Sigterm => {
-                std.sys.Stdio.eprintln(shutdown_msg)
-                return 0u8
-            },
+            .Sigterm => return 0u8,
             .Fatal(err) => {
                 std.sys.Stdio.eprintln("sanguine: fatal storage recovery error on ${cfg.data_dir} group=$gid: $err")
                 return 1u8
@@ -938,10 +1063,9 @@ priv fn run_server() -> u8 needs {
     let blobs_dir: str = store.blobs_dir.clone()
     let pack_sigterm: bool = false
     let pack_res: Result<(sanguine_store.PackIndex, sanguine_store.PackWriterState), str> =
-        open_pack_store_with_recovery(blobs_dir, signals, mut pack_sigterm)
+        open_pack_store_with_recovery(blobs_dir, shared_shutdown, mut pack_sigterm)
     let .Ok((pack_index, pack_writer_state)) = move pack_res else {
         if pack_sigterm {
-            std.sys.Stdio.eprintln(shutdown_msg)
             return 0u8
         }
         std.sys.Stdio.eprintln("sanguine: fatal pack store recovery error on ${cfg.data_dir}")
@@ -953,8 +1077,6 @@ priv fn run_server() -> u8 needs {
     let pack_tx: std.sync.Sink<PackWriterMsg> = pack_ch.sink()
     let shared_peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>> =
         std.sync.Shared.new_mutex<PeerConnPool>(PeerConnPool.new())
-    let shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>> =
-        std.sync.Shared.new_atomic<bool>(false)
     let pack_start_box: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> =
         std.sync.Shared.new_mutex<Option<PackWriterStart>>(.Some(PackWriterStart {
             writer: move pack_writer_state,
@@ -972,15 +1094,13 @@ priv fn run_server() -> u8 needs {
         std.sync.Shared.release_mutex_with<sanguine_store.PackIndex>(move shared_pack_index, { move idx => idx.close() })
         std.sync.Sink.release<PackWriterMsg>(move pack_tx)
         std.sync.Shared.release_mutex_with<PeerConnPool>(move shared_peer_pool, { move cp => cp.close() })
-        std.sync.Shared.release_atomic<bool>(move shared_shutdown)
     }
 
     std.sys.Stdio.eprintln(
         "sanguine: starting node_id=${cfg.node_id} raft_id=$raft_id groups=$num_groups port=${cfg.port} peers=${peers.len()} data_dir=${cfg.data_dir} auth=$auth_enabled marker=$marker_note recovered_term=${recovered.hard_state.current_term} recovered_log=${recovered.log.len()} orphans_swept=${recovered.orphans_swept}"
     )
 
-    if !wait_for_cgroup_thread_budget(signals) {
-        std.sys.Stdio.eprintln(shutdown_msg)
+    if !wait_for_cgroup_startup_budget_shutdown(shared_shutdown) {
         return 0u8
     }
 
@@ -1000,7 +1120,7 @@ priv fn run_server() -> u8 needs {
 
     let max_w: u64 = http.WorkerPool.max_workers()
     let is_multi_node: bool = !peers.is_empty()
-    let n_workers: u64 = choose_http_workers(max_w, load_http_workers_override(), is_multi_node)
+    let n_workers: u64 = choose_http_workers(max_w, http_workers_override, is_multi_node)
     let reserved_internal: u64 = if is_multi_node {
         std.num.max<u64>(2u64, n_workers / 4u64)
     } else {
@@ -1674,9 +1794,8 @@ priv fn run_server() -> u8 needs {
                 }
             }
 
-            // Dedicated zero-allocation signal wait loop on main thread (owner_tid of `signals`):
-            // never faults new heap pages, so Linux cgroup v2 `memory.high` throttling cannot block
-            // `SIGTERM` reception on this thread even if a worker or reactor thread enters `D` state.
+            // Watch for shutdown signal from the dedicated signal-owning main thread
+            // or early HTTP server exit.
             let got_signal: bool = false
             loop {
                 let fell_back: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(inline_fallback, { a =>
@@ -1688,12 +1807,7 @@ priv fn run_server() -> u8 needs {
                     })
                     break
                 }
-                let sig_opt: Option<std.sys.Signal> = try {
-                    std.sys.Signals.wait(signals, .Some(50_000_000u64))?
-                } catch {
-                    std.sys.IoError { .. } => .None,
-                }
-                if sig_opt.is_some() {
+                if is_shutdown(shared_shutdown) {
                     got_signal = true
                     break
                 }
@@ -1703,32 +1817,13 @@ priv fn run_server() -> u8 needs {
                 if exited {
                     break
                 }
+                let _ = wf.wait_timeout(2_000_000u64)
             }
 
             std.sync.Shared.with<std.sync.Atomic<bool>, ()>(shared_shutdown, { a =>
                 a.store(true, std.sync.Ordering.Release)
             })
             srv_handle.shutdown()
-            // On SIGTERM, avoid blocking on mutexes (`pool.close`, `shared_dyn_shards`, channel
-            // sinks, or thread-pool `defer` teardown) that may be contended by a thread stalled
-            // in kernel `memory.high` throttling or disk I/O error. All Raft, pack-writer, and
-            // maintenance loops observe `shared_shutdown` atomically within <= 20 ms; wait up to
-            // 25 ms for clean drain, then print the marker and exit immediately.
-            if got_signal {
-                let drain_deadline: u64 = std.sys.Clock.now() + 25_000_000u64
-                loop {
-                    let left: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(tasks_remaining, { a =>
-                        a.load(std.sync.Ordering.Acquire)
-                    })
-                    if left == 0u64 || std.sys.Clock.now() >= drain_deadline {
-                        std.sys.Stdio.eprintln(shutdown_msg)
-                        std.sys.Process.exit(0u8)
-                        break
-                    }
-                    let _ = wf.wait_timeout(2_000_000u64)
-                }
-            }
-
             pool.close()
             let _ = try_send_raft_event(raft_tx, .Shutdown)
             std.sync.Sink.close<RaftEvent>(raft_tx)
@@ -1764,7 +1859,6 @@ priv fn run_server() -> u8 needs {
     }
 
     if serve_ok {
-        std.sys.Stdio.eprintln(shutdown_msg)
         0u8
     } else {
         std.sys.Stdio.eprintln("sanguine: server exited with error node_id=${cfg.node_id}")
@@ -1772,15 +1866,179 @@ priv fn run_server() -> u8 needs {
     }
 }
 
+priv fn run_server() -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Signals,
+    std.sys.Process,
+    std.sys.Dns,
+    std.tasks.Tasks,
+} {
+    let boot_env: BootEnvConfig = load_boot_env_config()
+    let shutdown_msg: str = "sanguine: graceful shutdown complete node_id=${boot_env.cfg.node_id}"
+    let signals: std.sys.SignalWatcher = try {
+        std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("sanguine: failed to open signal watcher: $err")
+            return 1u8
+        },
+    }
+    defer { std.sys.Signals.close(move signals) ?? () }
+
+    let shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
+    let boot_done: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
+    let boot_exit_code: std.sync.Shared<std.sync.Atomic<u64>> =
+        std.sync.Shared.new_atomic<u64>(0u64)
+    let boot_inline_fb: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
+    let main_tid: u64 = std.perf.thread_id()
+    let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    defer {
+        wf.close()
+        std.sync.Shared.release_atomic<bool>(move shared_shutdown)
+        std.sync.Shared.release_atomic<bool>(move boot_done)
+        std.sync.Shared.release_atomic<u64>(move boot_exit_code)
+        std.sync.Shared.release_atomic<bool>(move boot_inline_fb)
+    }
+
+    if !wait_for_cgroup_startup_budget(signals) {
+        std.sys.Stdio.eprintln(shutdown_msg)
+        return 0u8
+    }
+
+    // Isolate `main_tid` (owner of `signals`) from all startup and steady-state allocations.
+    // Forking `run_server_body` ensures `main_tid` stays in a strictly zero-allocation
+    // `Signals.wait` loop from boot onward so Linux cgroup v2 `memory.high` throttling
+    // (`__mem_cgroup_handle_over_high`) on startup or worker threads can never block `SIGTERM`.
+    loop {
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(boot_inline_fb, { a =>
+            a.store(false, std.sync.Ordering.Release)
+        })
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(boot_done, { a =>
+            a.store(false, std.sync.Ordering.Release)
+        })
+        let retry_boot: bool = false
+        scope {
+            let boot_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sd: std.sync.Shared<std.sync.Atomic<bool>> = shared_shutdown.share()
+                let dn: std.sync.Shared<std.sync.Atomic<bool>> = boot_done.share()
+                let ec: std.sync.Shared<std.sync.Atomic<u64>> = boot_exit_code.share()
+                let fb: std.sync.Shared<std.sync.Atomic<bool>> = boot_inline_fb.share()
+                defer {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(dn, { a =>
+                        a.store(true, std.sync.Ordering.Release)
+                    })
+                    std.sync.Shared.release_atomic<bool>(move fb)
+                    std.sync.Shared.release_atomic<u64>(move ec)
+                    std.sync.Shared.release_atomic<bool>(move dn)
+                    std.sync.Shared.release_atomic<bool>(move sd)
+                }
+                if std.perf.thread_id() == main_tid {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
+                        a.store(true, std.sync.Ordering.Release)
+                    })
+                } else {
+                    let code: u8 = try {
+                        run_server_body(boot_env.clone(), sd.share())?
+                    } catch {
+                        err => {
+                            std.sys.Stdio.eprintln("sanguine: fatal I/O error: $err")
+                            1u8
+                        },
+                    }
+                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(ec, { a =>
+                        a.store(code.to_u64(), std.sync.Ordering.Release)
+                    })
+                }
+            }
+
+            let got_signal: bool = false
+            loop {
+                let fb_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(boot_inline_fb, { a =>
+                    a.load(std.sync.Ordering.Acquire)
+                })
+                if fb_now {
+                    retry_boot = true
+                    break
+                }
+                let sig_opt: Option<std.sys.Signal> = try {
+                    std.sys.Signals.wait(signals, .Some(25_000_000u64))?
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if sig_opt.is_some() {
+                    got_signal = true
+                    break
+                }
+                let done_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(boot_done, { a =>
+                    a.load(std.sync.Ordering.Acquire)
+                })
+                if done_now {
+                    break
+                }
+            }
+
+            if got_signal {
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(shared_shutdown, { a =>
+                    a.store(true, std.sync.Ordering.Release)
+                })
+                // Wait up to ~36 ms (step-counted, immune to `clock_jump`) for clean drain,
+                // then print the marker and exit via `exit_group(0)` so any thread stalled in
+                // kernel `__mem_cgroup_handle_over_high` or disk I/O is torn down immediately.
+                let drain_steps: u64 = 0u64
+                while drain_steps < 18u64 {
+                    let done_now: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(boot_done, { a =>
+                        a.load(std.sync.Ordering.Acquire)
+                    })
+                    if done_now {
+                        break
+                    }
+                    let _ = wf.wait_timeout(2_000_000u64)
+                    drain_steps += 1u64
+                }
+                std.sys.Stdio.eprintln(shutdown_msg)
+                std.sys.Process.exit(0u8)
+            }
+
+            std.tasks.Task.join_ok<()>(move boot_task)
+        }
+        if retry_boot {
+            if !wait_for_cgroup_startup_budget(signals) {
+                std.sys.Stdio.eprintln(shutdown_msg)
+                return 0u8
+            }
+            let sig_opt: Option<std.sys.Signal> = try {
+                std.sys.Signals.wait(signals, .Some(10_000_000u64))?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if sig_opt.is_some() {
+                std.sys.Stdio.eprintln(shutdown_msg)
+                return 0u8
+            }
+            continue
+        }
+        break
+    }
+
+    let code: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(boot_exit_code, { a =>
+        a.load(std.sync.Ordering.Acquire)
+    })
+    if code == 0u64 {
+        std.sys.Stdio.eprintln(shutdown_msg)
+    }
+    code.to_u8()
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        try {
-            run_server()?
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("sanguine: fatal I/O error: $err")
-                1u8
-            },
-        }
+        run_server()
     }
 }

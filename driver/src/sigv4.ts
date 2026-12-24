@@ -41,6 +41,8 @@ export function buildSigV4Headers(opts: {
   date: Date;
   accessKey?: string;
   secretKey?: string;
+  sessionToken?: string;
+  extraHeaders?: Record<string, string>;
 }): Record<string, string> {
   const ak = opts.accessKey ?? ACCESS_KEY;
   const sk = opts.secretKey ?? SECRET_KEY;
@@ -49,19 +51,38 @@ export function buildSigV4Headers(opts: {
   const payloadHash = sha256Hex(body);
   const canonUri = sigv4Encode(opts.path, false);
   const canonQuery = opts.query ?? "";
-  const canonHdrs = `host:${opts.hostHeader}\nx-amz-content-sha256:${payloadHash}\nx-amz-date:${amzDate}\n`;
-  const signedHdrs = "host;x-amz-content-sha256;x-amz-date";
+  const lowerMap: Record<string, string> = {
+    host: opts.hostHeader,
+    "x-amz-content-sha256": payloadHash,
+    "x-amz-date": amzDate,
+  };
+  if (opts.sessionToken) {
+    lowerMap["x-amz-security-token"] = opts.sessionToken;
+  }
+  if (opts.extraHeaders) {
+    for (const [k, v] of Object.entries(opts.extraHeaders)) {
+      lowerMap[k.toLowerCase()] = v.trim();
+    }
+  }
+  const sortedKeys = Object.keys(lowerMap).sort();
+  const canonHdrs = sortedKeys.map((k) => `${k}:${lowerMap[k]}\n`).join("");
+  const signedHdrs = sortedKeys.join(";");
   const canonReq = `${opts.method}\n${canonUri}\n${canonQuery}\n${canonHdrs}\n${signedHdrs}\n${payloadHash}`;
   const scope = `${dateStamp}/${REGION}/s3/aws4_request`;
   const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonReq)}`;
   const kSigning = deriveSigningKey(sk, dateStamp);
   const sig = createHmac("sha256", kSigning).update(sts, "utf8").digest("hex");
-  return {
+  const out: Record<string, string> = {
+    ...(opts.extraHeaders ?? {}),
     Host: opts.hostHeader,
     "x-amz-date": amzDate,
     "x-amz-content-sha256": payloadHash,
     Authorization: `AWS4-HMAC-SHA256 Credential=${ak}/${scope}, SignedHeaders=${signedHdrs}, Signature=${sig}`,
   };
+  if (opts.sessionToken) {
+    out["x-amz-security-token"] = opts.sessionToken;
+  }
+  return out;
 }
 
 export function buildPresignedQuery(opts: {

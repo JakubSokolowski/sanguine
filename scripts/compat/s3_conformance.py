@@ -20,6 +20,7 @@ import datetime
 import hashlib
 import hmac
 import http.client
+import json
 import os
 import struct
 import sys
@@ -1013,6 +1014,214 @@ def test_checksums_and_attributes(c0: S3Client, c_alt: S3Client) -> None:
     purge_versioned_bucket(c0, ck_bkt)
 
 
+def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> None:
+    print("[7/7] Multi-tenant credentials, STS tokens, bucket policies, ACLs & bucket tagging...")
+    mt_bkt = "compat-multi-tenant-auth"
+    st, _, _ = c0.request("PUT", f"/{mt_bkt}")
+    assert_eq(st, 200, "Create multi-tenant auth bucket")
+
+    # 7a. Bucket Tagging: 404 NoSuchTagSet when empty, PUT -> 204, GET -> 200, DELETE -> 204
+    st, _, b_notags = c_alt.request("GET", f"/{mt_bkt}", query="tagging=")
+    assert_eq(st, 404, "GET empty bucket tagging -> 404")
+    assert_eq(parse_xml(b_notags).findtext("Code"), "NoSuchTagSet", "NoSuchTagSet code")
+
+    btag_xml = b"<Tagging><TagSet><Tag><Key>env</Key><Value>compat</Value></Tag><Tag><Key>team</Key><Value>sanguine</Value></Tag></TagSet></Tagging>"
+    st, _, _ = c_alt.request(
+        "PUT",
+        f"/{mt_bkt}",
+        query="tagging=",
+        body=btag_xml,
+        headers={"Content-MD5": md5_b64(btag_xml)},
+    )
+    assert_eq(st, 204, "PUT bucket tagging via follower")
+
+    st, _, b_tags = c0.request("GET", f"/{mt_bkt}", query="tagging=")
+    assert_eq(st, 200, "GET bucket tagging")
+    tag_map = {
+        el.findtext("s3:Key", namespaces=NS): el.findtext("s3:Value", namespaces=NS)
+        for el in parse_xml(b_tags).findall("s3:TagSet/s3:Tag", NS)
+    }
+    assert_eq(tag_map, {"env": "compat", "team": "sanguine"}, "bucket tags match")
+
+    st, _, _ = c_alt.request("DELETE", f"/{mt_bkt}", query="tagging=")
+    assert_eq(st, 204, "DELETE bucket tagging")
+    st, _, _ = c0.request("GET", f"/{mt_bkt}", query="tagging=")
+    assert_eq(st, 404, "GET deleted bucket tagging -> 404")
+
+    # 7b. Bucket & Object ACLs (?acl + x-amz-acl)
+    st, _, b_acl = c0.request("GET", f"/{mt_bkt}", query="acl=")
+    assert_eq(st, 200, "GET default bucket ACL")
+    assert b"FULL_CONTROL" in b_acl, "owner FULL_CONTROL grant present"
+    assert b"AllUsers" not in b_acl, "private bucket has no AllUsers grant"
+
+    st, _, _ = c0.request("PUT", f"/{mt_bkt}/public-acl.txt", body=b"acl-public-body", headers={"x-amz-acl": "public-read"})
+    assert_eq(st, 200, "PUT object with x-amz-acl: public-read")
+
+    # Anonymous GET succeeds on object with public-read ACL
+    st, _, b_anon_acl = c_alt.request("GET", f"/{mt_bkt}/public-acl.txt", sign=False)
+    assert_eq(st, 200, "Anonymous GET on public-read object ACL")
+    assert_eq(b_anon_acl, b"acl-public-body", "Anonymous GET body exact")
+
+    # Switch object ACL back to private via ?acl -> anonymous GET denied
+    st, _, _ = c_alt.request("PUT", f"/{mt_bkt}/public-acl.txt", query="acl=", headers={"x-amz-acl": "private"})
+    assert_eq(st, 200, "PUT object ACL -> private")
+    st, _, _ = c0.request("GET", f"/{mt_bkt}/public-acl.txt", sign=False)
+    assert_eq(st, 403, "Anonymous GET denied after private ACL")
+
+    # Bucket ACL round-trip via XML body
+    st, _, _ = c0.request("PUT", f"/{mt_bkt}", query="acl=", headers={"x-amz-acl": "public-read"})
+    assert_eq(st, 200, "PUT bucket ACL -> public-read")
+    st, _, b_pub_acl = c_alt.request("GET", f"/{mt_bkt}", query="acl=")
+    assert_eq(st, 200, "GET bucket ACL -> public-read")
+    assert b"AllUsers" in b_pub_acl, "public-read bucket XML has AllUsers"
+    st, _, _ = c0.request("PUT", f"/{mt_bkt}", query="acl=", headers={"x-amz-acl": "private"})
+    assert_eq(st, 200, "Reset bucket ACL -> private")
+
+    # 7c. Multi-credential key store: create scoped tenant keys + STS session token + rotate + revoke
+    create_a = json.dumps({
+        "action": "create",
+        "access_key": "ak-compat-tenant-a",
+        "secret_key": "sk-compat-a-v1",
+        "role": "read_write",
+        "allowed_buckets": [mt_bkt],
+        "allowed_prefixes": ["tenant-a/"],
+        "description": "Tenant A",
+    }).encode()
+    st, _, b_ca = c_alt.request("POST", "/_admin/credentials", body=create_a)
+    assert_eq(st, 200, "Create tenant-a key via follower")
+    assert_eq(json.loads(b_ca.decode())["access_key"], "ak-compat-tenant-a", "created ak")
+
+    create_sts = json.dumps({
+        "action": "create",
+        "access_key": "ak-compat-sts",
+        "secret_key": "sk-compat-sts-v1",
+        "session_token": "sts-tok-compat-123",
+        "role": "read_only",
+        "allowed_buckets": [mt_bkt],
+    }).encode()
+    st, _, _ = c0.request("POST", "/_admin/credentials", body=create_sts)
+    assert_eq(st, 200, "Create STS read-only key")
+
+    st, _, b_list = c0.request("GET", "/_admin/credentials")
+    assert_eq(st, 200, "List credentials")
+    listed_aks = [c["access_key"] for c in json.loads(b_list.decode())["credentials"]]
+    assert "ak-compat-tenant-a" in listed_aks and "ak-compat-sts" in listed_aks, "both keys listed"
+    assert "sk-compat-a-v1" not in b_list.decode(), "secrets never leaked in list response"
+
+    c_ta = S3Client(f"http://{c_alt.host_port}", "ak-compat-tenant-a", "sk-compat-a-v1")
+    # Non-admin key cannot access /_admin/credentials
+    st, _, _ = c_ta.request("GET", "/_admin/credentials")
+    assert_eq(st, 403, "Scoped key denied on /_admin/credentials")
+
+    # Prefix isolation: tenant-a can write tenant-a/*, denied on tenant-b/*
+    st, _, _ = c_ta.request("PUT", f"/{mt_bkt}/tenant-a/file.txt", body=b"tenant-a-data")
+    assert_eq(st, 200, "Tenant A PUT inside tenant-a/")
+    st, _, b_ta = c_ta.request("GET", f"/{mt_bkt}/tenant-a/file.txt")
+    assert_eq(st, 200, "Tenant A GET inside tenant-a/")
+    assert_eq(b_ta, b"tenant-a-data", "Tenant A GET exact")
+    st, _, _ = c_ta.request("PUT", f"/{mt_bkt}/tenant-b/escape.txt", body=b"nope")
+    assert_eq(st, 403, "Tenant A denied on tenant-b/")
+
+    # STS key: missing token -> 400 InvalidToken; valid token -> GET 200, PUT 403 (read_only)
+    c_sts = S3Client(f"http://{c0.host_port}", "ak-compat-sts", "sk-compat-sts-v1")
+    st, _, b_notok = c_sts.request("GET", f"/{mt_bkt}/tenant-a/file.txt")
+    assert_eq(st, 400, "STS key without x-amz-security-token -> 400")
+    assert_eq(parse_xml(b_notok).findtext("Code"), "InvalidToken", "InvalidToken code")
+    st, _, b_sts_ok = c_sts.request(
+        "GET",
+        f"/{mt_bkt}/tenant-a/file.txt",
+        headers={"x-amz-security-token": "sts-tok-compat-123"},
+    )
+    assert_eq(st, 200, "STS key with valid token GET 200")
+    assert_eq(b_sts_ok, b"tenant-a-data", "STS GET body exact")
+    st, _, _ = c_sts.request(
+        "PUT",
+        f"/{mt_bkt}/tenant-a/ro-fail.txt",
+        body=b"no",
+        headers={"x-amz-security-token": "sts-tok-compat-123"},
+    )
+    assert_eq(st, 403, "STS read-only key denied PUT")
+
+    # Online key rotation: old secret fails 403, new secret succeeds 200
+    rot_a = json.dumps({
+        "action": "rotate",
+        "access_key": "ak-compat-tenant-a",
+        "secret_key": "sk-compat-a-v2",
+    }).encode()
+    st, _, _ = c0.request("POST", "/_admin/credentials", body=rot_a)
+    assert_eq(st, 200, "Rotate tenant-a secret")
+    st, _, _ = c_ta.request("GET", f"/{mt_bkt}/tenant-a/file.txt")
+    assert_eq(st, 403, "Old rotated secret rejected")
+    c_ta_v2 = S3Client(f"http://{c0.host_port}", "ak-compat-tenant-a", "sk-compat-a-v2")
+    st, _, _ = c_ta_v2.request("GET", f"/{mt_bkt}/tenant-a/file.txt")
+    assert_eq(st, 200, "New rotated secret accepted")
+
+    # 7d. Bucket Policy (?policy): 404 absent, 400 malformed, public-read vs explicit Deny
+    st, _, b_nopol = c0.request("GET", f"/{mt_bkt}", query="policy=")
+    assert_eq(st, 404, "GET absent bucket policy -> 404")
+    assert_eq(parse_xml(b_nopol).findtext("Code"), "NoSuchBucketPolicy", "NoSuchBucketPolicy code")
+
+    st, _, b_malpol = c0.request("PUT", f"/{mt_bkt}", query="policy=", body=b"{bad-json")
+    assert_eq(st, 400, "PUT malformed bucket policy -> 400")
+    assert_eq(parse_xml(b_malpol).findtext("Code"), "MalformedPolicy", "MalformedPolicy code")
+
+    st, _, _ = c0.request("PUT", f"/{mt_bkt}/public/hello.txt", body=b"public-policy-ok")
+    assert_eq(st, 200, "PUT public/hello.txt")
+    st, _, _ = c0.request("PUT", f"/{mt_bkt}/public/secret.txt", body=b"top-secret")
+    assert_eq(st, 200, "PUT public/secret.txt")
+
+    pol_doc = json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [
+            {
+                "Sid": "PublicRead",
+                "Effect": "Allow",
+                "Principal": "*",
+                "Action": ["s3:GetObject", "s3:ListBucket"],
+                "Resource": [f"arn:aws:s3:::{mt_bkt}", f"arn:aws:s3:::{mt_bkt}/public/*"],
+            },
+            {
+                "Sid": "DenySecret",
+                "Effect": "Deny",
+                "Principal": "*",
+                "Action": "s3:GetObject",
+                "Resource": f"arn:aws:s3:::{mt_bkt}/public/secret.txt",
+            },
+        ],
+    }).encode()
+    st, _, _ = c_alt.request("PUT", f"/{mt_bkt}", query="policy=", body=pol_doc)
+    assert_eq(st, 204, "PUT bucket policy via follower")
+
+    st, _, b_gotpol = c0.request("GET", f"/{mt_bkt}", query="policy=")
+    assert_eq(st, 200, "GET bucket policy")
+    assert_eq(json.loads(b_gotpol.decode())["Version"], "2012-10-17", "Policy JSON roundtrip")
+
+    # Anonymous GET on public/hello.txt -> 200, anonymous GET on public/secret.txt -> 403 (Deny wins!)
+    st, _, b_pub_ok = c_alt.request("GET", f"/{mt_bkt}/public/hello.txt", sign=False)
+    assert_eq(st, 200, "Anonymous GET allowed by bucket policy")
+    assert_eq(b_pub_ok, b"public-policy-ok", "Anonymous GET policy body exact")
+    st, _, _ = c0.request("GET", f"/{mt_bkt}/public/secret.txt", sign=False)
+    assert_eq(st, 403, "Anonymous GET denied by explicit Deny statement")
+    st, _, _ = c0.request("PUT", f"/{mt_bkt}/public/anon-write.txt", body=b"nope", sign=False)
+    assert_eq(st, 403, "Anonymous PUT denied by bucket policy")
+
+    # Delete policy -> anonymous GET now 403
+    st, _, _ = c0.request("DELETE", f"/{mt_bkt}", query="policy=")
+    assert_eq(st, 204, "DELETE bucket policy")
+    st, _, _ = c0.request("GET", f"/{mt_bkt}/public/hello.txt", sign=False)
+    assert_eq(st, 403, "Anonymous GET denied after policy deletion")
+
+    # Revoke both managed credentials -> rejected immediately
+    st, _, _ = c0.request("DELETE", "/_admin/credentials/ak-compat-tenant-a")
+    assert_eq(st, 200, "DELETE credential ak-compat-tenant-a")
+    st, _, _ = c_ta_v2.request("GET", f"/{mt_bkt}/tenant-a/file.txt")
+    assert_eq(st, 403, "Revoked credential rejected")
+    st, _, _ = c0.request("DELETE", "/_admin/credentials/ak-compat-sts")
+    assert_eq(st, 200, "DELETE credential ak-compat-sts")
+
+    purge_versioned_bucket(c0, mt_bkt)
+
+
 def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     c0 = S3Client(endpoints[0], ak, sk)
     c_alt = S3Client(endpoints[1] if len(endpoints) > 1 else endpoints[0], ak, sk)
@@ -1021,6 +1230,7 @@ def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     test_lifecycle(c0, c_alt)
     test_metadata_and_upload_part_copy(c0, c_alt)
     test_checksums_and_attributes(c0, c_alt)
+    test_multi_tenant_auth_policy_acl_tagging(c0, c_alt)
     print("PASS: s3_conformance.py")
 
 

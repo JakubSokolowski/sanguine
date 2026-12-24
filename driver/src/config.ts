@@ -15,6 +15,7 @@ export const EPHEM_BUCKET = "sanguine-ephem";
 export const VERSIONED_BUCKET = "sanguine-ver";
 export const LIFECYCLE_BUCKET = "sanguine-lc";
 export const SUSPENDED_BUCKET = "sanguine-susp";
+export const CORS_BUCKET = "sanguine-cors";
 export const SENTINEL_KEY = "sentinel/keep.txt";
 export const SENTINEL_BODY = "sanguine-data-bucket-guard";
 export const KEY_SLOTS = 8;

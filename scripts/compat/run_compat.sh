@@ -253,6 +253,85 @@ EOF
     --bucket "$AWS_BKT" | grep -q "expire-old-logs"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api delete-bucket-lifecycle --bucket "$AWS_BKT"
 
+  # Bucket CORS, OPTIONS preflight, browser-style curl -F SigV4 Presigned POST, multi-range & Expect: 100-continue
+  cat > "$TMPDIR_WORK/cors.json" <<'EOF'
+{
+  "CORSRules": [
+    {
+      "ID": "cli-cors-rule",
+      "AllowedOrigins": ["https://*.example.com"],
+      "AllowedMethods": ["GET", "PUT", "POST", "HEAD"],
+      "AllowedHeaders": ["Content-Type", "x-amz-*"],
+      "ExposeHeaders": ["ETag", "x-amz-request-id"],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}
+EOF
+  aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-bucket-cors \
+    --bucket "$AWS_BKT" --cors-configuration "file://$TMPDIR_WORK/cors.json"
+  aws --endpoint-url "$SANGUINE_ENDPOINT" s3api get-bucket-cors \
+    --bucket "$AWS_BKT" | grep -q '"cli-cors-rule"'
+
+  curl -fsSI -X OPTIONS "$SANGUINE_ENDPOINT/$AWS_BKT/hello.txt" \
+    -H "Origin: https://app.example.com" \
+    -H "Access-Control-Request-Method: POST" \
+    -H "Access-Control-Request-Headers: Content-Type" \
+    | tr -d '\r' > "$TMPDIR_WORK/cors-opt.hdrs"
+  grep -qi '^Access-Control-Allow-Origin: https://app.example.com$' "$TMPDIR_WORK/cors-opt.hdrs"
+  grep -qi '^Access-Control-Max-Age: 3600$' "$TMPDIR_WORK/cors-opt.hdrs"
+
+  printf "0123456789abcdefghijklmnopqrstuvwxyz" > "$TMPDIR_WORK/browser-upload.txt"
+  POST_SIGNED="$(python3 - "$AWS_BKT" "$AK" "$SK" <<'PY'
+import base64, datetime, hashlib, hmac, json, sys
+bkt, ak, sk = sys.argv[1], sys.argv[2], sys.argv[3]
+now = datetime.datetime.now(datetime.timezone.utc)
+amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+ds = now.strftime("%Y%m%d")
+cred = f"{ak}/{ds}/us-east-1/s3/aws4_request"
+pol = {
+    "expiration": "2035-01-01T00:00:00Z",
+    "conditions": [
+        {"bucket": bkt},
+        ["starts-with", "$key", "curl-post/"],
+        {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+        {"x-amz-credential": cred},
+        {"x-amz-date": amz_date},
+        {"success_action_status": "201"},
+        {"x-amz-meta-via": "curl-form"},
+        ["content-length-range", 1, 1024],
+    ],
+}
+pol_b64 = base64.b64encode(json.dumps(pol, separators=(",", ":")).encode()).decode()
+def h(k, m): return hmac.new(k, m.encode(), hashlib.sha256).digest()
+skey = h(h(h(h(("AWS4" + sk).encode(), ds), "us-east-1"), "s3"), "aws4_request")
+sig = hmac.new(skey, pol_b64.encode(), hashlib.sha256).hexdigest()
+print(amz_date, cred, pol_b64, sig)
+PY
+)"
+  read -r POST_AMZ_DATE POST_CRED POST_POLICY POST_SIG <<< "$POST_SIGNED"
+  CURL_POST_XML="$(curl -fsS -H "Origin: https://app.example.com" -H "Expect: 100-continue" \
+    -F "key=curl-post/\${filename}" \
+    -F "X-Amz-Algorithm=AWS4-HMAC-SHA256" \
+    -F "X-Amz-Credential=$POST_CRED" \
+    -F "X-Amz-Date=$POST_AMZ_DATE" \
+    -F "Policy=$POST_POLICY" \
+    -F "X-Amz-Signature=$POST_SIG" \
+    -F "success_action_status=201" \
+    -F "x-amz-meta-via=curl-form" \
+    -F "file=@$TMPDIR_WORK/browser-upload.txt;filename=hello-form.txt" \
+    "$SANGUINE_ENDPOINT/$AWS_BKT")"
+  echo "$CURL_POST_XML" | grep -q "<Key>curl-post/hello-form.txt</Key>"
+
+  MR_PRESIGN="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3 presign "s3://$AWS_BKT/curl-post/hello-form.txt" --expires-in 300)"
+  curl -fsS -D "$TMPDIR_WORK/mr.hdrs" -H "Range: bytes=0-4, 10-14, -3" "$MR_PRESIGN" > "$TMPDIR_WORK/mr.body"
+  grep -qi '^Content-Type: multipart/byteranges; boundary=' "$TMPDIR_WORK/mr.hdrs"
+  grep -q 'Content-Range: bytes 0-4/36' "$TMPDIR_WORK/mr.body"
+  grep -q 'Content-Range: bytes 10-14/36' "$TMPDIR_WORK/mr.body"
+  grep -q 'Content-Range: bytes 33-35/36' "$TMPDIR_WORK/mr.body"
+
+  aws --endpoint-url "$SANGUINE_ENDPOINT" s3api delete-bucket-cors --bucket "$AWS_BKT"
+
   # Clean up aws-compat bucket (including all versions)
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 rm "s3://$AWS_BKT" --recursive >/dev/null
   VERSIONS_JSON="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api list-object-versions --bucket "$AWS_BKT" --output json)"

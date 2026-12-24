@@ -1492,6 +1492,355 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     purge_versioned_bucket(c0, notif_bkt)
 
 
+def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None:
+    print("  [9/9] Browser & App Compat (CORS/OPTIONS, Presigned POST, Multi-Range, 100-continue, Conditional Delete)...")
+    import socket as _socket
+
+    b_bkt = f"compat-cors-{int(time.time())}-{os.getpid()}"
+    assert_eq(c0.request("PUT", f"/{b_bkt}")[0], 200, "Create CORS compat bucket")
+
+    # 9a. Bucket CORS (`?cors`), unauthenticated OPTIONS preflight & live Origin headers
+    st, _, b_nocors = c_alt.request("GET", f"/{b_bkt}", query="cors")
+    assert_eq(st, 404, "GetBucketCors before PutBucketCors -> 404")
+    assert_eq(parse_xml(b_nocors).findtext("Code"), "NoSuchCORSConfiguration", "NoSuchCORSConfiguration code")
+
+    st, _, _ = c_alt.request(
+        "OPTIONS",
+        f"/{b_bkt}/obj.txt",
+        headers={"Origin": "https://app.example.com", "Access-Control-Request-Method": "PUT"},
+        sign=False,
+    )
+    assert_eq(st, 403, "OPTIONS preflight before CORS configured -> 403")
+
+    cors_xml = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b"<CORSConfiguration>"
+        b"<CORSRule>"
+        b"<ID>browser-uploads</ID>"
+        b"<AllowedOrigin>https://*.example.com</AllowedOrigin>"
+        b"<AllowedMethod>GET</AllowedMethod>"
+        b"<AllowedMethod>HEAD</AllowedMethod>"
+        b"<AllowedMethod>PUT</AllowedMethod>"
+        b"<AllowedMethod>POST</AllowedMethod>"
+        b"<AllowedHeader>Content-Type</AllowedHeader>"
+        b"<AllowedHeader>x-amz-*</AllowedHeader>"
+        b"<ExposeHeader>ETag</ExposeHeader>"
+        b"<ExposeHeader>x-amz-request-id</ExposeHeader>"
+        b"<MaxAgeSeconds>1800</MaxAgeSeconds>"
+        b"</CORSRule>"
+        b"</CORSConfiguration>"
+    )
+    st, _, _ = c_alt.request("PUT", f"/{b_bkt}", query="cors", body=cors_xml, headers={"Content-MD5": md5_b64(cors_xml)})
+    assert_eq(st, 200, "PutBucketCors via follower")
+    st, _, b_cors = c0.request("GET", f"/{b_bkt}", query="cors")
+    assert_eq(st, 200, "GetBucketCors")
+    cors_parsed = parse_xml(b_cors)
+    assert_eq(cors_parsed.findtext("s3:CORSRule/s3:ID", namespaces=NS), "browser-uploads", "GetBucketCors ID")
+    assert_eq(cors_parsed.findtext("s3:CORSRule/s3:MaxAgeSeconds", namespaces=NS), "1800", "GetBucketCors MaxAgeSeconds")
+
+    for cli_lbl, cli in [("leader", c0), ("follower", c_alt)]:
+        st, h_opt, _ = cli.request(
+            "OPTIONS",
+            f"/{b_bkt}/uploads/file.bin",
+            headers={
+                "Origin": "https://portal.example.com",
+                "Access-Control-Request-Method": "PUT",
+                "Access-Control-Request-Headers": "content-type, X-Amz-Meta-User",
+            },
+            sign=False,
+        )
+        assert_eq(st, 200, f"OPTIONS preflight allowed via {cli_lbl}")
+        assert_eq(h_opt.get("access-control-allow-origin"), "https://portal.example.com", f"OPTIONS ACAO via {cli_lbl}")
+        assert "PUT" in (h_opt.get("access-control-allow-methods") or ""), f"OPTIONS ACAM via {cli_lbl}"
+        assert_eq(h_opt.get("access-control-allow-headers"), "content-type, X-Amz-Meta-User", f"OPTIONS ACAH via {cli_lbl}")
+        assert_eq(h_opt.get("access-control-expose-headers"), "ETag, x-amz-request-id", f"OPTIONS ACEH via {cli_lbl}")
+        assert_eq(h_opt.get("access-control-max-age"), "1800", f"OPTIONS ACMA via {cli_lbl}")
+        assert_eq(h_opt.get("vary"), "Origin, Access-Control-Request-Headers, Access-Control-Request-Method", f"OPTIONS Vary via {cli_lbl}")
+
+    assert_eq(
+        c_alt.request("OPTIONS", f"/{b_bkt}/x", headers={"Origin": "https://evil.invalid", "Access-Control-Request-Method": "GET"}, sign=False)[0],
+        403,
+        "OPTIONS disallowed origin -> 403",
+    )
+    assert_eq(
+        c_alt.request("OPTIONS", f"/{b_bkt}/x", headers={"Origin": "https://portal.example.com", "Access-Control-Request-Method": "DELETE"}, sign=False)[0],
+        403,
+        "OPTIONS disallowed method -> 403",
+    )
+    assert_eq(
+        c_alt.request(
+            "OPTIONS",
+            f"/{b_bkt}/x",
+            headers={"Origin": "https://portal.example.com", "Access-Control-Request-Method": "PUT", "Access-Control-Request-Headers": "X-Forbidden"},
+            sign=False,
+        )[0],
+        403,
+        "OPTIONS disallowed header -> 403",
+    )
+
+    # 9b. Browser Presigned POST (`multipart/form-data` + SigV4 Policy)
+    def build_presigned_post_body(
+        bucket_name: str,
+        key_template: str,
+        filename: str,
+        file_bytes: bytes,
+        file_ct: str = "text/plain",
+        extra_fields: list[tuple[str, str]] | None = None,
+        extra_conds: list | None = None,
+        expiration: str = "2035-01-01T00:00:00Z",
+        tamper_sig: bool = False,
+        unsigned_fields: list[tuple[str, str]] | None = None,
+    ) -> tuple[str, bytes]:
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        amz_date = now_dt.strftime("%Y%m%dT%H%M%SZ")
+        date_stamp = now_dt.strftime("%Y%m%d")
+        region = "us-east-1"
+        scope = f"{date_stamp}/{region}/s3/aws4_request"
+        cred = f"{ak}/{scope}"
+        conds: list = [
+            {"bucket": bucket_name},
+            ["starts-with", "$key", key_template.split("${filename}")[0]],
+            {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+            {"x-amz-credential": cred},
+            {"x-amz-date": amz_date},
+        ]
+        if extra_conds:
+            conds.extend(extra_conds)
+        policy_doc = {"expiration": expiration, "conditions": conds}
+        policy_b64 = base64.b64encode(json.dumps(policy_doc, separators=(",", ":")).encode("utf-8")).decode("ascii")
+
+        def _hm(k: bytes, m: str) -> bytes:
+            return hmac.new(k, m.encode("utf-8"), hashlib.sha256).digest()
+
+        skey = _hm(_hm(_hm(_hm(("AWS4" + sk).encode("utf-8"), date_stamp), region), "s3"), "aws4_request")
+        sig_hex = hmac.new(skey, policy_b64.encode("utf-8"), hashlib.sha256).hexdigest()
+        if tamper_sig:
+            sig_hex = ("0" if sig_hex[0] != "0" else "1") + sig_hex[1:]
+        boundary = "----SanguineCompatPostBoundary"
+        fields: list[tuple[str, str]] = [
+            ("key", key_template),
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+            ("X-Amz-Credential", cred),
+            ("X-Amz-Date", amz_date),
+            ("Policy", policy_b64),
+            ("X-Amz-Signature", sig_hex),
+        ]
+        if extra_fields:
+            fields.extend(extra_fields)
+        if unsigned_fields:
+            fields.extend(unsigned_fields)
+        buf = bytearray()
+        for fk, fv in fields:
+            buf.extend(f'--{boundary}\r\nContent-Disposition: form-data; name="{fk}"\r\n\r\n{fv}\r\n'.encode("utf-8"))
+        buf.extend(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\nContent-Type: {file_ct}\r\n\r\n'.encode("utf-8")
+        )
+        buf.extend(file_bytes)
+        buf.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        return f"multipart/form-data; boundary={boundary}", bytes(buf)
+
+    post_payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    mp_ct, mp_body = build_presigned_post_body(
+        b_bkt,
+        "browser/${filename}",
+        "photo.bin",
+        post_payload,
+        file_ct="application/octet-stream",
+        extra_fields=[
+            ("Content-Type", "text/plain"),
+            ("x-amz-meta-uploader", "browser-compat"),
+            ("success_action_status", "201"),
+        ],
+        extra_conds=[
+            {"Content-Type": "text/plain"},
+            ["starts-with", "$x-amz-meta-uploader", "browser-"],
+            {"success_action_status": "201"},
+            ["content-length-range", 10, 128],
+        ],
+    )
+    st, h_p201, b_p201 = c_alt.request(
+        "POST",
+        f"/{b_bkt}",
+        body=mp_body,
+        headers={"Content-Type": mp_ct, "Origin": "https://portal.example.com"},
+        sign=False,
+    )
+    assert_eq(st, 201, "Presigned POST 201 via follower")
+    assert_eq(h_p201.get("access-control-allow-origin"), "https://portal.example.com", "Presigned POST live CORS ACAO")
+    assert_eq(h_p201.get("access-control-expose-headers"), "ETag, x-amz-request-id", "Presigned POST live CORS ACEH")
+    assert_eq(h_p201.get("vary"), "Origin", "Presigned POST live CORS Vary")
+    p201_xml = parse_xml(b_p201)
+    assert_eq(p201_xml.findtext("Bucket"), b_bkt, "PostResponse Bucket")
+    assert_eq(p201_xml.findtext("Key"), "browser/photo.bin", "PostResponse substituted Key")
+    post_etag = p201_xml.findtext("ETag")
+    assert post_etag and post_etag.startswith('"'), "PostResponse ETag"
+
+    st, h_gp, b_gp = c_alt.request("GET", f"/{b_bkt}/browser/photo.bin", headers={"Origin": "https://portal.example.com"})
+    assert_eq(st, 200, "GET Presigned POST object via follower")
+    assert_eq(b_gp, post_payload, "GET Presigned POST payload exact")
+    assert_eq(h_gp.get("x-amz-meta-uploader"), "browser-compat", "Presigned POST user metadata persisted")
+    assert_eq(h_gp.get("content-type"), "text/plain", "Presigned POST Content-Type persisted")
+    assert_eq(h_gp.get("access-control-allow-origin"), "https://portal.example.com", "GET live CORS ACAO via follower")
+    assert_eq(h_gp.get("vary"), "Origin", "GET live CORS Vary via follower")
+
+    mp_ct24, mp_body24 = build_presigned_post_body(b_bkt, "browser/default204.txt", "d.txt", b"default-204-body")
+    st, h_p204, b_p204 = c0.request("POST", f"/{b_bkt}", body=mp_body24, headers={"Content-Type": mp_ct24}, sign=False)
+    assert_eq(st, 204, "Presigned POST default 204")
+    assert_eq(b_p204, b"", "Presigned POST 204 empty body")
+    assert "etag" in h_p204, "Presigned POST 204 ETag header"
+
+    mp_ct303, mp_body303 = build_presigned_post_body(
+        b_bkt,
+        "browser/redir.txt",
+        "r.txt",
+        b"redirect-body",
+        extra_fields=[("success_action_redirect", "https://callback.example.com/done")],
+        extra_conds=[{"success_action_redirect": "https://callback.example.com/done"}],
+    )
+    st, h_p303, _ = c_alt.request("POST", f"/{b_bkt}", body=mp_body303, headers={"Content-Type": mp_ct303}, sign=False)
+    assert_eq(st, 303, "Presigned POST 303 redirect via follower")
+    loc303 = h_p303.get("location", "")
+    assert loc303.startswith("https://callback.example.com/done?bucket="), f"303 Location prefix: {loc303}"
+    assert "key=browser%2Fredir.txt" in loc303, f"303 Location key: {loc303}"
+
+    # Presigned POST negative security checks
+    ct_exp, bd_exp = build_presigned_post_body(b_bkt, "browser/exp.txt", "e.txt", b"expired-body", expiration="2020-01-01T00:00:00Z")
+    assert_eq(c_alt.request("POST", f"/{b_bkt}", body=bd_exp, headers={"Content-Type": ct_exp}, sign=False)[0], 403, "Expired POST policy -> 403")
+    ct_tmp, bd_tmp = build_presigned_post_body(b_bkt, "browser/tmp.txt", "t.txt", b"tampered-body", tamper_sig=True)
+    assert_eq(c0.request("POST", f"/{b_bkt}", body=bd_tmp, headers={"Content-Type": ct_tmp}, sign=False)[0], 403, "Tampered POST sig -> 403")
+    ct_uns, bd_uns = build_presigned_post_body(
+        b_bkt, "browser/uns.txt", "u.txt", b"unsigned-body", unsigned_fields=[("x-amz-meta-sneaky", "hack")]
+    )
+    assert_eq(c_alt.request("POST", f"/{b_bkt}", body=bd_uns, headers={"Content-Type": ct_uns}, sign=False)[0], 403, "Unsigned POST field -> 403")
+    ct_sm, bd_sm = build_presigned_post_body(
+        b_bkt, "browser/sm.txt", "s.txt", b"hi", extra_conds=[["content-length-range", 10, 20]]
+    )
+    st, _, b_sm = c0.request("POST", f"/{b_bkt}", body=bd_sm, headers={"Content-Type": ct_sm}, sign=False)
+    assert_eq(st, 400, "EntityTooSmall -> 400")
+    assert_eq(parse_xml(b_sm).findtext("Code"), "EntityTooSmall", "EntityTooSmall XML code")
+    ct_lg, bd_lg = build_presigned_post_body(
+        b_bkt, "browser/lg.txt", "l.txt", b"x" * 30, extra_conds=[["content-length-range", 10, 20]]
+    )
+    st, _, b_lg = c0.request("POST", f"/{b_bkt}", body=bd_lg, headers={"Content-Type": ct_lg}, sign=False)
+    assert_eq(st, 400, "EntityTooLarge -> 400")
+    assert_eq(parse_xml(b_lg).findtext("Code"), "EntityTooLarge", "EntityTooLarge XML code")
+
+    # 9c. Multi-Range (`Range: bytes=0-4, 10-14, -5` -> 206 multipart/byteranges)
+    st, h_mr, b_mr = c_alt.request("GET", f"/{b_bkt}/browser/photo.bin", headers={"Range": "bytes=0-4, 10-14, -5"})
+    assert_eq(st, 206, "Multi-Range 206 via follower")
+    mr_ct = h_mr.get("content-type", "")
+    assert mr_ct.startswith("multipart/byteranges; boundary="), f"Multi-Range Content-Type: {mr_ct}"
+    assert "content-range" not in h_mr, "Multi-Range must not set top-level Content-Range"
+    mr_bnd = mr_ct.split("boundary=", 1)[1].strip().encode("ascii")
+    raw_parts = b_mr.split(b"--" + mr_bnd)
+    parsed_mr = []
+    for rp in raw_parts:
+        if rp.startswith(b"\r\n") and b"\r\n\r\n" in rp:
+            ph, pb = rp[2:].split(b"\r\n\r\n", 1)
+            if pb.endswith(b"\r\n"):
+                pb = pb[:-2]
+            ph_map = {}
+            for ln in ph.decode("ascii").split("\r\n"):
+                k_h, v_h = ln.split(":", 1)
+                ph_map[k_h.strip().lower()] = v_h.strip()
+            parsed_mr.append((ph_map, pb))
+    assert_eq(len(parsed_mr), 3, "Multi-Range 3 parts")
+    assert_eq(parsed_mr[0][0].get("content-range"), f"bytes 0-4/{len(post_payload)}", "part 1 Content-Range")
+    assert_eq(parsed_mr[0][1], post_payload[0:5], "part 1 bytes")
+    assert_eq(parsed_mr[1][0].get("content-range"), f"bytes 10-14/{len(post_payload)}", "part 2 Content-Range")
+    assert_eq(parsed_mr[1][1], post_payload[10:15], "part 2 bytes")
+    assert_eq(parsed_mr[2][0].get("content-range"), f"bytes {len(post_payload)-5}-{len(post_payload)-1}/{len(post_payload)}", "part 3 Content-Range")
+    assert_eq(parsed_mr[2][1], post_payload[-5:], "part 3 bytes")
+
+    st, _, _ = c_alt.request("GET", f"/{b_bkt}/browser/photo.bin", headers={"Range": "bytes=999-1000, 2000-3000"})
+    assert_eq(st, 416, "Multi-Range all unsatisfiable -> 416")
+
+    # 9d. Expect: 100-continue on leader and follower + 417 on unsupported Expect
+    for cli_lbl, cli in [("leader", c0), ("follower", c_alt)]:
+        exp_body = f"expect-100-continue-payload-{cli_lbl}".encode("utf-8")
+        exp_path = f"/{b_bkt}/expect-{cli_lbl}.txt"
+        exp_hdrs = sign_headers("PUT", exp_path, "", cli.host_port, exp_body, ak, sk, extra_headers={"Content-Type": "text/plain"})
+        exp_hdrs["Expect"] = "100-continue"
+        exp_hdrs["Content-Length"] = str(len(exp_body))
+        exp_hdrs["Connection"] = "close"
+        head_wire = f"PUT {exp_path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in exp_hdrs.items()) + "\r\n"
+        with _socket.create_connection((cli.hostname, cli.port), timeout=10) as sock:
+            sock.sendall(head_wire.encode("utf-8"))
+            interim = b""
+            while b"\r\n\r\n" not in interim:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                interim += chunk
+            assert interim.startswith(b"HTTP/1.1 100 Continue\r\n"), f"{cli_lbl} expected 100 Continue, got {interim!r}"
+            sock.sendall(exp_body)
+            final = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                final += chunk
+            assert final.startswith(b"HTTP/1.1 200 "), f"{cli_lbl} expected 200 after 100-continue, got {final[:80]!r}"
+        st, _, got_exp = c0.request("GET", exp_path)
+        assert_eq(st, 200, f"GET 100-continue object ({cli_lbl})")
+        assert_eq(got_exp, exp_body, f"100-continue payload exact ({cli_lbl})")
+
+    st, _, _ = c0.request("PUT", f"/{b_bkt}/bad-expect.txt", body=b"abc", headers={"Expect": "bogus-token"})
+    assert_eq(st, 417, "Unsupported Expect token -> 417")
+
+    # 9e. Conditional DeleteObject (`If-Match`, `x-amz-if-match-size`, `x-amz-if-match-last-modified-time`)
+    st, h_hd, _ = c_alt.request("HEAD", f"/{b_bkt}/browser/photo.bin")
+    assert_eq(st, 200, "HEAD for conditional delete")
+    photo_etag = h_hd["etag"]
+    photo_lm = h_hd["last-modified"]
+    assert_eq(c_alt.request("DELETE", f"/{b_bkt}/browser/photo.bin", headers={"If-Match": '"00000000000000000000000000000000"'})[0], 412, "DeleteObject wrong If-Match -> 412")
+    assert_eq(c_alt.request("DELETE", f"/{b_bkt}/browser/photo.bin", headers={"x-amz-if-match-size": str(len(post_payload) + 1)})[0], 412, "DeleteObject wrong If-Match-Size -> 412")
+    assert_eq(c_alt.request("DELETE", f"/{b_bkt}/browser/photo.bin", headers={"x-amz-if-match-last-modified-time": "Thu, 01 Jan 2020 00:00:00 GMT"})[0], 412, "DeleteObject wrong If-Match-Last-Modified-Time -> 412")
+    assert_eq(
+        c_alt.request(
+            "DELETE",
+            f"/{b_bkt}/browser/photo.bin",
+            headers={
+                "If-Match": photo_etag,
+                "x-amz-if-match-size": str(len(post_payload)),
+                "x-amz-if-match-last-modified-time": photo_lm,
+            },
+        )[0],
+        204,
+        "DeleteObject matching all 3 conditionals via follower -> 204",
+    )
+    assert_eq(c0.request("GET", f"/{b_bkt}/browser/photo.bin")[0], 404, "Conditionally deleted object is gone")
+
+    # Conditional CompleteMultipartUpload (`If-None-Match: *` and `If-Match`) via follower
+    st, _, b_cinit = c0.request("POST", f"/{b_bkt}/browser/default204.txt", query="uploads=")
+    assert_eq(st, 200, "Init conditional MPU")
+    c_uid = parse_xml(b_cinit).findtext("s3:UploadId", namespaces=NS)
+    st, h_cup1, _ = c_alt.request("PUT", f"/{b_bkt}/browser/default204.txt", query=f"partNumber=1&uploadId={c_uid}", body=b"mpu-cond-body")
+    assert_eq(st, 200, "Upload part for conditional MPU")
+    c_comp_xml = f"<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{h_cup1['etag']}</ETag></Part></CompleteMultipartUpload>".encode()
+    assert_eq(
+        c_alt.request("POST", f"/{b_bkt}/browser/default204.txt", query=f"uploadId={c_uid}", body=c_comp_xml, headers={"If-None-Match": "*"})[0],
+        412,
+        "CompleteMultipartUpload If-None-Match:* fails 412 when object exists",
+    )
+    assert_eq(
+        c_alt.request("POST", f"/{b_bkt}/browser/default204.txt", query=f"uploadId={c_uid}", body=c_comp_xml, headers={"If-Match": h_p204["etag"]})[0],
+        200,
+        "CompleteMultipartUpload matching If-Match succeeds via follower",
+    )
+
+    # DeleteBucketCors -> 204 -> GetBucketCors -> 404 -> OPTIONS -> 403
+    assert_eq(c_alt.request("DELETE", f"/{b_bkt}", query="cors")[0], 204, "DeleteBucketCors via follower")
+    assert_eq(c0.request("GET", f"/{b_bkt}", query="cors")[0], 404, "GetBucketCors after delete -> 404")
+    assert_eq(
+        c0.request("OPTIONS", f"/{b_bkt}/browser/default204.txt", headers={"Origin": "https://portal.example.com", "Access-Control-Request-Method": "GET"}, sign=False)[0],
+        403,
+        "OPTIONS after DeleteBucketCors -> 403",
+    )
+
+    purge_versioned_bucket(c0, b_bkt)
+
+
 def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     c0 = S3Client(endpoints[0], ak, sk)
     c_alt = S3Client(endpoints[1] if len(endpoints) > 1 else endpoints[0], ak, sk)
@@ -1502,6 +1851,7 @@ def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     test_checksums_and_attributes(c0, c_alt)
     test_multi_tenant_auth_policy_acl_tagging(c0, c_alt)
     test_object_lock_and_notifications(c0, c_alt)
+    test_browser_compat(c0, c_alt, ak, sk)
     print("PASS: s3_conformance.py")
 
 

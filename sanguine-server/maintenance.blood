@@ -2,7 +2,7 @@ namespace sanguine_server
 
 @derive(Copy, Eq, Show)
 pub struct MaintenanceConfig {
-    pub snapshot_threshold: u64 = 64u64,
+    pub snapshot_threshold: u64 = 4096u64,
     pub gc_interval_ms: u64 = 500u64,
     pub gc_grace_ms: u64 = 3_000u64,
     pub repair_interval_ms: u64 = 500u64,
@@ -40,27 +40,35 @@ pub fn BlobPinRegistry.new() -> BlobPinRegistry {
 
 pub fn extract_entry_digests(entry: sanguine_core.ObjectEntry) -> Vec<str> {
     let out: Vec<str> = []
-    if !entry.digest.is_empty() {
-        out.push(entry.digest.clone())
-    }
-    if entry.ec is .Some(m) {
-        for sd in m.shard_digests {
-            if !sd.is_empty() {
-                out.push(sd.clone())
+    match entry.storage {
+        .DeleteMarker => (),
+        .Inline(_) => (),
+        .Blob(digest) => {
+            if !digest.is_empty() {
+                out.push(digest.clone())
             }
-        }
-    }
-    for p in entry.parts {
-        if !p.digest.is_empty() {
-            out.push(p.digest.clone())
-        }
-        if p.ec is .Some(pm) {
-            for sd in pm.shard_digests {
+        },
+        .Ec(m) => {
+            for sd in m.shard_digests {
                 if !sd.is_empty() {
                     out.push(sd.clone())
                 }
             }
-        }
+        },
+        .Multipart(parts) => {
+            for p in parts {
+                if !p.digest.is_empty() {
+                    out.push(p.digest.clone())
+                }
+                if p.ec is .Some(pm) {
+                    for sd in pm.shard_digests {
+                        if !sd.is_empty() {
+                            out.push(sd.clone())
+                        }
+                    }
+                }
+            }
+        },
     }
     out
 }
@@ -251,6 +259,344 @@ priv fn sleep_cancel_aware(
     }
 }
 
+priv struct CollectedMaintState {
+    all_snaps_ok: bool,
+    all_caught_up: bool,
+    sum_applied_index: u64,
+    refs: Vec<str>,
+    ec_manifests: Vec<sanguine_core.EcShardManifest>,
+}
+
+priv fn collect_maintenance_snapshots(
+    h: RaftHandle,
+    gids: Vec<u64>,
+    cfg: MaintenanceConfig,
+    stale_cutoff_s: u64,
+    wall_ms: u64,
+) -> CollectedMaintState {
+    let all_snaps_ok: bool = true
+    let all_caught_up: bool = true
+    let sum_applied_index: u64 = 0u64
+    let union_ref_set: Set<str> = Set.new()
+    let refs: Vec<str> = []
+    let ec_manifests: Vec<sanguine_core.EcShardManifest> = []
+
+    for gid in gids {
+        let msnap_opt: Option<MaintenanceSnapshot> =
+            h.get_maintenance_snapshot_for(gid, stale_cutoff_s, wall_ms, cfg.lifecycle_day_ms)
+        let .Some(msnap) = msnap_opt else {
+            all_snaps_ok = false
+            all_caught_up = false
+            continue
+        }
+
+        if msnap.role == .Leader && msnap.has_stale_uploads && stale_cutoff_s > 0u64 && !is_shutdown(h.shutdown) {
+            let _ = h.propose_for(gid, .AbortStaleMultipartUploads { cutoff_s: stale_cutoff_s })
+        }
+
+        // Leader-proposed Raft-replicated bucket lifecycle expiration sweeper (never mutates locally).
+        if msnap.role == .Leader && msnap.has_due_lifecycle && wall_ms > 0u64 && !is_shutdown(h.shutdown) {
+            match h.propose_for(gid, .ApplyLifecycleExpiration { now_ms: wall_ms, day_ms: cfg.lifecycle_day_ms }) {
+                .Applied(.Ok(.LifecycleApplied(lres))) => {
+                    let tot: u64 = lres.expired_current
+                        + lres.expired_noncurrent
+                        + lres.expired_delete_markers
+                        + lres.aborted_uploads
+                    if tot > 0u64 {
+                        std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
+                            bs.lifecycle_expired += tot
+                        })
+                    }
+                },
+                _ => (),
+            }
+        }
+
+        if msnap.leader_id.is_none() || msnap.applied_index < msnap.commit_index {
+            all_caught_up = false
+        }
+        sum_applied_index += msnap.applied_index
+
+        for d in msnap.referenced_digests {
+            if union_ref_set.insert(d.clone()) {
+                refs.push(d.clone())
+            }
+        }
+        for em in msnap.ec_manifests {
+            ec_manifests.push(em.clone())
+        }
+    }
+
+    CollectedMaintState {
+        all_snaps_ok,
+        all_caught_up,
+        sum_applied_index,
+        refs: move refs,
+        ec_manifests: move ec_manifests,
+    }
+}
+
+priv fn reconcile_shard_voters_and_gossip(
+    h: RaftHandle,
+    cur_meta: NodeMeta,
+    gids: Vec<u64>,
+    cycle: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if gids.len() <= 1u64 || is_shutdown(h.shutdown) {
+        return
+    }
+    let custom_groups: Set<u64> = h.custom_voter_groups()
+    if h.get_cluster_info_for(0u64) is .Some(g0_info) {
+        if !g0_info.config.is_joint() && !g0_info.committed_config.is_joint() {
+            let want_voters: Vec<u64> = g0_info.committed_config.voters
+            for gid in gids {
+                if gid == 0u64 || custom_groups.contains(gid) {
+                    continue
+                }
+                if h.get_cluster_info_for(gid) is .Some(gi) {
+                    if gi.role == .Leader && !gi.config.is_joint() && gi.committed_config.voters != want_voters {
+                        let _ = h.propose_config_change_for(gid, want_voters)
+                    }
+                }
+            }
+        }
+        if g0_info.role == .Leader && (cycle % 4u64 == 0u64) && (h.shard_map_epoch() > 1u64 || !custom_groups.is_empty()) {
+            gossip_shard_map_to_peers(h, cur_meta.creds.secret_key)
+        }
+    }
+}
+
+priv fn heal_local_ec_shards(
+    h: RaftHandle,
+    cur_meta: NodeMeta,
+    ec_manifests: Vec<sanguine_core.EcShardManifest>,
+    mut ec_cursor: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let ec_len: u64 = ec_manifests.len()
+    if ec_len == 0u64 || cur_meta.peers.is_empty() || is_shutdown(h.shutdown) {
+        return
+    }
+    let active_voters: Vec<u64> = h.active_voters()
+    if !active_voters.contains(cur_meta.raft_id) {
+        return
+    }
+    let ec_budget: u64 = std.num.min<u64>(ec_len, 16u64)
+    let ec_healed_now: u64 = 0u64
+    let my_pos: u64 = find_node_pos(active_voters, cur_meta.raft_id)
+    let ordered_peers: Vec<PeerInfo> = order_peers_voters_first(cur_meta.peers, active_voters)
+    for step in 0..ec_budget {
+        if is_shutdown(h.shutdown) {
+            break
+        }
+        let m: sanguine_core.EcShardManifest = ec_manifests[(ec_cursor + step) % ec_len]
+        let total_sh: u64 = m.total_shards()
+        if total_sh > 0u64 && my_pos < active_voters.len() {
+            let my_sh_idx: u64 = my_pos % total_sh
+            let my_digest: str = m.shard_digests[my_sh_idx]
+            if !pack_has_blob(h.pack, cur_meta.blobs_dir, my_digest) {
+                let t_now: u64 = std.sys.Clock.now()
+                pin_write_digest(h.pins, my_digest, t_now)
+                let healed: bool = heal_ec_shard_local(
+                    h.pack,
+                    cur_meta.blobs_dir,
+                    ordered_peers,
+                    cur_meta.creds.secret_key,
+                    m,
+                    my_sh_idx,
+                    h.shutdown,
+                    h.peer_pool,
+                )
+                unpin_write_digest(h.pins, my_digest, std.sys.Clock.now())
+                if healed {
+                    ec_healed_now += 1u64
+                }
+            }
+        }
+    }
+    ec_cursor = (ec_cursor + ec_budget) % ec_len
+    if ec_healed_now > 0u64 {
+        h.obs.ec_shards_repaired.add(ec_healed_now)
+        h.obs.blobs_repaired.add(ec_healed_now)
+        std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
+            bs.ec_shards_repaired += ec_healed_now
+            bs.repaired_blobs += ec_healed_now
+        })
+    }
+}
+
+priv fn repair_local_blobs_pull(
+    h: RaftHandle,
+    cur_meta: NodeMeta,
+    rep_refs: Vec<str>,
+    mut pull_cursor: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let rep_len: u64 = rep_refs.len()
+    if rep_len == 0u64 || cur_meta.peers.is_empty() || is_shutdown(h.shutdown) {
+        return
+    }
+    let pull_budget: u64 = std.num.min<u64>(rep_len, 16u64)
+    let repaired_now: u64 = 0u64
+    for step in 0..pull_budget {
+        if is_shutdown(h.shutdown) {
+            break
+        }
+        let idx: u64 = (pull_cursor + step) % rep_len
+        let digest: str = rep_refs[idx]
+        if !pack_has_blob(h.pack, cur_meta.blobs_dir, digest) {
+            let t_now: u64 = std.sys.Clock.now()
+            pin_write_digest(h.pins, digest, t_now)
+            let fetch_ok: bool = match fetch_blob_with_read_repair(h.pack, cur_meta.blobs_dir, cur_meta.peers, cur_meta.creds.secret_key, digest, h.shutdown, h.peer_pool) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            unpin_write_digest(h.pins, digest, std.sys.Clock.now())
+            if fetch_ok {
+                repaired_now += 1u64
+            }
+        }
+    }
+    pull_cursor = (pull_cursor + pull_budget) % rep_len
+    if repaired_now > 0u64 {
+        h.obs.blobs_repaired.add(repaired_now)
+        std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
+            bs.repaired_blobs += repaired_now
+        })
+    }
+}
+
+priv fn push_missing_blobs_to_peers(
+    h: RaftHandle,
+    cur_meta: NodeMeta,
+    rep_refs: Vec<str>,
+    mut push_cursor: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let rep_len: u64 = rep_refs.len()
+    if rep_len == 0u64 || cur_meta.peers.is_empty() || is_shutdown(h.shutdown) {
+        return
+    }
+    let batch: Vec<str> = []
+    let scan_limit: u64 = std.num.min<u64>(rep_len, 32u64)
+    for step in 0..scan_limit {
+        let idx: u64 = (push_cursor + step) % rep_len
+        let digest: str = rep_refs[idx]
+        if pack_has_blob(h.pack, cur_meta.blobs_dir, digest) {
+            batch.push(digest.clone())
+        }
+    }
+    push_cursor = (push_cursor + scan_limit) % rep_len
+
+    if batch.is_empty() {
+        return
+    }
+    let pushed_now: u64 = 0u64
+    for peer in cur_meta.peers {
+        if is_shutdown(h.shutdown) {
+            break
+        }
+        let missing: Vec<str> = query_peer_missing_blobs(peer, cur_meta.creds.secret_key, batch, h.shutdown, h.peer_pool)
+        let push_cap: u64 = std.num.min<u64>(missing.len(), 8u64)
+        for mi in 0..push_cap {
+            if is_shutdown(h.shutdown) {
+                break
+            }
+            let md: str = missing[mi]
+            pin_read_digests(h.pins, [md.clone()])
+            let bytes_res: Result<Vec<u8>, sanguine_store.StoreError> = try {
+                .Ok(pack_get_blob(h.pack, cur_meta.blobs_dir, md)?)
+            } catch {
+                err => .Err(err),
+            }
+            unpin_read_digests(h.pins, [md.clone()])
+            if bytes_res is .Ok(bytes) {
+                if put_blob_to_peer(peer.host, peer.cached_ip, peer.port, cur_meta.creds.secret_key, md, bytes.view_of(), h.shutdown, h.peer_pool) {
+                    pushed_now += 1u64
+                }
+            }
+        }
+    }
+    if pushed_now > 0u64 {
+        h.obs.blobs_repaired.add(pushed_now)
+        std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
+            bs.repaired_blobs += pushed_now
+        })
+    }
+}
+
+priv fn run_local_blob_gc(
+    h: RaftHandle,
+    cur_meta: NodeMeta,
+    mut gc_tracker: sanguine_core.BlobGcTracker,
+    grace_ns: u64,
+    all_caught_up: bool,
+    sum_applied_index: u64,
+    refs: Vec<str>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let disk_blobs_res: Result<Vec<str>, sanguine_store.StoreError> = try {
+        .Ok(pack_list_blobs(h.pack, cur_meta.blobs_dir)?)
+    } catch {
+        err => .Err(err),
+    }
+    let .Ok(disk_blobs) = move disk_blobs_res else {
+        return
+    }
+    let disk_count: u64 = disk_blobs.len()
+    let ref_len: u64 = refs.len()
+    std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
+        bs.blob_count = disk_count
+        bs.live_blob_count = ref_len
+    })
+
+    if !all_caught_up || is_shutdown(h.shutdown) {
+        return
+    }
+    let live_set: Set<str> = Set.new()
+    for d in refs {
+        let _ = live_set.insert(d.clone())
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    let (read_pins, write_pins) = snapshot_active_pins(h.pins, now_ns, grace_ns)
+    let to_sweep: Vec<str> = gc_tracker.plan_sweep(
+        sum_applied_index,
+        now_ns,
+        disk_blobs,
+        live_set,
+        read_pins,
+        write_pins,
+    )
+
+    let swept_now: u64 = 0u64
+    for d in to_sweep {
+        if is_shutdown(h.shutdown) {
+            break
+        }
+        let sweep_ts: u64 = std.sys.Clock.now()
+        if try_begin_sweep_digest(h.pins, d, sweep_ts, grace_ns) {
+            let del_res: Result<bool, sanguine_store.StoreError> = try {
+                .Ok(pack_delete_blob(h.pack, cur_meta.blobs_dir, d)?)
+            } catch {
+                err => .Err(err),
+            }
+            finish_sweep_digest(h.pins, d)
+            if del_res is .Ok(true) {
+                gc_tracker.record_swept(d)
+                swept_now += 1u64
+            }
+        }
+    }
+
+    if swept_now > 0u64 {
+        h.obs.blob_gc_reclaimed.add(swept_now)
+        std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
+            bs.gc_reclaimed += swept_now
+            if bs.blob_count >= swept_now {
+                bs.blob_count -= swept_now
+            } else {
+                bs.blob_count = 0u64
+            }
+        })
+    }
+}
+
 pub fn run_maintenance_loop(
     move start: MaintenanceStart,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
@@ -272,7 +618,8 @@ pub fn run_maintenance_loop(
         if cfg.gc_interval_ms == 0u64 { 250u64 } else { cfg.gc_interval_ms },
         if cfg.repair_interval_ms == 0u64 { 250u64 } else { cfg.repair_interval_ms },
     )
-    let repair_cursor: u64 = 0u64
+    let pull_cursor: u64 = 0u64
+    let push_cursor: u64 = 0u64
     let ec_cursor: u64 = 0u64
     let cycle: u64 = 0u64
 
@@ -284,9 +631,8 @@ pub fn run_maintenance_loop(
         cycle += 1u64
         let cur_meta: NodeMeta = h.node_meta()
 
-        let wall_ns: i64 = std.time.wall_ns()
-        let wall_s: u64 = if wall_ns <= 0i64 { 0u64 } else { (wall_ns / 1_000_000_000i64).to_u64() }
-        let wall_ms: u64 = if wall_ns <= 0i64 { 0u64 } else { (wall_ns / 1_000_000i64).to_u64() }
+        let wall_s: u64 = wall_epoch_s()
+        let wall_ms: u64 = wall_epoch_ms()
         let stale_cutoff_s: u64 = if cfg.upload_ttl_secs > 0u64 && wall_s > cfg.upload_ttl_secs {
             wall_s - cfg.upload_ttl_secs
         } else {
@@ -294,287 +640,29 @@ pub fn run_maintenance_loop(
         }
 
         let gids: Vec<u64> = h.group_ids()
-        let all_snaps_ok: bool = true
-        let all_caught_up: bool = true
-        let sum_applied_index: u64 = 0u64
-        let union_ref_set: Set<str> = Set.new()
-        let refs: Vec<str> = []
-        let ec_manifests: Vec<sanguine_core.EcShardManifest> = []
+        let state: CollectedMaintState = collect_maintenance_snapshots(h, gids, cfg, stale_cutoff_s, wall_ms)
+        reconcile_shard_voters_and_gossip(h, cur_meta, gids, cycle)
 
-        for gid in gids {
-            let msnap_opt: Option<MaintenanceSnapshot> =
-                h.get_maintenance_snapshot_for(gid, stale_cutoff_s, wall_ms, cfg.lifecycle_day_ms)
-            let .Some(msnap) = msnap_opt else {
-                all_snaps_ok = false
-                all_caught_up = false
-                continue
-            }
-
-            if msnap.role == .Leader && msnap.has_stale_uploads && stale_cutoff_s > 0u64 && !is_shutdown(h.shutdown) {
-                let _ = h.propose_for(gid, .AbortStaleMultipartUploads { cutoff_s: stale_cutoff_s })
-            }
-
-            // 1b. Leader-proposed Raft-replicated bucket lifecycle expiration sweeper (never mutates locally).
-            if msnap.role == .Leader && msnap.has_due_lifecycle && wall_ms > 0u64 && !is_shutdown(h.shutdown) {
-                match h.propose_for(gid, .ApplyLifecycleExpiration { now_ms: wall_ms, day_ms: cfg.lifecycle_day_ms }) {
-                    .Applied(.Ok(.LifecycleApplied(lres))) => {
-                        let tot: u64 = lres.expired_current
-                            + lres.expired_noncurrent
-                            + lres.expired_delete_markers
-                            + lres.aborted_uploads
-                        if tot > 0u64 {
-                            std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
-                                bs.lifecycle_expired += tot
-                            })
-                        }
-                    },
-                    _ => (),
-                }
-            }
-
-            if msnap.leader_id.is_none() || msnap.applied_index < msnap.commit_index {
-                all_caught_up = false
-            }
-            sum_applied_index += msnap.applied_index
-
-            for d in msnap.referenced_digests {
-                if union_ref_set.insert(d.clone()) {
-                    refs.push(d.clone())
-                }
-            }
-            for em in msnap.ec_manifests {
-                ec_manifests.push(em.clone())
-            }
-        }
-
-        // Reconcile Data Group voter sets against Group 0's committed voter set if any drifted,
-        // skipping shards with explicit rebalanced replica sets.
-        if gids.len() > 1u64 && !is_shutdown(h.shutdown) {
-            let custom_groups: Set<u64> = h.custom_voter_groups()
-            if h.get_cluster_info_for(0u64) is .Some(g0_info) {
-                if !g0_info.config.is_joint() && !g0_info.committed_config.is_joint() {
-                    let want_voters: Vec<u64> = g0_info.committed_config.voters
-                    for gid in gids {
-                        if gid == 0u64 || custom_groups.contains(gid) {
-                            continue
-                        }
-                        if h.get_cluster_info_for(gid) is .Some(gi) {
-                            if gi.role == .Leader && !gi.config.is_joint() && gi.committed_config.voters != want_voters {
-                                let _ = h.propose_config_change_for(gid, want_voters)
-                            }
-                        }
-                    }
-                }
-                if g0_info.role == .Leader && (cycle % 4u64 == 0u64) && (h.shard_map_epoch() > 1u64 || !custom_groups.is_empty()) {
-                    gossip_shard_map_to_peers(h, cur_meta.creds.secret_key)
-                }
-            }
-        }
-
-        if !all_snaps_ok {
+        if !state.all_snaps_ok {
             continue
         }
 
-        let ref_len: u64 = refs.len()
-        let ec_len: u64 = ec_manifests.len()
         let ec_shard_set: Set<str> = Set.new()
-        for em in ec_manifests {
+        for em in state.ec_manifests {
             for sd in em.shard_digests {
                 let _ = ec_shard_set.insert(sd.clone())
             }
         }
-        if ec_len > 0u64 && !cur_meta.peers.is_empty() && !is_shutdown(h.shutdown) {
-            let active_voters: Vec<u64> = h.active_voters()
-            if active_voters.contains(cur_meta.raft_id) {
-                let ec_budget: u64 = std.num.min<u64>(ec_len, 16u64)
-                let ec_healed_now: u64 = 0u64
-                let my_pos: u64 = find_node_pos(active_voters, cur_meta.raft_id)
-                let ordered_peers: Vec<PeerInfo> = order_peers_voters_first(cur_meta.peers, active_voters)
-                for step in 0..ec_budget {
-                    if is_shutdown(h.shutdown) {
-                        break
-                    }
-                    let m: sanguine_core.EcShardManifest = ec_manifests[(ec_cursor + step) % ec_len]
-                    let total_sh: u64 = m.total_shards()
-                    if total_sh > 0u64 && my_pos < active_voters.len() {
-                        let my_sh_idx: u64 = my_pos % total_sh
-                        let my_digest: str = m.shard_digests[my_sh_idx]
-                        if !pack_has_blob(h.pack, cur_meta.blobs_dir, my_digest) {
-                            let t_now: u64 = std.sys.Clock.now()
-                            pin_write_digest(h.pins, my_digest, t_now)
-                            let healed: bool = heal_ec_shard_local(
-                                h.pack,
-                                cur_meta.blobs_dir,
-                                ordered_peers,
-                                m,
-                                my_sh_idx,
-                                h.shutdown,
-                                h.peer_pool,
-                            )
-                            unpin_write_digest(h.pins, my_digest, std.sys.Clock.now())
-                            if healed {
-                                ec_healed_now += 1u64
-                            }
-                        }
-                    }
-                }
-                ec_cursor = (ec_cursor + ec_budget) % ec_len
-                if ec_healed_now > 0u64 {
-                    h.obs.ec_shards_repaired.add(ec_healed_now)
-                    h.obs.blobs_repaired.add(ec_healed_now)
-                    std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
-                        bs.ec_shards_repaired += ec_healed_now
-                        bs.repaired_blobs += ec_healed_now
-                    })
-                }
-            }
-        }
+        heal_local_ec_shards(h, cur_meta, state.ec_manifests, mut ec_cursor)
 
         let rep_refs: Vec<str> = []
-        for d in refs {
+        for d in state.refs {
             if !ec_shard_set.contains(d) {
                 rep_refs.push(d.clone())
             }
         }
-        let rep_len: u64 = rep_refs.len()
-        if rep_len > 0u64 && !cur_meta.peers.is_empty() {
-            let pull_budget: u64 = std.num.min<u64>(rep_len, 16u64)
-            let repaired_now: u64 = 0u64
-            for step in 0..pull_budget {
-                if is_shutdown(h.shutdown) {
-                    break
-                }
-                let idx: u64 = (repair_cursor + step) % rep_len
-                let digest: str = rep_refs[idx]
-                if !pack_has_blob(h.pack, cur_meta.blobs_dir, digest) {
-                    let t_now: u64 = std.sys.Clock.now()
-                    pin_write_digest(h.pins, digest, t_now)
-                    let fetch_ok: bool = match fetch_blob_with_read_repair(h.pack, cur_meta.blobs_dir, cur_meta.peers, digest, h.shutdown, h.peer_pool) {
-                        .Ok(_) => true,
-                        .Err(_) => false,
-                    }
-                    unpin_write_digest(h.pins, digest, std.sys.Clock.now())
-                    if fetch_ok {
-                        repaired_now += 1u64
-                    }
-                }
-            }
-            if repaired_now > 0u64 {
-                h.obs.blobs_repaired.add(repaired_now)
-                std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
-                    bs.repaired_blobs += repaired_now
-                })
-            }
-        }
-
-        if rep_len > 0u64 && !cur_meta.peers.is_empty() && !is_shutdown(h.shutdown) {
-            let batch: Vec<str> = []
-            let scan_limit: u64 = std.num.min<u64>(rep_len, 32u64)
-            for step in 0..scan_limit {
-                let idx: u64 = (repair_cursor + step) % rep_len
-                let digest: str = rep_refs[idx]
-                if pack_has_blob(h.pack, cur_meta.blobs_dir, digest) {
-                    batch.push(digest.clone())
-                }
-            }
-            repair_cursor = (repair_cursor + scan_limit) % rep_len
-
-            if !batch.is_empty() {
-                let pushed_now: u64 = 0u64
-                for peer in cur_meta.peers {
-                    if is_shutdown(h.shutdown) {
-                        break
-                    }
-                    let missing: Vec<str> = query_peer_missing_blobs(peer, batch, h.shutdown, h.peer_pool)
-                    let push_cap: u64 = std.num.min<u64>(missing.len(), 8u64)
-                    for mi in 0..push_cap {
-                        if is_shutdown(h.shutdown) {
-                            break
-                        }
-                        let md: str = missing[mi]
-                        pin_read_digests(h.pins, [md.clone()])
-                        let bytes_res: Result<Vec<u8>, sanguine_store.StoreError> = try {
-                            .Ok(pack_get_blob(h.pack, cur_meta.blobs_dir, md)?)
-                        } catch {
-                            err => .Err(err),
-                        }
-                        unpin_read_digests(h.pins, [md.clone()])
-                        if bytes_res is .Ok(bytes) {
-                            if put_blob_to_peer(peer.host, peer.cached_ip, peer.port, md, bytes.view_of(), h.shutdown, h.peer_pool) {
-                                pushed_now += 1u64
-                            }
-                        }
-                    }
-                }
-                if pushed_now > 0u64 {
-                    h.obs.blobs_repaired.add(pushed_now)
-                    std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
-                        bs.repaired_blobs += pushed_now
-                    })
-                }
-            }
-        }
-
-        let disk_blobs_res: Result<Vec<str>, sanguine_store.StoreError> = try {
-            .Ok(pack_list_blobs(h.pack, cur_meta.blobs_dir)?)
-        } catch {
-            err => .Err(err),
-        }
-        if disk_blobs_res is .Ok(disk_blobs) {
-            let disk_count: u64 = disk_blobs.len()
-            std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
-                bs.blob_count = disk_count
-                bs.live_blob_count = ref_len
-            })
-
-            if all_caught_up && !is_shutdown(h.shutdown) {
-                let live_set: Set<str> = Set.new()
-                for d in refs {
-                    let _ = live_set.insert(d.clone())
-                }
-                let now_ns: u64 = std.sys.Clock.now()
-                let (read_pins, write_pins) = snapshot_active_pins(h.pins, now_ns, grace_ns)
-                let to_sweep: Vec<str> = gc_tracker.plan_sweep(
-                    sum_applied_index,
-                    now_ns,
-                    disk_blobs,
-                    live_set,
-                    read_pins,
-                    write_pins,
-                )
-
-                let swept_now: u64 = 0u64
-                for d in to_sweep {
-                    if is_shutdown(h.shutdown) {
-                        break
-                    }
-                    let sweep_ts: u64 = std.sys.Clock.now()
-                    if try_begin_sweep_digest(h.pins, d, sweep_ts, grace_ns) {
-                        let del_res: Result<bool, sanguine_store.StoreError> = try {
-                            .Ok(pack_delete_blob(h.pack, cur_meta.blobs_dir, d)?)
-                        } catch {
-                            err => .Err(err),
-                        }
-                        finish_sweep_digest(h.pins, d)
-                        if del_res is .Ok(true) {
-                            gc_tracker.record_swept(d)
-                            swept_now += 1u64
-                        }
-                    }
-                }
-
-                if swept_now > 0u64 {
-                    h.obs.blob_gc_reclaimed.add(swept_now)
-                    std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
-                        bs.gc_reclaimed += swept_now
-                        if bs.blob_count >= swept_now {
-                            bs.blob_count -= swept_now
-                        } else {
-                            bs.blob_count = 0u64
-                        }
-                    })
-                }
-            }
-        }
+        repair_local_blobs_pull(h, cur_meta, rep_refs, mut pull_cursor)
+        push_missing_blobs_to_peers(h, cur_meta, rep_refs, mut push_cursor)
+        run_local_blob_gc(h, cur_meta, mut gc_tracker, grace_ns, state.all_caught_up, state.sum_applied_index, state.refs)
     }
 }

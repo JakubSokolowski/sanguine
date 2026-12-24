@@ -31,7 +31,7 @@ Sanguine supports two content-addressed blob storage modes per node (configurabl
 | `SANGUINE_STORAGE_MODE` | `replicated` | `ec` (Reed-Solomon `GF(2^8)`) or `replicated` (`W=2` full blobs) |
 | `SANGUINE_EC_DATA_SHARDS` | `2` | Reed-Solomon data shards `k` |
 | `SANGUINE_EC_PARITY_SHARDS` | `1` | Reed-Solomon parity shards `m` (`k + m <= 255`) |
-| `SANGUINE_SNAPSHOT_THRESHOLD` | `64` | Raft log entries before automatic atomic snapshot & log compaction |
+| `SANGUINE_SNAPSHOT_THRESHOLD` | `4096` | Raft log entries before automatic atomic snapshot & log compaction |
 | `SANGUINE_GC_INTERVAL_MS` | `500` | Two-phase mark-and-sweep orphan blob GC cadence |
 | `SANGUINE_GC_GRACE_MS` | `3000` | Grace window before unreferenced blobs are unlinked |
 | `SANGUINE_REPAIR_INTERVAL_MS` | `500` | Background anti-entropy pull/push + EC shard reconstruction interval |

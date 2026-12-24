@@ -59,7 +59,7 @@ cd "$ROOT_DIR"
 "$tmp/actionlint" -color
 
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck scripts/ci/*.sh
+  shellcheck -x -P SCRIPTDIR scripts/ci/*.sh scripts/compat/*.sh scripts/lib/*.sh
 else
   echo "ERROR: shellcheck is required" >&2
   exit 1

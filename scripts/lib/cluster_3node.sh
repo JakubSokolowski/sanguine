@@ -53,21 +53,25 @@ sanguine_cluster_start() {
     SANGUINE_GC_GRACE_MS="1000"
     SANGUINE_REPAIR_INTERVAL_MS="300"
     SANGUINE_LIFECYCLE_DAY_MS="1000"
+    SANGUINE_CHUNK_SIZE="262144"
   )
 
   env "${common_env[@]}" NODE_ID="sanguine-1" PORT="$port1" \
     PEERS="sanguine-2@127.0.0.1:$port2,sanguine-3@127.0.0.1:$port3" \
-    DATA_DIR="$workdir/n1" "$bin" >"$workdir/n1.log" 2>&1 &
+    DATA_DIR="$workdir/n1" DATA_DIRS="$workdir/n1/d0,$workdir/n1/d1" \
+    "$bin" >"$workdir/n1.log" 2>&1 &
   SANGUINE_CLUSTER_PIDS+=($!)
 
   env "${common_env[@]}" NODE_ID="sanguine-2" PORT="$port2" \
     PEERS="sanguine-1@127.0.0.1:$port1,sanguine-3@127.0.0.1:$port3" \
-    DATA_DIR="$workdir/n2" "$bin" >"$workdir/n2.log" 2>&1 &
+    DATA_DIR="$workdir/n2" DATA_DIRS="$workdir/n2/d0,$workdir/n2/d1" \
+    "$bin" >"$workdir/n2.log" 2>&1 &
   SANGUINE_CLUSTER_PIDS+=($!)
 
   env "${common_env[@]}" NODE_ID="sanguine-3" PORT="$port3" \
     PEERS="sanguine-1@127.0.0.1:$port1,sanguine-2@127.0.0.1:$port2" \
-    DATA_DIR="$workdir/n3" "$bin" >"$workdir/n3.log" 2>&1 &
+    DATA_DIR="$workdir/n3" DATA_DIRS="$workdir/n3/d0,$workdir/n3/d1" \
+    "$bin" >"$workdir/n3.log" 2>&1 &
   SANGUINE_CLUSTER_PIDS+=($!)
 }
 

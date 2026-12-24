@@ -58,6 +58,11 @@ import {
   doMultiRangeAndCondDeleteCheck,
   doPresignedPostCheck,
 } from "./oracles/browser-compat";
+import {
+  doJbodDriveFaultIsolationOracle,
+  doStreamingLargeObjectOracle,
+  doStreamingSnapshotAndKvListingOracle,
+} from "./oracles/m12-streaming-jbod-kv";
 
 await waitForClusterReady();
 savescum.setupComplete();
@@ -103,6 +108,9 @@ const features = savescum.swarmFeatures(
     "bucket_cors",
     "presigned_post",
     "multirange_and_cond_delete",
+    "m12_streaming_io",
+    "m12_jbod_fault_isolation",
+    "m12_kv_streaming_snapshots",
   ] as const,
   { minActive: 18, defaultProbability: 0.78, allOnProbability: 0.35 }
 );
@@ -259,6 +267,21 @@ const weightedActions: WeightedAction[] = [
     enabled: () => features.multirange_and_cond_delete,
     weight: 2,
     run: doMultiRangeAndCondDeleteCheck,
+  },
+  {
+    enabled: () => features.m12_streaming_io,
+    weight: 2,
+    run: doStreamingLargeObjectOracle,
+  },
+  {
+    enabled: () => features.m12_jbod_fault_isolation,
+    weight: 2,
+    run: doJbodDriveFaultIsolationOracle,
+  },
+  {
+    enabled: () => features.m12_kv_streaming_snapshots,
+    weight: 2,
+    run: doStreamingSnapshotAndKvListingOracle,
   },
 ];
 

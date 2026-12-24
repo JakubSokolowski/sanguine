@@ -1841,6 +1841,132 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
     purge_versioned_bucket(c0, b_bkt)
 
 
+def test_m12_streaming_jbod_kv(c0: S3Client, c_alt: S3Client) -> None:
+    print("  [10/10] M12 streaming chunked I/O, JBOD fault isolation & pkg/kv listing...")
+    bkt = f"compat-m12-{int(time.time())}"
+    assert_eq(c0.request("PUT", f"/{bkt}")[0], 200, "Create M12 bucket")
+    ver_xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
+    assert_eq(c0.request("PUT", f"/{bkt}", query="versioning", body=ver_xml)[0], 200, "Enable versioning on M12 bucket")
+
+    # 10a. Multi-chunk streaming PUT (>1 MiB across 5 chunks at 256 KiB), GET, cross-chunk Range & multi-range
+    big = bytes(((i * 131 + 17) & 0xFF) for i in range(1_150_000))
+    st, h_put, _ = c_alt.request("PUT", f"/{bkt}/stream/big.bin", body=big, headers={"Content-Type": "application/octet-stream"})
+    assert_eq(st, 200, "Streaming multi-chunk PutObject via follower")
+    want_etag = f'"{hashlib.md5(big).hexdigest()}"'
+    assert_eq(h_put.get("etag"), want_etag, "Streaming PutObject ETag exact")
+
+    st, h_hd, _ = c0.request("HEAD", f"/{bkt}/stream/big.bin")
+    assert_eq(st, 200, "Streaming HeadObject")
+    assert_eq(h_hd.get("content-length"), str(len(big)), "Streaming HeadObject Content-Length")
+
+    st, _, got_big = c0.request("GET", f"/{bkt}/stream/big.bin")
+    assert_eq(st, 200, "Streaming GetObject")
+    assert_eq(len(got_big), len(big), "Streaming GetObject length")
+    assert got_big == big, "Streaming GetObject payload mismatch"
+
+    st, h_rng, got_rng = c_alt.request("GET", f"/{bkt}/stream/big.bin", headers={"Range": "bytes=200000-600123"})
+    assert_eq(st, 206, "Streaming cross-chunk Range -> 206")
+    assert got_rng == big[200000:600124], "Streaming cross-chunk Range payload mismatch"
+
+    st, h_mr, got_mr = c0.request("GET", f"/{bkt}/stream/big.bin", headers={"Range": "bytes=100-4095, 260000-270000, 800000-804095"})
+    assert_eq(st, 206, "Streaming cross-chunk multi-range -> 206")
+    assert "multipart/byteranges" in h_mr.get("content-type", "").lower(), "Streaming multi-range content-type"
+    assert big[100:4096] in got_mr and big[260000:270001] in got_mr and big[800000:804096] in got_mr, "Streaming multi-range slices exact"
+
+    # 10b. Multi-chunk streaming UploadPart + CompleteMultipartUpload
+    st, _, b_init = c0.request("POST", f"/{bkt}/stream/mpu.bin", query="uploads=")
+    assert_eq(st, 200, "Streaming MPU init")
+    uid = parse_xml(b_init).findtext("s3:UploadId", namespaces=NS)
+    p1 = bytes(((i * 73 + 5) & 0xFF) for i in range(320_000))
+    p2 = bytes(((i * 97 + 11) & 0xFF) for i in range(310_000))
+    st, hp1, _ = c_alt.request("PUT", f"/{bkt}/stream/mpu.bin", query=f"partNumber=1&uploadId={uid}", body=p1)
+    assert_eq(st, 200, "Streaming UploadPart 1 via follower")
+    st, hp2, _ = c0.request("PUT", f"/{bkt}/stream/mpu.bin", query=f"partNumber=2&uploadId={uid}", body=p2)
+    assert_eq(st, 200, "Streaming UploadPart 2")
+    comp_xml = (
+        f"<CompleteMultipartUpload>"
+        f"<Part><PartNumber>1</PartNumber><ETag>{hp1['etag']}</ETag></Part>"
+        f"<Part><PartNumber>2</PartNumber><ETag>{hp2['etag']}</ETag></Part>"
+        f"</CompleteMultipartUpload>"
+    ).encode()
+    st, _, _ = c_alt.request("POST", f"/{bkt}/stream/mpu.bin", query=f"uploadId={uid}", body=comp_xml)
+    assert_eq(st, 200, "Streaming CompleteMultipartUpload")
+    st, _, got_mpu = c0.request("GET", f"/{bkt}/stream/mpu.bin")
+    assert_eq(st, 200, "GET streaming chunked MPU")
+    assert got_mpu == p1 + p2, "Streaming chunked MPU bytes exact"
+
+    # 10c. JBOD /_admin/drives fault isolation & recovery
+    st, _, b_drv = c0.request("GET", "/_admin/drives")
+    assert_eq(st, 200, "GET /_admin/drives")
+    drv_info = json.loads(b_drv.decode("utf-8"))
+    assert drv_info["drives_total"] >= 1 and drv_info["drives_healthy"] >= 1, f"Unexpected drives payload: {drv_info}"
+    if drv_info["drives_total"] >= 2 and drv_info["drives_healthy"] >= 2:
+        st, _, _ = c0.request("POST", "/_admin/drives", body=b'{"action":"offline","drive_index":1,"reason":"e2e-test"}', headers={"Content-Type": "application/json"})
+        assert_eq(st, 200, "POST /_admin/drives offline drive 1")
+        st, _, b_deg = c0.request("GET", "/_admin/drives")
+        assert_eq(st, 200, "GET /_admin/drives degraded")
+        deg = json.loads(b_deg.decode("utf-8"))
+        assert deg["drives_offline"] >= 1 and deg["drives_healthy"] >= 1, f"Expected degraded drive: {deg}"
+        deg_payload = b"jbod-degraded-write-payload-" * 200
+        assert_eq(c0.request("PUT", f"/{bkt}/jbod/degraded.bin", body=deg_payload)[0], 200, "PUT while drive 1 offline")
+        st, _, got_deg = c_alt.request("GET", f"/{bkt}/jbod/degraded.bin")
+        assert_eq(st, 200, "GET while drive 1 offline")
+        assert_eq(got_deg, deg_payload, "Degraded JBOD payload exact")
+        assert_eq(c0.request("POST", "/_admin/drives", body=b'{"action":"online","drive_index":1}', headers={"Content-Type": "application/json"})[0], 200, "POST /_admin/drives online drive 1")
+        assert_eq(c0.request("POST", "/_admin/drives", body=b'{"action":"probe"}', headers={"Content-Type": "application/json"})[0], 200, "POST /_admin/drives probe")
+
+    # 10d. On-disk pkg/kv paginated ListObjectsV2 (with delimiter) & ListObjectVersions across snapshot burst
+    for i in range(12):
+        assert_eq(c0.request("PUT", f"/{bkt}/kv/a/k-{i:02d}", body=b"a")[0], 200, "KV seed a")
+        assert_eq(c0.request("PUT", f"/{bkt}/kv/b/k-{i:02d}", body=b"b")[0], 200, "KV seed b")
+    for i in range(4):
+        assert_eq(c_alt.request("PUT", f"/{bkt}/kv/root-{i:02d}", body=b"r1")[0], 200, "KV seed root")
+    assert_eq(c0.request("PUT", f"/{bkt}/kv/root-00", body=b"r2")[0], 200, "KV extra version")
+    assert_eq(c_alt.request("DELETE", f"/{bkt}/kv/root-01")[0], 204, "KV delete marker")
+
+    got_cps: list[str] = []
+    got_keys: list[str] = []
+    tok = ""
+    for _ in range(10):
+        q = "list-type=2&prefix=kv/&delimiter=/&max-keys=2"
+        if tok:
+            q += f"&continuation-token={urllib.parse.quote(tok, safe='')}"
+        st, _, bx = c_alt.request("GET", f"/{bkt}", query=q)
+        assert_eq(st, 200, "KV paginated ListObjectsV2")
+        doc = parse_xml(bx)
+        got_cps.extend(el.text for el in doc.findall("s3:CommonPrefixes/s3:Prefix", NS))
+        got_keys.extend(el.text for el in doc.findall("s3:Contents/s3:Key", NS))
+        if doc.findtext("s3:IsTruncated", namespaces=NS) != "true":
+            break
+        tok = doc.findtext("s3:NextContinuationToken", namespaces=NS) or ""
+    assert_eq(got_cps, ["kv/a/", "kv/b/"], "KV delimited CommonPrefixes exact")
+    assert_eq(got_keys, ["kv/root-00", "kv/root-02", "kv/root-03"], "KV paginated root keys exact")
+
+    v_cnt = 0
+    dm_cnt = 0
+    km = ""
+    vm = ""
+    for _ in range(10):
+        q = "versions=&prefix=kv/root-&max-keys=2"
+        if km:
+            q += f"&key-marker={urllib.parse.quote(km, safe='')}"
+        if vm:
+            q += f"&version-id-marker={urllib.parse.quote(vm, safe='')}"
+        st, _, bx = c0.request("GET", f"/{bkt}", query=q)
+        assert_eq(st, 200, "KV paginated ListObjectVersions")
+        doc = parse_xml(bx)
+        v_cnt += len(doc.findall("s3:Version", NS))
+        dm_cnt += len(doc.findall("s3:DeleteMarker", NS))
+        if doc.findtext("s3:IsTruncated", namespaces=NS) != "true":
+            break
+        km = doc.findtext("s3:NextKeyMarker", namespaces=NS) or ""
+        vm = doc.findtext("s3:NextVersionIdMarker", namespaces=NS) or ""
+    assert_eq(v_cnt, 5, "KV paginated version count exact")
+    assert_eq(dm_cnt, 1, "KV paginated delete marker count exact")
+
+    purge_versioned_bucket(c0, bkt)
+
+
 def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     c0 = S3Client(endpoints[0], ak, sk)
     c_alt = S3Client(endpoints[1] if len(endpoints) > 1 else endpoints[0], ak, sk)
@@ -1852,6 +1978,7 @@ def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     test_multi_tenant_auth_policy_acl_tagging(c0, c_alt)
     test_object_lock_and_notifications(c0, c_alt)
     test_browser_compat(c0, c_alt, ak, sk)
+    test_m12_streaming_jbod_kv(c0, c_alt)
     print("PASS: s3_conformance.py")
 
 

@@ -53,6 +53,11 @@ import {
   doBucketNotificationCheck,
   doObjectLockWormCheck,
 } from "./oracles/object-lock-notifications";
+import {
+  doBucketCorsCheck,
+  doMultiRangeAndCondDeleteCheck,
+  doPresignedPostCheck,
+} from "./oracles/browser-compat";
 
 await waitForClusterReady();
 savescum.setupComplete();
@@ -95,8 +100,11 @@ const features = savescum.swarmFeatures(
     "multi_tenant_auth_policy",
     "object_lock_worm",
     "bucket_notifications",
+    "bucket_cors",
+    "presigned_post",
+    "multirange_and_cond_delete",
   ] as const,
-  { minActive: 16, defaultProbability: 0.78, allOnProbability: 0.35 }
+  { minActive: 18, defaultProbability: 0.78, allOnProbability: 0.35 }
 );
 console.log(`driver: setupComplete sent; active swarm features=${JSON.stringify(features)}`);
 
@@ -236,6 +244,21 @@ const weightedActions: WeightedAction[] = [
     enabled: () => features.bucket_notifications,
     weight: 2,
     run: doBucketNotificationCheck,
+  },
+  {
+    enabled: () => features.bucket_cors,
+    weight: 2,
+    run: doBucketCorsCheck,
+  },
+  {
+    enabled: () => features.presigned_post,
+    weight: 2,
+    run: doPresignedPostCheck,
+  },
+  {
+    enabled: () => features.multirange_and_cond_delete,
+    weight: 2,
+    run: doMultiRangeAndCondDeleteCheck,
   },
 ];
 

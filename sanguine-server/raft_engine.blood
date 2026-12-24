@@ -140,13 +140,13 @@ priv fn eval_read_op(s3: sanguine_core.S3State, op: S3ReadOp) -> S3ReadOutcome {
                 .Err(e) => .S3Err(e),
             }
         },
-        .ListObjectsV2 { bucket, opts } => {
+        .ListObjectsV2 { bucket, opts, .. } => {
             match s3.list_objects_v2(bucket, opts) {
                 .Ok(res) => .ListV2(move res),
                 .Err(e) => .S3Err(e),
             }
         },
-        .ListObjectVersions { bucket, opts } => {
+        .ListObjectVersions { bucket, opts, .. } => {
             match s3.list_object_versions(bucket, opts) {
                 .Ok(res) => .ListVersions(move res),
                 .Err(e) => .S3Err(e),
@@ -194,7 +194,7 @@ priv fn eval_read_op(s3: sanguine_core.S3State, op: S3ReadOp) -> S3ReadOutcome {
                 .Err(e) => .S3Err(e),
             }
         },
-        .ListMultipartUploads { bucket, opts } => {
+        .ListMultipartUploads { bucket, opts, .. } => {
             match s3.list_multipart_uploads(bucket, opts) {
                 .Ok(res) => .ListMultipartUploads(move res),
                 .Err(e) => .S3Err(e),
@@ -783,6 +783,50 @@ priv fn RaftGroupRuntime.update_status_snapshot(mut rt: RaftGroupRuntime) {
     }
 }
 
+// Resolves a Raft group's exact pre-replay `ShardRange` deterministically from its own
+// snapshot and uncompacted WAL log, rather than blindly adopting a post-split `shard_map.bin`.
+// Without this, a restart before snapshot compaction would load the post-split range, fail
+// `range_matches` when replaying `SplitShard`, and retain migrated right-half keys forever.
+pub fn resolve_initial_owned_range(
+    group_id: u64,
+    default_groups: u64,
+    snap_owned_range: Option<(u64, u64)>,
+    recovered_log: Vec<sanguine_raft.LogEntry>,
+    cur_shard_map: sanguine_raft.ShardMap,
+) -> Option<sanguine_raft.ShardRange> {
+    if snap_owned_range is .Some((sh, eh)) {
+        return .Some(sanguine_raft.ShardRange {
+            group_id,
+            start_hash: sh,
+            end_hash: eh,
+        })
+    }
+    for entry in recovered_log {
+        if entry.kind == .Normal && entry.data.len() > 0u64 {
+            let cmd_opt: Option<sanguine_core.S3Command> = try {
+                .Some(sanguine_core.decode_s3_command(entry.data.view_of())?)
+            } catch {
+                sanguine_core.CommandCodecError.Truncated => .None,
+                sanguine_core.CommandCodecError.InvalidTag => .None,
+                sanguine_core.CommandCodecError.InvalidUtf8 => .None,
+            }
+            if cmd_opt is .Some(.SplitShard { source_group_id, start_hash, end_hash, .. }) {
+                if source_group_id == group_id {
+                    return .Some(sanguine_raft.ShardRange {
+                        group_id,
+                        start_hash,
+                        end_hash,
+                    })
+                }
+            }
+        }
+    }
+    if default_groups > 0u64 && group_id < default_groups {
+        return sanguine_raft.ShardMap.uniform(default_groups).find_range(group_id)
+    }
+    cur_shard_map.find_range(group_id)
+}
+
 priv fn RaftGroupRuntime.try_reopen(
     mut rt: RaftGroupRuntime,
     context: str,
@@ -798,6 +842,23 @@ priv fn RaftGroupRuntime.try_reopen(
     }
     if reopened is .Some((fresh_store, rec)) {
         if restore_s3_from_snapshot(rec.snapshot) is .Some(restored_s3) {
+            let (def_groups, cur_sm): (u64, sanguine_raft.ShardMap) =
+                std.sync.Shared.with_mutex<DynamicShardRegistry, (u64, sanguine_raft.ShardMap)>(rt.dyn_shards, { mut reg =>
+                    (reg.default_groups, reg.shard_map.clone())
+                })
+            let resolved_rng: Option<sanguine_raft.ShardRange> = resolve_initial_owned_range(
+                rt.group_id,
+                def_groups,
+                restored_s3.owned_range,
+                rec.log,
+                cur_sm,
+            )
+            if restored_s3.owned_range.is_none() {
+                if resolved_rng is .Some(rng) {
+                    restored_s3.owned_range = .Some((rng.start_hash, rng.end_hash))
+                }
+            }
+            rt.owned_range = resolved_rng
             rt.store = move fresh_store
             let rand_seed: u64 = xorshift64(mut rt.rng_state)
             let gcfg: sanguine_raft.RaftConfig = sanguine_raft.make_group_raft_config(
@@ -973,6 +1034,15 @@ priv fn RaftGroupRuntime.process_step_output(
     }
 
     if move installed_s3_opt is .Some(new_s3) {
+        if new_s3.owned_range is .Some((sh, eh)) {
+            rt.owned_range = .Some(sanguine_raft.ShardRange {
+                group_id: rt.group_id,
+                start_hash: sh,
+                end_hash: eh,
+            })
+        } else if rt.owned_range is .Some(rng) {
+            new_s3.owned_range = .Some((rng.start_hash, rng.end_hash))
+        }
         std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(rt.shared_s3, { mut s3_slot =>
             s3_slot = move new_s3
         })
@@ -1303,6 +1373,18 @@ priv fn RaftGroupRuntime.process_step_output(
         if compact_persisted {
             let _ = rt.raft.compact_to(snap_idx, move snap_bytes)
             rt.snapshots_taken += 1u64
+        } else {
+            // Fail closed on partial compaction error so subsequent WAL appends can never
+            // write to a stale-seq `wal.bin` behind an updated checkpoint mirror slot.
+            rt.invalidate_lease()
+            close_wal_fd(mut rt.wal_fd)
+            abort_all_pending_writes(mut rt.pending_writes, .Unavailable)
+            abort_all_pending_configs(mut rt.pending_configs, .Unavailable)
+            abort_all_pending_reads(mut rt.pending_reads, .Unavailable)
+            if rt.try_reopen("compaction reopen") {
+                return false
+            }
+            return true
         }
     }
 
@@ -1444,6 +1526,15 @@ priv fn RaftGroupRuntime.apply_seed_snapshot(
         [],
         xorshift64(mut rt.rng_state),
     )
+    if s3.owned_range is .Some((sh, eh)) {
+        rt.owned_range = .Some(sanguine_raft.ShardRange {
+            group_id: rt.group_id,
+            start_hash: sh,
+            end_hash: eh,
+        })
+    } else if rt.owned_range is .Some(rng) {
+        s3.owned_range = .Some((rng.start_hash, rng.end_hash))
+    }
     std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(rt.shared_s3, { mut s3_slot =>
         s3_slot = move s3
     })
@@ -1476,15 +1567,27 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         shutdown,
     } = move start
 
-    let owned_range: Option<sanguine_raft.ShardRange> =
-        std.sync.Shared.with_mutex<DynamicShardRegistry, Option<sanguine_raft.ShardRange>>(dyn_shards, { mut reg =>
-            reg.shard_map.find_range(group_id)
+    let (def_groups, cur_sm): (u64, sanguine_raft.ShardMap) =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, (u64, sanguine_raft.ShardMap)>(dyn_shards, { mut reg =>
+            (reg.default_groups, reg.shard_map.clone())
         })
     let rng_state: u64 = seed_rng(std.sys.Clock.now(), raft_id ^ ((group_id + 1u64) * 1000003u64))
     let init_rand: u64 = xorshift64(mut rng_state)
     let init_s3: sanguine_core.S3State = match restore_s3_from_snapshot(recovered.snapshot) {
         .Some(restored) => move restored,
         .None => sanguine_core.S3State.new(),
+    }
+    let owned_range: Option<sanguine_raft.ShardRange> = resolve_initial_owned_range(
+        group_id,
+        def_groups,
+        init_s3.owned_range,
+        recovered.log,
+        cur_sm,
+    )
+    if init_s3.owned_range.is_none() {
+        if owned_range is .Some(rng) {
+            init_s3.owned_range = .Some((rng.start_hash, rng.end_hash))
+        }
     }
     std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(shared_s3, { mut s3_slot =>
         s3_slot = move init_s3

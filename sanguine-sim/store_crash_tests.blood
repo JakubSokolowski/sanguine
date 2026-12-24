@@ -549,3 +549,154 @@ test "fail-closed write and read EIO fences until reopen replays full state" {
         assert s3.head_bucket("sanguine-data").is_ok()
     }
 }
+
+test "bt1: partial compaction EIO never loses committed WAL entries across recovery" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        // Inject EIO at every write/sync edge inside compact_log_with_snapshot (slots 2, 1, 0, wal).
+        for fail_edge in 1u64..12u64 {
+            let dir: str = "/compact_eio_$fail_edge"
+            let (store, _) = sanguine_store.LocalStore.open(dir)?
+            let log: Vec<sanguine_raft.LogEntry> = [
+                make_entry(1u64, 1u64, "create-bucket"),
+                make_entry(2u64, 1u64, "put-churn-c0-v1"),
+                make_entry(3u64, 1u64, "put-churn-c1-v1"),
+                make_entry(4u64, 1u64, "put-churn-c0-v2"),
+            ]
+            store.persist_log(log, 1u64)?
+
+            let snap: sanguine_raft.Snapshot = sanguine_raft.Snapshot {
+                last_included_index: 2u64,
+                last_included_term: 1u64,
+                data: std.bytes.of_str("snap-at-2"),
+            }
+            let tail: Vec<sanguine_raft.LogEntry> = [
+                make_entry(3u64, 1u64, "put-churn-c1-v1"),
+                make_entry(4u64, 1u64, "put-churn-c0-v2"),
+            ]
+
+            std.sim.Disk.faults(std.sim.SimFsFaults {
+                eio_at: fail_edge,
+                space: 0u64,
+                drop_dirty_on_sync_eio: true,
+                subsector_tear: true,
+            })
+            let _ = try {
+                store.save_snapshot_and_compact(snap.clone(), tail.clone())?
+                true
+            } catch {
+                err => catch_store_err_false(err),
+            }
+
+            // Clear disk fault, simulate reopen (or subsequent append + crash), and assert
+            // all committed entries 3 & 4 remain recoverable (never wiped by seq mismatch).
+            std.sim.Disk.faults(std.sim.SimFsFaults {
+                eio_at: 0u64,
+                space: 0u64,
+                drop_dirty_on_sync_eio: false,
+                subsector_tear: false,
+            })
+            let (_, rec) = sanguine_store.LocalStore.open(dir)?
+            if rec.snapshot is .Some(rs) {
+                assert rs.last_included_index == 2u64
+                assert rec.log == tail
+            } else {
+                assert rec.log == log
+            }
+        }
+    }
+}
+
+priv fn assert_wal_bitrot_fails_closed_at(
+    data_dir: str,
+    wal_p: str,
+    clean_wal: [u8],
+    expected_log: Vec<sanguine_raft.LogEntry>,
+    off: u64,
+) needs { std.sys.Fs } fails { sanguine_store.StoreError, std.sys.IoError } {
+    let bad: Vec<u8> = clean_wal.to_vec()
+    bad[off] = bad[off] ^ 0x01u8
+    std.sys.Fs.write(wal_p, bad.clone())?
+
+    // Slot 0 MUST fail closed with CorruptLog and MUST NOT overwrite wal.bin!
+    let failed_corrupt: bool = try {
+        let _ = sanguine_store.LocalStore.open_group_slot(data_dir, 0u64, 0u8)?
+        false
+    } catch {
+        sanguine_store.StoreError.CorruptLog => true,
+        sanguine_store.StoreError.Io(_) => false,
+        sanguine_store.StoreError.CorruptHardState => false,
+        sanguine_store.StoreError.InvalidDigest => false,
+        sanguine_store.StoreError.BlobNotFound => false,
+        sanguine_store.StoreError.CorruptBlob => false,
+        sanguine_store.StoreError.DigestMismatch => false,
+    }
+    assert failed_corrupt
+    assert std.sys.Fs.read(wal_p)? == bad
+
+    // Once transient bitrot heals, retry recovers 100% of committed entries.
+    std.sys.Fs.write(wal_p, clean_wal.to_vec())?
+    let (_, rec) = sanguine_store.LocalStore.open_group_slot(data_dir, 0u64, 1u8)?
+    assert rec.log == expected_log
+}
+
+test "bt1: transient read-path bitrot on wal.bin header, mid-file, or tail never wipes committed entries" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+    } {
+        let (store, _) = sanguine_store.LocalStore.open_group("/wal_rot", 0u64)?
+        let log: Vec<sanguine_raft.LogEntry> = [
+            make_entry(1u64, 4u64, "create-bucket"),
+            make_entry(2u64, 4u64, "put-churn-c1"),
+            make_entry(3u64, 4u64, "put-churn-c0"),
+        ]
+        store.persist_log(log, 1u64)?
+        let wal_p: str = "/wal_rot/raft/wal.bin"
+        let clean_wal: Vec<u8> = std.sys.Fs.read(wal_p)?
+        assert clean_wal.len() > 60u64
+
+        // Test 1-bit corruption at header (byte 0), mid-file (first record), and last record (tail).
+        assert_wal_bitrot_fails_closed_at("/wal_rot", wal_p, clean_wal.view_of(), log, 0u64)?
+        assert_wal_bitrot_fails_closed_at("/wal_rot", wal_p, clean_wal.view_of(), log, 28u64)?
+        assert_wal_bitrot_fails_closed_at("/wal_rot", wal_p, clean_wal.view_of(), log, clean_wal.len() - 2u64)?
+    }
+}
+
+test "bt1: partial 3-slot HardState and checkpoint mirror writes never regress on slot 0 reopen" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+    } {
+        let (s_old, _) = sanguine_store.LocalStore.open_group("/mirror_mono", 1u64)?
+        let hs_old: sanguine_raft.HardState = sanguine_raft.HardState { current_term: 4u64, voted_for: .None }
+        s_old.save_hard_state(hs_old)?
+        let log_old: Vec<sanguine_raft.LogEntry> = [make_entry(1u64, 4u64, "e1")]
+        s_old.compact_log(log_old)?
+
+        // Save primary (.bin) copies from the older state.
+        let hs_bin_old: Vec<u8> = std.sys.Fs.read("/mirror_mono/raft/groups/g1/hard_state.bin")?
+        let ck_bin_old: Vec<u8> = std.sys.Fs.read("/mirror_mono/raft/groups/g1/checkpoint.bin")?
+
+        // Advance HardState and checkpoint across all 3 slots, then simulate crash before slot 0 updated.
+        let hs_new: sanguine_raft.HardState = sanguine_raft.HardState { current_term: 5u64, voted_for: .Some(2u64) }
+        s_old.save_hard_state(hs_new)?
+        let log_new: Vec<sanguine_raft.LogEntry> = [
+            make_entry(1u64, 4u64, "e1"),
+            make_entry(2u64, 5u64, "e2-churn-c0"),
+        ]
+        s_old.compact_log(log_new)?
+
+        std.sys.Fs.write("/mirror_mono/raft/groups/g1/hard_state.bin", hs_bin_old)?
+        std.sys.Fs.write("/mirror_mono/raft/groups/g1/checkpoint.bin", ck_bin_old)?
+
+        // Slot 0 open MUST detect newer valid mirrors in .bak/.bak2, never regress, and repair slot 0.
+        let (_, rec) = sanguine_store.LocalStore.open_group_slot("/mirror_mono", 1u64, 0u8)?
+        assert rec.hard_state == hs_new
+        assert rec.checkpoint_seq == 2u64
+        assert rec.log == log_new
+    }
+}

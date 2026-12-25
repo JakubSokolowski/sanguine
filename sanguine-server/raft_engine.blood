@@ -6,32 +6,6 @@ priv const MAX_READ_BATCH: u64 = 64u64
 priv const LEADER_LEASE_NS: u64 = 100_000_000u64
 priv const LEASE_MAX_TICK_STALL_NS: u64 = 150_000_000u64
 
-pub struct LeaderLeaseTracker {
-    round_seq: u64,
-    round_term: u64,
-    round_start_ns: u64,
-    round_acks: Set<u64>,
-    lease_until_ns: u64,
-}
-
-pub fn LeaderLeaseTracker.new() -> LeaderLeaseTracker {
-    LeaderLeaseTracker {
-        round_seq: 0u64,
-        round_term: 0u64,
-        round_start_ns: 0u64,
-        round_acks: Set.new(),
-        lease_until_ns: 0u64,
-    }
-}
-
-pub fn LeaderLeaseTracker.invalidate(mut lt: LeaderLeaseTracker) {
-    lt.round_seq = 0u64
-    lt.round_term = 0u64
-    lt.round_start_ns = 0u64
-    lt.round_acks = Set.new()
-    lt.lease_until_ns = 0u64
-}
-
 priv fn make_raft_config(raft_id: u64) -> sanguine.raft.Config {
     sanguine.raft.Config {
         id: raft_id,
@@ -40,6 +14,7 @@ priv fn make_raft_config(raft_id: u64) -> sanguine.raft.Config {
         heartbeat_interval: 1u64,
         max_entries_per_append: 256u64,
         max_snapshot_chunk_bytes: 262_144u64,
+        report_persist: true,
         bugs: sanguine.raft.Bugs.none(),
     }
 }
@@ -1192,7 +1167,7 @@ pub linear struct RaftGroupRuntime {
     shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
     dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
-    lease: LeaderLeaseTracker,
+    lease: sanguine.raft.LeaderLease,
     store: sanguine.store.Local,
     wal_fd: Option<std.os.Fd>,
     meta_kv: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>>>,
@@ -1249,7 +1224,7 @@ pub fn RaftGroupRuntime.sync_fast_read_until(mut rt: RaftGroupRuntime, needs_reo
     if rt.raft.config.is_single_voter(rt.raft.node_config.id) {
         set_fast_read_until(rt.fast_read_until_ns, std.u64.MAX)
     } else {
-        set_fast_read_until(rt.fast_read_until_ns, rt.lease.lease_until_ns)
+        set_fast_read_until(rt.fast_read_until_ns, rt.lease.valid_until_ns())
     }
 }
 
@@ -1479,15 +1454,23 @@ pub fn RaftGroupRuntime.release(move rt: RaftGroupRuntime) needs { std.sys.Fs } 
     std.sync.Shared.release_atomic<bool>(move shutdown)
 }
 
-// Phase 1 of `process_step_output`: persist HardState, incoming InstallSnapshot, or WAL fail-closed.
-// Returns `.Ok(installed_snap_opt)` on success, or `.Err(needs_reopen)` after rollback.
-pub fn RaftGroupRuntime.persist_step_durable(
+priv fn RaftGroupRuntime.send_group_envelopes(rt: RaftGroupRuntime, move msgs: Vec<sanguine.raft.Envelope>) {
+    if msgs.is_empty() {
+        return
+    }
+    for env in mut msgs {
+        env.group_id = rt.group_id
+    }
+    send_envelopes_to_peers(rt.peers_out, rt.meta, rt.dyn_out, move msgs)
+}
+
+// Makes the `HardState`, then the installed snapshot or the log suffix of `out` durable with
+// `SyncMode.Stable`. Returns `false` on the first failure (the caller must reopen from disk).
+priv fn RaftGroupRuntime.write_step_durable(
     mut rt: RaftGroupRuntime,
     out: sanguine.raft.StepOutput,
-) -> Result<Option<(u64, Vec<u8>)>, bool> needs { std.sys.Fs, std.sys.Stdio } {
-    let persist_ok: bool = true
-    let installed_snap_opt: Option<(u64, Vec<u8>)> = .None
-
+    mut installed_snap_opt: Option<(u64, Vec<u8>)>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if out.persist_hard_state is .Some(hs) {
         let hs_ok: bool = try {
             rt.store.save_hard_state(hs)?
@@ -1499,66 +1482,77 @@ pub fn RaftGroupRuntime.persist_step_durable(
             },
         }
         if !hs_ok {
-            persist_ok = false
+            return false
         }
     }
-
-    if persist_ok {
-        if out.install_snapshot is .Some(snap) {
-            rt.invalidate_lease()
-            close_wal_fd(mut rt.wal_fd)
-            if validate_snapshot_payload(snap.data.view_of()) {
-                let snap_ok: bool = try {
-                    rt.store.save_snapshot_and_compact_with_fd(mut rt.wal_fd, snap, rt.raft.log)?
-                    true
-                } catch {
-                    err => {
-                        std.sys.Stdio.eprintln("sanguine: fail-closed InstallSnapshot persist error: $err")
-                        false
-                    },
-                }
-                if snap_ok {
-                    installed_snap_opt = .Some((snap.last_included_index, snap.data.clone()))
-                    rt.snapshots_installed += 1u64
-                } else {
-                    persist_ok = false
-                }
-            } else {
-                std.sys.Stdio.eprintln("sanguine: rejecting corrupt InstallSnapshot payload")
-                persist_ok = false
-            }
-        } else if out.persist_log_from is .Some(from_idx) {
-            let log_ok: bool = try {
-                rt.store.persist_log_with_fd(mut rt.wal_fd, rt.raft.log, from_idx)?
-                true
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("sanguine: fail-closed WAL persist error: $err")
-                    false
-                },
-            }
-            if !log_ok {
-                persist_ok = false
-            }
-        }
-    }
-
-    if !persist_ok {
+    if out.install_snapshot is .Some(snap) {
         rt.invalidate_lease()
         close_wal_fd(mut rt.wal_fd)
-        abort_all_pending_writes(mut rt.pending_writes, .Unavailable)
-        abort_all_pending_configs(mut rt.pending_configs, .Unavailable)
-        abort_all_pending_reads(mut rt.pending_reads, .Unavailable)
-        if rt.try_reopen("reopen") {
-            return .Err(false)
+        if !validate_snapshot_payload(snap.data.view_of()) {
+            std.sys.Stdio.eprintln("sanguine: rejecting corrupt InstallSnapshot payload")
+            return false
         }
-        return .Err(true)
+        let snap_ok: bool = try {
+            rt.store.save_snapshot_and_compact_with_fd(mut rt.wal_fd, snap, rt.raft.log)?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: fail-closed InstallSnapshot persist error: $err")
+                false
+            },
+        }
+        if snap_ok {
+            installed_snap_opt = .Some((snap.last_included_index, snap.data.clone()))
+            rt.snapshots_installed += 1u64
+        }
+        return snap_ok
     }
-    .Ok(move installed_snap_opt)
+    if out.persist_log_from is .Some(from_idx) {
+        return try {
+            rt.store.persist_log_with_fd(mut rt.wal_fd, rt.raft.log, from_idx)?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: fail-closed WAL persist error: $err")
+                false
+            },
+        }
+    }
+    true
 }
 
-// Phase 2: apply an installed Raft snapshot into the primary `DiskMetaStore` and reload catalog.
-// Returns `.Ok(())` on success, or `.Err(needs_reopen)` after fail-closed rollback.
+// Phase 1 of `process_step_output`: persist HardState, incoming InstallSnapshot, or WAL fail-closed.
+// Returns `.Ok(installed_snap_opt)` on success, or `.Err(needs_reopen)` after rollback.
+//
+// Leader WAL pipelining: followers start replicating while this node syncs its own WAL. Their acks
+// wait in this actor's inbox until the write has succeeded, and commit additionally requires
+// `on_persisted`. If the write fails, the reopen discards this incarnation (follower role, no lease,
+// pending requests failed), so late acks are ignored.
+priv fn RaftGroupRuntime.persist_step_durable(
+    mut rt: RaftGroupRuntime,
+    mut out: sanguine.raft.StepOutput,
+) -> Result<Option<(u64, Vec<u8>)>, bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let installed_snap_opt: Option<(u64, Vec<u8>)> = .None
+    loop {
+        let early: Vec<sanguine.raft.Envelope> =
+            rt.lease.dispatch_before_persist(rt.raft, mut out, std.sys.Clock.now())
+        rt.send_group_envelopes(move early)
+
+        let point: sanguine.raft.PersistPoint = rt.raft.persist_point()
+        if !rt.write_step_durable(out, mut installed_snap_opt) {
+            rt.invalidate_lease()
+            close_wal_fd(mut rt.wal_fd)
+            abort_all_pending_writes(mut rt.pending_writes, .Unavailable)
+            abort_all_pending_configs(mut rt.pending_configs, .Unavailable)
+            abort_all_pending_reads(mut rt.pending_reads, .Unavailable)
+            return .Err(!rt.try_reopen("reopen"))
+        }
+        if !rt.raft.on_persisted(point, mut out) {
+            return .Ok(move installed_snap_opt)
+        }
+    }
+}
+
 pub fn RaftGroupRuntime.install_snapshot_into_meta(
     mut rt: RaftGroupRuntime,
     snap_idx: u64,
@@ -1620,37 +1614,6 @@ pub fn RaftGroupRuntime.install_snapshot_into_meta(
         eng_slot = move new_eng
     })
     .Ok(())
-}
-
-pub fn RaftGroupRuntime.track_leader_lease_round(
-    mut rt: RaftGroupRuntime,
-    msgs: Vec<sanguine.raft.Envelope>,
-) needs { std.sys.Clock } {
-    if rt.raft.role != .Leader
-        || rt.raft.config.is_joint()
-        || rt.raft.is_transferring_leader()
-        || rt.raft.config.is_single_voter(rt.raft.node_config.id)
-    {
-        return
-    }
-    let max_ae_seq: u64 = 0u64
-    for env in msgs {
-        if env.msg is .AppendEntries { term, read_seq, .. } {
-            if term == rt.raft.current_term && read_seq > max_ae_seq {
-                max_ae_seq = read_seq
-            }
-        }
-    }
-    if max_ae_seq > 0u64 && (rt.raft.current_term != rt.lease.round_term || max_ae_seq > rt.lease.round_seq) {
-        let send_now: u64 = std.sys.Clock.now()
-        rt.lease.round_term = rt.raft.current_term
-        rt.lease.round_seq = max_ae_seq
-        rt.lease.round_start_ns = send_now
-        rt.lease.round_acks = Set.new()
-        if rt.raft.config.contains_voter(rt.raft.node_config.id) {
-            let _ = rt.lease.round_acks.insert(rt.raft.node_config.id)
-        }
-    }
 }
 
 pub fn RaftGroupRuntime.flush_meta_apply_batch(
@@ -2219,8 +2182,9 @@ pub fn RaftGroupRuntime.maybe_compact_snapshot(
 }
 
 // Processes a `StepOutput` fail-closed:
-// Persists `HardState`, incoming `InstallSnapshot`, and WAL with `SyncMode.Stable` BEFORE
-// sending RPCs or applying state. Returns `true` (`needs_reopen`) if rollback reopen fails.
+// Persists `HardState`, incoming `InstallSnapshot`, and WAL with `SyncMode.Stable` BEFORE applying
+// state or sending any RPC other than the leader `AppendEntries` that `LeaderLease` clears for
+// pipelining. Returns `true` (`needs_reopen`) if rollback reopen fails.
 pub fn RaftGroupRuntime.process_step_output(
     mut rt: RaftGroupRuntime,
     move out: sanguine.raft.StepOutput,
@@ -2228,7 +2192,7 @@ pub fn RaftGroupRuntime.process_step_output(
     if rt.raft.role != .Leader || rt.raft.config.is_joint() || rt.raft.is_transferring_leader() {
         rt.invalidate_lease()
     }
-    let installed_snap_opt: Option<(u64, Vec<u8>)> = match rt.persist_step_durable(out) {
+    let installed_snap_opt: Option<(u64, Vec<u8>)> = match rt.persist_step_durable(mut out) {
         .Ok(opt) => move opt,
         .Err(nr) => return nr,
     }
@@ -2238,9 +2202,9 @@ pub fn RaftGroupRuntime.process_step_output(
         }
     }
 
-    rt.track_leader_lease_round(out.messages)
-    sanguine.raft.stamp_group_output(rt.group_id, mut out)
-    send_envelopes_to_peers(rt.peers_out, rt.meta, rt.dyn_out, move out.messages)
+    let rest: Vec<sanguine.raft.Envelope> =
+        rt.lease.dispatch_after_persist(rt.raft, mut out, std.sys.Clock.now())
+    rt.send_group_envelopes(move rest)
 
     if rt.raft.joint_configs_committed > rt.prev_joint_committed {
         let delta: u64 = rt.raft.joint_configs_committed - rt.prev_joint_committed
@@ -2559,23 +2523,7 @@ pub fn RaftGroupRuntime.handle_recv_envelope(
     }
     let out: sanguine.raft.StepOutput = rt.raft.step(move env)
     if ack_info is .Some((aterm, aseq)) {
-        if rt.raft.role == .Leader
-            && !rt.raft.config.is_joint()
-            && !rt.raft.is_transferring_leader()
-            && aterm == rt.raft.current_term
-            && aterm == rt.lease.round_term
-            && rt.lease.round_seq > 0u64
-            && aseq >= rt.lease.round_seq
-            && rt.raft.config.contains_voter(ack_from)
-        {
-            let _ = rt.lease.round_acks.insert(ack_from)
-            if rt.raft.config.has_quorum(rt.lease.round_acks, rt.raft.node_config.bugs) {
-                let cand: u64 = rt.lease.round_start_ns + LEADER_LEASE_NS
-                if cand > rt.lease.lease_until_ns {
-                    rt.lease.lease_until_ns = cand
-                }
-            }
-        }
+        rt.lease.record_ack(rt.raft, ack_from, aterm, aseq, LEADER_LEASE_NS)
     }
     rt.process_step_output(move out)
 }
@@ -2830,7 +2778,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         shard_epoch: move shard_epoch,
         dyn_shards: move dyn_shards,
         shutdown: move shutdown,
-        lease: LeaderLeaseTracker.new(),
+        lease: sanguine.raft.LeaderLease.new(),
         store: move store,
         wal_fd: .None,
         meta_kv: move meta_kv,

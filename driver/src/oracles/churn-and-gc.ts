@@ -15,9 +15,29 @@ import { buildPayload } from "../payload";
 
 let churnSeq = 0;
 let gcRaceSeq = 0;
+let churnPinReady = false;
 
 export async function doChurnAndCompactionBurst(): Promise<void> {
   const writer = pickNode();
+  // Keep 1 live pinned blob in the pack segment so GC cannot rely on empty-segment unlink
+  // (`seg_live == 0`) and must actually compact partial-churn segments.
+  if (!churnPinReady) {
+    try {
+      await writer.client.send(
+        new PutObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: "churn/pin-live.dat",
+          Body: "pack-compaction-pin-live-sentinel",
+          ContentType: "text/plain",
+        }),
+        { abortSignal: abortSignal() }
+      );
+      churnPinReady = true;
+    } catch (err) {
+      assertAllowedHttpStatus("PutObject(churn-pin)", writer, httpStatusOf(err), err);
+    }
+  }
+
   const burstOps = 10 + savescum.randomInt(6);
   let lastKey = "churn/c0.dat";
   let lastPayload = "";
@@ -27,7 +47,9 @@ export async function doChurnAndCompactionBurst(): Promise<void> {
   for (let i = 0; i < burstOps; i++) {
     churnSeq += 1;
     const key = `churn/c${i % 2}.dat`;
-    const payload = buildPayload(key, churnSeq, 2 + (churnSeq % 4));
+    // Larger (~24-40 KiB) churn payloads exercise real pack-segment space growth across rounds
+    // while staying well inside SaveScum's per-round instruction budget.
+    const payload = buildPayload(key, churnSeq, 240 + (churnSeq % 160));
     const expectedEtag = md5Etag(payload);
     try {
       const res = await writer.client.send(

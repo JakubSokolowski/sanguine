@@ -43,6 +43,7 @@ export function buildSigV4Headers(opts: {
   secretKey?: string;
   sessionToken?: string;
   extraHeaders?: Record<string, string>;
+  omitFromSignedHeaders?: string[];
 }): Record<string, string> {
   const ak = opts.accessKey ?? ACCESS_KEY;
   const sk = opts.secretKey ?? SECRET_KEY;
@@ -64,7 +65,10 @@ export function buildSigV4Headers(opts: {
       lowerMap[k.toLowerCase()] = v.trim();
     }
   }
-  const sortedKeys = Object.keys(lowerMap).sort();
+  const omitSet = new Set((opts.omitFromSignedHeaders ?? []).map((h) => h.toLowerCase()));
+  const sortedKeys = Object.keys(lowerMap)
+    .filter((k) => !omitSet.has(k))
+    .sort();
   const canonHdrs = sortedKeys.map((k) => `${k}:${lowerMap[k]}\n`).join("");
   const signedHdrs = sortedKeys.join(";");
   const canonReq = `${opts.method}\n${canonUri}\n${canonQuery}\n${canonHdrs}\n${signedHdrs}\n${payloadHash}`;

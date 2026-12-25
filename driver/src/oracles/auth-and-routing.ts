@@ -125,6 +125,63 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
     });
     if (body === SENTINEL_BODY) savescum.reachable("s3_vhost_get_ok");
   }
+
+  // 6. Adversarial SigV4 completeness: valid HMAC signature omitting `host` from SignedHeaders
+  //    MUST be rejected with 403.
+  const noHostHdrs = buildSigV4Headers({
+    method: "GET",
+    path,
+    hostHeader: node.hostHeader,
+    date: new Date(),
+    omitFromSignedHeaders: ["host"],
+  });
+  const noHostRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: path,
+    headers: noHostHdrs,
+  });
+  if (noHostRes !== null && noHostRes.status !== 503) {
+    const txt = noHostRes.body.toString("utf8");
+    if (!txt.includes("RequestTimeTooSkewed")) {
+      savescum.always("s3_sigv4_requires_host_signed", noHostRes.status === 403, {
+        node: node.nodeId,
+        status: noHostRes.status,
+        body: txt.slice(0, 120),
+      });
+      if (noHostRes.status === 403) savescum.reachable("s3_sigv4_unsigned_host_403");
+    }
+  }
+
+  // 7. Adversarial SigV4 completeness: valid HMAC signature with an unsigned `x-amz-*` header
+  //    injected on the wire (omitted from SignedHeaders) MUST be rejected with 403.
+  const unsignedAmzHdrs = buildSigV4Headers({
+    method: "GET",
+    path,
+    hostHeader: node.hostHeader,
+    date: new Date(),
+    extraHeaders: { "x-amz-meta-injected": "unsigned-evil" },
+    omitFromSignedHeaders: ["x-amz-meta-injected"],
+  });
+  const unsignedAmzRes = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: path,
+    headers: unsignedAmzHdrs,
+  });
+  if (unsignedAmzRes !== null && unsignedAmzRes.status !== 503) {
+    const txt = unsignedAmzRes.body.toString("utf8");
+    if (!txt.includes("RequestTimeTooSkewed")) {
+      savescum.always("s3_sigv4_requires_amz_headers_signed", unsignedAmzRes.status === 403, {
+        node: node.nodeId,
+        status: unsignedAmzRes.status,
+        body: txt.slice(0, 120),
+      });
+      if (unsignedAmzRes.status === 403) savescum.reachable("s3_sigv4_unsigned_amz_403");
+    }
+  }
 }
 
 export async function doSigV4PresignedTamperGauntlet(): Promise<void> {

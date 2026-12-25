@@ -1,6 +1,7 @@
 import { S3Client } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { ACCESS_KEY, REGION, SECRET_KEY, endpoints } from "./config";
+import { RawNetHttpHandler } from "./http-raw";
 
 export interface NodeTarget {
   index: number;
@@ -18,6 +19,7 @@ export function makeClient(endpoint: string): S3Client {
     region: REGION,
     forcePathStyle: true,
     maxAttempts: 1,
+    requestHandler: new RawNetHttpHandler(),
     credentials: {
       accessKeyId: ACCESS_KEY,
       secretAccessKey: SECRET_KEY,

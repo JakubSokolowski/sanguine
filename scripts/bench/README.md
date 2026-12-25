@@ -1,6 +1,16 @@
-# Sanguine S3 Benchmarks
+# Sanguine S3 Benchmark Suite
 
-Reproducible S3 benchmark harness using [MinIO `warp`](https://github.com/minio/warp) for head-to-head comparisons between Sanguine (`--release`) and RustFS on the same hardware.
+Comprehensive, reproducible S3 benchmark suite comparing **Sanguine** (`--release`, 1-node, 4-drive JBOD, 3-node EC `2+1`, and 3-node Replicated) against **RustFS** and **MinIO** across throughput, tail latency (including TTFB & coordinated-omission-free open-loop latency), memory/CPU efficiency, storage amplification, strict linearizable CAS contention, and live fault-injection / degraded-cluster resilience.
+
+## Components
+
+| Script / File | Purpose |
+|---|---|
+| `scripts/bench/run_bench.py` | Main MinIO `warp` runner (Sanguine / RustFS / MinIO, 1-node / JBOD4 / 3-node, JSON/CSV/Markdown export, RSS/CPU/storage-amplification sampling, `--autoterm`, `--ratchet-pct`, `--update-baseline`) |
+| `scripts/bench/cas_bench.py` | Conditional CAS contention (`If-None-Match: *` Iceberg/Delta commits + `If-Match: <etag>` counter with linearizability oracle), coordinated-omission-free open-loop Poisson GET latency (`p50`/`p95`/`p99`/`p99.9`), and hierarchical Data Lake `ListObjectsV2` scale (`prefix` + `delimiter=/`) |
+| `scripts/bench/degraded_bench.py` | Live fault-injection & resilience suite: follower `SIGKILL` + degraded EC reconstruction + healing MTTR, leader `SIGKILL` failover MTTR & linearizability, live online `3 -> 4 -> 3` Raft §6 Joint Consensus membership rotation, GC churn reclamation, and 4-drive single-drive loss comparison |
+| `scripts/bench/docker-compose.bench.yml` | Standardized container benchmark topologies with pinned CPU/RAM budgets (`--profile sanguine`, `--profile rustfs`, `--profile minio`) |
+| `sanguine-core/core_bench.blood` | `blood bench` micro-benchmarks for pure `GF(2^8)` Reed-Solomon EC (`2+1`, `4+2` encode/decode), slicing-by-8 `CRC32C`/`CRC64NVME`, streaming `MD5`, and `SHA-256` |
 
 ## Prerequisites
 
@@ -10,48 +20,58 @@ Reproducible S3 benchmark harness using [MinIO `warp`](https://github.com/minio/
    ```
 2. Install MinIO `warp`:
    ```sh
-   go install github.com/minio/warp@v1.8.2
+   go install github.com/minio/warp@latest
    ```
-3. (Optional, for head-to-head comparison) Download or install a native `rustfs` release binary and pass `--rustfs-bin /path/to/rustfs`.
+3. (Optional, for head-to-head comparison) Provide native `rustfs` (`--rustfs-bin`) and `minio` (`--minio-bin`) binaries, or use `docker-compose.bench.yml`.
 
-## Workloads
+## Workload Presets (`run_bench.py --suite <preset>`)
 
-| Workload | `warp` Command | Size | Concurrency | Prep Objects | Duration | Focus |
-|---|---|---:|---:|---:|---:|---|
-| `put-4k` | `put` | 4 KiB | 16 | — | 15s | Small-object write IOPS, SigV4, fsync/WAL overhead |
-| `get-4k` | `get` | 4 KiB | 16 | 400 | 15s | Small-object read IOPS, tail latency, blob read + verify |
-| `put-1m` | `put` | 1 MiB | 16 | — | 15s | Large-object write streaming bandwidth |
-| `get-1m` | `get` | 1 MiB | 16 | 150 | 15s | Large-object read streaming bandwidth |
-| `stat-4k` | `stat` | 4 KiB | 16 | 400 | 15s | Pure metadata `HEAD` latency & IOPS |
-| `list-1k` | `list` | 1 KiB | 8 | 1000 (`max-keys=100`) | 15s | `ListObjectsV2` scan & XML serialization |
-| `mixed-64k` | `mixed` | 64 KiB | 16 | 250 | 20s | Realistic mixed (45% GET, 30% STAT, 15% PUT, 10% DEL) |
-| `put-64m` | `put` (`--disable-multipart`) | 64 MiB | 4 | — | 20s | M12.1 Streaming single-PUT (>32 MiB, 4 MiB chunks, bounded RSS) |
-| `get-64m` | `get` (`--disable-multipart`) | 64 MiB | 4 | 8 | 20s | M12.1 Streaming full GET on 64 MiB chunked objects |
-| `range-64m` | `get` (`--range-size 256KiB`) | 64 MiB | 8 | 8 | 15s | M12.1 Random 256 KiB Range GET across 64 MiB chunked objects |
-| `multipart-64m` | `multipart-put` | 64 MiB (8×8 MiB) | 2×4 | — | 20s | M12.1 Streaming chunked `UploadPart` + `CompleteMultipartUpload` |
-| `list-5k` | `list` | 1 KiB | 8 | 5000 (`max-keys=100`) | 15s | M12.3 Large-namespace `pkg/kv` paginated `ListObjectsV2` |
-| `list-versions-4k` | `list` (`--versions 2`) | 1 KiB | 8 | 2000×2 (`max-keys=100`) | 15s | M12.3 Versioned `pkg/kv` paginated `ListObjectVersions` |
+- `default`: Core 7 workloads (`put-4k`, `get-4k`, `put-1m`, `get-1m`, `stat-4k`, `list-1k`, `mixed-64k`)
+- `small`: Concurrency sweep (`c=1, 8, 16, 32, 64` on 4 KiB PUT/GET) + 64 KiB PUT/GET + batch `DeleteObjects`
+- `large`: `16 MiB`, `64 MiB`, `128 MiB` single-PUT, full GET, random 256 KiB Range GET, and multipart uploads (`put-1g`/`get-1g` also available individually)
+- `realistic`: Multi-size read-heavy mix (`mixed-realistic`, `--obj.randsize <= 1 MiB`), `versioned-64k`, flexible `CRC32C` trailing-checksum PUT (`checksum-crc32c-1m`), `list-10k`, `list-versions-4k`, and `atomic-64k` overwrite atomicity
+- `jbod`: 4-drive local JBOD suite (`put-1m`, `get-1m`, `put-64m`, `get-64m`, `range-64m`, `mixed-64k`)
+- `head2head`: Full 20-workload head-to-head comparison suite across Sanguine, RustFS, and MinIO
 
-## Usage
+## Common Commands
 
 ```sh
-# Head-to-head single-node Sanguine vs RustFS (core suite)
-python3 scripts/bench/run_bench.py --targets sanguine,rustfs --out /tmp/sanguine-baseline
+# 1. Full 3-way single-node head-to-head (Sanguine vs RustFS vs MinIO)
+python3 scripts/bench/run_bench.py \
+  --targets sanguine,rustfs,minio \
+  --suite head2head \
+  --out /tmp/sanguine-h2h
 
-# M12 streaming (>32 MiB) & on-disk pkg/kv listing comparison vs RustFS
-python3 scripts/bench/run_bench.py --targets sanguine,rustfs --suite m12 --out /tmp/sanguine-m12
+# 2. 4-drive local JBOD 3-way comparison
+python3 scripts/bench/run_bench.py \
+  --targets sanguine-jbod4,rustfs-jbod4,minio-jbod4 \
+  --suite jbod \
+  --out /tmp/sanguine-jbod4
 
-# M12.2 4-drive JBOD comparison (DATA_DIRS vs RustFS 4-volume)
-python3 scripts/bench/run_bench.py --targets sanguine-jbod4,rustfs-jbod4 --suite jbod --out /tmp/sanguine-jbod4
+# 3. Multi-node Sanguine EC (2+1) vs Replicated (W=2)
+python3 scripts/bench/run_bench.py \
+  --targets sanguine-3node,sanguine-3node-rep \
+  --suite default \
+  --out /tmp/sanguine-3node
 
-# Include 3-node Sanguine EC (2+1) cluster
-python3 scripts/bench/run_bench.py --targets sanguine,rustfs,sanguine-3node --out /tmp/sanguine-baseline
+# 4. CI Regression Ratchet Gate against benchmarks/baseline.json (fails non-zero if >15% regression)
+python3 scripts/bench/run_bench.py \
+  --targets sanguine \
+  --suite default \
+  --compare benchmarks/baseline.json \
+  --ratchet-pct 15.0
 
-# Quick subset while iterating on an optimization (with delta vs committed baseline)
-python3 scripts/bench/run_bench.py --targets sanguine --suite put-4k,get-4k,put-1m,get-1m --compare benchmarks/baseline.json --out /tmp/sanguine-after
+# 5. Conditional CAS Contention, Open-Loop Latency (No Coordinated Omission) & Listing Scale
+python3 scripts/bench/cas_bench.py \
+  --targets sanguine,rustfs,minio,sanguine-3node \
+  --list-keys 10000 \
+  --out /tmp/sanguine-cas
 
-# Compare raw warp recordings before vs after an optimization
-warp cmp /tmp/sanguine-baseline/sanguine_get-4k.json.zst /tmp/sanguine-after/sanguine_get-4k.json.zst
+# 6. Degraded-Cluster & Fault-Injection Resilience Suite
+python3 scripts/bench/degraded_bench.py --out /tmp/sanguine-degraded
+
+# 7. Pure Compute Kernel Micro-Benchmarks (RS EC GF(2^8), CRC32C, CRC64NVME, MD5, SHA-256)
+blood bench sanguine-core/core_bench.blood --samples 7 --min-ms 150
 ```
 
-Committed baseline numbers live in [`benchmarks/baseline.json`](../../benchmarks/baseline.json) and [`benchmarks/BASELINE.md`](../../benchmarks/BASELINE.md).
+See [`docs/benchmarks.md`](../../docs/benchmarks.md) for full methodology, S3 benchmarking best practices, durability-parity disclosures, and published results.

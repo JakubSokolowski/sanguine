@@ -2,6 +2,12 @@ namespace sanguine.server
 
 priv const STREAM_MAX_BUFFERED_BODY: u64 = 33_554_432u64 // 32 MiB cap for non-streaming buffered requests
 priv const STREAM_IDLE_TIMEOUT_NS: u64 = 15_000_000_000u64 // 15s idle keep-alive timeout
+priv const STREAM_REAP_INTERVAL_NS: u64 = 250_000_000u64
+// Bounds of one worker turn on a keep-alive connection; see `serve_connection_turn`.
+priv const KEEP_ALIVE_TURN_REQUESTS: u64 = 16u64
+priv const KEEP_ALIVE_TURN_NS: u64 = 2_000_000u64
+priv const KEEP_ALIVE_LINGER_SLICES: u64 = 4u64
+priv const KEEP_ALIVE_LINGER_SLICE_NS: u64 = 125_000u64
 priv const STREAM_LISTENER_TOKEN: u64 = 0u64
 priv const STREAM_WAKER_TOKEN: u64 = 1u64
 priv const STREAM_MAX_CONNS: u64 = 1024u64
@@ -21,6 +27,19 @@ priv fn clear_stream_waker(waker_box: std.sync.Shared<std.sync.Mutex<Option<std.
         })
     if move old is .Some(w) {
         w.release()
+    }
+}
+
+// Hands an idle keep-alive connection back to the reactor. One that cannot be queued is closed.
+priv fn return_conn_to_reactor(
+    return_tx: std.sync.Sink<ReturnedConn>,
+    reactor_waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    move conn: ReturnedConn,
+) needs { std.sys.Net } {
+    match return_tx.try_send(move conn) {
+        .Ok(_) => wake_stream_reactor(reactor_waker),
+        .Err(.Full { item }) => release_returned_conn(move item),
+        .Err(.Closed { item }) => release_returned_conn(move item),
     }
 }
 
@@ -387,16 +406,17 @@ priv fn compile_sanguine_router() -> http.Router fails { http.RouteConflict } {
     b.compile()?
 }
 
+// Serves one request. Returns the connection, with any pipelined bytes that follow the request, when
+// it can carry another one; otherwise the connection is closed.
 priv fn process_one_stream_job(
     h: RaftHandle,
+    meta: StaticNodeMeta,
     reactor: ReactorHandle,
     router: http.Router,
     move job: StreamConnJob,
-    return_tx: std.sync.Sink<ReturnedConn>,
-    reactor_waker: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
     chunk_size: u64,
     max_object_bytes: u64,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+) -> Option<ReturnedConn> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let StreamConnJob { fd, head, head_end, rx } = move job
     let keep_alive: bool = should_keep_alive(head)
     let is_head: bool = head.method == http.Method.Head
@@ -418,66 +438,49 @@ priv fn process_one_stream_job(
             defer { close_opt_poller(mut p_opt) }
             let _ = write_http_response_to_fd(fd, mut p_opt, http.Response.empty(417u16), is_head, false, h.shutdown)
             std.sys.Net.close_quiet(move fd)
-            return
+            return .None
         }
     }
 
     let rid: u32 = head_req.route_id()
-    let meta: StaticNodeMeta = std.sync.Shared.with<StaticNodeMeta, StaticNodeMeta>(h.static_meta, { m => m.clone() })
 
     // Path 1: Multi-GB Streaming Upload (`PutObject` / `UploadPart`) — O(chunk_size) RAM!
     if should_stream_upload(head_req, rid, chunk_size) {
-        let prefix: [u8] = if rx.len() > head_end {
-            rx.view_range(head_end, rx.len())
-        } else {
-            b""
-        }
         let reusable: bool = handle_streaming_upload(
             h,
             meta,
             fd,
             head_req,
-            prefix,
+            rx.view_range(head_end, rx.len()),
             chunk_size,
             max_object_bytes,
             keep_alive,
         )
-        if reusable && !is_shutdown(h.shutdown) {
-            match return_tx.try_send(ReturnedConn { fd: move fd, rx: std.bytes.Bytes.new() }) {
-                .Ok(_) => {
-                    wake_stream_reactor(reactor_waker)
-                    return
-                },
-                .Err(.Full { item }) => { release_returned_conn(move item); return },
-                .Err(.Closed { item }) => { release_returned_conn(move item); return },
-            }
-        }
-        std.sys.Net.close_quiet(move fd)
-        return
+        return keep_or_close(move fd, std.bytes.Bytes.new(), reusable, h.shutdown)
     }
 
-    // Path 2: Streaming Download (`GetObject` / `Range` / Multi-Range) — O(chunk_size) RAM!
+    // Path 2: a peer's blob or shard, received straight into its pack frame.
+    if rid == ROUTE_INTERNAL_BLOB_PUT
+        && !head.chunked
+        && !head.expect_continue
+        && head.content_length <= sanguine.store.PACK_MAX_BLOB_BYTES
+        && rx.len() <= head_end + head.content_length
+    {
+        let reusable: bool = handle_internal_blob_put(h, meta, fd, head_req, rx.view_range(head_end, rx.len()), keep_alive)
+        return keep_or_close(move fd, std.bytes.Bytes.new(), reusable, h.shutdown)
+    }
+
+    // Path 3: Streaming Download (`GetObject` / `Range` / Multi-Range) — O(chunk_size) RAM!
     if head.content_length == 0u64 && !head.chunked && should_stream_download(head_req, meta, rid) {
         let leftover: std.bytes.Bytes = std.bytes.Bytes.new()
         if rx.len() > head_end {
             leftover.push_bytes(rx.view_range(head_end, rx.len()))
         }
         let reusable: bool = handle_streaming_get_object(h, meta, fd, head_req, keep_alive)
-        if reusable && !is_shutdown(h.shutdown) {
-            match return_tx.try_send(ReturnedConn { fd: move fd, rx: move leftover }) {
-                .Ok(_) => {
-                    wake_stream_reactor(reactor_waker)
-                    return
-                },
-                .Err(.Full { item }) => { release_returned_conn(move item); return },
-                .Err(.Closed { item }) => { release_returned_conn(move item); return },
-            }
-        }
-        std.sys.Net.close_quiet(move fd)
-        return
+        return keep_or_close(move fd, move leftover, reusable, h.shutdown)
     }
 
-    // Path 3: Standard buffered request (`handle_worker_request` or inline `/_internal/raft`, `/healthz`, `/metrics`).
+    // Path 4: Standard buffered request (`handle_worker_request` or inline `/_internal/raft`, `/healthz`, `/metrics`).
     let p_opt: Option<std.sys.Poller> = .None
     defer { close_opt_poller(mut p_opt) }
     let (body_span, leftover) = match read_buffered_request_body(fd, mut p_opt, head, head_end, mut rx, h.shutdown) {
@@ -485,7 +488,7 @@ priv fn process_one_stream_job(
         .Err(status) => {
             let _ = write_http_response_to_fd(fd, mut p_opt, http.Response.empty(status), is_head, false, h.shutdown)
             std.sys.Net.close_quiet(move fd)
-            return
+            return .None
         },
     }
     let full_req: http.Request = build_routed_http_request(router, head, body_span, move rx)
@@ -495,17 +498,143 @@ priv fn process_one_stream_job(
         handle_worker_request(h, full_req)
     }
     let wrote_ok: bool = write_http_response_to_fd(fd, mut p_opt, resp, is_head, keep_alive, h.shutdown)
-    if wrote_ok && keep_alive && !is_shutdown(h.shutdown) {
-        match return_tx.try_send(ReturnedConn { fd: move fd, rx: move leftover }) {
-            .Ok(_) => {
-                wake_stream_reactor(reactor_waker)
-                return
-            },
-            .Err(.Full { item }) => { release_returned_conn(move item); return },
-            .Err(.Closed { item }) => { release_returned_conn(move item); return },
-        }
+    keep_or_close(move fd, move leftover, wrote_ok && keep_alive, h.shutdown)
+}
+
+priv fn keep_or_close(
+    move fd: std.os.Fd,
+    move leftover: std.bytes.Bytes,
+    reusable: bool,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Option<ReturnedConn> needs { std.sys.Net } {
+    if reusable && !is_shutdown(shutdown) {
+        return .Some(ReturnedConn { fd: move fd, rx: move leftover })
     }
     std.sys.Net.close_quiet(move fd)
+    .None
+}
+
+// What a worker knows after waiting for the next request on a connection it just answered.
+priv linear enum NextOnConn {
+    // A complete request of this worker's own tier.
+    Request(StreamConnJob),
+    // Nothing (complete) arrived in time, or the request belongs to another tier.
+    HandBack(ReturnedConn),
+    Closed,
+}
+
+// Waits up to `KEEP_ALIVE_LINGER_SLICES` short slices for the next request on `conn`, giving up as
+// soon as other work is queued for this worker. `poller` watches `conn` only while this function
+// waits: the descriptor is always deregistered before anyone else may use or close it.
+priv fn await_next_request(
+    mut poller: std.sys.Poller,
+    tier: u8,
+    split_tiers: bool,
+    queue: std.sync.Shared<std.sync.Channel<StreamConnJob>>,
+    move conn: ReturnedConn,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> NextOnConn needs { std.sys.Net, std.sys.Poll } {
+    let ReturnedConn { fd, rx } = move conn
+    let limits: http.ConnLimits = http.ConnLimits { max_head: http.MAX_HEAD, max_body: 0u64, max_headers: 64u64 }
+    let scan: u64 = 0u64
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(1u64)
+    for slice in 0u64..=KEEP_ALIVE_LINGER_SLICES {
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut rx, 8192u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        match got {
+            .Ok(0u64) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Closed
+            },
+            .Ok(_) => {
+                // The reactor answers malformed heads and serves `/healthz` and `/metrics`.
+                if http.next_head(rx.view_of(), mut scan, limits) is .Whole { head, end } {
+                    let from: u64 = head.target.off.to_u64()
+                    let raw_t: [u8] = rx.view_range(from, from + head.target.len.to_u64())
+                    let inline_route: bool = raw_t == b"/healthz" || raw_t == b"/metrics"
+                    if !inline_route && request_tier(split_tiers, raw_t, rx.view_range(0u64, end)) == tier {
+                        return .Request(StreamConnJob { fd: move fd, head, head_end: end, rx: move rx })
+                    }
+                }
+                break
+            },
+            .Err(err) => {
+                if err.kind != .WouldBlock {
+                    std.sys.Net.close_quiet(move fd)
+                    return .Closed
+                }
+            },
+        }
+        let queued: u64 = std.sync.Shared.with<std.sync.Channel<StreamConnJob>, u64>(queue, { ch => ch.len() })
+        if slice == KEEP_ALIVE_LINGER_SLICES || queued > 0u64 || is_shutdown(shutdown) {
+            break
+        }
+        events.clear()
+        let waited: bool = try {
+            std.sys.Poll.register_fd(
+                mut poller,
+                fd.borrow(),
+                std.sys.Token { raw: STREAM_LISTENER_TOKEN },
+                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            )?
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(KEEP_ALIVE_LINGER_SLICE_NS))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let removed: bool = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+        if !waited || !removed {
+            break
+        }
+    }
+    .HandBack(ReturnedConn { fd: move fd, rx: move rx })
+}
+
+// Serves `job` and then, for a bounded turn, further requests on the same connection, so a client
+// that sends its next request at once is not passed worker -> reactor -> worker every time.
+//
+// The turn ends after `KEEP_ALIVE_TURN_REQUESTS` requests or `KEEP_ALIVE_TURN_NS`, and at once when
+// other work waits in this worker's queue, so no connection can hold a worker while others starve.
+// Workers without a poller, and Raft RPC workers, serve exactly one request.
+priv fn serve_connection_turn(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    reactor: ReactorHandle,
+    router: http.Router,
+    move job: StreamConnJob,
+    mut poller_opt: Option<std.sys.Poller>,
+    tier: u8,
+    split_tiers: bool,
+    queue: std.sync.Shared<std.sync.Channel<StreamConnJob>>,
+    chunk_size: u64,
+    max_object_bytes: u64,
+) -> Option<ReturnedConn> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let turn_end_ns: u64 = std.sys.Clock.now() + KEEP_ALIVE_TURN_NS
+    let current: StreamConnJob = move job
+    let served: u64 = 0u64
+    loop {
+        served += 1u64
+        let .Some(conn) = process_one_stream_job(h, meta, reactor, router, move current, chunk_size, max_object_bytes) else {
+            return .None
+        }
+        // Bytes that already arrived are dispatched by the reactor.
+        if served == KEEP_ALIVE_TURN_REQUESTS || !conn.rx.is_empty() || std.sys.Clock.now() >= turn_end_ns {
+            return .Some(move conn)
+        }
+        let next: NextOnConn = if poller_opt is .Some(p) {
+            await_next_request(mut p, tier, split_tiers, queue, move conn, h.shutdown)
+        } else {
+            .HandBack(move conn)
+        }
+        match move next {
+            .Request(j) => { current = move j },
+            .HandBack(c) => return .Some(move c),
+            .Closed => return .None,
+        }
+    }
 }
 
 priv fn run_stream_worker_pool(
@@ -546,54 +675,21 @@ priv fn run_stream_worker_pool(
         })
     }
     let total_workers: u64 = n_direct + n_forwarded + n_internal + n_raft_rpc
+    let split_tiers: bool = n_raft_rpc > 0u64
     let worker_starts: Vec<StreamWorkerStart> = Vec.new_linear<StreamWorkerStart>()
-    for _ in 0u64..n_direct {
-        worker_starts.push_linear(StreamWorkerStart {
-            handle: handle.share(),
-            reactor: reactor.share(),
-            tier: 0u8,
-            return_tx: return_tx.share(),
-            reactor_waker: reactor_waker.share(),
-            shutdown: shutdown.share(),
-            chunk_size,
-            max_object_bytes,
-        })
-    }
-    for _ in 0u64..n_forwarded {
-        worker_starts.push_linear(StreamWorkerStart {
-            handle: handle.share(),
-            reactor: reactor.share(),
-            tier: 1u8,
-            return_tx: return_tx.share(),
-            reactor_waker: reactor_waker.share(),
-            shutdown: shutdown.share(),
-            chunk_size,
-            max_object_bytes,
-        })
-    }
-    for _ in 0u64..n_internal {
-        worker_starts.push_linear(StreamWorkerStart {
-            handle: handle.share(),
-            reactor: reactor.share(),
-            tier: 2u8,
-            return_tx: return_tx.share(),
-            reactor_waker: reactor_waker.share(),
-            shutdown: shutdown.share(),
-            chunk_size,
-            max_object_bytes,
-        })
-    }
-    for _ in 0u64..n_raft_rpc {
-        worker_starts.push_linear(StreamWorkerStart {
-            handle: handle.share(),
-            reactor: reactor.share(),
-            tier: 3u8,
-            return_tx: return_tx.share(),
-            reactor_waker: reactor_waker.share(),
-            shutdown: shutdown.share(),
-            chunk_size,
-            max_object_bytes,
-        })
+    for (tier, count) in [(0u8, n_direct), (1u8, n_forwarded), (2u8, n_internal), (3u8, n_raft_rpc)] {
+        for _ in 0u64..count {
+            worker_starts.push_linear(StreamWorkerStart {
+                handle: handle.share(),
+                reactor: reactor.share(),
+                tier,
+                return_tx: return_tx.share(),
+                reactor_waker: reactor_waker.share(),
+                shutdown: shutdown.share(),
+                chunk_size,
+                max_object_bytes,
+            })
+        }
     }
     let starts_box: std.sync.Shared<std.sync.Mutex<Vec<StreamWorkerStart>>> =
         std.sync.Shared.new_mutex<Vec<StreamWorkerStart>>(move worker_starts)
@@ -664,34 +760,41 @@ priv fn run_stream_worker_pool(
                             .None
                         },
                     }
+                    let wmeta: StaticNodeMeta = std.sync.Shared.with<StaticNodeMeta, StaticNodeMeta>(wh.static_meta, { m => m.clone() })
+                    let queue: std.sync.Shared<std.sync.Channel<StreamConnJob>> = match tier {
+                        3u8 => s_raft.share(),
+                        2u8 => s_int.share(),
+                        1u8 => s_fwd.share(),
+                        _ => s_dir.share(),
+                    }
+                    let linger_poller: Option<std.sys.Poller> = .None
+                    if tier != 3u8 {
+                        linger_poller = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+                    }
+                    defer {
+                        close_opt_poller(mut linger_poller)
+                        std.sync.Shared.release_with<std.sync.Channel<StreamConnJob>>(move queue, { move ch =>
+                            std.sync.Channel.close_drain<StreamConnJob>(move ch, { move j => release_stream_conn_job(move j) })
+                        })
+                    }
                     if router_opt is .Some(router) {
                         loop {
                             if is_shutdown(wsd) {
                                 break
                             }
-                            let got: Result<StreamConnJob, std.sync.RecvTimeoutError> = if tier == 3u8 {
+                            let got: Result<StreamConnJob, std.sync.RecvTimeoutError> =
                                 std.sync.Shared.with<std.sync.Channel<StreamConnJob>, Result<StreamConnJob, std.sync.RecvTimeoutError>>(
-                                    s_raft,
+                                    queue,
                                     { ch => ch.recv_timeout(20_000_000u64) },
                                 )
-                            } else if tier == 2u8 {
-                                std.sync.Shared.with<std.sync.Channel<StreamConnJob>, Result<StreamConnJob, std.sync.RecvTimeoutError>>(
-                                    s_int,
-                                    { ch => ch.recv_timeout(20_000_000u64) },
-                                )
-                            } else if tier == 1u8 {
-                                std.sync.Shared.with<std.sync.Channel<StreamConnJob>, Result<StreamConnJob, std.sync.RecvTimeoutError>>(
-                                    s_fwd,
-                                    { ch => ch.recv_timeout(20_000_000u64) },
-                                )
-                            } else {
-                                std.sync.Shared.with<std.sync.Channel<StreamConnJob>, Result<StreamConnJob, std.sync.RecvTimeoutError>>(
-                                    s_dir,
-                                    { ch => ch.recv_timeout(20_000_000u64) },
-                                )
-                            }
                             match move got {
-                                .Ok(job) => process_one_stream_job(wh, wr, router, move job, wret, wwaker, wcs, wmax),
+                                .Ok(job) => {
+                                    if serve_connection_turn(
+                                        wh, wmeta, wr, router, move job, mut linger_poller, tier, split_tiers, queue, wcs, wmax,
+                                    ) is .Some(conn) {
+                                        return_conn_to_reactor(wret, wwaker, move conn)
+                                    }
+                                },
                                 .Err(.Timeout) => (),
                                 .Err(.Closed) => break,
                             }
@@ -707,27 +810,29 @@ priv fn run_stream_worker_pool(
     }
 }
 
-priv fn take_slot_by_id(mut slots: Vec<ReactorConnSlot>, target_id: u64) -> Option<ReactorConnSlot> needs { std.sys.Net } {
-    let old: Vec<ReactorConnSlot> =
-        std.mem.replace<Vec<ReactorConnSlot>>(mut slots, Vec.new_linear<ReactorConnSlot>())
-    let found: Option<ReactorConnSlot> = .None
-    let kept: Vec<ReactorConnSlot> = Vec.new_linear<ReactorConnSlot>()
-    for sl in move old {
-        if sl.id == target_id {
-            match move found {
-                .None => { found = .Some(move sl) },
-                .Some(prev) => {
-                    found = .Some(move prev)
-                    kept.push_linear(move sl)
-                },
-            }
-        } else {
-            kept.push_linear(move sl)
+priv fn take_slot_by_id(mut slots: Vec<ReactorConnSlot>, target_id: u64) -> Option<ReactorConnSlot> {
+    for i in 0u64..slots.len() {
+        if slots[i].id == target_id {
+            return try { .Some(slots.swap_remove(i)?) } catch { NotFound { .. } => .None }
         }
     }
-    let prev: Vec<ReactorConnSlot> = std.mem.replace<Vec<ReactorConnSlot>>(mut slots, move kept)
-    prev.drain_with { move s => close_reactor_slot(move s) }
-    found
+    .None
+}
+
+// Closes connections whose idle deadline has passed.
+priv fn reap_idle_slots(mut poller: std.sys.Poller, mut slots: Vec<ReactorConnSlot>, now_ns: u64) needs { std.sys.Net, std.sys.Poll } {
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if now_ns < slots[i].deadline_ns {
+            i += 1u64
+            continue
+        }
+        let expired: Option<ReactorConnSlot> = try { .Some(slots.swap_remove(i)?) } catch { NotFound { .. } => .None }
+        if move expired is .Some(sl) {
+            let _ = try { std.sys.Poll.deregister_fd(mut poller, sl.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+            close_reactor_slot(move sl)
+        }
+    }
 }
 
 priv fn target_is_internal_raft(raw_t: [u8]) -> bool {
@@ -778,6 +883,22 @@ priv fn raw_head_has_forwarded_header(raw_head: [u8]) -> bool {
         }
     }
     false
+}
+
+// The worker queue a request belongs to: 3 Raft RPC, 2 other internal RPC, 1 forwarded by a peer,
+// 0 everything else.
+priv fn request_tier(split_tiers: bool, raw_target: [u8], raw_head: [u8]) -> u8 {
+    if !split_tiers {
+        0u8
+    } else if target_is_internal_raft(raw_target) {
+        3u8
+    } else if target_starts_with_internal(raw_target) {
+        2u8
+    } else if raw_head_has_forwarded_header(raw_head) {
+        1u8
+    } else {
+        0u8
+    }
 }
 
 priv fn try_dispatch_ready_slot(
@@ -841,17 +962,7 @@ priv fn try_dispatch_ready_slot(
             // Route to dedicated 4-tier DAG worker queue so S3 bursts queue cleanly without 503
             // shedding and /_internal/raft (Tier 3) can NEVER be starved or deadlocked behind
             // /_internal/shard/* (which waits on Raft commit) or /_internal/blob/* disk writes (Tier 2).
-            let tier: u8 = if !split_tiers {
-                0u8
-            } else if target_is_internal_raft(raw_t) {
-                3u8
-            } else if target_starts_with_internal(raw_t) {
-                2u8
-            } else if raw_head_has_forwarded_header(slot.rx.view_range(0u64, end)) {
-                1u8
-            } else {
-                0u8
-            }
+            let tier: u8 = request_tier(split_tiers, raw_t, slot.rx.view_range(0u64, end))
 
             let _ = try { std.sys.Poll.deregister_fd(mut poller, slot.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
             let ReactorConnSlot { id: _, fd, rx, scan: _, deadline_ns: _ } = move slot
@@ -884,6 +995,64 @@ priv fn try_dispatch_ready_slot(
     }
 }
 
+// Registers `fd` with the poller under a fresh id. Closes it and returns `.None` when that fails.
+priv fn watch_conn(
+    mut poller: std.sys.Poller,
+    mut next_id: u64,
+    move fd: std.os.Fd,
+    move rx: std.bytes.Bytes,
+) -> Option<ReactorConnSlot> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let id: u64 = next_id
+    next_id += 1u64
+    let watched: bool = try {
+        std.sys.Poll.register_fd(
+            mut poller,
+            fd.borrow(),
+            std.sys.Token { raw: id },
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !watched {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(ReactorConnSlot {
+        id,
+        fd: move fd,
+        rx: move rx,
+        scan: 0u64,
+        deadline_ns: std.sys.Clock.now() + STREAM_IDLE_TIMEOUT_NS,
+    })
+}
+
+// Accepts every pending connection.
+priv fn accept_ready_conns(
+    listener: std.os.Fd,
+    mut poller: std.sys.Poller,
+    mut slots: Vec<ReactorConnSlot>,
+    mut next_id: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let acc: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.accept_nonblocking(listener)?)
+        } catch {
+            err => .Err(err),
+        }
+        let .Ok(cfd) = move acc else { return }
+        let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        if slots.len() >= STREAM_MAX_CONNS {
+            std.sys.Net.close_quiet(move cfd)
+        } else if watch_conn(mut poller, mut next_id, move cfd, move rx) is .Some(sl) {
+            slots.push_linear(move sl)
+        }
+    }
+}
+
+// Watches idle connections, accepts new ones, and dispatches each complete request head to a worker
+// queue until shutdown. Returns `false` when it could not start.
 priv fn run_streaming_accept_reactor(
     move listener: std.os.Fd,
     reactor: ReactorHandle,
@@ -955,6 +1124,7 @@ priv fn run_streaming_accept_reactor(
 
     let next_id: u64 = 2u64
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(64u64)
+    let next_reap_ns: u64 = 0u64
 
     while !is_shutdown(shutdown) {
         // Re-register any keep-alive connections returned by workers.
@@ -965,30 +1135,7 @@ priv fn run_streaming_accept_reactor(
                         std.sys.Net.close_quiet(move fd)
                         continue
                     }
-                    let cid: u64 = next_id
-                    next_id += 1u64
-                    let reg_ok: bool = try {
-                        std.sys.Poll.register_fd(
-                            mut poller,
-                            fd.borrow(),
-                            std.sys.Token { raw: cid },
-                            std.sys.Interest.of(std.sys.InterestFlag.Readable),
-                        )?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                    if !reg_ok {
-                        std.sys.Net.close_quiet(move fd)
-                        continue
-                    }
-                    let sl: ReactorConnSlot = ReactorConnSlot {
-                        id: cid,
-                        fd: move fd,
-                        rx: move rx,
-                        scan: 0u64,
-                        deadline_ns: std.sys.Clock.now() + STREAM_IDLE_TIMEOUT_NS,
-                    }
+                    let .Some(sl) = watch_conn(mut poller, mut next_id, move fd, move rx) else { continue }
                     // If pipelined bytes are already buffered, try dispatching immediately!
                     if !sl.rx.is_empty() {
                         if try_dispatch_ready_slot(mut poller, reactor, router, direct_tx, fwd_tx, int_tx, raft_rpc_tx, split_tiers, move sl, shutdown) is .Some(rem) {
@@ -1018,46 +1165,7 @@ priv fn run_streaming_accept_reactor(
                 continue
             }
             if tok == STREAM_LISTENER_TOKEN {
-                loop {
-                    let acc: Result<std.os.Fd, std.sys.IoError> = try {
-                        .Ok(std.sys.Net.accept_nonblocking(listener)?)
-                    } catch {
-                        err => .Err(err),
-                    }
-                    match move acc {
-                        .Ok(cfd) => {
-                            if slots.len() >= STREAM_MAX_CONNS {
-                                std.sys.Net.close_quiet(move cfd)
-                                continue
-                            }
-                            let cid: u64 = next_id
-                            next_id += 1u64
-                            let reg_ok: bool = try {
-                                std.sys.Poll.register_fd(
-                                    mut poller,
-                                    cfd.borrow(),
-                                    std.sys.Token { raw: cid },
-                                    std.sys.Interest.of(std.sys.InterestFlag.Readable),
-                                )?
-                                true
-                            } catch {
-                                std.sys.IoError { .. } => false,
-                            }
-                            if reg_ok {
-                                slots.push_linear(ReactorConnSlot {
-                                    id: cid,
-                                    fd: move cfd,
-                                    rx: std.bytes.Bytes.with_capacity(4096u64),
-                                    scan: 0u64,
-                                    deadline_ns: std.sys.Clock.now() + STREAM_IDLE_TIMEOUT_NS,
-                                })
-                            } else {
-                                std.sys.Net.close_quiet(move cfd)
-                            }
-                        },
-                        .Err(_) => break,
-                    }
-                }
+                accept_ready_conns(listener, mut poller, mut slots, mut next_id)
                 continue
             }
 
@@ -1091,21 +1199,12 @@ priv fn run_streaming_accept_reactor(
             }
         }
 
-        // Reap idle expired connections.
+        // The idle limit is 15 s, so checking a few times per second is precise enough.
         let now_ns: u64 = std.sys.Clock.now()
-        let old_slots: Vec<ReactorConnSlot> =
-            std.mem.replace<Vec<ReactorConnSlot>>(mut slots, Vec.new_linear<ReactorConnSlot>())
-        let alive: Vec<ReactorConnSlot> = Vec.new_linear<ReactorConnSlot>()
-        for sl in move old_slots {
-            if now_ns >= sl.deadline_ns {
-                let _ = try { std.sys.Poll.deregister_fd(mut poller, sl.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
-                close_reactor_slot(move sl)
-            } else {
-                alive.push_linear(move sl)
-            }
+        if now_ns >= next_reap_ns {
+            next_reap_ns = now_ns + STREAM_REAP_INTERVAL_NS
+            reap_idle_slots(mut poller, mut slots, now_ns)
         }
-        let drop_empty: Vec<ReactorConnSlot> = std.mem.replace<Vec<ReactorConnSlot>>(mut slots, move alive)
-        drop_empty.drain_with { move sl => close_reactor_slot(move sl) }
     }
 
     true

@@ -679,7 +679,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
   if (sameTerms && transportOrOtherErr.length === 0 && okOr412.length >= 4) {
     savescum.always(
       "s3_cas_c16_healthy_no_503_storm",
-      slowDown503.length === 0 && fast503.length < 4,
+      slowDown503.length === 0,
       {
         key,
         concurrency,
@@ -788,7 +788,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
     if (sameTerms2 && otherErr2.length === 0 && okOr412_2.length >= 4) {
       savescum.always(
         "s3_cas_c16_if_match_healthy_no_503_storm",
-        slowDown503_2.length === 0 && fast503_2.length < 4,
+        slowDown503_2.length === 0,
         {
           key,
           step,

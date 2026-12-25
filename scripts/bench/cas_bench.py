@@ -55,6 +55,7 @@ def bench_cas_if_none_match(
     duplicate_winners = 0
     zero_winners = 0
     transient_503 = 0
+    slowdown_503 = 0
     unexpected_errors = 0
     readback_mismatches = 0
     total_attempts = 0
@@ -66,12 +67,12 @@ def bench_cas_if_none_match(
                 key = f"iceberg/metadata/v{r:06d}.metadata.json"
                 barrier = threading.Barrier(concurrency)
 
-                def _worker(wid: int) -> tuple[int, str, float]:
+                def _worker(wid: int) -> tuple[int, str, bytes, float]:
                     payload = f'{{"round":{r},"writer":{wid},"nonce":"{r}-{wid}"}}'.encode("utf-8")
                     barrier.wait()
                     ts = time.perf_counter()
                     try:
-                        st, _, _ = clients[wid].put_object(
+                        st, _, rbody = clients[wid].put_object(
                             bucket,
                             key,
                             payload,
@@ -79,14 +80,14 @@ def bench_cas_if_none_match(
                             retry_broken_pipe=False,
                         )
                     except Exception:
-                        st = -1
+                        st, rbody = -1, b""
                     dt_ms = (time.perf_counter() - ts) * 1000.0
-                    return (st, payload.decode("utf-8"), dt_ms)
+                    return (st, payload.decode("utf-8"), rbody, dt_ms)
 
                 futs = [pool.submit(_worker, w) for w in range(concurrency)]
                 winners: list[str] = []
                 for f in futs:
-                    st, body_str, dt_ms = f.result()
+                    st, body_str, rbody, dt_ms = f.result()
                     total_attempts += 1
                     latencies_ms.append(dt_ms)
                     if st in (200, 201):
@@ -95,6 +96,8 @@ def bench_cas_if_none_match(
                         pass
                     elif st == 503:
                         transient_503 += 1
+                        if b"SlowDown" in rbody:
+                            slowdown_503 += 1
                     else:
                         unexpected_errors += 1
 
@@ -126,6 +129,7 @@ def bench_cas_if_none_match(
         "zero_winners": zero_winners,
         "readback_mismatches": readback_mismatches,
         "transient_503": transient_503,
+        "slowdown_503": slowdown_503,
         "unexpected_errors": unexpected_errors,
         "linearizable": (duplicate_winners == 0 and readback_mismatches == 0),
         "latency": summarize_latencies_ms(latencies_ms),
@@ -516,7 +520,9 @@ def main() -> int:
             print(
                 f"        commits/s={r_inm['commits_s']}, attempts/s={r_inm['attempts_s']}, "
                 f"p50={r_inm['latency']['p50_ms']}ms, p99={r_inm['latency']['p99_ms']}ms, "
-                f"dup_winners={r_inm['duplicate_winners']}, linearizable={r_inm['linearizable']}",
+                f"dup_winners={r_inm['duplicate_winners']}, 503={r_inm['transient_503']} "
+                f"(slowdown={r_inm['slowdown_503']}), unexpected_errs={r_inm['unexpected_errors']}, "
+                f"linearizable={r_inm['linearizable']}",
                 flush=True,
             )
 
@@ -526,7 +532,8 @@ def main() -> int:
             )
             print(
                 f"        commits/s={r_im['commits_s']}, conflicts={r_im['conflicts']}, "
-                f"final={r_im['final_counter']}/{r_im['commits']}, lost_updates={r_im['lost_updates']}, "
+                f"errors={r_im['errors']}, final={r_im['final_counter']}/{r_im['commits']}, "
+                f"lost_updates={r_im['lost_updates']}, linearizable={r_im['linearizable']}, "
                 f"p99={r_im['commit_latency']['p99_ms']}ms",
                 flush=True,
             )

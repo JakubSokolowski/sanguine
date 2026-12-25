@@ -20,8 +20,8 @@ import { md5Etag, sha256Hex } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers } from "../sigv4";
 
-const M12_KV_BUCKET = "sanguine-m12-kv";
-let m12KvBucketReady = false;
+const STREAM_KV_BUCKET = "sanguine-stream-kv";
+let streamKvBucketReady = false;
 let streamSeq = 0;
 let jbodSeq = 0;
 let kvSeq = 0;
@@ -41,35 +41,35 @@ function makeDeterministicPayload(size: number, seed: number): Buffer {
   return buf;
 }
 
-async function ensureM12KvBucket(node: NodeTarget): Promise<boolean> {
-  if (m12KvBucketReady) return true;
+async function ensureStreamKvBucket(node: NodeTarget): Promise<boolean> {
+  if (streamKvBucketReady) return true;
   try {
-    await node.client.send(new CreateBucketCommand({ Bucket: M12_KV_BUCKET }), {
+    await node.client.send(new CreateBucketCommand({ Bucket: STREAM_KV_BUCKET }), {
       abortSignal: abortSignal(),
     });
   } catch (err) {
     const st = httpStatusOf(err);
-    assertAllowedHttpStatus("CreateBucket(m12-kv)", node, st, err);
+    assertAllowedHttpStatus("CreateBucket(stream-kv)", node, st, err);
     if (st !== 409) return false;
   }
   try {
     await node.client.send(
       new PutBucketVersioningCommand({
-        Bucket: M12_KV_BUCKET,
+        Bucket: STREAM_KV_BUCKET,
         VersioningConfiguration: { Status: "Enabled" },
       }),
       { abortSignal: abortSignal() }
     );
-    m12KvBucketReady = true;
+    streamKvBucketReady = true;
     return true;
   } catch (err) {
-    assertAllowedHttpStatus("PutBucketVersioning(m12-kv)", node, httpStatusOf(err), err);
+    assertAllowedHttpStatus("PutBucketVersioning(stream-kv)", node, httpStatusOf(err), err);
     return false;
   }
 }
 
 /**
- * M12.1 Oracle: Streaming chunked large-object PutObject, GetObject, cross-chunk Range,
+ * Streaming Large-Object Oracle: chunked PutObject, GetObject, cross-chunk Range,
  * multipart/byteranges, and chunked UploadPart + CompleteMultipartUpload.
  * Payload sizes (1.1 MiB single PUT, 2x 320 KiB parts) span 5+ chunks under
  * SANGUINE_CHUNK_SIZE=262144 while staying safely within Savescum's 96 MiB volume cap.
@@ -77,7 +77,7 @@ async function ensureM12KvBucket(node: NodeTarget): Promise<boolean> {
 export async function doStreamingLargeObjectOracle(): Promise<void> {
   const [n1, n2, n3] = pickThreeNodes();
   streamSeq += 1;
-  const key = `m12-stream/chunked-${streamSeq}.bin`;
+  const key = `stream-io/chunked-${streamSeq}.bin`;
   const payloadSize = 1_150_000; // > 4 chunks at 256 KiB
   const payload = makeDeterministicPayload(payloadSize, 0x12150000 + streamSeq);
   const wantSha = sha256Hex(payload);
@@ -95,14 +95,14 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
       { abortSignal: abortSignal(8000) }
     );
     const etagOk = (putRes.ETag ?? "") === wantEtag;
-    savescum.always("m12_stream_put_etag_exact", etagOk, {
+    savescum.always("stream_put_etag_exact", etagOk, {
       node: n1.nodeId,
       key,
       got: putRes.ETag ?? null,
       want: wantEtag,
     });
   } catch (err) {
-    assertAllowedHttpStatus("PutObject(m12-stream)", n1, httpStatusOf(err), err);
+    assertAllowedHttpStatus("PutObject(stream-io)", n1, httpStatusOf(err), err);
     return;
   }
 
@@ -113,14 +113,14 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
       { abortSignal: abortSignal(5000) }
     );
     const headOk = headRes.ContentLength === payloadSize && headRes.ETag === wantEtag;
-    savescum.always("m12_stream_head_exact", headOk, {
+    savescum.always("stream_head_exact", headOk, {
       node: n2.nodeId,
       key,
       len: headRes.ContentLength ?? null,
       etag: headRes.ETag ?? null,
     });
   } catch (err) {
-    assertAllowedHttpStatus("HeadObject(m12-stream)", n2, httpStatusOf(err), err);
+    assertAllowedHttpStatus("HeadObject(stream-io)", n2, httpStatusOf(err), err);
   }
 
   // 3. Full streaming GetObject from node 2.
@@ -131,15 +131,15 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
     );
     const gotBytes = Buffer.from(await getRes.Body!.transformToByteArray());
     const fullOk = gotBytes.length === payloadSize && sha256Hex(gotBytes) === wantSha;
-    savescum.always("m12_stream_get_exact", fullOk, {
+    savescum.always("stream_get_exact", fullOk, {
       node: n2.nodeId,
       key,
       gotLen: gotBytes.length,
       wantLen: payloadSize,
     });
-    if (fullOk) savescum.reachable("m12_streaming_chunked_put_get_ok");
+    if (fullOk) savescum.reachable("streaming_chunked_put_get_ok");
   } catch (err) {
-    assertAllowedHttpStatus("GetObject(m12-stream)", n2, httpStatusOf(err), err);
+    assertAllowedHttpStatus("GetObject(stream-io)", n2, httpStatusOf(err), err);
   }
 
   // 4. Cross-chunk single Range read (spans chunks 0 -> 1 -> 2) from node 3.
@@ -158,15 +158,15 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
     const wantSlice = payload.subarray(rStart, rEnd + 1);
     const rangeOk =
       gotSlice.length === wantSlice.length && sha256Hex(gotSlice) === sha256Hex(wantSlice);
-    savescum.always("m12_stream_cross_chunk_range_exact", rangeOk, {
+    savescum.always("stream_cross_chunk_range_exact", rangeOk, {
       node: n3.nodeId,
       key,
       gotLen: gotSlice.length,
       wantLen: wantSlice.length,
     });
-    if (rangeOk) savescum.reachable("m12_streaming_cross_chunk_range_ok");
+    if (rangeOk) savescum.reachable("streaming_cross_chunk_range_ok");
   } catch (err) {
-    assertAllowedHttpStatus("GetObject(m12-range)", n3, httpStatusOf(err), err);
+    assertAllowedHttpStatus("GetObject(stream-range)", n3, httpStatusOf(err), err);
   }
 
   // 5. Cross-chunk multi-range (multipart/byteranges) read via raw HTTP.
@@ -195,17 +195,17 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
       mrRes.body.includes(payload.subarray(100, 4096)) &&
       mrRes.body.includes(payload.subarray(260_000, 270_001)) &&
       mrRes.body.includes(payload.subarray(800_000, 804_096));
-    savescum.always("m12_stream_multirange_exact", isMultipart && hasAllRanges, {
+    savescum.always("stream_multirange_exact", isMultipart && hasAllRanges, {
       node: n1.nodeId,
       key,
       ct,
       bodyLen: mrRes.body.length,
     });
-    if (isMultipart && hasAllRanges) savescum.reachable("m12_streaming_multirange_ok");
+    if (isMultipart && hasAllRanges) savescum.reachable("streaming_multirange_ok");
   }
 
   // 6. Streaming chunked UploadPart + CompleteMultipartUpload (2 parts > 256 KiB each).
-  const mpKey = `m12-stream/mpu-${streamSeq}.bin`;
+  const mpKey = `stream-io/mpu-${streamSeq}.bin`;
   const part1 = makeDeterministicPayload(320_000, 0x1215a000 + streamSeq);
   const part2 = makeDeterministicPayload(310_000, 0x1215b000 + streamSeq);
   const combined = Buffer.concat([part1, part2]);
@@ -261,16 +261,16 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
       );
       const mpBytes = Buffer.from(await mpGet.Body!.transformToByteArray());
       const mpOk = mpBytes.length === combined.length && sha256Hex(mpBytes) === wantMpSha;
-      savescum.always("m12_stream_chunked_mpu_exact", mpOk, {
+      savescum.always("stream_chunked_mpu_exact", mpOk, {
         node: n3.nodeId,
         mpKey,
         gotLen: mpBytes.length,
         wantLen: combined.length,
       });
-      if (mpOk) savescum.reachable("m12_streaming_chunked_multipart_ok");
+      if (mpOk) savescum.reachable("streaming_chunked_multipart_ok");
     }
   } catch (err) {
-    assertAllowedHttpStatus("Multipart(m12-stream)", n2, httpStatusOf(err), err);
+    assertAllowedHttpStatus("Multipart(stream-io)", n2, httpStatusOf(err), err);
   }
 
   // Clean up large test objects so crash volumes stay lean across long runs.
@@ -387,7 +387,7 @@ function isValidAdminDrivesPayload(p: AdminDrivesPayload): boolean {
 }
 
 /**
- * M12.2 Oracle: Multi-disk JBOD pool inspection, per-drive offline fault isolation,
+ * JBOD Fault Isolation Oracle: Multi-disk JBOD pool inspection, per-drive offline fault isolation,
  * failover reads/writes while degraded, and drive recovery via `/_admin/drives`.
  */
 export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
@@ -413,11 +413,11 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
       }
     }
   }
-  savescum.always("m12_jbod_admin_drives_valid", shapeOk, {
+  savescum.always("jbod_admin_drives_valid", shapeOk, {
     node: target.nodeId,
     initial: current,
   });
-  if (shapeOk) savescum.reachable("m12_jbod_drives_admin_ok");
+  if (shapeOk) savescum.reachable("jbod_drives_admin_ok");
 
   // Verify JBOD metrics are exposed on /metrics.
   try {
@@ -432,7 +432,7 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
         mText.includes("sanguine_jbod_drives_total") &&
         mText.includes("sanguine_jbod_drives_healthy") &&
         mText.includes("sanguine_jbod_drives_offline");
-      savescum.always("m12_jbod_metrics_exposed", mOk, { node: target.nodeId });
+      savescum.always("jbod_metrics_exposed", mOk, { node: target.nodeId });
     }
   } catch {
     // Transient network fault.
@@ -455,13 +455,13 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
             isValidAdminDrivesPayload(degraded) &&
             degraded.drives_offline >= 1 &&
             drive1?.status === "offline";
-          savescum.always("m12_jbod_drive_marked_offline", degOk, {
+          savescum.always("jbod_drive_marked_offline", degOk, {
             node: target.nodeId,
             degraded,
           });
         }
 
-        const key = `m12-jbod/degraded-${jbodSeq}.bin`;
+        const key = `jbod-test/degraded-${jbodSeq}.bin`;
         const body = makeDeterministicPayload(40_960, 0x12160000 + jbodSeq);
         const wantSha = sha256Hex(body);
         try {
@@ -475,12 +475,12 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
           );
           const gotBuf = Buffer.from(await got.Body!.transformToByteArray());
           const rwOk = gotBuf.length === body.length && sha256Hex(gotBuf) === wantSha;
-          savescum.always("m12_jbod_degraded_rw_ok", rwOk, {
+          savescum.always("jbod_degraded_rw_ok", rwOk, {
             node: target.nodeId,
             peer: peer.nodeId,
             key,
           });
-          if (rwOk) savescum.reachable("m12_jbod_fault_isolation_and_recovery_ok");
+          if (rwOk) savescum.reachable("jbod_fault_isolation_and_recovery_ok");
           await target.client.send(new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: key }), {
             abortSignal: abortSignal(4000),
           });
@@ -497,13 +497,13 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
 }
 
 /**
- * M12.3 Oracle: On-disk `pkg/kv` ordered prefix listing (`ListObjectsV2` with delimiter +
+ * Streaming Snapshot & KV Listing Oracle: On-disk `pkg/kv` ordered prefix listing (`ListObjectsV2` with delimiter +
  * continuation token, `ListObjectVersions` with markers) and burst writes triggering
  * `SS3K` KV snapshot compaction + chunked `InstallSnapshot`.
  */
 export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
   const [n1, n2, n3] = pickThreeNodes();
-  if (!(await ensureM12KvBucket(n1))) return;
+  if (!(await ensureStreamKvBucket(n1))) return;
 
   kvSeq += 1;
   const runPrefix = `r${String(kvSeq).padStart(4, "0")}/`;
@@ -526,7 +526,7 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
     try {
       await n1.client.send(
         new PutObjectCommand({
-          Bucket: M12_KV_BUCKET,
+          Bucket: STREAM_KV_BUCKET,
           Key: k,
           Body: Buffer.from(`kv-val-${k}`, "utf8"),
         }),
@@ -534,26 +534,26 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
       );
       written += 1;
     } catch (err) {
-      assertAllowedHttpStatus("PutObject(m12-kv)", n1, httpStatusOf(err), err);
+      assertAllowedHttpStatus("PutObject(stream-kv)", n1, httpStatusOf(err), err);
       return;
     }
   }
   if (written < keysToWrite.length) return;
-  savescum.reachable("m12_streaming_snapshot_burst_ok");
+  savescum.reachable("streaming_snapshot_burst_ok");
 
   // Add a second version on root-00 and a delete marker on root-01 to exercise version listing!
   const k0 = `${runPrefix}root-00.txt`;
   const k1 = `${runPrefix}root-01.txt`;
   try {
     await n2.client.send(
-      new PutObjectCommand({ Bucket: M12_KV_BUCKET, Key: k0, Body: Buffer.from("v2", "utf8") }),
+      new PutObjectCommand({ Bucket: STREAM_KV_BUCKET, Key: k0, Body: Buffer.from("v2", "utf8") }),
       { abortSignal: abortSignal(5000) }
     );
-    await n2.client.send(new DeleteObjectCommand({ Bucket: M12_KV_BUCKET, Key: k1 }), {
+    await n2.client.send(new DeleteObjectCommand({ Bucket: STREAM_KV_BUCKET, Key: k1 }), {
       abortSignal: abortSignal(5000),
     });
   } catch (err) {
-    assertAllowedHttpStatus("VersionMut(m12-kv)", n2, httpStatusOf(err), err);
+    assertAllowedHttpStatus("VersionMut(stream-kv)", n2, httpStatusOf(err), err);
     return;
   }
 
@@ -567,7 +567,7 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
     try {
       const page: ListObjectsV2CommandOutput = await n3.client.send(
         new ListObjectsV2Command({
-          Bucket: M12_KV_BUCKET,
+          Bucket: STREAM_KV_BUCKET,
           Prefix: runPrefix,
           Delimiter: "/",
           MaxKeys: 2,
@@ -585,7 +585,7 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
       token = page.NextContinuationToken;
       if (!token) break;
     } catch (err) {
-      assertAllowedHttpStatus("ListObjectsV2(m12-kv)", n3, httpStatusOf(err), err);
+      assertAllowedHttpStatus("ListObjectsV2(stream-kv)", n3, httpStatusOf(err), err);
       return;
     }
   }
@@ -595,14 +595,14 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
   const v2Ok =
     JSON.stringify(gotPrefixes) === JSON.stringify(wantPrefixes) &&
     JSON.stringify(gotKeys) === JSON.stringify(wantLiveRoot);
-  savescum.always("m12_kv_paginated_list_v2_exact", v2Ok, {
+  savescum.always("kv_paginated_list_v2_exact", v2Ok, {
     node: n3.nodeId,
     gotPrefixes,
     wantPrefixes,
     gotKeys,
     wantLiveRoot,
   });
-  if (v2Ok) savescum.reachable("m12_kv_paginated_listing_ok");
+  if (v2Ok) savescum.reachable("kv_paginated_listing_ok");
 
   // Paginated ListObjectVersions (MaxKeys=3) on node 2 verifying versions + delete marker!
   let vCount = 0;
@@ -615,7 +615,7 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
     try {
       const vp: ListObjectVersionsCommandOutput = await n2.client.send(
         new ListObjectVersionsCommand({
-          Bucket: M12_KV_BUCKET,
+          Bucket: STREAM_KV_BUCKET,
           Prefix: `${runPrefix}root-`,
           MaxKeys: 3,
           KeyMarker: keyMarker,
@@ -630,18 +630,18 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
       vidMarker = vp.NextVersionIdMarker;
       if (!keyMarker) break;
     } catch (err) {
-      assertAllowedHttpStatus("ListObjectVersions(m12-kv)", n2, httpStatusOf(err), err);
+      assertAllowedHttpStatus("ListObjectVersions(stream-kv)", n2, httpStatusOf(err), err);
       return;
     }
   }
 
   // 4 root objects + 1 extra version on root-00 = 5 versions; 1 delete marker on root-01.
   const verOk = vCount === 5 && dmCount === 1;
-  savescum.always("m12_kv_paginated_list_versions_exact", verOk, {
+  savescum.always("kv_paginated_list_versions_exact", verOk, {
     node: n2.nodeId,
     runPrefix,
     vCount,
     dmCount,
   });
-  if (verOk) savescum.reachable("m12_kv_version_listing_ok");
+  if (verOk) savescum.reachable("kv_version_listing_ok");
 }

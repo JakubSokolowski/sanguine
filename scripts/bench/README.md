@@ -16,7 +16,7 @@ Comprehensive, reproducible S3 benchmark suite comparing **Sanguine** (`--releas
 
 1. Build Sanguine in release mode:
    ```sh
-   blood build --release sanguine_server.main -o ./sanguine
+   blood build --release sanguine.server.main -o ./sanguine
    ```
 2. Install MinIO `warp`:
    ```sh

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Degraded-Cluster & Fault-Injection Resilience Benchmarks (M15.4).
+"""Degraded-Cluster & Fault-Injection Resilience Benchmarks.
 
 Measures throughput, p99 latency, MTTR (recovery time), and strict correctness
 (zero data loss / zero stale reads / zero corruption) under real live failures:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Realistic S3 CAS Contention, Open-Loop Latency (No Coordinated Omission), and
-Hierarchical Prefix/Delimiter Listing Scale Benchmark (M15.2).
+Hierarchical Prefix/Delimiter Listing Scale Benchmark.
 
 Compares Sanguine (1-node & 3-node EC 2+1), RustFS, and MinIO on workloads that standard
 `warp` runs do not test:

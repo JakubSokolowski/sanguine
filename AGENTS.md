@@ -11,7 +11,7 @@ Commands:
 - `blood check`
 - `blood test`
 - `blood lint`
-- `BLOOD_CPU=generic blood build sanguine_server.main -o ./sanguine`
+- `BLOOD_CPU=generic blood build sanguine.server.main -o ./sanguine`
 
 Invariants (zero shortcuts):
 - Performance work preserves Raft linearizability (`ReadIndex`), crash-safe `F_FULLFSYNC`/`fdatasync` durability, full SHA-256 and per-64 KiB CRC32C bit-rot verification (including partial and EC range reads), fail-closed drive/I/O errors, and bounded `DiskMetaStore` RAM.

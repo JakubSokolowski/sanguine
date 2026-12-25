@@ -245,7 +245,7 @@ Pure compute kernel micro-benchmarks in [`sanguine-core/core_bench.blood`](../sa
 ## 10. Regression Ratchet Gate & Reproduction
 
 ```sh
-BLOOD_CPU=generic blood build sanguine_server.main -o ./sanguine
+BLOOD_CPU=generic blood build sanguine.server.main -o ./sanguine
 
 # Fail non-zero if throughput drops or p50/p99 regresses >15% vs benchmarks/baseline.json
 python3 scripts/bench/run_bench.py \

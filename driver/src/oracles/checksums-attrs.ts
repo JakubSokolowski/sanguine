@@ -45,14 +45,14 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_m8_put_crc32c_exact", putRes.ChecksumCRC32C === wantCrc32c, {
+    savescum.always("s3_checksum_put_crc32c_exact", putRes.ChecksumCRC32C === wantCrc32c, {
       node: n1.nodeId,
       singleKey,
       got: putRes.ChecksumCRC32C ?? null,
       want: wantCrc32c,
     });
     if (putRes.ChecksumCRC32C === wantCrc32c) {
-      savescum.reachable("s3_m8_put_checksum_ok");
+      savescum.reachable("s3_checksum_put_checksum_ok");
     }
   } catch (err) {
     assertAllowedHttpStatus("PutObject(m8-crc32c)", n1, httpStatusOf(err), err);
@@ -69,13 +69,13 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const ok = hd.ChecksumCRC32C === wantCrc32c;
-    savescum.always("s3_m8_head_checksum_enabled_exact", ok, {
+    savescum.always("s3_checksum_head_checksum_enabled_exact", ok, {
       node: n2.nodeId,
       singleKey,
       got: hd.ChecksumCRC32C ?? null,
       want: wantCrc32c,
     });
-    if (ok) savescum.reachable("s3_m8_head_checksum_enabled_ok");
+    if (ok) savescum.reachable("s3_checksum_head_checksum_enabled_ok");
   } catch (err) {
     assertAllowedHttpStatus("HeadObject(m8-crc32c)", n2, httpStatusOf(err), err);
   }
@@ -91,7 +91,7 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
     );
     const gotBytes = Buffer.from(await gt.Body!.transformToByteArray());
     const ok = gotBytes.equals(payload) && gt.ChecksumCRC32C === wantCrc32c;
-    savescum.always("s3_m8_get_checksum_enabled_exact", ok, {
+    savescum.always("s3_checksum_get_checksum_enabled_exact", ok, {
       node: n3.nodeId,
       singleKey,
       got: gt.ChecksumCRC32C ?? null,
@@ -113,7 +113,7 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_m8_bad_digest_rejected", false, {
+    savescum.always("s3_checksum_bad_digest_rejected", false, {
       node: n2.nodeId,
       reason: "PutObject accepted mismatched CRC32C checksum!",
     });
@@ -121,7 +121,7 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("PutObject(m8-baddigest)", n2, st, err);
     if (st === 400) {
-      savescum.reachable("s3_m8_bad_digest_400_ok");
+      savescum.reachable("s3_checksum_bad_digest_400_ok");
     }
   }
 
@@ -176,17 +176,17 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
   });
   if (trRes !== null && trRes.status === 200) {
     const trOk = trRes.headers["x-amz-checksum-crc32c"] === wantCrc32c;
-    savescum.always("s3_m8_aws_chunked_trailer_put_exact", trOk, {
+    savescum.always("s3_checksum_aws_chunked_trailer_put_exact", trOk, {
       node: n2.nodeId,
       trailerKey,
       got: trRes.headers["x-amz-checksum-crc32c"] ?? null,
       want: wantCrc32c,
     });
-    if (trOk) savescum.reachable("s3_m8_aws_chunked_trailer_ok");
+    if (trOk) savescum.reachable("s3_checksum_aws_chunked_trailer_ok");
   }
 
-  const p1 = Buffer.from(`M8-MPU-P1-${ckSeq}-`.repeat(256), "utf8");
-  const p2 = Buffer.from(`M8-MPU-P2-${ckSeq}-`.repeat(256), "utf8");
+  const p1 = Buffer.from(`CK-MPU-P1-${ckSeq}-`.repeat(256), "utf8");
+  const p2 = Buffer.from(`CK-MPU-P2-${ckSeq}-`.repeat(256), "utf8");
   const p1Sha = sha256Base64(p1);
   const p2Sha = sha256Base64(p2);
   const wantCompSha = compositeSha256Base64([p1, p2]);
@@ -203,7 +203,7 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
     );
     uid = init.UploadId;
   } catch (err) {
-    assertAllowedHttpStatus("CreateMultipartUpload(m8-sha256)", n1, httpStatusOf(err), err);
+    assertAllowedHttpStatus("CreateMultipartUpload(checksum-sha256)", n1, httpStatusOf(err), err);
     return;
   }
   if (!uid) return;
@@ -260,13 +260,13 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const compOk = comp.ChecksumSHA256 === wantCompSha;
-    savescum.always("s3_m8_multipart_composite_checksum_exact", compOk, {
+    savescum.always("s3_checksum_multipart_composite_checksum_exact", compOk, {
       node: n1.nodeId,
       mpuKey,
       got: comp.ChecksumSHA256 ?? null,
       want: wantCompSha,
     });
-    if (compOk) savescum.reachable("s3_m8_multipart_composite_checksum_ok");
+    if (compOk) savescum.reachable("s3_checksum_multipart_composite_checksum_ok");
   } catch (err) {
     assertAllowedHttpStatus("CompleteMultipartUpload(m8-sha256)", n1, httpStatusOf(err), err);
   }
@@ -369,7 +369,7 @@ export async function doGetObjectAttributesCheck(): Promise<void> {
       attr1.ObjectParts?.Parts?.length === 1 &&
       attr1.ObjectParts?.Parts?.[0]?.PartNumber === 1 &&
       attr1.ObjectParts?.Parts?.[0]?.ChecksumSHA256 === p1Sha;
-    savescum.always("s3_m8_get_object_attributes_page1_exact", p1Ok, {
+    savescum.always("s3_checksum_get_object_attributes_page1_exact", p1Ok, {
       node: n3.nodeId,
       mpuKey,
       etag: attr1.ETag ?? null,
@@ -378,7 +378,7 @@ export async function doGetObjectAttributesCheck(): Promise<void> {
       parts: attr1.ObjectParts ?? null,
       objectSize: attr1.ObjectSize ?? null,
     });
-    if (p1Ok) savescum.reachable("s3_m8_get_object_attributes_ok");
+    if (p1Ok) savescum.reachable("s3_checksum_get_object_attributes_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObjectAttributes(page1)", n3, httpStatusOf(err), err);
     return;
@@ -402,12 +402,12 @@ export async function doGetObjectAttributesCheck(): Promise<void> {
       attr2.ObjectParts?.Parts?.[0]?.PartNumber === 2 &&
       attr2.ObjectParts?.Parts?.[0]?.Size === p2.length &&
       attr2.ObjectParts?.Parts?.[0]?.ChecksumSHA256 === p2Sha;
-    savescum.always("s3_m8_get_object_attributes_page2_exact", p2Ok, {
+    savescum.always("s3_checksum_get_object_attributes_page2_exact", p2Ok, {
       node: n1.nodeId,
       mpuKey,
       parts: attr2.ObjectParts ?? null,
     });
-    if (p2Ok) savescum.reachable("s3_m8_get_object_attributes_paginated_ok");
+    if (p2Ok) savescum.reachable("s3_checksum_get_object_attributes_paginated_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObjectAttributes(page2)", n1, httpStatusOf(err), err);
   }

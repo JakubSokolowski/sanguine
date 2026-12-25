@@ -20,7 +20,7 @@ Pinned to Blood `0.0.19` (`#54f5e63e`) via `workspace.blood` and `.blood-version
 ```sh
 blood check
 blood test
-BLOOD_CPU=generic blood build sanguine_server.main -o ./sanguine
+BLOOD_CPU=generic blood build sanguine.server.main -o ./sanguine
 ```
 
 ## Local Cluster (Docker Compose / Savescum)

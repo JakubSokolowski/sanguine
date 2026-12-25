@@ -90,7 +90,7 @@ Sanguine configured with 4 drives via `DATA_DIRS=disk0,disk1,disk2,disk3` (per-d
 ## Reproducing & Comparing
 
 ```sh
-blood build --release sanguine_server.main -o ./sanguine
+blood build --release sanguine.server.main -o ./sanguine
 python3 scripts/bench/run_bench.py --targets sanguine,sanguine-3node --compare benchmarks/baseline.json
 python3 scripts/bench/run_bench.py --targets sanguine,rustfs --suite m12 --out /tmp/sanguine-m12
 python3 scripts/bench/run_bench.py --targets sanguine-jbod4,rustfs-jbod4 --suite jbod --out /tmp/sanguine-jbod4

@@ -53,7 +53,7 @@ COPY sanguine-sim ./sanguine-sim
 
 RUN blood pkg fetch \
     && blood check \
-    && BLOOD_CPU=generic blood build sanguine_server.main -o /out/sanguine
+    && BLOOD_CPU=generic blood build sanguine.server.main -o /out/sanguine
 
 FROM ubuntu:24.04 AS runtime
 

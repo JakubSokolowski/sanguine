@@ -29,7 +29,7 @@ trap cleanup EXIT
 if [[ -z "${SANGUINE_ENDPOINT:-}" ]]; then
   if [[ ! -x "$SANGUINE_BIN" ]]; then
     echo "==> Building sanguine server binary -> $SANGUINE_BIN"
-    (cd "$ROOT_DIR" && BLOOD_CPU=generic blood build sanguine_server.main -o "$SANGUINE_BIN")
+    (cd "$ROOT_DIR" && BLOOD_CPU=generic blood build sanguine.server.main -o "$SANGUINE_BIN")
   fi
 
   PORT1=19101

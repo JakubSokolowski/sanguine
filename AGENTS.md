@@ -12,3 +12,8 @@ Commands:
 - `blood test`
 - `blood lint`
 - `BLOOD_CPU=generic blood build sanguine_server.main -o ./sanguine`
+
+Invariants (zero shortcuts):
+- Performance work preserves Raft linearizability (`ReadIndex`), crash-safe `F_FULLFSYNC`/`fdatasync` durability, full SHA-256 and per-64 KiB CRC32C bit-rot verification (including partial and EC range reads), fail-closed drive/I/O errors, and bounded `DiskMetaStore` RAM.
+- Benchmarks compare matching topologies, durability modes, and erasure coding apples-to-apples (e.g. 4-drive EC:2 vs EC:2), report every error, `503`, and GC disk delta verbatim, and disclose any asymmetry up front.
+- Storage, consensus, and recovery changes ship with deterministic simulation coverage (`sanguine-sim` / Savescum) exercising crashes, bit-rot, partitions, and drive faults.

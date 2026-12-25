@@ -11,10 +11,12 @@ import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET } from "../config";
 import { activeNodes, nodes, pickNode } from "../cluster";
 import { md5Etag } from "../crypto";
+import { probeHealthz } from "../health";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError } from "../http-raw";
 import { buildPayload, verifyPayloadFraming } from "../payload";
 
 let casSeq = 0;
+let casC16Seq = 0;
 let concStormSeq = 0;
 let selfCopySeq = 0;
 
@@ -569,6 +571,231 @@ export async function doSelfCopyAndCasMultipart(): Promise<void> {
       });
     } catch (err) {
       assertAllowedHttpStatus("GetObject(adv-cas-mpu)", reader, httpStatusOf(err), err);
+    }
+  }
+}
+
+/**
+ * High-concurrency (c=16) hot-key CAS contention oracle:
+ * Exercises 16 simultaneous `If-None-Match: *` and `If-Match` counter writers spread across
+ * active nodes (matching real benchmark contention levels above `max_total_s3 = 11`).
+ *
+ * Fault-sound 503 storm check: ONLY fires `s3_cas_c16_healthy_no_503_storm` when:
+ *  - All 3 initial voters return 200 `/healthz` with matching term & active leader before and after;
+ *  - Zero transport timeouts/resets, zero 403 clock-skew, and zero 500s occurred in the burst;
+ *  - At least 4 requests in the same burst returned 200/412 (proving live shard quorum);
+ *  - Yet requests in that exact burst got instant (<150 ms) HTTP 503 admission-control shedding.
+ */
+export async function doHighConcurrencyCasContention(): Promise<void> {
+  casC16Seq += 1;
+  const key = `cas-c16/hot-${casC16Seq}.dat`;
+  const pool = activeNodes();
+  if (pool.length === 0) return;
+
+  const voters = nodes.slice(0, Math.min(3, nodes.length));
+  const preHealth = await Promise.all(voters.map((n) => probeHealthz(n, false)));
+  const preAllHealthy =
+    preHealth.length >= 3 &&
+    preHealth.every((h) => h.ok && h.leaderId !== null && h.leaderId !== undefined);
+  const preTerms = preHealth.map((h) => h.term ?? -1);
+
+  const concurrency = 16;
+  const attempts = await Promise.all(
+    Array.from({ length: concurrency }, async (_, wi) => {
+      const node = pool[wi % pool.length]!;
+      const payload = `CAS16-INIT|${key}|w=${wi}|node=${node.index}`;
+      const expectedEtag = md5Etag(payload);
+      const t0 = Bun.nanoseconds();
+      try {
+        const res = await node.client.send(
+          new PutObjectCommand({
+            Bucket: DATA_BUCKET,
+            Key: key,
+            Body: payload,
+            ContentType: "text/plain",
+            IfNoneMatch: "*",
+          }),
+          { abortSignal: abortSignal() }
+        );
+        const latencyMs = (Bun.nanoseconds() - t0) / 1e6;
+        return {
+          kind: "won" as const,
+          status: 200 as number | undefined,
+          latencyMs,
+          clockSkew: false,
+          node,
+          payload,
+          etag: res.ETag ?? expectedEtag,
+        };
+      } catch (err) {
+        const latencyMs = (Bun.nanoseconds() - t0) / 1e6;
+        const status = httpStatusOf(err);
+        assertAllowedHttpStatus("PutObject(cas-c16-inm)", node, status, err);
+        return {
+          kind: "lost" as const,
+          status,
+          latencyMs,
+          clockSkew: isClockSkewError(err),
+          node,
+        };
+      }
+    })
+  );
+
+  const postHealth = await Promise.all(voters.map((n) => probeHealthz(n, false)));
+  const postAllHealthy =
+    postHealth.length >= 3 &&
+    postHealth.every((h) => h.ok && h.leaderId !== null && h.leaderId !== undefined);
+  const sameTerms =
+    preAllHealthy &&
+    postAllHealthy &&
+    postHealth.every((h, idx) => (h.term ?? -2) === preTerms[idx]);
+
+  const winners = attempts.filter((a) => a.kind === "won");
+  savescum.always("s3_cas_c16_unique_winner", winners.length <= 1, {
+    key,
+    winnerCount: winners.length,
+    winners: winners.map((w) => w.node.nodeId),
+  });
+
+  const okOr412 = attempts.filter((a) => a.status === 200 || a.status === 412);
+  const transportOrOtherErr = attempts.filter(
+    (a) =>
+      a.status === undefined ||
+      a.clockSkew ||
+      (a.status !== 200 && a.status !== 412 && a.status !== 503)
+  );
+  const fast503 = attempts.filter((a) => a.status === 503 && a.latencyMs < 150);
+  const total503 = attempts.filter((a) => a.status === 503);
+
+  if (sameTerms && transportOrOtherErr.length === 0 && okOr412.length >= 4) {
+    savescum.always("s3_cas_c16_healthy_no_503_storm", fast503.length === 0, {
+      key,
+      concurrency,
+      okOr412Count: okOr412.length,
+      fast503Count: fast503.length,
+      total503Count: total503.length,
+      fast503LatenciesMs: fast503.map((a) => Math.round(a.latencyMs * 10) / 10),
+    });
+  }
+
+  if (winners.length !== 1) return;
+  if (total503.length === 0) {
+    savescum.reachable("s3_cas_c16_inm_clean_ok");
+  }
+
+  let currentEtag = winners[0]!.etag;
+  let currentVal = 0;
+
+  // Phase 2: 2 rounds of 16-way concurrent If-Match compare-and-swap counter increments.
+  for (let step = 1; step <= 2; step++) {
+    const preH2 = await Promise.all(voters.map((n) => probeHealthz(n, false)));
+    const preOk2 =
+      preH2.length >= 3 &&
+      preH2.every((h) => h.ok && h.leaderId !== null && h.leaderId !== undefined);
+    const preT2 = preH2.map((h) => h.term ?? -1);
+
+    const nextVal = currentVal + 1;
+    const roundRes = await Promise.all(
+      Array.from({ length: concurrency }, async (_, wi) => {
+        const node = pool[(wi + step) % pool.length]!;
+        const payload = `CAS16-CTR|${key}|val=${nextVal}|w=${wi}`;
+        const expectedEtag = md5Etag(payload);
+        const t0 = Bun.nanoseconds();
+        try {
+          const res = await node.client.send(
+            new PutObjectCommand({
+              Bucket: DATA_BUCKET,
+              Key: key,
+              Body: payload,
+              ContentType: "text/plain",
+              IfMatch: currentEtag,
+            }),
+            { abortSignal: abortSignal() }
+          );
+          return {
+            kind: "won" as const,
+            status: 200 as number | undefined,
+            latencyMs: (Bun.nanoseconds() - t0) / 1e6,
+            clockSkew: false,
+            node,
+            payload,
+            etag: res.ETag ?? expectedEtag,
+          };
+        } catch (err) {
+          const status = httpStatusOf(err);
+          assertAllowedHttpStatus("PutObject(cas-c16-ifmatch)", node, status, err);
+          return {
+            kind: "lost" as const,
+            status,
+            latencyMs: (Bun.nanoseconds() - t0) / 1e6,
+            clockSkew: isClockSkewError(err),
+            node,
+          };
+        }
+      })
+    );
+
+    const postH2 = await Promise.all(voters.map((n) => probeHealthz(n, false)));
+    const sameTerms2 =
+      preOk2 &&
+      postH2.length >= 3 &&
+      postH2.every(
+        (h, idx) =>
+          h.ok &&
+          h.leaderId !== null &&
+          h.leaderId !== undefined &&
+          (h.term ?? -2) === preT2[idx]
+      );
+
+    const roundWinners = roundRes.filter((r) => r.kind === "won");
+    savescum.always("s3_cas_c16_if_match_unique_winner", roundWinners.length <= 1, {
+      key,
+      step,
+      winnerCount: roundWinners.length,
+    });
+
+    const okOr412_2 = roundRes.filter((r) => r.status === 200 || r.status === 412);
+    const otherErr2 = roundRes.filter(
+      (r) =>
+        r.status === undefined ||
+        r.clockSkew ||
+        (r.status !== 200 && r.status !== 412 && r.status !== 503)
+    );
+    const fast503_2 = roundRes.filter((r) => r.status === 503 && r.latencyMs < 150);
+    if (sameTerms2 && otherErr2.length === 0 && okOr412_2.length >= 4) {
+      savescum.always("s3_cas_c16_if_match_healthy_no_503_storm", fast503_2.length === 0, {
+        key,
+        step,
+        concurrency,
+        okOr412Count: okOr412_2.length,
+        fast503Count: fast503_2.length,
+      });
+    }
+
+    if (roundWinners.length !== 1) break;
+    const rw = roundWinners[0]!;
+    currentVal = nextVal;
+    currentEtag = rw.etag;
+
+    const reader = pickNode(rw.node.index);
+    try {
+      const got = await reader.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+        { abortSignal: abortSignal() }
+      );
+      const body = (await got.Body?.transformToString()) ?? "";
+      savescum.always(
+        "s3_cas_c16_if_match_linearizable",
+        body === rw.payload && got.ETag === rw.etag,
+        { key, step, reader: reader.nodeId, gotEtag: got.ETag, expectedEtag: rw.etag }
+      );
+      if (step === 2 && body === rw.payload && fast503_2.length === 0) {
+        savescum.reachable("s3_cas_c16_if_match_clean_ok");
+      }
+    } catch (err) {
+      assertAllowedHttpStatus("GetObject(cas-c16-verify)", reader, httpStatusOf(err), err);
+      break;
     }
   }
 }

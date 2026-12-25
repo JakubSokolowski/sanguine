@@ -1,10 +1,22 @@
-import { GetObjectCommand, ListObjectsV2Command, PutObjectCommand } from "@aws-sdk/client-s3";
+import {
+  CreateBucketCommand,
+  DeleteBucketCommand,
+  DeleteObjectCommand,
+  GetBucketCorsCommand,
+  GetBucketVersioningCommand,
+  GetObjectCommand,
+  ListObjectsV2Command,
+  ListObjectVersionsCommand,
+  PutBucketCorsCommand,
+  PutBucketVersioningCommand,
+  PutObjectCommand,
+} from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
-import { activeVoterIds, nodes, pickNode, type NodeTarget } from "../cluster";
+import { activeNodes, activeVoterIds, nodes, pickNode, type NodeTarget } from "../cluster";
 import { md5Etag } from "../crypto";
-import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
-import { buildPayload } from "../payload";
+import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError, rawHttpRequest } from "../http-raw";
+import { buildPayload, verifyPayloadFraming } from "../payload";
 import { buildSigV4Headers } from "../sigv4";
 
 interface ShardEntryJson {
@@ -24,6 +36,8 @@ interface ShardsResponseJson {
 }
 
 let shardOpSeq = 0;
+let crossShardListSeq = 0;
+let rollbackBucketSeq = 0;
 
 function validateShardCoverage(shards: ShardEntryJson[]): boolean {
   if (shards.length === 0) return false;
@@ -108,10 +122,21 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
   if (doSplit) {
     const pick = shards[savescum.randomInt(shards.length)]!;
     const gid = pick.group_id as number;
-    const preKey = `split-probe/k-${++shardOpSeq}.txt`;
-    const preBody = buildPayload(preKey, shardOpSeq, 4);
+    const splitLeaderId = typeof pick.leader_id === "number" ? pick.leader_id : null;
+    const seq = ++shardOpSeq;
+    const prefix = `split-probe/s${seq}-`;
+    const preKey = `${prefix}k0.txt`;
+    const v1Seq = seq * 100 + 1;
+    const preBody = buildPayload(preKey, v1Seq, 4);
     const preEtag = md5Etag(preBody);
     let wrotePre = false;
+    let tSeedDone = 0;
+
+    // Seed 6 keys so keys land on BOTH left and right halves of the split.
+    // k0 is mutated concurrently during the split; k1..k5 remain untouched and must never vanish
+    // or appear duplicated in concurrent ListObjectsV2 responses.
+    const untouchedConfirmed = new Set<string>();
+    const tSeedStart = Bun.nanoseconds();
     try {
       await node.client.send(
         new PutObjectCommand({
@@ -123,9 +148,30 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
         { abortSignal: abortSignal(2000) }
       );
       wrotePre = true;
+      tSeedDone = Bun.nanoseconds();
     } catch (err) {
       assertAllowedHttpStatus("PutObject(pre-split)", node, httpStatusOf(err), err);
     }
+
+    await Promise.all(
+      Array.from({ length: 5 }, async (_, idx) => {
+        const uk = `${prefix}k${idx + 1}.txt`;
+        try {
+          await node.client.send(
+            new PutObjectCommand({
+              Bucket: DATA_BUCKET,
+              Key: uk,
+              Body: buildPayload(uk, seq * 100 + 10 + idx, 3),
+              ContentType: "text/plain",
+            }),
+            { abortSignal: abortSignal(2000) }
+          );
+          untouchedConfirmed.add(uk);
+        } catch (err) {
+          assertAllowedHttpStatus("PutObject(pre-split-untouched)", node, httpStatusOf(err), err);
+        }
+      })
+    );
 
     const splitPayload = Buffer.from(
       JSON.stringify({ action: "split", group_id: gid }),
@@ -141,7 +187,34 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
       }),
       "Content-Type": "application/json",
     };
-    const splitRes = await rawHttpRequest({
+
+    // Launch SplitShard CONCURRENTLY with:
+    //  (a) sequential overwrites + parallel multi-node GetObject readers (including the splitting
+    //      shard leader's fast-read path!) checking real-time linearizability;
+    //  (b) concurrent ListObjectsV2 calls checking sort order, uniqueness (no left+right dupes),
+    //      and continuous visibility of all untouched pre-split committed keys.
+    interface SplitWriteEvt {
+      seq: number;
+      invokeNs: number;
+      completeNs: number;
+      confirmed: boolean;
+    }
+    interface SplitReadEvt {
+      nodeId: string;
+      invokeNs: number;
+      completeNs: number;
+      observedSeq: number | null;
+    }
+    const splitWrites: SplitWriteEvt[] = wrotePre
+      ? [{ seq: v1Seq, invokeNs: tSeedStart, completeNs: tSeedDone, confirmed: true }]
+      : [];
+    const splitReads: SplitReadEvt[] = [];
+    const pool = activeNodes();
+    const splitLeaderNode =
+      (splitLeaderId !== null ? nodes.find((n) => n.index === splitLeaderId) : undefined) ??
+      pickNode();
+
+    const splitTask = rawHttpRequest({
       host: node.host,
       port: node.port,
       method: "POST",
@@ -150,6 +223,159 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
       body: splitPayload,
       timeoutMs: 4000,
     });
+
+    const mutWriterTask = (async () => {
+      if (!wrotePre) return;
+      for (let w = 2; w <= 4; w++) {
+        const wNode = pool[(w + seq) % pool.length] ?? node;
+        const wSeq = seq * 100 + w;
+        const wBody = buildPayload(preKey, wSeq, 4 + w);
+        const wEtag = md5Etag(wBody);
+        const inv = Bun.nanoseconds();
+        try {
+          const r = await wNode.client.send(
+            new PutObjectCommand({ Bucket: DATA_BUCKET, Key: preKey, Body: wBody }),
+            { abortSignal: abortSignal(2000) }
+          );
+          const done = Bun.nanoseconds();
+          savescum.always("s3_split_concurrent_put_etag", r.ETag === wEtag, {
+            node: wNode.nodeId,
+            key: preKey,
+            got: r.ETag,
+            expected: wEtag,
+          });
+          splitWrites.push({ seq: wSeq, invokeNs: inv, completeNs: done, confirmed: true });
+        } catch (err) {
+          const st = httpStatusOf(err);
+          assertAllowedHttpStatus("PutObject(split-conc)", wNode, st, err);
+          if (st === undefined || st >= 500) {
+            splitWrites.push({ seq: wSeq, invokeNs: inv, completeNs: Bun.nanoseconds(), confirmed: false });
+          }
+        }
+      }
+    })();
+
+    const concReaderTasks = [splitLeaderNode, pickNode(splitLeaderNode.index)].map(
+      async (rNode) => {
+        if (!wrotePre) return;
+        for (let r = 0; r < 5; r++) {
+          const inv = Bun.nanoseconds();
+          try {
+            const got = await rNode.client.send(
+              new GetObjectCommand({ Bucket: DATA_BUCKET, Key: preKey }),
+              { abortSignal: abortSignal(2000) }
+            );
+            const body = (await got.Body?.transformToString()) ?? "";
+            const done = Bun.nanoseconds();
+            const framed = verifyPayloadFraming(body, preKey) && got.ETag === md5Etag(body);
+            savescum.always("s3_split_concurrent_no_torn_read", framed, {
+              node: rNode.nodeId,
+              key: preKey,
+              gotEtag: got.ETag,
+            });
+            const obsSeq = Number(body.split("|")[2] ?? "-1");
+            splitReads.push({ nodeId: rNode.nodeId, invokeNs: inv, completeNs: done, observedSeq: obsSeq });
+          } catch (err) {
+            const st = httpStatusOf(err);
+            assertAllowedHttpStatus("GetObject(split-conc)", rNode, st, err);
+            if (st === 404) {
+              splitReads.push({
+                nodeId: rNode.nodeId,
+                invokeNs: inv,
+                completeNs: Bun.nanoseconds(),
+                observedSeq: null,
+              });
+            }
+          }
+        }
+      }
+    );
+
+    const concListTask = (async () => {
+      const lister = pickNode(node.index);
+      for (let li = 0; li < 4; li++) {
+        try {
+          const lr = await lister.client.send(
+            new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: prefix }),
+            { abortSignal: abortSignal(2500) }
+          );
+          const keys = (lr.Contents ?? []).map((o) => o.Key ?? "");
+          let strictlySorted = true;
+          for (let i = 1; i < keys.length; i++) {
+            if (keys[i - 1]! >= keys[i]!) {
+              strictlySorted = false;
+              break;
+            }
+          }
+          savescum.always("s3_split_concurrent_list_no_duplicates", strictlySorted, {
+            node: lister.nodeId,
+            prefix,
+            keys,
+          });
+          if (untouchedConfirmed.size > 0) {
+            const keySet = new Set(keys);
+            const missing = Array.from(untouchedConfirmed).filter((k) => !keySet.has(k));
+            savescum.always("s3_split_concurrent_list_untouched_present", missing.length === 0, {
+              node: lister.nodeId,
+              prefix,
+              missing,
+              gotKeys: keys,
+            });
+          }
+          if (strictlySorted && untouchedConfirmed.size > 0) {
+            savescum.reachable("s3_split_concurrent_list_ok");
+          }
+        } catch (err) {
+          assertAllowedHttpStatus("ListObjectsV2(split-conc)", lister, httpStatusOf(err), err);
+        }
+      }
+    })();
+
+    const [splitRes] = await Promise.all([splitTask, mutWriterTask, ...concReaderTasks, concListTask]);
+
+    // Real-time linearizability check for all concurrent reads during SplitShard.
+    if (wrotePre && splitReads.length > 0) {
+      const writeBySeq = new Map(splitWrites.map((w) => [w.seq, w]));
+      for (const rd of splitReads) {
+        if (rd.observedSeq === null) {
+          if (tSeedDone < rd.invokeNs) {
+            savescum.always("s3_split_concurrent_lin_get", false, {
+              key: preKey,
+              node: rd.nodeId,
+              reason: "Concurrent read during SplitShard returned 404 for committed key",
+            });
+          }
+          continue;
+        }
+        const obsW = writeBySeq.get(rd.observedSeq);
+        if (!obsW) {
+          savescum.always("s3_split_concurrent_lin_get", false, {
+            key: preKey,
+            node: rd.nodeId,
+            observedSeq: rd.observedSeq,
+            reason: "Concurrent read during SplitShard observed unknown sequence",
+          });
+          continue;
+        }
+        const superseded =
+          obsW.confirmed &&
+          splitWrites.some(
+            (w2) =>
+              w2.confirmed &&
+              w2.seq !== obsW.seq &&
+              w2.invokeNs > obsW.completeNs &&
+              w2.completeNs < rd.invokeNs
+          );
+        savescum.always("s3_split_concurrent_lin_get", !superseded, {
+          key: preKey,
+          node: rd.nodeId,
+          observedSeq: rd.observedSeq,
+          obsW,
+          readInvokeNs: rd.invokeNs,
+          reason: superseded ? "Stale read during SplitShard (fast-read race window!)" : "ok",
+        });
+      }
+    }
     if (splitRes !== null && splitRes.status === 200) {
       try {
         const after = JSON.parse(splitRes.body.toString("utf8")) as ShardsResponseJson;
@@ -212,18 +438,23 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
     }
 
     if (wrotePre) {
+      const validSeqs = new Set(splitWrites.map((w) => w.seq));
       try {
         const gotPre = await reader.client.send(
           new GetObjectCommand({ Bucket: DATA_BUCKET, Key: preKey }),
           { abortSignal: abortSignal(2500) }
         );
         const body = (await gotPre.Body?.transformToString()) ?? "";
-        savescum.always(
-          "s3_post_split_object_intact",
-          body === preBody && gotPre.ETag === preEtag,
-          { node: reader.nodeId, key: preKey, gotEtag: gotPre.ETag, expectedEtag: preEtag }
-        );
-        if (body === preBody && gotPre.ETag === preEtag) {
+        const obsSeq = Number(body.split("|")[2] ?? "-1");
+        const intact = verifyPayloadFraming(body, preKey) && gotPre.ETag === md5Etag(body) && validSeqs.has(obsSeq);
+        savescum.always("s3_post_split_object_intact", intact, {
+          node: reader.nodeId,
+          key: preKey,
+          obsSeq,
+          gotEtag: gotPre.ETag,
+          preEtag,
+        });
+        if (intact) {
           savescum.reachable("s3_post_split_linearizable_read");
         }
       } catch (err) {
@@ -243,7 +474,7 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
         const lr = await reader.client.send(
-          new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: "split-probe/" }),
+          new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: prefix }),
           { abortSignal: abortSignal(2500) }
         );
         if (wrotePre) {
@@ -340,5 +571,287 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
       targetId,
       status: xferRes.status,
     });
+  }
+}
+
+/**
+ * Cross-shard ListObjectsV2 causal snapshot oracle:
+ * Writes a strictly sequential causal chain of 8 keys (`k0` confirmed -> `k1` confirmed -> ... -> `k7`)
+ * across multiple Multi-Raft shards while concurrent readers execute `ListObjectsV2`.
+ * Because `Put(k_i)` returns HTTP 200 strictly before `Put(k_j)` (`i < j`) is invoked and none of
+ * these keys are ever deleted, any linearizable cross-shard `ListObjectsV2` snapshot that observes
+ * `k_j` MUST also observe every earlier `k_i`.
+ */
+export async function doCrossShardListSnapshotCheck(): Promise<void> {
+  crossShardListSeq += 1;
+  const seq = crossShardListSeq;
+  const prefix = `xlist-${seq}/`;
+  const totalKeys = 8;
+  const keys = Array.from({ length: totalKeys }, (_, i) => `${prefix}item-${i}.txt`);
+
+  // For each key index j, `committedBefore[j]` records all indices i < j whose PutObject returned
+  // HTTP 200 strictly BEFORE PutObject(keys[j]) was invoked.
+  const committedBefore: number[][] = Array.from({ length: totalKeys }, () => []);
+  const confirmedSoFar: number[] = [];
+
+  const writerTask = (async () => {
+    const pool = activeNodes();
+    for (let j = 0; j < totalKeys; j++) {
+      committedBefore[j] = [...confirmedSoFar];
+      const wNode = pool[(j + seq) % pool.length] ?? pickNode();
+      const key = keys[j]!;
+      try {
+        await wNode.client.send(
+          new PutObjectCommand({
+            Bucket: DATA_BUCKET,
+            Key: key,
+            Body: `xlist-val-${seq}-${j}`,
+            ContentType: "text/plain",
+          }),
+          { abortSignal: abortSignal(2000) }
+        );
+        confirmedSoFar.push(j);
+      } catch (err) {
+        assertAllowedHttpStatus("PutObject(xlist)", wNode, httpStatusOf(err), err);
+        break;
+      }
+    }
+  })();
+
+  const listerNodes = [pickNode(), pickNode()];
+  const listerTasks = listerNodes.map(async (lNode) => {
+    for (let iter = 0; iter < 6; iter++) {
+      try {
+        const res = await lNode.client.send(
+          new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: prefix, MaxKeys: 100 }),
+          { abortSignal: abortSignal(2500) }
+        );
+        const gotKeys = (res.Contents ?? []).map((o) => o.Key ?? "");
+        let strictlySorted = true;
+        for (let i = 1; i < gotKeys.length; i++) {
+          if (gotKeys[i - 1]! >= gotKeys[i]!) {
+            strictlySorted = false;
+            break;
+          }
+        }
+        savescum.always("s3_cross_shard_list_no_duplicates", strictlySorted, {
+          node: lNode.nodeId,
+          prefix,
+          gotKeys,
+        });
+
+        const presentSet = new Set(gotKeys);
+        let causalViolation: { seenKey: string; missingEarlierKey: string } | null = null;
+        for (let j = 0; j < totalKeys; j++) {
+          if (!presentSet.has(keys[j]!)) continue;
+          for (const i of committedBefore[j]!) {
+            if (!presentSet.has(keys[i]!)) {
+              causalViolation = { seenKey: keys[j]!, missingEarlierKey: keys[i]! };
+              break;
+            }
+          }
+          if (causalViolation) break;
+        }
+        savescum.always("s3_cross_shard_list_causal_snapshot", causalViolation === null, {
+          node: lNode.nodeId,
+          prefix,
+          gotKeys,
+          causalViolation,
+        });
+        if (gotKeys.length >= 2 && gotKeys.length < totalKeys && causalViolation === null) {
+          savescum.reachable("s3_cross_shard_list_mid_write_consistent");
+        }
+      } catch (err) {
+        assertAllowedHttpStatus("ListObjectsV2(xlist)", lNode, httpStatusOf(err), err);
+      }
+    }
+  });
+
+  await Promise.all([writerTask, ...listerTasks]);
+}
+
+/**
+ * Multi-shard DeleteBucket rollback metadata preservation oracle:
+ * Configures Versioning=Enabled + CORS on a fresh ephemeral bucket, then races `DeleteBucket`
+ * against concurrent `PutObject` calls across multiple keys/shards. If `DeleteBucket` fails
+ * partway across shards and triggers `restore_deleted_bucket_shards`, rolled-back shards MUST
+ * retain bucket versioning and CORS metadata (not be recreated as bare unversioned buckets).
+ */
+export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
+  rollbackBucketSeq += 1;
+  const bucket = `sanguine-rb-${rollbackBucketSeq}`;
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+
+  try {
+    await n1.client.send(new CreateBucketCommand({ Bucket: bucket }), {
+      abortSignal: abortSignal(2000),
+    });
+    await n1.client.send(
+      new PutBucketVersioningCommand({
+        Bucket: bucket,
+        VersioningConfiguration: { Status: "Enabled" },
+      }),
+      { abortSignal: abortSignal(2000) }
+    );
+    await n1.client.send(
+      new PutBucketCorsCommand({
+        Bucket: bucket,
+        CORSConfiguration: {
+          CORSRules: [
+            {
+              AllowedOrigins: ["https://rollback-check.example"],
+              AllowedMethods: ["GET", "PUT"],
+            },
+          ],
+        },
+      }),
+      { abortSignal: abortSignal(2000) }
+    );
+  } catch (err) {
+    assertAllowedHttpStatus("Setup(rb-bucket)", n1, httpStatusOf(err), err);
+    return;
+  }
+
+  // Race DeleteBucket on n2 against 6 concurrent PutObjects spanning multiple shards.
+  const raceKeys = Array.from({ length: 6 }, (_, i) => `race-${i}.txt`);
+  let deleteStatus: number | undefined = undefined;
+  let deleteSucceeded = false;
+
+  const delTask = (async () => {
+    try {
+      await n2.client.send(new DeleteBucketCommand({ Bucket: bucket }), {
+        abortSignal: abortSignal(2500),
+      });
+      deleteStatus = 204;
+      deleteSucceeded = true;
+    } catch (err) {
+      deleteStatus = httpStatusOf(err);
+      assertAllowedHttpStatus("DeleteBucket(rb-race)", n2, deleteStatus, err);
+    }
+  })();
+
+  const putTasks = raceKeys.map(async (k, i) => {
+    const target = i % 2 === 0 ? n1 : n2;
+    try {
+      const res = await target.client.send(
+        new PutObjectCommand({ Bucket: bucket, Key: k, Body: `rb-payload-${i}` }),
+        { abortSignal: abortSignal(2000) }
+      );
+      return { ok: true as const, key: k, versionId: res.VersionId ?? null };
+    } catch (err) {
+      assertAllowedHttpStatus("PutObject(rb-race)", target, httpStatusOf(err), err);
+      return { ok: false as const, key: k, versionId: null };
+    }
+  });
+
+  const [, ...putResults] = await Promise.all([delTask, ...putTasks]);
+  const succeededPuts = putResults.filter((r) => r.ok);
+
+  if (!deleteSucceeded && succeededPuts.length > 0) {
+    if (deleteStatus === 409) {
+      savescum.reachable("s3_delete_bucket_rollback_race_409");
+    }
+
+    // 1. Bucket versioning config on Group 0 must still be Enabled.
+    try {
+      const ver = await n1.client.send(new GetBucketVersioningCommand({ Bucket: bucket }), {
+        abortSignal: abortSignal(2000),
+      });
+      savescum.always("s3_delete_bucket_rollback_preserves_versioning", ver.Status === "Enabled", {
+        node: n1.nodeId,
+        bucket,
+        deleteStatus,
+        gotStatus: ver.Status ?? null,
+      });
+    } catch (err) {
+      assertAllowedHttpStatus("GetBucketVersioning(rb-verify)", n1, httpStatusOf(err), err);
+    }
+
+    // 2. Bucket CORS config must still be present (not stripped to 404).
+    try {
+      const cors = await n2.client.send(new GetBucketCorsCommand({ Bucket: bucket }), {
+        abortSignal: abortSignal(2000),
+      });
+      const hasRule = (cors.CORSRules ?? []).some((r) =>
+        (r.AllowedOrigins ?? []).includes("https://rollback-check.example")
+      );
+      savescum.always("s3_delete_bucket_rollback_preserves_cors", hasRule, {
+        node: n2.nodeId,
+        bucket,
+        deleteStatus,
+        rules: cors.CORSRules ?? [],
+      });
+    } catch (err) {
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("GetBucketCors(rb-verify)", n2, st, err);
+      if (st === 404 && !isClockSkewError(err)) {
+        savescum.always("s3_delete_bucket_rollback_preserves_cors", false, {
+          node: n2.nodeId,
+          bucket,
+          deleteStatus,
+          reason: "Bucket CORS lost (404) after failed DeleteBucket rollback",
+        });
+      }
+    }
+
+    // 3. Probe writes across 8 keys spanning ALL shards: EVERY committed PutObject on a
+    //    versioned bucket MUST receive a real VersionId (a rolled-back shard recreated with bare
+    //    CreateBucket drops versioning and omits VersionId!).
+    const probeKeys = Array.from({ length: 8 }, (_, i) => `probe-shard-${rollbackBucketSeq}-${i}.txt`);
+    const probeResults = await Promise.all(
+      probeKeys.map(async (pk, i) => {
+        const target = nodes[i % nodes.length] ?? n1;
+        try {
+          const r = await target.client.send(
+            new PutObjectCommand({ Bucket: bucket, Key: pk, Body: `probe-${i}` }),
+            { abortSignal: abortSignal(2000) }
+          );
+          const hasVer = typeof r.VersionId === "string" && r.VersionId.length > 0 && r.VersionId !== "null";
+          savescum.always("s3_delete_bucket_rollback_shard_versioning_intact", hasVer, {
+            node: target.nodeId,
+            bucket,
+            key: pk,
+            deleteStatus,
+            versionId: r.VersionId ?? null,
+          });
+          return hasVer;
+        } catch (err) {
+          assertAllowedHttpStatus("PutObject(rb-probe)", target, httpStatusOf(err), err);
+          return null;
+        }
+      })
+    );
+    if (probeResults.some((x) => x === true)) {
+      savescum.reachable("s3_delete_bucket_rollback_verified");
+    }
+  }
+
+  // Best-effort cleanup so ephemeral buckets don't accumulate.
+  try {
+    const lv = await n1.client.send(new ListObjectVersionsCommand({ Bucket: bucket }), {
+      abortSignal: abortSignal(2000),
+    });
+    for (const v of lv.Versions ?? []) {
+      if (v.Key) {
+        await n1.client.send(
+          new DeleteObjectCommand({ Bucket: bucket, Key: v.Key, VersionId: v.VersionId }),
+          { abortSignal: abortSignal(1500) }
+        );
+      }
+    }
+    for (const dm of lv.DeleteMarkers ?? []) {
+      if (dm.Key) {
+        await n1.client.send(
+          new DeleteObjectCommand({ Bucket: bucket, Key: dm.Key, VersionId: dm.VersionId }),
+          { abortSignal: abortSignal(1500) }
+        );
+      }
+    }
+    await n1.client.send(new DeleteBucketCommand({ Bucket: bucket }), {
+      abortSignal: abortSignal(2000),
+    });
+  } catch {
+    // Best-effort cleanup under faults.
   }
 }

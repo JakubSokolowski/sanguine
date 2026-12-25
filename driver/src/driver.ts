@@ -14,6 +14,7 @@ import {
 import {
   doConcurrentLinStorm,
   doConditionalCasRace,
+  doHighConcurrencyCasContention,
   doSelfCopyAndCasMultipart,
 } from "./oracles/cas-and-concurrency";
 import {
@@ -35,7 +36,11 @@ import {
 } from "./oracles/auth-and-routing";
 import { doChurnAndCompactionBurst, doGcConcurrentReadRace } from "./oracles/churn-and-gc";
 import { doAdminClusterAndJointReconfig, doMetricsAndOtelCheck } from "./oracles/observability-admin";
-import { doShardSplitAndTransferChaos } from "./oracles/shard-ops";
+import {
+  doCrossShardListSnapshotCheck,
+  doDeleteBucketRollbackMetadataCheck,
+  doShardSplitAndTransferChaos,
+} from "./oracles/shard-ops";
 import {
   doBucketVersioningCheck,
   doObjectTaggingCheck,
@@ -111,21 +116,31 @@ const features = savescum.swarmFeatures(
     "m12_streaming_io",
     "m12_jbod_fault_isolation",
     "m12_kv_streaming_snapshots",
+    "cas_high_concurrency",
+    "cross_shard_list_snapshot",
+    "delete_bucket_rollback_meta",
   ] as const,
-  { minActive: 18, defaultProbability: 0.78, allOnProbability: 0.35 }
+  { minActive: 20, defaultProbability: 0.8, allOnProbability: 0.4 }
 );
 console.log(`driver: setupComplete sent; active swarm features=${JSON.stringify(features)}`);
 
 interface WeightedAction {
+  id: string;
   enabled: () => boolean;
   weight: number;
+  /** Touches shared `core-kv` `keyTrackers` / `ephemExists`; never run two concurrently. */
+  sharedCoreKv?: boolean;
+  /** Runs without concurrent driver chaos (e.g. healthy-quorum c=16 503-storm measurement). */
+  exclusive?: boolean;
   run: () => Promise<void>;
 }
 
 const weightedActions: WeightedAction[] = [
   {
+    id: "core_kv_put",
     enabled: () => features.core_kv,
     weight: 1,
+    sharedCoreKv: true,
     run: async () => {
       const key = keyNames[savescum.randomInt(keyNames.length)]!;
       const writerNode = pickNode();
@@ -140,8 +155,10 @@ const weightedActions: WeightedAction[] = [
     },
   },
   {
+    id: "core_kv_del",
     enabled: () => features.core_kv,
     weight: 1,
+    sharedCoreKv: true,
     run: async () => {
       const key = keyNames[savescum.randomInt(keyNames.length)]!;
       const writerNode = pickNode();
@@ -155,130 +172,185 @@ const weightedActions: WeightedAction[] = [
     },
   },
   {
+    id: "core_kv_list",
     enabled: () => features.core_kv,
     weight: 1,
+    sharedCoreKv: true,
     run: async () => {
       await doListObjectsAndVerify(pickNode());
       await doGetAndVerify(pickNode(), keyNames[savescum.randomInt(keyNames.length)]!);
     },
   },
   {
+    id: "core_kv_bucket",
     enabled: () => features.core_kv,
     weight: 1,
+    sharedCoreKv: true,
     run: () => doBucketNotEmptyAndConflictChecks(pickNode()),
   },
-  { enabled: () => features.conditional_cas, weight: 1, run: doConditionalCasRace },
-  { enabled: () => features.multipart, weight: 1, run: doMultipartUploadFlow },
-  { enabled: () => features.range_reads, weight: 1, run: () => doRangeReadChecks(pickNode()) },
-  { enabled: () => features.copy_object, weight: 1, run: doCopyObjectCheck },
-  { enabled: () => features.delete_objects, weight: 1, run: doDeleteObjectsBatchCheck },
+  { id: "conditional_cas", enabled: () => features.conditional_cas, weight: 1, run: doConditionalCasRace },
   {
-    enabled: () => features.sigv4_and_presigned,
+    id: "cas_high_concurrency",
+    enabled: () => features.cas_high_concurrency,
+    weight: 3,
+    exclusive: true,
+    run: doHighConcurrencyCasContention,
+  },
+  { id: "multipart", enabled: () => features.multipart, weight: 1, run: doMultipartUploadFlow },
+  {
+    id: "range_reads",
+    enabled: () => features.range_reads,
     weight: 1,
+    sharedCoreKv: true,
+    run: () => doRangeReadChecks(pickNode()),
+  },
+  {
+    id: "copy_object",
+    enabled: () => features.copy_object,
+    weight: 1,
+    sharedCoreKv: true,
+    run: doCopyObjectCheck,
+  },
+  { id: "delete_objects", enabled: () => features.delete_objects, weight: 1, run: doDeleteObjectsBatchCheck },
+  {
+    id: "sigv4_and_presigned",
+    enabled: () => features.sigv4_and_presigned,
+    weight: 2,
     run: () => doSigV4PresignedAndVhostChecks(pickNode()),
   },
   {
+    id: "large_objects",
     enabled: () => features.large_objects && !isLargeObjectDone(),
     weight: 1,
     run: doLargeObjectRoundtrip,
   },
-  { enabled: () => features.churn_and_compaction, weight: 2, run: doChurnAndCompactionBurst },
-  { enabled: () => features.gc_read_race, weight: 1, run: doGcConcurrentReadRace },
+  { id: "churn_and_compaction", enabled: () => features.churn_and_compaction, weight: 2, run: doChurnAndCompactionBurst },
+  { id: "gc_read_race", enabled: () => features.gc_read_race, weight: 1, run: doGcConcurrentReadRace },
   {
+    id: "metrics_and_otel",
     enabled: () => features.metrics_and_otel,
     weight: 1,
     run: () => doMetricsAndOtelCheck(pickNode()),
   },
   {
+    id: "admin_cluster_membership",
     enabled: () => features.admin_cluster_membership,
     weight: 2,
     run: () => doAdminClusterAndJointReconfig(pickNode()),
   },
   {
+    id: "shard_split_and_transfer",
     enabled: () => features.shard_split_and_transfer,
-    weight: 2,
+    weight: 3,
     run: () => doShardSplitAndTransferChaos(pickNode()),
   },
-  { enabled: () => features.bucket_versioning, weight: 2, run: doBucketVersioningCheck },
-  { enabled: () => features.object_tagging, weight: 1, run: doObjectTaggingCheck },
-  { enabled: () => features.bucket_lifecycle, weight: 2, run: doBucketLifecycleCheck },
-  { enabled: () => features.object_metadata, weight: 2, run: doObjectMetadataCheck },
-  { enabled: () => features.upload_part_copy, weight: 2, run: doUploadPartCopyCheck },
   {
+    id: "cross_shard_list_snapshot",
+    enabled: () => features.cross_shard_list_snapshot,
+    weight: 3,
+    run: doCrossShardListSnapshotCheck,
+  },
+  {
+    id: "delete_bucket_rollback_meta",
+    enabled: () => features.delete_bucket_rollback_meta,
+    weight: 3,
+    run: doDeleteBucketRollbackMetadataCheck,
+  },
+  { id: "bucket_versioning", enabled: () => features.bucket_versioning, weight: 2, run: doBucketVersioningCheck },
+  { id: "object_tagging", enabled: () => features.object_tagging, weight: 1, run: doObjectTaggingCheck },
+  { id: "bucket_lifecycle", enabled: () => features.bucket_lifecycle, weight: 2, run: doBucketLifecycleCheck },
+  { id: "object_metadata", enabled: () => features.object_metadata, weight: 2, run: doObjectMetadataCheck },
+  { id: "upload_part_copy", enabled: () => features.upload_part_copy, weight: 2, run: doUploadPartCopyCheck },
+  {
+    id: "listing_and_overrides",
     enabled: () => features.listing_and_overrides,
     weight: 2,
     run: doListingEncodingAndOverridesCheck,
   },
-  { enabled: () => features.concurrent_lin_storm, weight: 2, run: doConcurrentLinStorm },
+  { id: "concurrent_lin_storm", enabled: () => features.concurrent_lin_storm, weight: 2, run: doConcurrentLinStorm },
   {
+    id: "versioning_copy_meta_storm",
     enabled: () => features.versioning_copy_meta_storm,
     weight: 2,
     run: doVersioningCopyMetaStorm,
   },
   {
+    id: "self_copy_and_cas_multipart",
     enabled: () => features.self_copy_and_cas_multipart,
     weight: 2,
     run: doSelfCopyAndCasMultipart,
   },
   {
+    id: "suspended_versioning_gauntlet",
     enabled: () => features.suspended_versioning_gauntlet,
     weight: 2,
     run: doSuspendedVersioningGauntlet,
   },
-  { enabled: () => features.large_ec_upc_chaos, weight: 2, run: doLargeEcUpcChaos },
+  { id: "large_ec_upc_chaos", enabled: () => features.large_ec_upc_chaos, weight: 2, run: doLargeEcUpcChaos },
   {
+    id: "sigv4_presigned_tamper_gauntlet",
     enabled: () => features.sigv4_presigned_tamper_gauntlet,
     weight: 2,
     run: doSigV4PresignedTamperGauntlet,
   },
   {
+    id: "multipart_overwrite_and_lifecycle_nc",
     enabled: () => features.multipart_overwrite_and_lifecycle_nc,
     weight: 2,
     run: doMultipartOverwriteAndLifecycleNc,
   },
-  { enabled: () => features.flexible_checksums, weight: 2, run: doFlexibleChecksumCheck },
-  { enabled: () => features.object_attributes, weight: 2, run: doGetObjectAttributesCheck },
+  { id: "flexible_checksums", enabled: () => features.flexible_checksums, weight: 2, run: doFlexibleChecksumCheck },
+  { id: "object_attributes", enabled: () => features.object_attributes, weight: 2, run: doGetObjectAttributesCheck },
   {
+    id: "multi_tenant_auth_policy",
     enabled: () => features.multi_tenant_auth_policy,
     weight: 2,
     run: doMultiTenantAuthAndPolicyCheck,
   },
   {
+    id: "object_lock_worm",
     enabled: () => features.object_lock_worm,
     weight: 2,
     run: doObjectLockWormCheck,
   },
   {
+    id: "bucket_notifications",
     enabled: () => features.bucket_notifications,
     weight: 2,
     run: doBucketNotificationCheck,
   },
   {
+    id: "bucket_cors",
     enabled: () => features.bucket_cors,
     weight: 2,
     run: doBucketCorsCheck,
   },
   {
+    id: "presigned_post",
     enabled: () => features.presigned_post,
     weight: 2,
     run: doPresignedPostCheck,
   },
   {
+    id: "multirange_and_cond_delete",
     enabled: () => features.multirange_and_cond_delete,
     weight: 2,
     run: doMultiRangeAndCondDeleteCheck,
   },
   {
+    id: "m12_streaming_io",
     enabled: () => features.m12_streaming_io,
     weight: 2,
     run: doStreamingLargeObjectOracle,
   },
   {
+    id: "m12_jbod_fault_isolation",
     enabled: () => features.m12_jbod_fault_isolation,
     weight: 2,
     run: doJbodDriveFaultIsolationOracle,
   },
   {
+    id: "m12_kv_streaming_snapshots",
     enabled: () => features.m12_kv_streaming_snapshots,
     weight: 2,
     run: doStreamingSnapshotAndKvListingOracle,
@@ -304,21 +376,42 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
     }
   }
 
-  const pool: Array<() => Promise<void>> = [];
+  const pool: WeightedAction[] = [];
   for (const entry of weightedActions) {
     if (entry.enabled()) {
       for (let w = 0; w < entry.weight; w++) {
-        pool.push(entry.run);
+        pool.push(entry);
       }
     }
   }
 
   if (pool.length > 0) {
-    await pool[savescum.randomInt(pool.length)]!();
+    const primary = pool[savescum.randomInt(pool.length)]!;
+    if (primary.exclusive || savescum.randomInt(5) >= 3) {
+      await primary.run();
+    } else {
+      // Mixed concurrent round: overlap 1-2 distinct isolated actions alongside primary so
+      // splits, cross-shard listings, churn, and S3 ops genuinely interleave in flight.
+      const batch: WeightedAction[] = [primary];
+      const usedIds = new Set<string>([primary.id]);
+      let hasCoreKv = primary.sharedCoreKv === true;
+      const extraCount = 1 + savescum.randomInt(2);
+      const candidates = pool.filter(
+        (a) => !a.exclusive && !usedIds.has(a.id) && !(hasCoreKv && a.sharedCoreKv)
+      );
+      for (let e = 0; e < extraCount && candidates.length > 0; e++) {
+        const pick = candidates[savescum.randomInt(candidates.length)]!;
+        if (usedIds.has(pick.id) || (hasCoreKv && pick.sharedCoreKv)) continue;
+        usedIds.add(pick.id);
+        if (pick.sharedCoreKv) hasCoreKv = true;
+        batch.push(pick);
+      }
+      await Promise.all(batch.map((a) => a.run()));
+    }
   }
 
   await savescum.flush();
-  await Bun.sleep(25);
+  await Bun.sleep(10);
 }
 
 console.log(`driver: completed ${round} distributed rounds cleanly`);

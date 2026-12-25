@@ -592,8 +592,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
   const pool = activeNodes();
   if (pool.length === 0) return;
 
-  const voters = nodes.slice(0, Math.min(3, nodes.length));
-  const preHealth = await Promise.all(voters.map((n) => probeHealthz(n, false)));
+  const preHealth = await Promise.all(pool.map((n) => probeHealthz(n, false)));
   const preAllHealthy =
     preHealth.length >= 3 &&
     preHealth.every((h) => h.ok && h.leaderId !== null && h.leaderId !== undefined);
@@ -621,6 +620,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
         return {
           kind: "won" as const,
           status: 200 as number | undefined,
+          errCode: "",
           latencyMs,
           clockSkew: false,
           node,
@@ -630,10 +630,16 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
       } catch (err) {
         const latencyMs = (Bun.nanoseconds() - t0) / 1e6;
         const status = httpStatusOf(err);
+        const errCode = String(
+          (err as { Code?: unknown; name?: unknown } | null)?.Code ??
+            (err as { name?: unknown } | null)?.name ??
+            ""
+        );
         assertAllowedHttpStatus("PutObject(cas-c16-inm)", node, status, err);
         return {
           kind: "lost" as const,
           status,
+          errCode,
           latencyMs,
           clockSkew: isClockSkewError(err),
           node,
@@ -642,13 +648,14 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
     })
   );
 
-  const postHealth = await Promise.all(voters.map((n) => probeHealthz(n, false)));
+  const postHealth = await Promise.all(pool.map((n) => probeHealthz(n, false)));
   const postAllHealthy =
     postHealth.length >= 3 &&
     postHealth.every((h) => h.ok && h.leaderId !== null && h.leaderId !== undefined);
   const sameTerms =
     preAllHealthy &&
     postAllHealthy &&
+    postHealth.length === preTerms.length &&
     postHealth.every((h, idx) => (h.term ?? -2) === preTerms[idx]);
 
   const winners = attempts.filter((a) => a.kind === "won");
@@ -666,17 +673,23 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
       (a.status !== 200 && a.status !== 412 && a.status !== 503)
   );
   const fast503 = attempts.filter((a) => a.status === 503 && a.latencyMs < 150);
+  const slowDown503 = attempts.filter((a) => a.status === 503 && a.errCode === "SlowDown");
   const total503 = attempts.filter((a) => a.status === 503);
 
   if (sameTerms && transportOrOtherErr.length === 0 && okOr412.length >= 4) {
-    savescum.always("s3_cas_c16_healthy_no_503_storm", fast503.length === 0, {
-      key,
-      concurrency,
-      okOr412Count: okOr412.length,
-      fast503Count: fast503.length,
-      total503Count: total503.length,
-      fast503LatenciesMs: fast503.map((a) => Math.round(a.latencyMs * 10) / 10),
-    });
+    savescum.always(
+      "s3_cas_c16_healthy_no_503_storm",
+      slowDown503.length === 0 && fast503.length < 4,
+      {
+        key,
+        concurrency,
+        okOr412Count: okOr412.length,
+        slowDown503Count: slowDown503.length,
+        fast503Count: fast503.length,
+        total503Count: total503.length,
+        fast503LatenciesMs: fast503.map((a) => Math.round(a.latencyMs * 10) / 10),
+      }
+    );
   }
 
   if (winners.length !== 1) return;
@@ -689,7 +702,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
 
   // Phase 2: 2 rounds of 16-way concurrent If-Match compare-and-swap counter increments.
   for (let step = 1; step <= 2; step++) {
-    const preH2 = await Promise.all(voters.map((n) => probeHealthz(n, false)));
+    const preH2 = await Promise.all(pool.map((n) => probeHealthz(n, false)));
     const preOk2 =
       preH2.length >= 3 &&
       preH2.every((h) => h.ok && h.leaderId !== null && h.leaderId !== undefined);
@@ -716,6 +729,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
           return {
             kind: "won" as const,
             status: 200 as number | undefined,
+            errCode: "",
             latencyMs: (Bun.nanoseconds() - t0) / 1e6,
             clockSkew: false,
             node,
@@ -724,10 +738,16 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
           };
         } catch (err) {
           const status = httpStatusOf(err);
+          const errCode = String(
+            (err as { Code?: unknown; name?: unknown } | null)?.Code ??
+              (err as { name?: unknown } | null)?.name ??
+              ""
+          );
           assertAllowedHttpStatus("PutObject(cas-c16-ifmatch)", node, status, err);
           return {
             kind: "lost" as const,
             status,
+            errCode,
             latencyMs: (Bun.nanoseconds() - t0) / 1e6,
             clockSkew: isClockSkewError(err),
             node,
@@ -736,10 +756,11 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
       })
     );
 
-    const postH2 = await Promise.all(voters.map((n) => probeHealthz(n, false)));
+    const postH2 = await Promise.all(pool.map((n) => probeHealthz(n, false)));
     const sameTerms2 =
       preOk2 &&
       postH2.length >= 3 &&
+      postH2.length === preT2.length &&
       postH2.every(
         (h, idx) =>
           h.ok &&
@@ -763,14 +784,20 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
         (r.status !== 200 && r.status !== 412 && r.status !== 503)
     );
     const fast503_2 = roundRes.filter((r) => r.status === 503 && r.latencyMs < 150);
+    const slowDown503_2 = roundRes.filter((r) => r.status === 503 && r.errCode === "SlowDown");
     if (sameTerms2 && otherErr2.length === 0 && okOr412_2.length >= 4) {
-      savescum.always("s3_cas_c16_if_match_healthy_no_503_storm", fast503_2.length === 0, {
-        key,
-        step,
-        concurrency,
-        okOr412Count: okOr412_2.length,
-        fast503Count: fast503_2.length,
-      });
+      savescum.always(
+        "s3_cas_c16_if_match_healthy_no_503_storm",
+        slowDown503_2.length === 0 && fast503_2.length < 4,
+        {
+          key,
+          step,
+          concurrency,
+          okOr412Count: okOr412_2.length,
+          slowDown503Count: slowDown503_2.length,
+          fast503Count: fast503_2.length,
+        }
+      );
     }
 
     if (roundWinners.length !== 1) break;

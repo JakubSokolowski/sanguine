@@ -293,6 +293,9 @@ priv fn eval_read_op(s3: sanguine_core.S3State, op: S3ReadOp) -> S3ReadOutcome {
 // in-RAM catalog or an active LRU hit; returns `.None` on cold cache misses or prefix
 // scans so the caller routes through `RaftGroupRuntime` + `DiskMetaStore`.
 priv fn eval_read_op_cached(mut eng: sanguine_core.PrimaryMetaEngine, op: S3ReadOp) -> Option<S3ReadOutcome> {
+    if eng.poisoned {
+        return .Some(.Unavailable)
+    }
     match op {
         .ListBuckets
         | .HeadBucket { .. }
@@ -319,7 +322,16 @@ priv fn eval_read_op_cached(mut eng: sanguine_core.PrimaryMetaEngine, op: S3Read
             if !eng.state.buckets.contains(bucket) {
                 return .Some(.S3Err(.NoSuchBucket))
             }
-            if eng.obj_lru.touch(bucket, key) {
+            let hit: bool = if eng.obj_lru.len() < eng.obj_lru.max_entries {
+                if eng.state.buckets.get_view(bucket) is .Some(b) {
+                    b.versions.contains(key)
+                } else {
+                    false
+                }
+            } else {
+                eng.obj_lru.touch(bucket, key)
+            }
+            if hit {
                 eng.cache_hits += 1u64
                 .Some(eval_read_op(eng.state, op))
             } else {
@@ -330,7 +342,16 @@ priv fn eval_read_op_cached(mut eng: sanguine_core.PrimaryMetaEngine, op: S3Read
             if key.is_empty() || !eng.state.buckets.contains(bucket) {
                 return .Some(eval_read_op(eng.state, op))
             }
-            if eng.obj_lru.touch(bucket, key) {
+            let hit: bool = if eng.obj_lru.len() < eng.obj_lru.max_entries {
+                if eng.state.buckets.get_view(bucket) is .Some(b) {
+                    b.versions.contains(key)
+                } else {
+                    false
+                }
+            } else {
+                eng.obj_lru.touch(bucket, key)
+            }
+            if hit {
                 eng.cache_hits += 1u64
                 .Some(eval_read_op(eng.state, op))
             } else {
@@ -895,7 +916,7 @@ priv fn spawn_dynamic_group_inner(
     move seed_snap_opt: Option<Vec<u8>>,
     split_spec_opt: Option<sanguine_raft.ShardSplitSpec>,
     meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
-    pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    pins: PinShards,
     obs: SanguineObs,
     shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
     dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
@@ -1181,7 +1202,7 @@ priv linear struct RaftGroupRuntime {
     dyn_out: std.sync.Sink<DynamicEnvelope>,
     status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
     active_voters_box: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
-    pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    pins: PinShards,
     obs: SanguineObs,
     snapshot_threshold: u64,
     snapshots_taken: u64,
@@ -1449,7 +1470,7 @@ priv fn RaftGroupRuntime.release(move rt: RaftGroupRuntime) needs { std.sys.Fs }
     std.sync.Shared.release_mutex<NodeMeta>(move meta)
     std.sync.Shared.release_mutex<RaftStatus>(move status)
     std.sync.Shared.release_mutex<Vec<u64>>(move active_voters_box)
-    std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
+    pins.release()
     obs.release()
     std.sync.Shared.release_mutex<sanguine_core.PrimaryMetaEngine>(move meta_engine)
     std.sync.Shared.release_atomic<u64>(move fast_read_until_ns)
@@ -1632,8 +1653,8 @@ priv fn RaftGroupRuntime.process_step_output(
 
     let max_applied: u64 = rt.raft.applied_index
     if !out.committed_entries.is_empty() {
-        let decoded_batch: Vec<(u64, u64, Option<sanguine_core.S3Command>)> =
-            Vec.with_capacity<(u64, u64, Option<sanguine_core.S3Command>)>(out.committed_entries.len())
+        let decoded_batch: Vec<(u64, u64, u64, Option<sanguine_core.S3Command>)> =
+            Vec.with_capacity<(u64, u64, u64, Option<sanguine_core.S3Command>)>(out.committed_entries.len())
         for entry in out.committed_entries {
             if entry.index <= rt.raft.applied_index {
                 continue
@@ -1641,8 +1662,9 @@ priv fn RaftGroupRuntime.process_step_output(
             if entry.index > max_applied {
                 max_applied = entry.index
             }
+            let cmd_len: u64 = entry.data.len()
             let cmd_opt: Option<sanguine_core.S3Command> =
-                if entry.kind == .Normal && entry.data.len() > 0u64 {
+                if entry.kind == .Normal && cmd_len > 0u64 {
                     try {
                         .Some(sanguine_core.decode_s3_command(entry.data.view_of())?)
                     } catch {
@@ -1653,27 +1675,148 @@ priv fn RaftGroupRuntime.process_step_output(
                 } else {
                     .None
                 }
-            decoded_batch.push((entry.index, entry.term, move cmd_opt))
+            decoded_batch.push((entry.index, entry.term, cmd_len, move cmd_opt))
         }
 
         if !decoded_batch.is_empty() {
+            let max_meta_batch_cmds: u64 = 64u64
+            let max_meta_batch_keys: u64 = 256u64
+            let max_meta_batch_bytes: u64 = 1_048_576u64
             let applied_results: Vec<(u64, u64, Option<ProposeOutcome>)> =
                 Vec.with_capacity<(u64, u64, Option<ProposeOutcome>)>(decoded_batch.len())
-            for (e_idx, e_term, cmd_opt) in move decoded_batch {
-                let already_applied_idx: u64 = std.sync.Shared.with_mutex<sanguine_core.PrimaryMetaEngine, u64>(rt.meta_engine, { mut eng =>
-                    eng.state.applied_index
-                })
+            let cur_applied_idx: u64 = std.sync.Shared.with_mutex<sanguine_core.PrimaryMetaEngine, u64>(rt.meta_engine, { mut eng =>
+                eng.state.applied_index
+            })
+            let batch_meta: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(decoded_batch.len())
+            let batch_cmds: Vec<(u64, sanguine_core.S3Command)> = Vec.with_capacity<(u64, sanguine_core.S3Command)>(decoded_batch.len())
+            let batch_keys: u64 = 0u64
+            let batch_bytes: u64 = 0u64
+
+            for (e_idx, e_term, e_bytes, cmd_opt) in move decoded_batch {
                 // Idempotency guard after restart: entries already persisted in `DiskMetaStore`
                 // (`e_idx <= m/aidx`) must NOT be re-applied (prevents duplicate version IDs or
                 // CAS mismatches during WAL catch-up).
-                if e_idx <= already_applied_idx {
+                if e_idx <= cur_applied_idx {
                     applied_results.push((e_idx, e_term, .None))
                     continue
                 }
                 let .Some(kv_box) = rt.meta_kv else {
                     return rt.fail_closed_meta_kv("missing meta_kv on apply")
                 }
-                let outcome_opt: Option<ProposeOutcome> = match move cmd_opt {
+
+                // Coalesce contiguous runs of batchable in-range S3 commands into ONE atomic
+                // `DiskMetaStore.apply_batch` (1 `F_BARRIERFSYNC` instead of N serial syncs!),
+                // strictly bounded by command count, touched keys, and encoded bytes (H2).
+                let handled_by_batch: bool = false
+                let rem_cmd_opt: Option<sanguine_core.S3Command> = match move cmd_opt {
+                    .Some(cmd) => {
+                        let in_range: bool = match rt.owned_range {
+                            .Some(rng) => sanguine_core.s3_command_in_hash_range(cmd, rng.start_hash, rng.end_hash),
+                            .None => true,
+                        }
+                        if in_range && sanguine_core.is_batchable_s3_command(cmd) {
+                            let est_keys: u64 = sanguine_core.s3_command_estimated_keys(cmd)
+                            if est_keys > max_meta_batch_keys {
+                                // Oversized individual command (e.g. >256-key DeleteObjects): execute
+                                // solo outside multi-command coalescing so peak cache stays bounded (H2).
+                                .Some(move cmd)
+                            } else {
+                            if !batch_cmds.is_empty()
+                                && (batch_cmds.len() >= max_meta_batch_cmds
+                                    || batch_keys + est_keys > max_meta_batch_keys
+                                    || batch_bytes + e_bytes > max_meta_batch_bytes)
+                            {
+                                let run_cmds: Vec<(u64, sanguine_core.S3Command)> =
+                                    std.mem.replace<Vec<(u64, sanguine_core.S3Command)>>(mut batch_cmds, [])
+                                let run_meta: Vec<(u64, u64)> =
+                                    std.mem.replace<Vec<(u64, u64)>>(mut batch_meta, [])
+                                batch_keys = 0u64
+                                batch_bytes = 0u64
+                                let batch_res_opt: Option<Vec<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>> =
+                                    std.sync.Shared.with_mutex<
+                                        sanguine_core.PrimaryMetaEngine,
+                                        Option<Vec<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>>,
+                                    >(rt.meta_engine, { mut eng =>
+                                        provide { sanguine_store.DiskMetaKv(kv_box) } {
+                                            try {
+                                                .Some(eng.apply_batch(move run_cmds)?)
+                                            } catch {
+                                                err => {
+                                                    eng.poisoned = true
+                                                    set_fast_read_until(rt.fast_read_until_ns, 0u64)
+                                                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply_batch error (group=${rt.group_id}): $err")
+                                                    .None
+                                                },
+                                            }
+                                        }
+                                    })
+                                let .Some(batch_res) = move batch_res_opt else {
+                                    return rt.fail_closed_meta_kv("apply_batch bounded flush meta_kv reopen")
+                                }
+                                let bi: u64 = 0u64
+                                for ares in move batch_res {
+                                    let (b_idx, b_term): (u64, u64) = run_meta[bi]
+                                    applied_results.push((b_idx, b_term, .Some(.Applied(move ares))))
+                                    bi += 1u64
+                                }
+                            }
+                            batch_meta.push((e_idx, e_term))
+                            batch_cmds.push((e_idx, move cmd))
+                            batch_keys += est_keys
+                            batch_bytes += e_bytes
+                            cur_applied_idx = e_idx
+                            handled_by_batch = true
+                            .None
+                            }
+                        } else {
+                            .Some(move cmd)
+                        }
+                    },
+                    .None => .None,
+                }
+                if handled_by_batch {
+                    continue
+                }
+
+                // Flush any accumulated batchable run BEFORE executing a non-batchable / out-of-range entry
+                // so strict Raft log application order is 100% preserved.
+                if !batch_cmds.is_empty() {
+                    let run_cmds: Vec<(u64, sanguine_core.S3Command)> =
+                        std.mem.replace<Vec<(u64, sanguine_core.S3Command)>>(mut batch_cmds, [])
+                    let run_meta: Vec<(u64, u64)> =
+                        std.mem.replace<Vec<(u64, u64)>>(mut batch_meta, [])
+                    batch_keys = 0u64
+                    batch_bytes = 0u64
+                    let batch_res_opt: Option<Vec<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>> =
+                        std.sync.Shared.with_mutex<
+                            sanguine_core.PrimaryMetaEngine,
+                            Option<Vec<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>>,
+                        >(rt.meta_engine, { mut eng =>
+                            provide { sanguine_store.DiskMetaKv(kv_box) } {
+                                try {
+                                    .Some(eng.apply_batch(move run_cmds)?)
+                                } catch {
+                                    err => {
+                                        eng.poisoned = true
+                                        set_fast_read_until(rt.fast_read_until_ns, 0u64)
+                                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply_batch error (group=${rt.group_id}): $err")
+                                        .None
+                                    },
+                                }
+                            }
+                        })
+                    let .Some(batch_res) = move batch_res_opt else {
+                        return rt.fail_closed_meta_kv("apply_batch meta_kv reopen")
+                    }
+                    let bi: u64 = 0u64
+                    for ares in move batch_res {
+                        let (b_idx, b_term): (u64, u64) = run_meta[bi]
+                        applied_results.push((b_idx, b_term, .Some(.Applied(move ares))))
+                        bi += 1u64
+                    }
+                }
+
+                let outcome_opt: Option<ProposeOutcome> = match move rem_cmd_opt {
                     .Some(.SplitShard {
                         expected_epoch,
                         new_epoch,
@@ -1700,6 +1843,8 @@ priv fn RaftGroupRuntime.process_step_output(
                                             .Some(eng.split_by_hash_range(start_hash, split_hash, end_hash, e_idx)?)
                                         } catch {
                                             err => {
+                                                eng.poisoned = true
+                                                set_fast_read_until(rt.fast_read_until_ns, 0u64)
                                                 std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore split error (group=${rt.group_id}): $err")
                                                 .None
                                             },
@@ -1786,6 +1931,8 @@ priv fn RaftGroupRuntime.process_step_output(
                                             .Some(eng.apply(move cmd, e_idx)?)
                                         } catch {
                                             err => {
+                                                eng.poisoned = true
+                                                set_fast_read_until(rt.fast_read_until_ns, 0u64)
                                                 std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply error (group=${rt.group_id}): $err")
                                                 .None
                                             },
@@ -1800,7 +1947,42 @@ priv fn RaftGroupRuntime.process_step_output(
                     },
                     .None => .None,
                 }
+                cur_applied_idx = e_idx
                 applied_results.push((e_idx, e_term, move outcome_opt))
+            }
+
+            // Flush any trailing coalesced batchable run in ONE atomic `DiskMetaStore.apply_batch`.
+            if !batch_cmds.is_empty() {
+                let .Some(kv_box) = rt.meta_kv else {
+                    return rt.fail_closed_meta_kv("missing meta_kv on apply_batch tail")
+                }
+                let batch_res_opt: Option<Vec<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>> =
+                    std.sync.Shared.with_mutex<
+                        sanguine_core.PrimaryMetaEngine,
+                        Option<Vec<Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>>>,
+                    >(rt.meta_engine, { mut eng =>
+                        provide { sanguine_store.DiskMetaKv(kv_box) } {
+                            try {
+                                .Some(eng.apply_batch(move batch_cmds)?)
+                            } catch {
+                                err => {
+                                    eng.poisoned = true
+                                    set_fast_read_until(rt.fast_read_until_ns, 0u64)
+                                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply_batch error (group=${rt.group_id}): $err")
+                                    .None
+                                },
+                            }
+                        }
+                    })
+                let .Some(batch_res) = move batch_res_opt else {
+                    return rt.fail_closed_meta_kv("apply_batch tail meta_kv reopen")
+                }
+                let bi: u64 = 0u64
+                for ares in move batch_res {
+                    let (b_idx, b_term): (u64, u64) = batch_meta[bi]
+                    applied_results.push((b_idx, b_term, .Some(.Applied(move ares))))
+                    bi += 1u64
+                }
             }
 
             for (e_idx, e_term, apply_out_opt) in move applied_results {
@@ -2076,7 +2258,7 @@ pub linear struct RaftEngineStart {
     pub meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
     pub status: std.sync.Shared<std.sync.Mutex<RaftStatus>>,
     pub active_voters_box: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
-    pub pins: std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>,
+    pub pins: PinShards,
     pub obs: SanguineObs,
     pub meta_engine: std.sync.Shared<std.sync.Mutex<sanguine_core.PrimaryMetaEngine>>,
     pub fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
@@ -2142,7 +2324,7 @@ pub fn release_raft_engine_start(move s: RaftEngineStart) {
     std.sync.Shared.release_mutex<NodeMeta>(move meta)
     std.sync.Shared.release_mutex<RaftStatus>(move status)
     std.sync.Shared.release_mutex<Vec<u64>>(move active_voters_box)
-    std.sync.Shared.release_mutex<BlobPinRegistry>(move pins)
+    pins.release()
     obs.release()
     std.sync.Shared.release_mutex<sanguine_core.PrimaryMetaEngine>(move meta_engine)
     std.sync.Shared.release_atomic<u64>(move fast_read_until_ns)

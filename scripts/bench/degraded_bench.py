@@ -712,19 +712,49 @@ def scenario_jbod4_degraded_drive(
             }
 
         healthy = _measure_reads(6.0)
-        # Simulate single-drive loss by wiping disk3's contents (leaves 3/4 EC drives online)
+        recon_before: float | None = None
+        if target == "sanguine-jbod4-ec":
+            m_before = scrape_metrics(running.hosts[0])
+            if "sanguine_ec_shards_reconstructed_total" not in m_before:
+                raise RuntimeError(f"{target}: failed to scrape sanguine_ec_shards_reconstructed_total before drive loss")
+            recon_before = m_before["sanguine_ec_shards_reconstructed_total"]
+        # Simulate single-drive loss by wiping disk3's contents (leaves 3/4 EC drives online).
+        # For Sanguine JBOD4-EC, also mark drive 3 offline via `/_admin/drives` and verify via
+        # `GET /_admin/drives` that drive 3 is reported offline (bypassing cached PackStore FDs).
         disk3 = running.data_dirs[-1]
+        pre_wipe_bytes = dir_size_bytes([disk3])
+        if pre_wipe_bytes <= 0:
+            raise RuntimeError(f"{target}: expected non-empty {disk3} before drive-loss wipe, found {pre_wipe_bytes} bytes")
         for child in list(disk3.iterdir()):
             if child.is_dir():
-                shutil.rmtree(child, ignore_errors=True)
+                shutil.rmtree(child)
             else:
-                try:
-                    child.unlink()
-                except OSError:
-                    pass
+                child.unlink()
+        if list(disk3.iterdir()) or dir_size_bytes([disk3]) != 0:
+            raise RuntimeError(f"{target}: failed to wipe {disk3}")
+        if target == "sanguine-jbod4-ec":
+            adm = KeepAliveS3Client(running.hosts[0], ACCESS_KEY, SECRET_KEY, timeout=5.0)
+            off_body = json.dumps({"action": "offline", "drive_index": 3, "reason": "simulated_drive_loss"}).encode()
+            st_off, _, _ = adm.request("POST", "/_admin/drives", body=off_body, headers={"Content-Type": "application/json"})
+            st_chk, _, chk_body = adm.request("GET", "/_admin/drives")
+            adm.close()
+            if st_off != 200 or st_chk != 200:
+                raise RuntimeError(f"Failed to mark/verify sanguine-jbod4-ec drive 3 offline: POST={st_off}, GET={st_chk}")
+            drv_info = json.loads(chk_body.decode("utf-8"))
+            d3_list = [d for d in drv_info.get("drives", []) if d.get("index") == 3]
+            if not d3_list or d3_list[0].get("status") != "offline":
+                raise RuntimeError(f"sanguine-jbod4-ec drive 3 did not transition offline: {drv_info}")
         time.sleep(0.3)
 
         degraded = _measure_reads(6.0)
+        recon_delta = 0
+        if target == "sanguine-jbod4-ec":
+            m_after = scrape_metrics(running.hosts[0])
+            if "sanguine_ec_shards_reconstructed_total" not in m_after:
+                raise RuntimeError(f"{target}: failed to scrape sanguine_ec_shards_reconstructed_total after drive loss")
+            recon_delta = int(m_after["sanguine_ec_shards_reconstructed_total"] - (recon_before or 0.0))
+            if recon_delta <= 0:
+                raise RuntimeError(f"{target}: expected >0 EC shard reconstructions during degraded reads, got {recon_delta}")
         vc = KeepAliveS3Client(running.hosts[0], ACCESS_KEY, SECRET_KEY)
         intact = 0
         for k, exp_h in expected_hashes.items():
@@ -733,15 +763,25 @@ def scenario_jbod4_degraded_drive(
                 intact += 1
         vc.close()
 
-        return {
+        data_loss = len(expected_hashes) - intact
+        if healthy["corrupt"] > 0 or degraded["corrupt"] > 0 or data_loss > 0:
+            raise RuntimeError(
+                f"{target}: integrity failure: healthy_corrupt={healthy['corrupt']}, "
+                f"degraded_corrupt={degraded['corrupt']}, data_loss={data_loss}"
+            )
+
+        res_dict: dict[str, Any] = {
             "scenario": f"{target}_single_drive_loss",
             "healthy_reads": healthy,
             "degraded_reads": degraded,
             "degraded_throughput_ratio": round(degraded["ops_s"] / max(0.01, healthy["ops_s"]), 2),
             "all_keys_intact": intact,
             "total_keys": len(expected_hashes),
-            "data_loss": len(expected_hashes) - intact,
+            "data_loss": data_loss,
         }
+        if target == "sanguine-jbod4-ec":
+            res_dict["ec_shards_reconstructed_during_degraded"] = recon_delta
+        return res_dict
     finally:
         running.stop()
 
@@ -812,8 +852,19 @@ def main() -> int:
         flush=True,
     )
 
+    print("=== [5/7] Sanguine 4-Drive EC (2+2): Single-Drive Loss Degraded Reads ===", flush=True)
+    r4b = scenario_jbod4_degraded_drive("sanguine-jbod4-ec", sanguine_bin, rustfs_bin, minio_bin, p)
+    results["sanguine_jbod4_ec_drive_loss"] = r4b
+    p += 10
+    print(
+        f"    healthy={r4b['healthy_reads']['ops_s']} ops/s (p99={r4b['healthy_reads']['latency']['p99_ms']}ms, errs={r4b['healthy_reads']['errors']}, corrupt={r4b['healthy_reads']['corrupt']}) -> "
+        f"degraded={r4b['degraded_reads']['ops_s']} ops/s (p99={r4b['degraded_reads']['latency']['p99_ms']}ms, errs={r4b['degraded_reads']['errors']}, corrupt={r4b['degraded_reads']['corrupt']}, "
+        f"ratio={r4b['degraded_throughput_ratio']}x), recon={r4b.get('ec_shards_reconstructed_during_degraded', 0)}, data_loss={r4b['data_loss']}",
+        flush=True,
+    )
+
     if rustfs_bin.exists():
-        print("=== [5/6] RustFS 4-Drive EC: Single-Drive Loss Degraded Reads ===", flush=True)
+        print("=== [6/7] RustFS 4-Drive EC: Single-Drive Loss Degraded Reads ===", flush=True)
         r5 = scenario_jbod4_degraded_drive("rustfs-jbod4", sanguine_bin, rustfs_bin, minio_bin, p)
         results["rustfs_jbod4_drive_loss"] = r5
         p += 10
@@ -825,7 +876,7 @@ def main() -> int:
         )
 
     if minio_bin.exists():
-        print("=== [6/6] MinIO 4-Drive EC: Single-Drive Loss Degraded Reads ===", flush=True)
+        print("=== [7/7] MinIO 4-Drive EC: Single-Drive Loss Degraded Reads ===", flush=True)
         r6 = scenario_jbod4_degraded_drive("minio-jbod4", sanguine_bin, rustfs_bin, minio_bin, p)
         results["minio_jbod4_drive_loss"] = r6
         p += 10

@@ -22,10 +22,25 @@ pub struct PackLoc {
     pub has_block_crcs: bool = false,
 }
 
+// Opaque, integrity-sealed pre-encoded `SPKR` (`PACK_REC_PUT_CRC64K`) pack frame (M6):
+// private fields guarantee external callers cannot forge or mutate header, digest, block CRCs,
+// or trailer bytes without going through `encode_pack_put_frame`.
+pub struct EncodedPackFrame {
+    priv digest: str,
+    priv payload_len: u64,
+    priv bytes: Vec<u8>,
+}
+
+pub fn EncodedPackFrame.frame_len(f: EncodedPackFrame) -> u64 {
+    f.bytes.len()
+}
+
 pub struct PackBatchOp {
     pub is_delete: bool,
     pub digest: str,
     pub data: Vec<u8>,
+    pub encoded_frame: Option<EncodedPackFrame> = .None,
+    pub force_overwrite: bool = false,
 }
 
 priv linear struct PackReaderEntry {
@@ -83,6 +98,31 @@ priv fn pack_put_frame_bytes(data_len: u64) -> u64 {
     PACK_REC_OVERHEAD + data_len + pack_block_count(data_len) * 4u64
 }
 
+// Pre-encodes a complete `SPKR` (`PACK_REC_PUT_CRC64K`) pack frame on the caller's worker thread
+// so the single-threaded `PackWriter` never performs CPU-bound CRC32C/xxh64 hashing or 4 MiB copies.
+pub fn encode_pack_put_frame(digest: str, data: [u8]) -> EncodedPackFrame {
+    let total: u64 = pack_put_frame_bytes(data.len())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(MAGIC_PACK_REC)
+    out.push_byte(PACK_REC_PUT_CRC64K)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(std.bytes.of_str(digest).view_of())
+    out.push_bytes(data)
+    let n_blocks: u64 = pack_block_count(data.len())
+    for bi in 0u64..n_blocks {
+        let lo: u64 = bi * PACK_BLOCK_SIZE
+        let hi: u64 = std.num.min<u64>(lo + PACK_BLOCK_SIZE, data.len())
+        out.push_u32_le(sanguine_core.crc32c_u32(data[lo..hi]))
+    }
+    let crc: u64 = std.hash.xxh64(out.view_of()[4u64..out.len()], 0u64)
+    out.push_u64_le(crc)
+    EncodedPackFrame {
+        digest: digest.clone(),
+        payload_len: data.len(),
+        bytes: std.bytes.Bytes.into_vec(move out),
+    }
+}
+
 priv fn push_pack_put_frame(mut out: std.bytes.Bytes, digest: str, data: [u8]) -> u64 {
     let start: u64 = out.len()
     out.push_u32_le(MAGIC_PACK_REC)
@@ -98,7 +138,7 @@ priv fn push_pack_put_frame(mut out: std.bytes.Bytes, digest: str, data: [u8]) -
     }
     let crc: u64 = std.hash.xxh64(out.view_of()[start + 4u64..out.len()], 0u64)
     out.push_u64_le(crc)
-    std.hash.xxh64(data, 0u64)
+    0u64
 }
 
 priv fn push_pack_del_frame(mut out: std.bytes.Bytes, digest: str) {
@@ -370,8 +410,7 @@ pub fn read_packed_blob_with_handle(
         },
     }
     if bytes.len() != loc.data_len
-        || std.hash.xxh64(bytes.view_of(), 0u64) != loc.data_hash
-        || sanguine_core.sha256_hex(bytes.view_of()) != digest
+        || !sanguine_core.sha256_matches_hex(bytes.view_of(), digest)
     {
         fail .CorruptBlob
     }
@@ -393,7 +432,7 @@ pub fn read_packed_blob_range_with_handle(
     }
     if !loc.has_block_crcs {
         let full: Vec<u8> = read_packed_blob_with_handle(digest, loc, move fd_shared)?
-        if offset + len > full.len() {
+        if offset > full.len() || len > full.len() - offset {
             fail .CorruptBlob
         }
         return full.slice(offset, offset + len)
@@ -402,7 +441,7 @@ pub fn read_packed_blob_range_with_handle(
     if !sanguine_core.is_valid_digest(digest) {
         fail .InvalidDigest
     }
-    if offset + len > loc.data_len {
+    if offset > loc.data_len || len > loc.data_len - offset {
         fail .CorruptBlob
     }
     if len == 0u64 {
@@ -587,6 +626,64 @@ pub fn open_pack_store(
     (move idx, move writer)
 }
 
+// Creates a dormant (unopened) PackIndex + PackWriterState pair for a JBOD drive that is
+// offline at startup (H6), so its PackWriter actor exists and can later execute `.Reopen`
+// cleanly if the drive comes online.
+pub fn open_dormant_pack_store(
+    blobs_dir: str,
+    max_segment_bytes: u64 = PACK_SEGMENT_MAX_BYTES,
+) -> (PackIndex, PackWriterState) {
+    let packs_dir: str = pack_dir_path(blobs_dir)
+    let eff_max: u64 = if max_segment_bytes < 4096u64 { 4096u64 } else { max_segment_bytes }
+    let idx: PackIndex = PackIndex {
+        packs_dir: packs_dir.clone(),
+        entries: Map.new(),
+        seg_live: Map.new(),
+        seg_live_bytes: Map.new(),
+        seg_total_bytes: Map.new(),
+        readers: Vec.new_linear<PackReaderEntry>(),
+    }
+    let writer: PackWriterState = PackWriterState {
+        packs_dir,
+        active_seg_id: 0u64,
+        active_offset: eff_max,
+        max_segment_bytes: eff_max,
+        active_fd: .None,
+    }
+    (move idx, move writer)
+}
+
+// Rebuilds `PackWriterState` and its shared `PackIndex` cleanly from disk (closing all stale
+// open FDs to unlinked pack segments when a wiped/replaced drive returns online, H6).
+pub fn PackWriterState.reopen_from_disk(
+    mut w: PackWriterState,
+    idx_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+) -> bool needs { std.sys.Fs } {
+    let blobs_dir: str = try {
+        std.path.parent(w.packs_dir)?
+    } catch {
+        NotFound { .. } => return false,
+    }
+    replace_opt_fd(mut w.active_fd, .None)
+    let reopen_res: Result<(PackIndex, PackWriterState), StoreError> = try {
+        .Ok(open_pack_store(blobs_dir, w.max_segment_bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move reopen_res {
+        .Ok((new_idx, new_w)) => {
+            std.sync.Shared.with_mutex<PackIndex, ()>(idx_shared, { mut idx =>
+                let old_idx: PackIndex = std.mem.replace<PackIndex>(mut idx, move new_idx)
+                old_idx.close()
+            })
+            let old_w: PackWriterState = std.mem.replace<PackWriterState>(mut w, move new_w)
+            old_w.close()
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
 pub fn PackWriterState.commit_batch(
     mut w: PackWriterState,
     idx_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
@@ -619,21 +716,32 @@ pub fn PackWriterState.commit_batch(
                 }
                 results[i] = idx.entries.contains(op.digest)
             } else {
-                if op.data.len() > PACK_MAX_BLOB_BYTES {
-                    continue
+                let p_len: u64 = match op.encoded_frame {
+                    .Some(f) => {
+                        if f.digest != op.digest || f.payload_len > PACK_MAX_BLOB_BYTES {
+                            continue
+                        }
+                        f.payload_len
+                    },
+                    .None => {
+                        if op.data.len() > PACK_MAX_BLOB_BYTES {
+                            continue
+                        }
+                        op.data.len()
+                    },
                 }
-                if idx.entries.contains(op.digest) && !seen_del.contains(op.digest) {
+                if !op.force_overwrite && idx.entries.contains(op.digest) && !seen_del.contains(op.digest) {
                     results[i] = true
                     continue
                 }
-                if seen_put.contains(op.digest) && !seen_del.contains(op.digest) {
+                if !op.force_overwrite && seen_put.contains(op.digest) && !seen_del.contains(op.digest) {
                     results[i] = true
                     continue
                 }
                 let _ = seen_put.insert(op.digest.clone())
                 let _ = seen_del.remove(op.digest)
                 plan.push((i, false))
-                est_bytes += pack_put_frame_bytes(op.data.len())
+                est_bytes += pack_put_frame_bytes(p_len)
             }
         }
     })
@@ -642,16 +750,25 @@ pub fn PackWriterState.commit_batch(
         return results
     }
 
-    let had_deletes: bool = false
-    for (_, is_del) in plan {
+    let had_deletes: bool = for (_, is_del) in plan {
         if is_del {
-            had_deletes = true
-            break
+            break true
         }
+    } else {
+        false
+    }
+    let had_force_overwrite: bool = for (op_idx, is_del) in plan {
+        if !is_del && ops[op_idx].force_overwrite {
+            break true
+        }
+    } else {
+        false
     }
 
-    // Rotate active segment if this batch would exceed max_segment_bytes.
-    if w.active_offset > SEGMENT_HDR_LEN && w.active_offset + est_bytes > w.max_segment_bytes {
+    // Rotate active segment if this batch would exceed max_segment_bytes OR if any op requested
+    // `force_overwrite` (C1: guarantees a truncated/damaged active segment cannot misalign
+    // `active_offset` with EOF when replacing a corrupt shard).
+    if had_force_overwrite || (w.active_offset > SEGMENT_HDR_LEN && w.active_offset + est_bytes > w.max_segment_bytes) {
         let next_seg: u64 = w.active_seg_id + 1u64
         replace_opt_fd(mut w.active_fd, .None)
         let rot_res: Result<(std.os.Fd, u64), StoreError> =
@@ -682,33 +799,72 @@ pub fn PackWriterState.commit_batch(
         replace_opt_fd(mut w.active_fd, .Some(move reopened))
     }
 
-    let frame_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_bytes)
-    let planned_locs: Vec<(u64, bool, str, PackLoc)> = Vec.with_capacity<(u64, bool, str, PackLoc)>(plan.len())
-    let cur_off: u64 = w.active_offset
-    for (op_idx, is_del) in plan {
-        let op: PackBatchOp = ops[op_idx]
-        if is_del {
-            push_pack_del_frame(mut frame_buf, op.digest)
-            planned_locs.push((op_idx, true, op.digest.clone(), PackLoc { seg_id: w.active_seg_id, data_offset: 0u64, data_len: 0u64, data_hash: 0u64, has_block_crcs: false }))
-            cur_off += PACK_REC_OVERHEAD
-        } else {
-            let data_off: u64 = cur_off + PACK_REC_HDR_LEN
-            let dlen: u64 = op.data.len()
-            let data_hash: u64 = push_pack_put_frame(mut frame_buf, op.digest, op.data.view_of())
-            planned_locs.push((op_idx, false, op.digest.clone(), PackLoc { seg_id: w.active_seg_id, data_offset: data_off, data_len: dlen, data_hash, has_block_crcs: true }))
-            cur_off += pack_put_frame_bytes(dlen)
+    let all_preframed_large: bool = est_bytes > 262_144u64
+    if all_preframed_large {
+        for (op_idx, is_del) in plan {
+            if is_del || ops[op_idx].encoded_frame.is_none() {
+                all_preframed_large = false
+                break
+            }
         }
     }
 
-    let write_res: Result<(), StoreError> = match w.active_fd {
-        .Some(fd) => try {
-            std.sys.Fs.write_all(fd, frame_buf.view_of())?
-            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-            .Ok(())
-        } catch {
-            err => .Err(.Io(err)),
-        },
-        .None => .Err(.CorruptLog),
+    let planned_locs: Vec<(u64, bool, str, PackLoc)> = Vec.with_capacity<(u64, bool, str, PackLoc)>(plan.len())
+    let cur_off: u64 = w.active_offset
+    let write_res: Result<(), StoreError> = if all_preframed_large {
+        // Zero-copy large-batch path: write each opaque pre-framed buffer directly to the active
+        // segment fd without allocating or copying up to 32 MiB into an intermediate frame_buf.
+        match w.active_fd {
+            .Some(fd) => try {
+                for (op_idx, _) in plan {
+                    let op: PackBatchOp = ops[op_idx]
+                    if op.encoded_frame is .Some(f) {
+                        let data_off: u64 = cur_off + PACK_REC_HDR_LEN
+                        let dlen: u64 = f.payload_len
+                        std.sys.Fs.write_all(fd, f.bytes.view_of())?
+                        planned_locs.push((op_idx, false, op.digest.clone(), PackLoc { seg_id: w.active_seg_id, data_offset: data_off, data_len: dlen, data_hash: 0u64, has_block_crcs: true }))
+                        cur_off += f.bytes.len()
+                    }
+                }
+                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                .Ok(())
+            } catch {
+                err => .Err(.Io(err)),
+            },
+            .None => .Err(.CorruptLog),
+        }
+    } else {
+        let frame_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_bytes)
+        for (op_idx, is_del) in plan {
+            let op: PackBatchOp = ops[op_idx]
+            if is_del {
+                push_pack_del_frame(mut frame_buf, op.digest)
+                planned_locs.push((op_idx, true, op.digest.clone(), PackLoc { seg_id: w.active_seg_id, data_offset: 0u64, data_len: 0u64, data_hash: 0u64, has_block_crcs: false }))
+                cur_off += PACK_REC_OVERHEAD
+            } else if op.encoded_frame is .Some(f) {
+                let data_off: u64 = cur_off + PACK_REC_HDR_LEN
+                let dlen: u64 = f.payload_len
+                frame_buf.push_bytes(f.bytes.view_of())
+                planned_locs.push((op_idx, false, op.digest.clone(), PackLoc { seg_id: w.active_seg_id, data_offset: data_off, data_len: dlen, data_hash: 0u64, has_block_crcs: true }))
+                cur_off += f.bytes.len()
+            } else {
+                let data_off: u64 = cur_off + PACK_REC_HDR_LEN
+                let dlen: u64 = op.data.len()
+                let data_hash: u64 = push_pack_put_frame(mut frame_buf, op.digest, op.data.view_of())
+                planned_locs.push((op_idx, false, op.digest.clone(), PackLoc { seg_id: w.active_seg_id, data_offset: data_off, data_len: dlen, data_hash, has_block_crcs: true }))
+                cur_off += pack_put_frame_bytes(dlen)
+            }
+        }
+        match w.active_fd {
+            .Some(fd) => try {
+                std.sys.Fs.write_all(fd, frame_buf.view_of())?
+                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                .Ok(())
+            } catch {
+                err => .Err(.Io(err)),
+            },
+            .None => .Err(.CorruptLog),
+        }
     }
     if write_res is .Err(err) {
         // Close fd and force rotation to a fresh segment on next write so a partial write

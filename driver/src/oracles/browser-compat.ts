@@ -246,12 +246,12 @@ function buildPresignedPostMultipart(opts: {
 }
 
 export async function doPresignedPostCheck(): Promise<void> {
-  browserSeq += 1;
+  const seq = ++browserSeq;
   const n1 = pickNode();
   const n2 = pickNode(n1.index);
-  const payload = Buffer.from(`post-payload-${browserSeq}-0123456789`, "utf8");
+  const payload = Buffer.from(`post-payload-${seq}-0123456789`, "utf8");
   const wantEtag = md5Etag(payload);
-  const fname = `upload-${browserSeq}.bin`;
+  const fname = `upload-${seq}.bin`;
   const resolvedKey = `post/${fname}`;
 
   const validForm = buildPresignedPostMultipart({
@@ -318,7 +318,7 @@ export async function doPresignedPostCheck(): Promise<void> {
 
   const redirForm = buildPresignedPostMultipart({
     bucket: DATA_BUCKET,
-    keyTemplate: `post/redir-${browserSeq}.txt`,
+    keyTemplate: `post/redir-${seq}.txt`,
     filename: "r.txt",
     fileBytes: Buffer.from("redir-data", "utf8"),
     expiration: "2035-01-01T00:00:00Z",
@@ -337,7 +337,7 @@ export async function doPresignedPostCheck(): Promise<void> {
     const loc = res303.headers["location"] ?? "";
     const ok303 =
       loc.startsWith("https://cb.sanguine.test/ok?bucket=") &&
-      loc.includes(`key=post%2Fredir-${browserSeq}.txt`);
+      loc.includes(`key=post%2Fredir-${seq}.txt`);
     savescum.always("s3_post_303_redirect_exact", ok303, {
       node: n2.nodeId,
       location: loc,
@@ -347,7 +347,7 @@ export async function doPresignedPostCheck(): Promise<void> {
 
   const expForm = buildPresignedPostMultipart({
     bucket: DATA_BUCKET,
-    keyTemplate: `post/exp-${browserSeq}.txt`,
+    keyTemplate: `post/exp-${seq}.txt`,
     filename: "e.txt",
     fileBytes: payload,
     expiration: "2020-01-01T00:00:00Z",
@@ -370,7 +370,7 @@ export async function doPresignedPostCheck(): Promise<void> {
 
   const tmpForm = buildPresignedPostMultipart({
     bucket: DATA_BUCKET,
-    keyTemplate: `post/tmp-${browserSeq}.txt`,
+    keyTemplate: `post/tmp-${seq}.txt`,
     filename: "t.txt",
     fileBytes: payload,
     expiration: "2035-01-01T00:00:00Z",
@@ -394,7 +394,7 @@ export async function doPresignedPostCheck(): Promise<void> {
 
   const unsForm = buildPresignedPostMultipart({
     bucket: DATA_BUCKET,
-    keyTemplate: `post/uns-${browserSeq}.txt`,
+    keyTemplate: `post/uns-${seq}.txt`,
     filename: "u.txt",
     fileBytes: payload,
     expiration: "2035-01-01T00:00:00Z",
@@ -418,7 +418,7 @@ export async function doPresignedPostCheck(): Promise<void> {
 
   const bigForm = buildPresignedPostMultipart({
     bucket: DATA_BUCKET,
-    keyTemplate: `post/big-${browserSeq}.txt`,
+    keyTemplate: `post/big-${seq}.txt`,
     filename: "b.txt",
     fileBytes: payload,
     expiration: "2035-01-01T00:00:00Z",

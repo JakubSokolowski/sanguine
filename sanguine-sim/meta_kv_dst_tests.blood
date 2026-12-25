@@ -713,3 +713,116 @@ test "DST: DiskMetaStore EIO/ENOSPC poisons store immediately (no stale reads) a
         }
     }
 }
+
+
+test "DST: PrimaryMetaEngine + DiskMetaStore SimDisk crash, cold catalog reload, and SS3K snapshot rebuild" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let dir: str = "/sim-primary-meta-crash"
+        let ref_s3: sanguine_core.S3State = sanguine_core.S3State.new()
+        let ss3k_snap: Vec<u8> = []
+        let snap_idx: u64 = 0u64
+
+        // Phase 1: Write 40 objects with tiny 4-key LRU cap, flush, and export SS3K snapshot at index 25.
+        {
+            let ds: sanguine_store.DiskMetaStore = sanguine_store.DiskMetaStore.open(dir)?
+            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>> =
+                std.sync.Shared.new_mutex<sanguine_store.DiskMetaStore>(move ds)
+            defer std.sync.Shared.release_mutex_with<sanguine_store.DiskMetaStore>(move kv_box, { move s => s.close_quiet() })
+
+            let eng: sanguine_core.PrimaryMetaEngine = sanguine_core.PrimaryMetaEngine.new(4u64, 2u64)
+            provide { sanguine_store.DiskMetaKv(kv_box) } {
+                let c0: sanguine_core.S3Command = .CreateBucket { bucket: "prim-b", owner: "alice" }
+                assert ref_s3.apply(c0.clone()).is_ok()
+                assert eng.apply(move c0, 1u64)?.is_ok()
+                let c1: sanguine_core.S3Command = .PutBucketVersioning { bucket: "prim-b", status: .Enabled }
+                assert ref_s3.apply(c1.clone()).is_ok()
+                assert eng.apply(move c1, 2u64)?.is_ok()
+
+                for i in 0u64..40u64 {
+                    let aidx: u64 = 3u64 + i
+                    let cmd: sanguine_core.S3Command = .PutObject {
+                        bucket: "prim-b",
+                        key: "k-$i",
+                        body: [(i & 0xffu64).to_u8(), 0x5au8],
+                        content_type: "application/octet-stream",
+                        last_modified_s: 1000u64 + i,
+                    }
+                    assert ref_s3.apply(cmd.clone()).is_ok()
+                    ref_s3.applied_index = aidx
+                    assert eng.apply(move cmd, aidx)?.is_ok()
+                    assert eng.total_resident_versions_keys() <= 4u64
+                    if aidx == 25u64 {
+                        ss3k_snap = sanguine_core.meta_kv_export_full_snapshot()?
+                        snap_idx = 25u64
+                    }
+                }
+            }
+            std.sync.Shared.with_mutex<sanguine_store.DiskMetaStore, ()>(kv_box, { mut s => s.flush()? })
+        }
+
+        // Simulate abrupt power-loss crash.
+        std.sim.Disk.crash(42u64)
+
+        // Phase 2: Cold restart loads ONLY catalog (`total_resident_versions_keys() == 0`),
+        // recovers exact `m/aidx == 42`, and serves every cold key identically to `ref_s3`.
+        {
+            let ds2: sanguine_store.DiskMetaStore = sanguine_store.DiskMetaStore.open(dir)?
+            let kv_box2: std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>> =
+                std.sync.Shared.new_mutex<sanguine_store.DiskMetaStore>(move ds2)
+            defer std.sync.Shared.release_mutex_with<sanguine_store.DiskMetaStore>(move kv_box2, { move s => s.close_quiet() })
+
+            provide { sanguine_store.DiskMetaKv(kv_box2) } {
+                assert sanguine_core.meta_kv_get_applied_index()? == 42u64
+                let eng2: sanguine_core.PrimaryMetaEngine = sanguine_core.PrimaryMetaEngine.load_catalog_from_kv(4u64, 2u64)?
+                assert eng2.total_resident_versions_keys() == 0u64
+                assert eng2.state.applied_index == 42u64
+                assert eng2.get_object("prim-b", "k-0")? == ref_s3.get_object("prim-b", "k-0")
+                assert eng2.get_object("prim-b", "k-39")? == ref_s3.get_object("prim-b", "k-39")
+                assert eng2.list_objects_v2("prim-b", sanguine_core.ListObjectsV2Options {})? == ref_s3.list_objects_v2("prim-b", sanguine_core.ListObjectsV2Options {})
+                assert eng2.total_resident_versions_keys() <= 4u64
+            }
+        }
+
+        // Phase 3: Wipe `DiskMetaStore` (simulating corruption/reset) and rebuild solely from
+        // `SS3K` snapshot (index 25) + Raft WAL replay of indices 26..42!
+        sanguine_store.DiskMetaStore.reset_dir(dir)
+        {
+            let ds3: sanguine_store.DiskMetaStore = sanguine_store.DiskMetaStore.open(dir)?
+            let kv_box3: std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>> =
+                std.sync.Shared.new_mutex<sanguine_store.DiskMetaStore>(move ds3)
+            defer std.sync.Shared.release_mutex_with<sanguine_store.DiskMetaStore>(move kv_box3, { move s => s.close_quiet() })
+
+            provide { sanguine_store.DiskMetaKv(kv_box3) } {
+                assert sanguine_core.validate_ss3k_snapshot(ss3k_snap.view_of())
+                let ap: sanguine_core.KvSnapshotApplier = sanguine_core.KvSnapshotApplier.new()
+                let done: bool = sanguine_core.meta_kv_apply_snapshot_chunk(mut ap, ss3k_snap.view_of())?
+                assert done
+                sanguine_core.meta_kv_set_applied_index(snap_idx)?
+
+                let eng3: sanguine_core.PrimaryMetaEngine = sanguine_core.PrimaryMetaEngine.load_catalog_from_kv(4u64, 2u64)?
+                assert eng3.total_resident_versions_keys() == 0u64
+                assert eng3.state.applied_index == snap_idx
+
+                // Replay tail entries 26..42 (keys k-23..k-39).
+                for i in 23u64..40u64 {
+                    let aidx: u64 = 3u64 + i
+                    let cmd: sanguine_core.S3Command = .PutObject {
+                        bucket: "prim-b",
+                        key: "k-$i",
+                        body: [(i & 0xffu64).to_u8(), 0x5au8],
+                        content_type: "application/octet-stream",
+                        last_modified_s: 1000u64 + i,
+                    }
+                    assert eng3.apply(move cmd, aidx)?.is_ok()
+                }
+                assert eng3.total_resident_versions_keys() <= 4u64
+                assert eng3.list_objects_v2("prim-b", sanguine_core.ListObjectsV2Options {})? == ref_s3.list_objects_v2("prim-b", sanguine_core.ListObjectsV2Options {})
+                assert eng3.list_object_versions("prim-b", sanguine_core.ListObjectVersionsOptions {})? == ref_s3.list_object_versions("prim-b", sanguine_core.ListObjectVersionsOptions {})
+            }
+        }
+    }
+}

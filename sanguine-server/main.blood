@@ -1153,6 +1153,503 @@ priv fn run_srv_reactor_task(
     }
 }
 
+priv fn load_or_init_shard_map(
+    data_dir: str,
+    default_groups: u64,
+) -> sanguine.raft.ShardMap needs { std.sys.Fs, std.sys.Stdio } {
+    let persisted_sm_opt: Option<sanguine.raft.ShardMap> = try {
+        sanguine.store.load_shard_map(data_dir)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("sanguine: warning: ignoring unreadable shard_map.bin: $err")
+            .None
+        },
+    }
+    match move persisted_sm_opt {
+        .Some(sm) if sm.validate_invariants() => move sm,
+        _ => sanguine.raft.ShardMap.uniform(default_groups),
+    }
+}
+
+priv fn recover_boot_group_stores(
+    data_dir: str,
+    boot_group_ids: Vec<u64>,
+    shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> Result<(sanguine.store.Local, sanguine.store.RecoveredRaftState, Vec<(u64, sanguine.store.Local, sanguine.store.RecoveredRaftState)>), u8> needs { std.sys.Fs, std.sys.Stdio, SigtermGuard } {
+    let g0_rec: GroupRecoverOutcome = open_group_with_recovery(data_dir, 0u64, shared_shutdown)
+    let (store, recovered) = match move g0_rec {
+        .Ready { store: s0, recovered: r0 } => (move s0, move r0),
+        .Sigterm => return .Err(0u8),
+        .Fatal(err) => {
+            std.sys.Stdio.eprintln("sanguine: fatal storage recovery error on $data_dir: $err")
+            return .Err(1u8)
+        },
+    }
+    let extra_group_stores: Vec<(u64, sanguine.store.Local, sanguine.store.RecoveredRaftState)> = []
+    for gid in boot_group_ids {
+        if gid == 0u64 {
+            continue
+        }
+        let g_rec: GroupRecoverOutcome = open_group_with_recovery(data_dir, gid, shared_shutdown)
+        let (gst, grec) = match move g_rec {
+            .Ready { store: sg, recovered: rg } => (move sg, move rg),
+            .Sigterm => return .Err(0u8),
+            .Fatal(err) => {
+                std.sys.Stdio.eprintln("sanguine: fatal storage recovery error on $data_dir group=$gid: $err")
+                return .Err(1u8)
+            },
+        }
+        extra_group_stores.push((gid, move gst, move grec))
+    }
+    .Ok((move store, move recovered, move extra_group_stores))
+}
+
+priv linear struct OpenedPrimaryPack {
+    index: sanguine.store.PackIndex,
+    writer: sanguine.store.PackWriterState,
+}
+
+priv linear enum PrimaryPackOutcome {
+    Ready {
+        index: sanguine.store.PackIndex,
+        writer: sanguine.store.PackWriterState,
+    },
+    Exit(u8),
+}
+
+priv fn open_primary_pack_or_dormant(
+    data_dir: str,
+    blobs_dir: str,
+    jbod_is_multi: bool,
+    shared_jbod: std.sync.Shared<std.sync.Mutex<sanguine.store.Drives>>,
+    shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> PrimaryPackOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SigtermGuard } {
+    let pack_sigterm: bool = false
+    let pack_res: Result<(sanguine.store.PackIndex, sanguine.store.PackWriterState), str> =
+        open_pack_store_with_recovery(blobs_dir, shared_shutdown, mut pack_sigterm)
+    match move pack_res {
+        .Ok((pi, pw)) => .Ready { index: move pi, writer: move pw },
+        .Err(_) => {
+            if pack_sigterm {
+                return .Exit(0u8)
+            }
+            if jbod_is_multi {
+                // Tolerate an offline primary drive at startup by spawning a dormant PackWriter
+                // so surviving drives boot and the failed drive can recover later via `.Reopen`.
+                std.sys.Stdio.eprintln("sanguine: primary jbod drive pack store open failed on $blobs_dir; starting dormant/offline")
+                let now_ns: u64 = std.sys.Clock.now()
+                let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, ()>(shared_jbod, { mut pool =>
+                    for ji in 0u64..pool.drives.len() {
+                        if pool.drives[ji].blobs_dir == blobs_dir {
+                            let _ = pool.mark_drive_offline(ji, now_ns, "startup_pack_open_failed")
+                        }
+                    }
+                })
+                let (pi, pw) = sanguine.store.open_dormant_pack_store(blobs_dir)
+                .Ready { index: move pi, writer: move pw }
+            } else {
+                std.sys.Stdio.eprintln("sanguine: fatal pack store recovery error on $data_dir")
+                .Exit(1u8)
+            }
+        },
+    }
+}
+
+priv fn open_extra_jbod_pack_stores(
+    jbod_drive_dirs: Vec<(u64, str, bool)>,
+    blobs_dir: str,
+    shared_pack_index: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>>,
+    pack_tx: std.sync.Sink<PackWriterMsg>,
+    shared_jbod: std.sync.Shared<std.sync.Mutex<sanguine.store.Drives>>,
+    shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    mut extra_pack_starts: Vec<PackWriterStart>,
+    mut extra_pack_txs: Vec<std.sync.Sink<PackWriterMsg>>,
+) -> Vec<DrivePack> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let dps: Vec<DrivePack> = Vec.new_linear<DrivePack>()
+    for (didx, dbdir, online) in jbod_drive_dirs {
+        if online && dbdir == blobs_dir {
+            dps.push_linear(DrivePack {
+                drive_idx: didx,
+                index: shared_pack_index.share(),
+                tx: pack_tx.share(),
+            })
+        } else {
+            let d_open: Result<(sanguine.store.PackIndex, sanguine.store.PackWriterState), sanguine.store.Error> = if online {
+                try {
+                    .Ok(sanguine.store.open_pack_store(dbdir)?)
+                } catch {
+                    err => .Err(err),
+                }
+            } else {
+                .Err(.Io(std.sys.IoError { kind: .NotFound, path: dbdir.clone() }))
+            }
+            let (dp_idx, dp_writer) = match move d_open {
+                .Ok((i, w)) => (move i, move w),
+                .Err(err) => {
+                    if online {
+                        std.sys.Stdio.eprintln("sanguine: jbod drive $didx pack store open failed ($err); marking offline")
+                        let now_ns: u64 = std.sys.Clock.now()
+                        let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(shared_jbod, { mut pool =>
+                            pool.mark_drive_offline(didx, now_ns, "$err")
+                        })
+                    }
+                    sanguine.store.open_dormant_pack_store(dbdir)
+                },
+            }
+            let sh_dp_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+                std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move dp_idx)
+            let dp_ch: std.sync.Channel<PackWriterMsg> = std.sync.Channel.new<PackWriterMsg>(256u64)
+            let dp_tx: std.sync.Sink<PackWriterMsg> = dp_ch.sink()
+            dps.push_linear(DrivePack {
+                drive_idx: didx,
+                index: sh_dp_idx.share(),
+                tx: dp_tx.share(),
+            })
+            extra_pack_txs.push_linear(move dp_tx)
+            extra_pack_starts.push_linear(PackWriterStart {
+                writer: move dp_writer,
+                index: move sh_dp_idx,
+                rx: move dp_ch,
+                shutdown: shared_shutdown.share(),
+                jbod: .Some(shared_jbod.share()),
+                drive_idx: didx,
+            })
+        }
+    }
+    move dps
+}
+
+priv fn mark_inline_fallback(fb: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
+        a.store(true, std.sync.Ordering.Release)
+    })
+}
+
+priv fn run_pack_writer_task(
+    main_tid: u64,
+    move rem: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fb: std.sync.Shared<std.sync.Atomic<bool>>,
+    move pb: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    defer {
+        std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pb, { move opt =>
+            if move opt is .Some(ps) { release_pack_writer_start(move ps) }
+        })
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+        std.sync.Shared.release_atomic<bool>(move fb)
+        std.sync.Shared.release_atomic<u64>(move rem)
+    }
+    if std.perf.thread_id() == main_tid {
+        mark_inline_fallback(fb)
+        return
+    }
+    let ps_opt: Option<PackWriterStart> =
+        std.sync.Shared.with_mutex<Option<PackWriterStart>, Option<PackWriterStart>>(pb, { mut slot =>
+            std.mem.replace<Option<PackWriterStart>>(mut slot, .None)
+        })
+    if move ps_opt is .Some(ps) {
+        run_pack_writer(move ps)
+    }
+}
+
+priv fn run_extra_pack_writer_task(
+    main_tid: u64,
+    move rem: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fb: std.sync.Shared<std.sync.Atomic<bool>>,
+    move epb: std.sync.Shared<std.sync.Mutex<Vec<PackWriterStart>>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    defer {
+        std.sync.Shared.release_mutex_with<Vec<PackWriterStart>>(move epb, { move v =>
+            v.drain_with { move s => release_pack_writer_start(move s) }
+        })
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+        std.sync.Shared.release_atomic<bool>(move fb)
+        std.sync.Shared.release_atomic<u64>(move rem)
+    }
+    if std.perf.thread_id() == main_tid {
+        mark_inline_fallback(fb)
+        return
+    }
+    let ps_opt: Option<PackWriterStart> =
+        std.sync.Shared.with_mutex<Vec<PackWriterStart>, Option<PackWriterStart>>(epb, { mut q =>
+            try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
+        })
+    if move ps_opt is .Some(ps) {
+        run_pack_writer(move ps)
+    }
+}
+
+priv fn run_stream_worker_task(
+    main_tid: u64,
+    tiers: WorkerTiers,
+    stream_chunk_bytes: u64,
+    max_object_bytes: u64,
+    move rem: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fb: std.sync.Shared<std.sync.Atomic<bool>>,
+    move wrx_b: std.sync.Shared<std.sync.Mutex<Option<StreamWorkChannels>>>,
+    move hb: std.sync.Shared<std.sync.Mutex<RaftHandle>>,
+    move rb: std.sync.Shared<std.sync.Mutex<ReactorHandle>>,
+    move rtx: std.sync.Sink<ReturnedConn>,
+    move rwb: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    move wsd: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    defer {
+        std.sync.Shared.release_mutex_with<Option<StreamWorkChannels>>(move wrx_b, { move opt =>
+            if move opt is .Some(ch) { close_drain_stream_work_channels(move ch) }
+        })
+        std.sync.Shared.release_mutex_with<RaftHandle>(move hb, { move h => h.release() })
+        std.sync.Shared.release_mutex_with<ReactorHandle>(move rb, { move r => r.release() })
+        std.sync.Sink.release<ReturnedConn>(move rtx)
+        std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move rwb, { move opt =>
+            if move opt is .Some(w) { w.release() }
+        })
+        std.sync.Shared.release_atomic<bool>(move wsd)
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+        std.sync.Shared.release_atomic<bool>(move fb)
+        std.sync.Shared.release_atomic<u64>(move rem)
+    }
+    if std.perf.thread_id() == main_tid {
+        mark_inline_fallback(fb)
+        return
+    }
+    let wrx_opt: Option<StreamWorkChannels> =
+        std.sync.Shared.with_mutex<Option<StreamWorkChannels>, Option<StreamWorkChannels>>(wrx_b, { mut slot =>
+            std.mem.replace<Option<StreamWorkChannels>>(mut slot, .None)
+        })
+    if move wrx_opt is .Some(wrx) {
+        let wh: RaftHandle = std.sync.Shared.with_mutex<RaftHandle, RaftHandle>(hb, { mut r => r.share() })
+        let wr: ReactorHandle = std.sync.Shared.with_mutex<ReactorHandle, ReactorHandle>(rb, { mut r => r.share() })
+        defer {
+            wh.release()
+            wr.release()
+        }
+        run_stream_worker_pool(
+            tiers.n_direct,
+            tiers.n_fwd,
+            tiers.n_internal,
+            tiers.n_raft_rpc,
+            wh,
+            wr,
+            move wrx,
+            rtx,
+            rwb,
+            wsd,
+            stream_chunk_bytes,
+            max_object_bytes,
+        )
+    }
+}
+
+priv fn run_raft_group_task(
+    main_tid: u64,
+    move rem: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fb: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rb: std.sync.Shared<std.sync.Mutex<Vec<RaftEngineStart>>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    defer {
+        std.sync.Shared.release_mutex_with<Vec<RaftEngineStart>>(move rb, { move v =>
+            v.drain_with { move s => release_raft_engine_start(move s) }
+        })
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+        std.sync.Shared.release_atomic<bool>(move fb)
+        std.sync.Shared.release_atomic<u64>(move rem)
+    }
+    if std.perf.thread_id() == main_tid {
+        mark_inline_fallback(fb)
+        return
+    }
+    let start_opt: Option<RaftEngineStart> =
+        std.sync.Shared.with_mutex<Vec<RaftEngineStart>, Option<RaftEngineStart>>(rb, { mut q =>
+            try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
+        })
+    if move start_opt is .Some(start) {
+        run_raft_engine(move start)
+    }
+}
+
+priv fn run_peer_sender_task(
+    main_tid: u64,
+    move rem: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fb: std.sync.Shared<std.sync.Atomic<bool>>,
+    move sb: std.sync.Shared<std.sync.Mutex<Vec<PeerSenderStart>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    defer {
+        std.sync.Shared.release_mutex_with<Vec<PeerSenderStart>>(move sb, { move v =>
+            v.drain_with { move s => release_peer_sender_start(move s) }
+        })
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+        std.sync.Shared.release_atomic<bool>(move fb)
+        std.sync.Shared.release_atomic<u64>(move rem)
+    }
+    if std.perf.thread_id() == main_tid {
+        mark_inline_fallback(fb)
+        return
+    }
+    let one_opt: Option<PeerSenderStart> =
+        std.sync.Shared.with_mutex<Vec<PeerSenderStart>, Option<PeerSenderStart>>(sb, { mut q =>
+            try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
+        })
+    if move one_opt is .Some(PeerSenderStart { host, cached_ip, port, secret_key, rx, shutdown, peer_pool }) {
+        run_peer_raft_sender(host, cached_ip, port, secret_key, move rx, move shutdown, move peer_pool)
+    }
+}
+
+priv fn run_dyn_sender_task(
+    main_tid: u64,
+    move rem: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fb: std.sync.Shared<std.sync.Atomic<bool>>,
+    move db: std.sync.Shared<std.sync.Mutex<Option<DynamicSenderStart>>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    defer {
+        std.sync.Shared.release_mutex_with<Option<DynamicSenderStart>>(move db, { move opt =>
+            if move opt is .Some(ds) { release_dynamic_sender_start(move ds) }
+        })
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+        std.sync.Shared.release_atomic<bool>(move fb)
+        std.sync.Shared.release_atomic<u64>(move rem)
+    }
+    if std.perf.thread_id() == main_tid {
+        mark_inline_fallback(fb)
+        return
+    }
+    let ds_opt: Option<DynamicSenderStart> =
+        std.sync.Shared.with_mutex<Option<DynamicSenderStart>, Option<DynamicSenderStart>>(db, { mut slot =>
+            std.mem.replace<Option<DynamicSenderStart>>(mut slot, .None)
+        })
+    if move ds_opt is .Some(DynamicSenderStart { secret_key, rx, shutdown, peer_pool }) {
+        run_dynamic_peer_sender(secret_key, move rx, move shutdown, move peer_pool)
+    }
+}
+
+priv fn run_maint_task(
+    main_tid: u64,
+    move rem: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fb: std.sync.Shared<std.sync.Atomic<bool>>,
+    move mb: std.sync.Shared<std.sync.Mutex<Option<MaintenanceStart>>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    defer {
+        std.sync.Shared.release_mutex_with<Option<MaintenanceStart>>(move mb, { move opt =>
+            if move opt is .Some(ms) { release_maintenance_start(move ms) }
+        })
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+        std.sync.Shared.release_atomic<bool>(move fb)
+        std.sync.Shared.release_atomic<u64>(move rem)
+    }
+    if std.perf.thread_id() == main_tid {
+        mark_inline_fallback(fb)
+        return
+    }
+    let ms_opt: Option<MaintenanceStart> =
+        std.sync.Shared.with_mutex<Option<MaintenanceStart>, Option<MaintenanceStart>>(mb, { mut slot =>
+            std.mem.replace<Option<MaintenanceStart>>(mut slot, .None)
+        })
+    if move ms_opt is .Some(ms) {
+        run_maintenance_loop(move ms)
+    }
+}
+
+priv fn run_spawner_task(
+    main_tid: u64,
+    move rem: std.sync.Shared<std.sync.Atomic<u64>>,
+    move fb: std.sync.Shared<std.sync.Atomic<bool>>,
+    move sp_sd: std.sync.Shared<std.sync.Atomic<bool>>,
+    move srb: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<RaftEngineStart>>>>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    defer {
+        std.sync.Shared.release_mutex_with<Option<std.sync.Channel<RaftEngineStart>>>(move srb, { move opt =>
+            if move opt is .Some(ch) {
+                std.sync.Channel.close_drain<RaftEngineStart>(move ch, { move s => release_raft_engine_start(move s) })
+            }
+        })
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
+        std.sync.Shared.release_atomic<bool>(move fb)
+        std.sync.Shared.release_atomic<u64>(move rem)
+    }
+    if std.perf.thread_id() == main_tid {
+        std.sync.Shared.release_atomic<bool>(move sp_sd)
+        mark_inline_fallback(fb)
+        return
+    }
+    let rx_opt: Option<std.sync.Channel<RaftEngineStart>> =
+        std.sync.Shared.with_mutex<Option<std.sync.Channel<RaftEngineStart>>, Option<std.sync.Channel<RaftEngineStart>>>(srb, { mut slot =>
+            std.mem.replace<Option<std.sync.Channel<RaftEngineStart>>>(mut slot, .None)
+        })
+    if move rx_opt is .Some(spawn_rx) {
+        run_dynamic_group_spawner(move spawn_rx, move sp_sd)
+    } else {
+        std.sync.Shared.release_atomic<bool>(move sp_sd)
+    }
+}
+
+priv fn wait_for_shutdown_or_exit(
+    wf: std.sync.WaitFlag,
+    inline_fallback: std.sync.Shared<std.sync.Atomic<bool>>,
+    srv_failed: std.sync.Shared<std.sync.Atomic<bool>>,
+    srv_exited: std.sync.Shared<std.sync.Atomic<bool>>,
+    shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool needs { SigtermGuard } {
+    loop {
+        let fell_back: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(inline_fallback, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if fell_back {
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(srv_failed, { a =>
+                a.store(true, std.sync.Ordering.Release)
+            })
+            return false
+        }
+        if shutdown_requested(shared_shutdown) {
+            return true
+        }
+        let exited: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(srv_exited, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if exited {
+            return false
+        }
+        let _ = wf.wait_timeout(2_000_000u64)
+    }
+}
+
+priv fn broadcast_server_shutdown(
+    shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    reactor_waker_box: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>>,
+    owner_sinks: StreamReactorStart,
+    return_tx: std.sync.Sink<ReturnedConn>,
+    raft_tx: std.sync.Sink<RaftEvent>,
+    shared_dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
+    spawn_tx: std.sync.Sink<RaftEngineStart>,
+    pack_tx: std.sync.Sink<PackWriterMsg>,
+    extra_pack_txs: Vec<std.sync.Sink<PackWriterMsg>>,
+) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(shared_shutdown, { a =>
+        a.store(true, std.sync.Ordering.Release)
+    })
+    wake_stream_reactor(reactor_waker_box)
+    close_stream_reactor_sinks(owner_sinks)
+    std.sync.Sink.close<ReturnedConn>(return_tx)
+    let _ = try_send_raft_event(raft_tx, .Shutdown)
+    std.sync.Sink.close<RaftEvent>(raft_tx)
+    std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(shared_dyn_shards, { mut reg =>
+        reg.shutdown_all()
+    })
+    std.sync.Sink.close<RaftEngineStart>(spawn_tx)
+    match pack_tx.try_send(.Shutdown) {
+        .Ok(_) => (),
+        .Err(.Full { item }) => release_pack_writer_msg(move item),
+        .Err(.Closed { item }) => release_pack_writer_msg(move item),
+    }
+    std.sync.Sink.close<PackWriterMsg>(pack_tx)
+    for etx in extra_pack_txs {
+        match etx.try_send(.Shutdown) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => release_pack_writer_msg(move item),
+            .Err(.Closed { item }) => release_pack_writer_msg(move item),
+        }
+        std.sync.Sink.close<PackWriterMsg>(etx)
+    }
+}
+
 priv fn run_server_body(
     boot: BootEnvConfig,
     move shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -1185,18 +1682,8 @@ priv fn run_server_body(
     let initial_config: sanguine.raft.ClusterConfig = boot.initial_config.clone()
     let default_groups: u64 = boot.default_groups
     let http_workers_override: u64 = boot.http_workers_override
-    let persisted_sm_opt: Option<sanguine.raft.ShardMap> = try {
-        sanguine.store.load_shard_map(cfg.data_dir)?
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("sanguine: warning: ignoring unreadable shard_map.bin: $err")
-            .None
-        },
-    }
-    let shard_map: sanguine.raft.ShardMap = match move persisted_sm_opt {
-        .Some(sm) if sm.validate_invariants() => move sm,
-        _ => sanguine.raft.ShardMap.uniform(default_groups),
-    }
+
+    let shard_map: sanguine.raft.ShardMap = load_or_init_shard_map(cfg.data_dir, default_groups)
     let boot_group_ids: Vec<u64> = shard_map.group_ids()
     let boot_sm_epoch: u64 = shard_map.epoch
     let num_groups: u64 = boot_group_ids.len()
@@ -1207,31 +1694,9 @@ priv fn run_server_body(
         std.sys.IoError { .. } => "unavailable",
     }
 
-    let g0_rec: GroupRecoverOutcome = open_group_with_recovery(cfg.data_dir, 0u64, shared_shutdown)
-    let (store, recovered) = match move g0_rec {
-        .Ready { store: s0, recovered: r0 } => (move s0, move r0),
-        .Sigterm => return 0u8,
-        .Fatal(err) => {
-            std.sys.Stdio.eprintln("sanguine: fatal storage recovery error on ${cfg.data_dir}: $err")
-            return 1u8
-        },
-    }
-
-    let extra_group_stores: Vec<(u64, sanguine.store.Local, sanguine.store.RecoveredRaftState)> = []
-    for gid in boot_group_ids {
-        if gid == 0u64 {
-            continue
-        }
-        let g_rec: GroupRecoverOutcome = open_group_with_recovery(cfg.data_dir, gid, shared_shutdown)
-        let (gst, grec) = match move g_rec {
-            .Ready { store: sg, recovered: rg } => (move sg, move rg),
-            .Sigterm => return 0u8,
-            .Fatal(err) => {
-                std.sys.Stdio.eprintln("sanguine: fatal storage recovery error on ${cfg.data_dir} group=$gid: $err")
-                return 1u8
-            },
-        }
-        extra_group_stores.push((gid, move gst, move grec))
+    let (store, recovered, extra_group_stores) = match recover_boot_group_stores(cfg.data_dir, boot_group_ids, shared_shutdown) {
+        .Ok(t) => move t,
+        .Err(code) => return code,
     }
 
     let blobs_dir: str = store.blobs_dir.clone()
@@ -1241,43 +1706,20 @@ priv fn run_server_body(
     let init_jbod_health: sanguine.store.DrivesHealth = jbod_pool.health()
     let jbod_is_multi: bool = jbod_pool.is_multi_drive()
     let jbod_drive_dirs: Vec<(u64, str, bool)> = []
-    let n_jdrives: u64 = jbod_pool.drives.len()
-    for ji in 0u64..n_jdrives {
+    for ji in 0u64..jbod_pool.drives.len() {
         jbod_drive_dirs.push((ji, jbod_pool.drives[ji].blobs_dir.clone(), jbod_pool.drives[ji].status.is_healthy()))
     }
     let shared_jbod: std.sync.Shared<std.sync.Mutex<sanguine.store.Drives>> =
         std.sync.Shared.new_mutex<sanguine.store.Drives>(move jbod_pool)
     defer { std.sync.Shared.release_mutex<sanguine.store.Drives>(move shared_jbod) }
-    let pack_sigterm: bool = false
-    let pack_res: Result<(sanguine.store.PackIndex, sanguine.store.PackWriterState), str> =
-        open_pack_store_with_recovery(blobs_dir, shared_shutdown, mut pack_sigterm)
-    let pack_pair: (sanguine.store.PackIndex, sanguine.store.PackWriterState) = match move pack_res {
-        .Ok((pi, pw)) => (move pi, move pw),
-        .Err(_) => {
-            if pack_sigterm {
-                return 0u8
-            }
-            if jbod_is_multi {
-                // In multi-drive JBOD, tolerate an offline primary data drive at startup by
-                // spawning a dormant PackWriter and marking any matching drive offline so surviving
-                // drives still boot and the failed drive can recover later via `.Reopen`.
-                std.sys.Stdio.eprintln("sanguine: primary jbod drive pack store open failed on ${blobs_dir}; starting dormant/offline")
-                let now_ns: u64 = std.sys.Clock.now()
-                let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, ()>(shared_jbod, { mut pool =>
-                    for ji in 0u64..pool.drives.len() {
-                        if pool.drives[ji].blobs_dir == blobs_dir {
-                            let _ = pool.mark_drive_offline(ji, now_ns, "startup_pack_open_failed")
-                        }
-                    }
-                })
-                sanguine.store.open_dormant_pack_store(blobs_dir)
-            } else {
-                std.sys.Stdio.eprintln("sanguine: fatal pack store recovery error on ${cfg.data_dir}")
-                return 1u8
-            }
-        },
+
+    let primary_pack_res: PrimaryPackOutcome =
+        open_primary_pack_or_dormant(cfg.data_dir, blobs_dir, jbod_is_multi, shared_jbod, shared_shutdown)
+    let opened_pack: OpenedPrimaryPack = match move primary_pack_res {
+        .Ready { index: pi, writer: pw } => OpenedPrimaryPack { index: move pi, writer: move pw },
+        .Exit(code) => return code,
     }
-    let (pack_index, pack_writer_state) = move pack_pair
+    let OpenedPrimaryPack { index: pack_index, writer: pack_writer_state } = move opened_pack
     let shared_pack_index: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
         std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pack_index)
     let pack_ch: std.sync.Channel<PackWriterMsg> = std.sync.Channel.new<PackWriterMsg>(256u64)
@@ -1303,60 +1745,16 @@ priv fn run_server_body(
     let extra_pack_starts: Vec<PackWriterStart> = Vec.new_linear<PackWriterStart>()
     let extra_pack_txs: Vec<std.sync.Sink<PackWriterMsg>> = Vec.new_linear<std.sync.Sink<PackWriterMsg>>()
     let drive_packs_opt: Option<Vec<DrivePack>> = if jbod_is_multi {
-        let dps: Vec<DrivePack> = Vec.new_linear<DrivePack>()
-        for (didx, dbdir, online) in jbod_drive_dirs {
-            if online && dbdir == blobs_dir {
-                dps.push_linear(DrivePack {
-                    drive_idx: didx,
-                    index: shared_pack_index.share(),
-                    tx: pack_tx.share(),
-                })
-            } else {
-                let d_open: Result<(sanguine.store.PackIndex, sanguine.store.PackWriterState), sanguine.store.Error> = if online {
-                    try {
-                        .Ok(sanguine.store.open_pack_store(dbdir)?)
-                    } catch {
-                        err => .Err(err),
-                    }
-                } else {
-                    .Err(.Io(std.sys.IoError { kind: .NotFound, path: dbdir.clone() }))
-                }
-                let (dp_idx, dp_writer) = match move d_open {
-                    .Ok((i, w)) => (move i, move w),
-                    .Err(err) => {
-                        if online {
-                            std.sys.Stdio.eprintln("sanguine: jbod drive $didx pack store open failed ($err); marking offline")
-                            let now_ns: u64 = std.sys.Clock.now()
-                            let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(shared_jbod, { mut pool =>
-                                pool.mark_drive_offline(didx, now_ns, "$err")
-                            })
-                        }
-                        // Spawn a dormant PackWriter for offline-at-startup drives so they
-                        // can cleanly reopen from disk and rejoin when the drive becomes healthy.
-                        sanguine.store.open_dormant_pack_store(dbdir)
-                    },
-                }
-                let sh_dp_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
-                    std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move dp_idx)
-                let dp_ch: std.sync.Channel<PackWriterMsg> = std.sync.Channel.new<PackWriterMsg>(256u64)
-                let dp_tx: std.sync.Sink<PackWriterMsg> = dp_ch.sink()
-                dps.push_linear(DrivePack {
-                    drive_idx: didx,
-                    index: sh_dp_idx.share(),
-                    tx: dp_tx.share(),
-                })
-                extra_pack_txs.push_linear(move dp_tx)
-                extra_pack_starts.push_linear(PackWriterStart {
-                    writer: move dp_writer,
-                    index: move sh_dp_idx,
-                    rx: move dp_ch,
-                    shutdown: shared_shutdown.share(),
-                    jbod: .Some(shared_jbod.share()),
-                    drive_idx: didx,
-                })
-            }
-        }
-        .Some(move dps)
+        .Some(open_extra_jbod_pack_stores(
+            jbod_drive_dirs,
+            blobs_dir,
+            shared_pack_index,
+            pack_tx,
+            shared_jbod,
+            shared_shutdown,
+            mut extra_pack_starts,
+            mut extra_pack_txs,
+        ))
     } else {
         .None
     }
@@ -1374,10 +1772,7 @@ priv fn run_server_body(
         })
         extra_pack_txs.drain_with { move tx => std.sync.Sink.release<PackWriterMsg>(move tx) }
         std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pack_start_box, { move opt =>
-            match move opt {
-                .Some(ps) => release_pack_writer_start(move ps),
-                .None => (),
-            }
+            if move opt is .Some(ps) { release_pack_writer_start(move ps) }
         })
         std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move shared_pack_index, { move idx => idx.close() })
         std.sync.Sink.release<PackWriterMsg>(move pack_tx)
@@ -1406,9 +1801,7 @@ priv fn run_server_body(
         std.sync.Shared.new_mutex<Option<std.os.Fd>>(.Some(move listener_fd))
     defer {
         std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move listener_box, { move opt =>
-            if move opt is .Some(lfd) {
-                std.sys.Net.close_quiet(move lfd)
-            }
+            if move opt is .Some(lfd) { std.sys.Net.close_quiet(move lfd) }
         })
     }
 
@@ -1431,17 +1824,13 @@ priv fn run_server_body(
         std.sync.Shared.new_mutex<Option<StreamReactorStart>>(.Some(move reactor_sinks))
     defer {
         std.sync.Shared.release_mutex_with<Option<StreamReactorStart>>(move srv_sinks_box, { move opt =>
-            if move opt is .Some(st) {
-                release_stream_reactor_start(move st)
-            }
+            if move opt is .Some(st) { release_stream_reactor_start(move st) }
         })
         close_and_release_stream_reactor_start(move owner_sinks)
         std.sync.Sink.close<ReturnedConn>(return_tx)
         std.sync.Sink.release<ReturnedConn>(move return_tx)
         std.sync.Shared.release_mutex_with<Option<StreamWorkChannels>>(move work_rx_box, { move opt =>
-            if move opt is .Some(ch) {
-                close_drain_stream_work_channels(move ch)
-            }
+            if move opt is .Some(ch) { close_drain_stream_work_channels(move ch) }
         })
         std.sync.Shared.release_mutex_with<Option<std.sync.Channel<ReturnedConn>>>(move return_rx_box, { move opt =>
             if move opt is .Some(ch) {
@@ -1452,7 +1841,6 @@ priv fn run_server_body(
 
     let raft_inbox: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(512u64)
     let raft_tx: std.sync.Sink<RaftEvent> = raft_inbox.sink()
-
     let init_status: RaftStatus = init_raft_status_from_recovered(raft_id, recovered, initial_config)
     let shared_static_meta: std.sync.Shared<StaticNodeMeta> =
         std.sync.Shared.new<StaticNodeMeta>(StaticNodeMeta {
@@ -1499,9 +1887,9 @@ priv fn run_server_body(
         err => {
             std.sys.Stdio.eprintln("sanguine: failed to init metrics registry: $err")
             std.sync.Shared.release_mutex<NodeMeta>(move shared_meta)
-        std.sync.Shared.release<StaticNodeMeta>(move shared_static_meta)
-        std.sync.Shared.release_atomic<bool>(move shared_has_peers)
-        std.sync.Shared.release_mutex<Option<sanguine.auth.SigV4CachedKey>>(move shared_sigv4_key_cache)
+            std.sync.Shared.release<StaticNodeMeta>(move shared_static_meta)
+            std.sync.Shared.release_atomic<bool>(move shared_has_peers)
+            std.sync.Shared.release_mutex<Option<sanguine.auth.SigV4CachedKey>>(move shared_sigv4_key_cache)
             std.sync.Sink.release<RaftEvent>(move raft_tx)
             std.sync.Channel.close_drain<RaftEvent>(move raft_inbox, { move ev => release_raft_event(move ev) })
             std.sync.Shared.release_mutex<RaftStatus>(move shared_status)
@@ -1511,18 +1899,13 @@ priv fn run_server_body(
             return 1u8
         },
     }
-    let shared_req_seq: std.sync.Shared<std.sync.Atomic<u64>> =
-        std.sync.Shared.new_atomic<u64>(0u64)
+    let shared_req_seq: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     let shared_meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
         std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
-    let shared_fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>> =
-        std.sync.Shared.new_atomic<u64>(0u64)
-    let shared_direct_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>> =
-        std.sync.Shared.new_atomic<u64>(0u64)
-    let shared_total_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>> =
-        std.sync.Shared.new_atomic<u64>(0u64)
-    let shared_forward_inflight: std.sync.Shared<std.sync.Atomic<u64>> =
-        std.sync.Shared.new_atomic<u64>(0u64)
+    let shared_fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let shared_direct_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let shared_total_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let shared_forward_inflight: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
 
     let sender_starts: Vec<PeerSenderStart> = Vec.new_linear<PeerSenderStart>()
     let peers_out: Vec<PeerOutbound> = Vec.new_linear<PeerOutbound>()
@@ -1584,14 +1967,11 @@ priv fn run_server_body(
                 initial_config.clone()
             }
         let g_init_status: RaftStatus = init_raft_status_from_recovered(raft_id, grecov, g_initial_cfg)
-        let g_status: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
-            std.sync.Shared.new_mutex<RaftStatus>(g_init_status)
-        let g_voters: std.sync.Shared<std.sync.Mutex<Vec<u64>>> =
-            std.sync.Shared.new_mutex<Vec<u64>>(g_initial_cfg.all_voters())
+        let g_status: std.sync.Shared<std.sync.Mutex<RaftStatus>> = std.sync.Shared.new_mutex<RaftStatus>(g_init_status)
+        let g_voters: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>(g_initial_cfg.all_voters())
         let g_meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
             std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
-        let g_fast_ns: std.sync.Shared<std.sync.Atomic<u64>> =
-            std.sync.Shared.new_atomic<u64>(0u64)
+        let g_fast_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
 
         let gh: GroupHandle = GroupHandle {
             group_id: gid,
@@ -1720,16 +2100,10 @@ priv fn run_server_body(
             v.drain_with { move s => release_raft_engine_start(move s) }
         })
         std.sync.Shared.release_mutex_with<Option<DynamicSenderStart>>(move dyn_start_box, { move opt =>
-            match move opt {
-                .Some(ds) => release_dynamic_sender_start(move ds),
-                .None => (),
-            }
+            if move opt is .Some(ds) { release_dynamic_sender_start(move ds) }
         })
         std.sync.Shared.release_mutex_with<Option<MaintenanceStart>>(move maint_start_box, { move opt =>
-            match move opt {
-                .Some(ms) => release_maintenance_start(move ms),
-                .None => (),
-            }
+            if move opt is .Some(ms) { release_maintenance_start(move ms) }
         })
         std.sync.Shared.release_mutex_with<ReactorHandle>(move reactor_box, { move r => r.release() })
         std.sync.Shared.release_mutex_with<RaftHandle>(move handle_box, { move h => h.release() })
@@ -1762,14 +2136,10 @@ priv fn run_server_body(
     }
 
     let total_tasks: u64 = 6u64 + num_groups + sender_count + extra_pack_count
-    let tasks_remaining: std.sync.Shared<std.sync.Atomic<u64>> =
-        std.sync.Shared.new_atomic<u64>(total_tasks)
-    let srv_exited: std.sync.Shared<std.sync.Atomic<bool>> =
-        std.sync.Shared.new_atomic<bool>(false)
-    let srv_failed: std.sync.Shared<std.sync.Atomic<bool>> =
-        std.sync.Shared.new_atomic<bool>(false)
-    let inline_fallback: std.sync.Shared<std.sync.Atomic<bool>> =
-        std.sync.Shared.new_atomic<bool>(false)
+    let tasks_remaining: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(total_tasks)
+    let srv_exited: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let srv_failed: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let inline_fallback: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
     let main_tid: u64 = std.perf.thread_id()
     defer {
         std.sync.Shared.release_atomic<u64>(move tasks_remaining)
@@ -1792,343 +2162,75 @@ priv fn run_server_body(
         let ok: bool = false
         scope {
             let pack_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-                let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
-                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
-                defer {
-                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
-                        let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    })
-                    std.sync.Shared.release_atomic<bool>(move fb)
-                    std.sync.Shared.release_atomic<u64>(move rem)
-                }
-                if std.perf.thread_id() == main_tid {
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
-                        a.store(true, std.sync.Ordering.Release)
-                    })
-                } else {
-                    let pb: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> = pack_start_box.share()
-                    defer {
-                        std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pb, { move opt =>
-                            match move opt {
-                                .Some(ps) => release_pack_writer_start(move ps),
-                                .None => (),
-                            }
-                        })
-                    }
-                    let ps_opt: Option<PackWriterStart> =
-                        std.sync.Shared.with_mutex<Option<PackWriterStart>, Option<PackWriterStart>>(pb, { mut slot =>
-                            std.mem.replace<Option<PackWriterStart>>(mut slot, .None)
-                        })
-                    match move ps_opt {
-                        .Some(ps) => run_pack_writer(move ps),
-                        .None => (),
-                    }
-                }
+                run_pack_writer_task(main_tid, tasks_remaining.share(), inline_fallback.share(), pack_start_box.share())
             }
             let extra_pack_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
                 Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..extra_pack_count {
-                let ept: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
-                    let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
-                    defer {
-                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
-                            let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                        })
-                        std.sync.Shared.release_atomic<bool>(move fb)
-                        std.sync.Shared.release_atomic<u64>(move rem)
-                    }
-                    if std.perf.thread_id() == main_tid {
-                        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
-                            a.store(true, std.sync.Ordering.Release)
-                        })
-                    } else {
-                        let epb: std.sync.Shared<std.sync.Mutex<Vec<PackWriterStart>>> = extra_pack_box.share()
-                        defer {
-                            std.sync.Shared.release_mutex_with<Vec<PackWriterStart>>(move epb, { move v =>
-                                v.drain_with { move s => release_pack_writer_start(move s) }
-                            })
-                        }
-                        let ps_opt: Option<PackWriterStart> =
-                            std.sync.Shared.with_mutex<Vec<PackWriterStart>, Option<PackWriterStart>>(epb, { mut q =>
-                                try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
-                            })
-                        match move ps_opt {
-                            .Some(ps) => run_pack_writer(move ps),
-                            .None => (),
-                        }
-                    }
-                }
-                extra_pack_tasks.push_linear(move ept)
+                extra_pack_tasks.push_linear(fork {
+                    run_extra_pack_writer_task(main_tid, tasks_remaining.share(), inline_fallback.share(), extra_pack_box.share())
+                })
             }
             let worker_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-                let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
-                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
-                defer {
-                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
-                        let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    })
-                    std.sync.Shared.release_atomic<bool>(move fb)
-                    std.sync.Shared.release_atomic<u64>(move rem)
-                }
-                if std.perf.thread_id() == main_tid {
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
-                        a.store(true, std.sync.Ordering.Release)
-                    })
-                } else {
-                    let wrx_b: std.sync.Shared<std.sync.Mutex<Option<StreamWorkChannels>>> = work_rx_box.share()
-                    let hb: std.sync.Shared<std.sync.Mutex<RaftHandle>> = handle_box.share()
-                    let rb: std.sync.Shared<std.sync.Mutex<ReactorHandle>> = reactor_box.share()
-                    let rtx: std.sync.Sink<ReturnedConn> = return_tx.share()
-                    let rwb: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> = reactor_waker_box.share()
-                    let wsd: std.sync.Shared<std.sync.Atomic<bool>> = shared_shutdown.share()
-                    defer {
-                        std.sync.Shared.release_mutex_with<Option<StreamWorkChannels>>(move wrx_b, { move opt =>
-                            if move opt is .Some(ch) {
-                                close_drain_stream_work_channels(move ch)
-                            }
-                        })
-                        std.sync.Shared.release_mutex_with<RaftHandle>(move hb, { move h => h.release() })
-                        std.sync.Shared.release_mutex_with<ReactorHandle>(move rb, { move r => r.release() })
-                        std.sync.Sink.release<ReturnedConn>(move rtx)
-                        std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move rwb, { move opt =>
-                            if move opt is .Some(w) { w.release() }
-                        })
-                        std.sync.Shared.release_atomic<bool>(move wsd)
-                    }
-                    let wrx_opt: Option<StreamWorkChannels> =
-                        std.sync.Shared.with_mutex<Option<StreamWorkChannels>, Option<StreamWorkChannels>>(wrx_b, { mut slot =>
-                            std.mem.replace<Option<StreamWorkChannels>>(mut slot, .None)
-                        })
-                    if move wrx_opt is .Some(wrx) {
-                        let wh: RaftHandle = std.sync.Shared.with_mutex<RaftHandle, RaftHandle>(hb, { mut r => r.share() })
-                        let wr: ReactorHandle = std.sync.Shared.with_mutex<ReactorHandle, ReactorHandle>(rb, { mut r => r.share() })
-                        defer {
-                            wh.release()
-                            wr.release()
-                        }
-                        run_stream_worker_pool(
-                            tiers.n_direct,
-                            tiers.n_fwd,
-                            tiers.n_internal,
-                            tiers.n_raft_rpc,
-                            wh,
-                            wr,
-                            move wrx,
-                            rtx,
-                            rwb,
-                            wsd,
-                            stream_chunk_bytes,
-                            max_object_bytes,
-                        )
-                    }
-                }
+                run_stream_worker_task(
+                    main_tid,
+                    tiers,
+                    stream_chunk_bytes,
+                    max_object_bytes,
+                    tasks_remaining.share(),
+                    inline_fallback.share(),
+                    work_rx_box.share(),
+                    handle_box.share(),
+                    reactor_box.share(),
+                    return_tx.share(),
+                    reactor_waker_box.share(),
+                    shared_shutdown.share(),
+                )
             }
-
             let raft_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
                 Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0u64..num_groups {
-                let rt: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
-                    let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
-                    defer {
-                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
-                            let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                        })
-                        std.sync.Shared.release_atomic<bool>(move fb)
-                        std.sync.Shared.release_atomic<u64>(move rem)
-                    }
-                    if std.perf.thread_id() == main_tid {
-                        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
-                            a.store(true, std.sync.Ordering.Release)
-                        })
-                    } else {
-                        let rb: std.sync.Shared<std.sync.Mutex<Vec<RaftEngineStart>>> = raft_starts_box.share()
-                        defer {
-                            std.sync.Shared.release_mutex_with<Vec<RaftEngineStart>>(move rb, { move v =>
-                                v.drain_with { move s => release_raft_engine_start(move s) }
-                            })
-                        }
-                        let start_opt: Option<RaftEngineStart> =
-                            std.sync.Shared.with_mutex<Vec<RaftEngineStart>, Option<RaftEngineStart>>(rb, { mut q =>
-                                try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
-                            })
-                        match move start_opt {
-                            .Some(start) => run_raft_engine(move start),
-                            .None => (),
-                        }
-                    }
-                }
-                raft_tasks.push_linear(move rt)
+                raft_tasks.push_linear(fork {
+                    run_raft_group_task(main_tid, tasks_remaining.share(), inline_fallback.share(), raft_starts_box.share())
+                })
             }
-
             let sender_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
                 Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             for _ in 0..sender_count {
-                let st: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
-                    let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
-                    defer {
-                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
-                            let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                        })
-                        std.sync.Shared.release_atomic<bool>(move fb)
-                        std.sync.Shared.release_atomic<u64>(move rem)
-                    }
-                    if std.perf.thread_id() == main_tid {
-                        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
-                            a.store(true, std.sync.Ordering.Release)
-                        })
-                    } else {
-                        let sb: std.sync.Shared<std.sync.Mutex<Vec<PeerSenderStart>>> = sender_box.share()
-                        defer {
-                            std.sync.Shared.release_mutex_with<Vec<PeerSenderStart>>(move sb, { move v =>
-                                v.drain_with { move s => release_peer_sender_start(move s) }
-                            })
-                        }
-                        let one_opt: Option<PeerSenderStart> =
-                            std.sync.Shared.with_mutex<Vec<PeerSenderStart>, Option<PeerSenderStart>>(sb, { mut q =>
-                                try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
-                            })
-                        match move one_opt {
-                            .Some(PeerSenderStart { host, cached_ip, port, secret_key, rx, shutdown, peer_pool }) =>
-                                run_peer_raft_sender(host, cached_ip, port, secret_key, move rx, move shutdown, move peer_pool),
-                            .None => (),
-                        }
-                    }
-                }
-                sender_tasks.push_linear(move st)
+                sender_tasks.push_linear(fork {
+                    run_peer_sender_task(main_tid, tasks_remaining.share(), inline_fallback.share(), sender_box.share())
+                })
             }
-
             let dyn_sender_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-                let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
-                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
-                defer {
-                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
-                        let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    })
-                    std.sync.Shared.release_atomic<bool>(move fb)
-                    std.sync.Shared.release_atomic<u64>(move rem)
-                }
-                if std.perf.thread_id() == main_tid {
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
-                        a.store(true, std.sync.Ordering.Release)
-                    })
-                } else {
-                    let db: std.sync.Shared<std.sync.Mutex<Option<DynamicSenderStart>>> = dyn_start_box.share()
-                    defer {
-                        std.sync.Shared.release_mutex_with<Option<DynamicSenderStart>>(move db, { move opt =>
-                            match move opt {
-                                .Some(ds) => release_dynamic_sender_start(move ds),
-                                .None => (),
-                            }
-                        })
-                    }
-                    let ds_opt: Option<DynamicSenderStart> =
-                        std.sync.Shared.with_mutex<Option<DynamicSenderStart>, Option<DynamicSenderStart>>(db, { mut slot =>
-                            std.mem.replace<Option<DynamicSenderStart>>(mut slot, .None)
-                        })
-                    match move ds_opt {
-                        .Some(DynamicSenderStart { secret_key, rx, shutdown, peer_pool }) =>
-                            run_dynamic_peer_sender(secret_key, move rx, move shutdown, move peer_pool),
-                        .None => (),
-                    }
-                }
+                run_dyn_sender_task(main_tid, tasks_remaining.share(), inline_fallback.share(), dyn_start_box.share())
             }
-
             let maint_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-                let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
-                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
-                defer {
-                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
-                        let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    })
-                    std.sync.Shared.release_atomic<bool>(move fb)
-                    std.sync.Shared.release_atomic<u64>(move rem)
-                }
-                if std.perf.thread_id() == main_tid {
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
-                        a.store(true, std.sync.Ordering.Release)
-                    })
-                } else {
-                    let mb: std.sync.Shared<std.sync.Mutex<Option<MaintenanceStart>>> = maint_start_box.share()
-                    defer {
-                        std.sync.Shared.release_mutex_with<Option<MaintenanceStart>>(move mb, { move opt =>
-                            match move opt {
-                                .Some(ms) => release_maintenance_start(move ms),
-                                .None => (),
-                            }
-                        })
-                    }
-                    let ms_opt: Option<MaintenanceStart> =
-                        std.sync.Shared.with_mutex<Option<MaintenanceStart>, Option<MaintenanceStart>>(mb, { mut slot =>
-                            std.mem.replace<Option<MaintenanceStart>>(mut slot, .None)
-                        })
-                    match move ms_opt {
-                        .Some(ms) => run_maintenance_loop(move ms),
-                        .None => (),
-                    }
-                }
+                run_maint_task(main_tid, tasks_remaining.share(), inline_fallback.share(), maint_start_box.share())
             }
-
             let spawner_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-                let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
-                let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
-                let sp_sd: std.sync.Shared<std.sync.Atomic<bool>> = shared_shutdown.share()
-                defer {
-                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
-                        let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    })
-                    std.sync.Shared.release_atomic<bool>(move fb)
-                    std.sync.Shared.release_atomic<u64>(move rem)
-                }
-                if std.perf.thread_id() == main_tid {
-                    std.sync.Shared.release_atomic<bool>(move sp_sd)
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
-                        a.store(true, std.sync.Ordering.Release)
-                    })
-                } else {
-                    let srb: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<RaftEngineStart>>>> = spawn_rx_box.share()
-                    defer {
-                        std.sync.Shared.release_mutex_with<Option<std.sync.Channel<RaftEngineStart>>>(move srb, { move opt =>
-                            if move opt is .Some(ch) {
-                                std.sync.Channel.close_drain<RaftEngineStart>(move ch, { move s => release_raft_engine_start(move s) })
-                            }
-                        })
-                    }
-                    let rx_opt: Option<std.sync.Channel<RaftEngineStart>> =
-                        std.sync.Shared.with_mutex<Option<std.sync.Channel<RaftEngineStart>>, Option<std.sync.Channel<RaftEngineStart>>>(srb, { mut slot =>
-                            std.mem.replace<Option<std.sync.Channel<RaftEngineStart>>>(mut slot, .None)
-                        })
-                    if move rx_opt is .Some(spawn_rx) {
-                        run_dynamic_group_spawner(move spawn_rx, move sp_sd)
-                    } else {
-                        std.sync.Shared.release_atomic<bool>(move sp_sd)
-                    }
-                }
+                run_spawner_task(
+                    main_tid,
+                    tasks_remaining.share(),
+                    inline_fallback.share(),
+                    shared_shutdown.share(),
+                    spawn_rx_box.share(),
+                )
             }
-
             let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                 let rem: std.sync.Shared<std.sync.Atomic<u64>> = tasks_remaining.share()
                 let ex: std.sync.Shared<std.sync.Atomic<bool>> = srv_exited.share()
                 let fl: std.sync.Shared<std.sync.Atomic<bool>> = srv_failed.share()
                 let fb: std.sync.Shared<std.sync.Atomic<bool>> = inline_fallback.share()
                 defer {
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(ex, { a =>
-                        a.store(true, std.sync.Ordering.Release)
-                    })
-                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a =>
-                        let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-                    })
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(ex, { a => a.store(true, std.sync.Ordering.Release) })
+                    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rem, { a => let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel) })
                     std.sync.Shared.release_atomic<bool>(move fb)
                     std.sync.Shared.release_atomic<bool>(move fl)
                     std.sync.Shared.release_atomic<bool>(move ex)
                     std.sync.Shared.release_atomic<u64>(move rem)
                 }
                 if std.perf.thread_id() == main_tid {
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fb, { a =>
-                        a.store(true, std.sync.Ordering.Release)
-                    })
+                    mark_inline_fallback(fb)
                 } else {
                     run_srv_reactor_task(
                         listener_box.share(),
@@ -2143,58 +2245,18 @@ priv fn run_server_body(
                 }
             }
 
-            // Watch for shutdown signal from the dedicated signal-owning main thread
-            // or early HTTP server exit.
-            let got_signal: bool = false
-            loop {
-                let fell_back: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(inline_fallback, { a =>
-                    a.load(std.sync.Ordering.Acquire)
-                })
-                if fell_back {
-                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(srv_failed, { a =>
-                        a.store(true, std.sync.Ordering.Release)
-                    })
-                    break
-                }
-                if shutdown_requested(shared_shutdown) {
-                    got_signal = true
-                    break
-                }
-                let exited: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(srv_exited, { a =>
-                    a.load(std.sync.Ordering.Acquire)
-                })
-                if exited {
-                    break
-                }
-                let _ = wf.wait_timeout(2_000_000u64)
-            }
-
-            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(shared_shutdown, { a =>
-                a.store(true, std.sync.Ordering.Release)
-            })
-            wake_stream_reactor(reactor_waker_box)
-            close_stream_reactor_sinks(owner_sinks)
-            std.sync.Sink.close<ReturnedConn>(return_tx)
-            let _ = try_send_raft_event(raft_tx, .Shutdown)
-            std.sync.Sink.close<RaftEvent>(raft_tx)
-            std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(shared_dyn_shards, { mut reg =>
-                reg.shutdown_all()
-            })
-            std.sync.Sink.close<RaftEngineStart>(spawn_tx)
-            match pack_tx.try_send(.Shutdown) {
-                .Ok(_) => (),
-                .Err(.Full { item }) => release_pack_writer_msg(move item),
-                .Err(.Closed { item }) => release_pack_writer_msg(move item),
-            }
-            std.sync.Sink.close<PackWriterMsg>(pack_tx)
-            for etx in extra_pack_txs {
-                match etx.try_send(.Shutdown) {
-                    .Ok(_) => (),
-                    .Err(.Full { item }) => release_pack_writer_msg(move item),
-                    .Err(.Closed { item }) => release_pack_writer_msg(move item),
-                }
-                std.sync.Sink.close<PackWriterMsg>(etx)
-            }
+            let got_signal: bool = wait_for_shutdown_or_exit(wf, inline_fallback, srv_failed, srv_exited, shared_shutdown)
+            broadcast_server_shutdown(
+                shared_shutdown,
+                reactor_waker_box,
+                owner_sinks,
+                return_tx,
+                raft_tx,
+                shared_dyn_shards,
+                spawn_tx,
+                pack_tx,
+                extra_pack_txs,
+            )
 
             std.tasks.Task.join_ok<()>(move srv_task)
             std.tasks.Task.join_ok<()>(move maint_task)

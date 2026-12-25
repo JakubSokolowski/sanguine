@@ -1479,16 +1479,12 @@ pub fn RaftGroupRuntime.release(move rt: RaftGroupRuntime) needs { std.sys.Fs } 
     std.sync.Shared.release_atomic<bool>(move shutdown)
 }
 
-// Processes a `StepOutput` fail-closed:
-// Persists `HardState`, incoming `InstallSnapshot`, and WAL with `SyncMode.Stable` BEFORE
-// sending RPCs or applying state. Returns `true` (`needs_reopen`) if rollback reopen fails.
-pub fn RaftGroupRuntime.process_step_output(
+// Phase 1 of `process_step_output`: persist HardState, incoming InstallSnapshot, or WAL fail-closed.
+// Returns `.Ok(installed_snap_opt)` on success, or `.Err(needs_reopen)` after rollback.
+pub fn RaftGroupRuntime.persist_step_durable(
     mut rt: RaftGroupRuntime,
-    move out: sanguine.raft.StepOutput,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if rt.raft.role != .Leader || rt.raft.config.is_joint() || rt.raft.is_transferring_leader() {
-        rt.invalidate_lease()
-    }
+    out: sanguine.raft.StepOutput,
+) -> Result<Option<(u64, Vec<u8>)>, bool> needs { std.sys.Fs, std.sys.Stdio } {
     let persist_ok: bool = true
     let installed_snap_opt: Option<(u64, Vec<u8>)> = .None
 
@@ -1554,519 +1550,496 @@ pub fn RaftGroupRuntime.process_step_output(
         abort_all_pending_configs(mut rt.pending_configs, .Unavailable)
         abort_all_pending_reads(mut rt.pending_reads, .Unavailable)
         if rt.try_reopen("reopen") {
-            return false
+            return .Err(false)
         }
-        return true
+        return .Err(true)
     }
+    .Ok(move installed_snap_opt)
+}
 
-    if move installed_snap_opt is .Some((snap_idx, raw_snap_data)) {
-        let install_eng_opt: Option<sanguine.meta.Engine> = if rt.meta_kv is .Some(kv_box) {
-            let eng_opt: Option<sanguine.meta.Engine> = provide { sanguine.store.MetaKv(kv_box) } {
-                try {
-                    install_snapshot_bytes_into_meta_kv(raw_snap_data.view_of(), snap_idx)?
-                    let eng: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv()?
-                    eng.state.applied_index = snap_idx
-                    if eng.state.owned_range.is_none() {
-                        if rt.owned_range is .Some(rng) {
-                            eng.state.owned_range = .Some((rng.start_hash, rng.end_hash))
-                            sanguine.meta.Kv.put(
-                                sanguine.meta.kv_key_meta_range().view_of(),
-                                sanguine.meta.encode_owned_range_val(eng.state.owned_range).view_of(),
-                            )?
-                        }
+// Phase 2: apply an installed Raft snapshot into the primary `DiskMetaStore` and reload catalog.
+pub fn RaftGroupRuntime.install_snapshot_into_meta(
+    mut rt: RaftGroupRuntime,
+    snap_idx: u64,
+    move raw_snap_data: Vec<u8>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let install_eng_opt: Option<sanguine.meta.Engine> = if rt.meta_kv is .Some(kv_box) {
+        let eng_opt: Option<sanguine.meta.Engine> = provide { sanguine.store.MetaKv(kv_box) } {
+            try {
+                install_snapshot_bytes_into_meta_kv(raw_snap_data.view_of(), snap_idx)?
+                let eng: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv()?
+                eng.state.applied_index = snap_idx
+                if eng.state.owned_range.is_none() {
+                    if rt.owned_range is .Some(rng) {
+                        eng.state.owned_range = .Some((rng.start_hash, rng.end_hash))
+                        sanguine.meta.Kv.put(
+                            sanguine.meta.kv_key_meta_range().view_of(),
+                            sanguine.meta.encode_owned_range_val(eng.state.owned_range).view_of(),
+                        )?
                     }
-                    .Some(move eng)
+                }
+                .Some(move eng)
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore install error (group=${rt.group_id}): $err")
+                    .None
+                },
+            }
+        }
+        if move eng_opt is .Some(eng) {
+            let flushed: bool = std.sync.Shared.with_mutex<sanguine.store.Meta, bool>(kv_box, { mut ds =>
+                try {
+                    ds.flush()?
+                    true
                 } catch {
                     err => {
-                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore install error (group=${rt.group_id}): $err")
+                        let _ = err
+                        false
+                    },
+                }
+            })
+            if flushed { .Some(move eng) } else { .None }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(new_eng) = move install_eng_opt else {
+        return rt.fail_closed_meta_kv("install snapshot meta_kv reopen")
+    }
+    if new_eng.state.owned_range is .Some((sh, eh)) {
+        rt.owned_range = .Some(sanguine.raft.ShardRange {
+            group_id: rt.group_id,
+            start_hash: sh,
+            end_hash: eh,
+        })
+    }
+    std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(rt.meta_engine, { mut eng_slot =>
+        eng_slot = move new_eng
+    })
+    false
+}
+
+pub fn RaftGroupRuntime.track_leader_lease_round(
+    mut rt: RaftGroupRuntime,
+    msgs: Vec<sanguine.raft.Envelope>,
+) needs { std.sys.Clock } {
+    if rt.raft.role != .Leader
+        || rt.raft.config.is_joint()
+        || rt.raft.is_transferring_leader()
+        || rt.raft.config.is_single_voter(rt.raft.node_config.id)
+    {
+        return
+    }
+    let max_ae_seq: u64 = 0u64
+    for env in msgs {
+        if env.msg is .AppendEntries { term, read_seq, .. } {
+            if term == rt.raft.current_term && read_seq > max_ae_seq {
+                max_ae_seq = read_seq
+            }
+        }
+    }
+    if max_ae_seq > 0u64 && (rt.raft.current_term != rt.lease.round_term || max_ae_seq > rt.lease.round_seq) {
+        let send_now: u64 = std.sys.Clock.now()
+        rt.lease.round_term = rt.raft.current_term
+        rt.lease.round_seq = max_ae_seq
+        rt.lease.round_start_ns = send_now
+        rt.lease.round_acks = Set.new()
+        if rt.raft.config.contains_voter(rt.raft.node_config.id) {
+            let _ = rt.lease.round_acks.insert(rt.raft.node_config.id)
+        }
+    }
+}
+
+pub fn RaftGroupRuntime.flush_meta_apply_batch(
+    mut rt: RaftGroupRuntime,
+    mut batch_cmds: Vec<(u64, sanguine.s3.Command)>,
+    mut batch_meta: Vec<(u64, u64)>,
+    mut applied_results: Vec<(u64, u64, Option<ProposeOutcome>)>,
+    reason: str,
+) -> Option<bool> needs { std.sys.Fs, std.sys.Stdio } {
+    if batch_cmds.is_empty() {
+        return .None
+    }
+    let .Some(kv_box) = rt.meta_kv else {
+        return .Some(rt.fail_closed_meta_kv(reason))
+    }
+    let run_cmds: Vec<(u64, sanguine.s3.Command)> =
+        std.mem.replace<Vec<(u64, sanguine.s3.Command)>>(mut batch_cmds, [])
+    let run_meta: Vec<(u64, u64)> =
+        std.mem.replace<Vec<(u64, u64)>>(mut batch_meta, [])
+    let batch_res_opt: Option<Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>> =
+        std.sync.Shared.with_mutex<
+            sanguine.meta.Engine,
+            Option<Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>>,
+        >(rt.meta_engine, { mut eng =>
+            provide { sanguine.store.MetaKv(kv_box) } {
+                try {
+                    .Some(eng.apply_batch(move run_cmds)?)
+                } catch {
+                    err => {
+                        eng.poisoned = true
+                        set_fast_read_until(rt.fast_read_until_ns, 0u64)
+                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply_batch error (group=${rt.group_id}): $err")
                         .None
                     },
                 }
             }
-            if move eng_opt is .Some(eng) {
-                let flushed: bool = std.sync.Shared.with_mutex<sanguine.store.Meta, bool>(kv_box, { mut ds =>
-                    try {
-                        ds.flush()?
-                        true
-                    } catch {
-                        err => {
-                            let _ = err
-                            false
-                        },
-                    }
-                })
-                if flushed { .Some(move eng) } else { .None }
+        })
+    let .Some(batch_res) = move batch_res_opt else {
+        return .Some(rt.fail_closed_meta_kv(reason))
+    }
+    let bi: u64 = 0u64
+    for ares in move batch_res {
+        let (b_idx, b_term): (u64, u64) = run_meta[bi]
+        applied_results.push((b_idx, b_term, .Some(.Applied(move ares))))
+        bi += 1u64
+    }
+    .None
+}
+
+pub fn RaftGroupRuntime.apply_shard_split_entry(
+    mut rt: RaftGroupRuntime,
+    spec: sanguine.raft.ShardSplitSpec,
+    e_idx: u64,
+) -> Result<ProposeOutcome, bool> needs { std.sys.Fs, std.sys.Stdio } {
+    let range_matches: bool = match rt.owned_range {
+        .Some(rng) => rng.start_hash == spec.start_hash && rng.end_hash == spec.end_hash,
+        .None => true,
+    }
+    if !range_matches {
+        return .Ok(.EpochMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
+    }
+    if spec.source_group_id != rt.group_id || spec.start_hash > spec.split_hash || spec.split_hash >= spec.end_hash {
+        return .Ok(.Applied(.Err(.InvalidRequest)))
+    }
+    // Invalidate leader lease and atomically stream-split `DiskMetaStore` + `Engine`
+    // BEFORE spawning the child shard or bumping `shard_epoch`.
+    rt.invalidate_lease()
+    let split_res: Option<Vec<u8>> = if rt.meta_kv is .Some(kv_box) {
+        let sr: Option<Vec<u8>> = std.sync.Shared.with_mutex<sanguine.meta.Engine, Option<Vec<u8>>>(rt.meta_engine, { mut eng =>
+            provide { sanguine.store.MetaKv(kv_box) } {
+                try {
+                    .Some(eng.split_by_hash_range(spec.start_hash, spec.split_hash, spec.end_hash, e_idx)?)
+                } catch {
+                    err => {
+                        eng.poisoned = true
+                        set_fast_read_until(rt.fast_read_until_ns, 0u64)
+                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore split error (group=${rt.group_id}): $err")
+                        .None
+                    },
+                }
+            }
+        })
+        if sr.is_some() {
+            let _ = std.sync.Shared.with_mutex<sanguine.store.Meta, bool>(kv_box, { mut ds =>
+                try {
+                    ds.flush()?
+                    true
+                } catch {
+                    err => {
+                        let _ = err
+                        false
+                    },
+                }
+            })
+        }
+        move sr
+    } else {
+        .None
+    }
+    let .Some(right_snap_bytes) = move split_res else {
+        return .Err(rt.fail_closed_meta_kv("split meta_kv reopen"))
+    }
+    rt.owned_range = .Some(sanguine.raft.ShardRange {
+        group_id: rt.group_id,
+        start_hash: spec.start_hash,
+        end_hash: spec.split_hash,
+    })
+    let updated_sm_opt: Option<sanguine.raft.ShardMap> = spawn_dynamic_group_inner(
+        rt.store.data_dir,
+        rt.raft.node_config.id,
+        spec.new_group_id,
+        rt.raft.committed_config,
+        .Some(move right_snap_bytes),
+        .Some(spec),
+        rt.meta,
+        rt.pins,
+        rt.obs,
+        rt.shard_epoch,
+        rt.dyn_shards,
+        rt.shutdown,
+    )
+    if updated_sm_opt is .Some(new_sm) {
+        let _ = try {
+            sanguine.store.save_shard_map(rt.store.data_dir, new_sm)?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: failed to persist shard_map after split: $err")
+                false
+            },
+        }
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rt.shard_epoch, { a =>
+            a.store(new_sm.epoch, std.sync.Ordering.Release)
+        })
+    }
+    .Ok(.Applied(.Ok(.SplitCommitted { new_group_id: spec.new_group_id, new_epoch: spec.new_epoch })))
+}
+
+// Phase 3: decode, coalesce, and apply committed Raft entries, then resolve pending writes.
+// Returns `.Ok(max_applied)` or `.Err(needs_reopen)` on fail-closed metadata error.
+pub fn RaftGroupRuntime.apply_committed_entries(
+    mut rt: RaftGroupRuntime,
+    entries: Vec<sanguine.raft.LogEntry>,
+) -> Result<u64, bool> needs { std.sys.Fs, std.sys.Stdio } {
+    let max_applied: u64 = rt.raft.applied_index
+    if entries.is_empty() {
+        return .Ok(max_applied)
+    }
+    let decoded_batch: Vec<(u64, u64, u64, Option<sanguine.s3.Command>)> =
+        Vec.with_capacity<(u64, u64, u64, Option<sanguine.s3.Command>)>(entries.len())
+    for entry in entries {
+        if entry.index <= rt.raft.applied_index {
+            continue
+        }
+        if entry.index > max_applied {
+            max_applied = entry.index
+        }
+        let cmd_len: u64 = entry.data.len()
+        let cmd_opt: Option<sanguine.s3.Command> =
+            if entry.kind == .Normal && cmd_len > 0u64 {
+                try {
+                    .Some(sanguine.codec.decode_s3_command(entry.data.view_of())?)
+                } catch {
+                    sanguine.codec.CommandError.Truncated => .None,
+                    sanguine.codec.CommandError.InvalidTag => .None,
+                    sanguine.codec.CommandError.InvalidUtf8 => .None,
+                }
             } else {
                 .None
             }
-        } else {
-            .None
-        }
-        let .Some(new_eng) = move install_eng_opt else {
-            return rt.fail_closed_meta_kv("install snapshot meta_kv reopen")
-        }
-        if new_eng.state.owned_range is .Some((sh, eh)) {
-            rt.owned_range = .Some(sanguine.raft.ShardRange {
-                group_id: rt.group_id,
-                start_hash: sh,
-                end_hash: eh,
-            })
-        }
-        std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(rt.meta_engine, { mut eng_slot =>
-            eng_slot = move new_eng
-        })
+        decoded_batch.push((entry.index, entry.term, cmd_len, move cmd_opt))
+    }
+    if decoded_batch.is_empty() {
+        return .Ok(max_applied)
     }
 
-    if rt.raft.role == .Leader
-        && !rt.raft.config.is_joint()
-        && !rt.raft.is_transferring_leader()
-        && !rt.raft.config.is_single_voter(rt.raft.node_config.id)
-    {
-        let max_ae_seq: u64 = 0u64
-        for env in out.messages {
-            if env.msg is .AppendEntries { term, read_seq, .. } {
-                if term == rt.raft.current_term && read_seq > max_ae_seq {
-                    max_ae_seq = read_seq
+    let max_meta_batch_cmds: u64 = 64u64
+    let max_meta_batch_keys: u64 = 256u64
+    let max_meta_batch_bytes: u64 = 1_048_576u64
+    let applied_results: Vec<(u64, u64, Option<ProposeOutcome>)> =
+        Vec.with_capacity<(u64, u64, Option<ProposeOutcome>)>(decoded_batch.len())
+    let cur_applied_idx: u64 = std.sync.Shared.with_mutex<sanguine.meta.Engine, u64>(rt.meta_engine, { mut eng =>
+        eng.state.applied_index
+    })
+    let batch_meta: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(decoded_batch.len())
+    let batch_cmds: Vec<(u64, sanguine.s3.Command)> = Vec.with_capacity<(u64, sanguine.s3.Command)>(decoded_batch.len())
+    let batch_keys: u64 = 0u64
+    let batch_bytes: u64 = 0u64
+
+    for (e_idx, e_term, e_bytes, cmd_opt) in move decoded_batch {
+        // Idempotency guard after restart: entries already persisted in `DiskMetaStore`
+        // (`e_idx <= m/aidx`) must NOT be re-applied.
+        if e_idx <= cur_applied_idx {
+            applied_results.push((e_idx, e_term, .None))
+            continue
+        }
+        if rt.meta_kv.is_none() {
+            return .Err(rt.fail_closed_meta_kv("missing meta_kv on apply"))
+        }
+
+        // Coalesce contiguous runs of batchable in-range S3 commands into ONE atomic `apply_batch`.
+        let handled_by_batch: bool = false
+        let rem_cmd_opt: Option<sanguine.s3.Command> = match move cmd_opt {
+            .Some(cmd) => {
+                let in_range: bool = match rt.owned_range {
+                    .Some(rng) => sanguine.shard.s3_command_in_hash_range(cmd, rng.start_hash, rng.end_hash),
+                    .None => true,
                 }
-            }
-        }
-        if max_ae_seq > 0u64 && (rt.raft.current_term != rt.lease.round_term || max_ae_seq > rt.lease.round_seq) {
-            let send_now: u64 = std.sys.Clock.now()
-            rt.lease.round_term = rt.raft.current_term
-            rt.lease.round_seq = max_ae_seq
-            rt.lease.round_start_ns = send_now
-            rt.lease.round_acks = Set.new()
-            if rt.raft.config.contains_voter(rt.raft.node_config.id) {
-                let _ = rt.lease.round_acks.insert(rt.raft.node_config.id)
-            }
-        }
-    }
-
-    sanguine.raft.stamp_group_output(rt.group_id, mut out)
-    send_envelopes_to_peers(rt.peers_out, rt.meta, rt.dyn_out, move out.messages)
-
-    if rt.raft.joint_configs_committed > rt.prev_joint_committed {
-        let delta: u64 = rt.raft.joint_configs_committed - rt.prev_joint_committed
-        rt.obs.raft_joint_configs.add(delta)
-        rt.prev_joint_committed = rt.raft.joint_configs_committed
-    }
-
-    let max_applied: u64 = rt.raft.applied_index
-    if !out.committed_entries.is_empty() {
-        let decoded_batch: Vec<(u64, u64, u64, Option<sanguine.s3.Command>)> =
-            Vec.with_capacity<(u64, u64, u64, Option<sanguine.s3.Command>)>(out.committed_entries.len())
-        for entry in out.committed_entries {
-            if entry.index <= rt.raft.applied_index {
-                continue
-            }
-            if entry.index > max_applied {
-                max_applied = entry.index
-            }
-            let cmd_len: u64 = entry.data.len()
-            let cmd_opt: Option<sanguine.s3.Command> =
-                if entry.kind == .Normal && cmd_len > 0u64 {
-                    try {
-                        .Some(sanguine.codec.decode_s3_command(entry.data.view_of())?)
-                    } catch {
-                        sanguine.codec.CommandError.Truncated => .None,
-                        sanguine.codec.CommandError.InvalidTag => .None,
-                        sanguine.codec.CommandError.InvalidUtf8 => .None,
+                if in_range && sanguine.meta.is_batchable_s3_command(cmd) {
+                    let est_keys: u64 = sanguine.meta.s3_command_estimated_keys(cmd)
+                    if est_keys > max_meta_batch_keys {
+                        .Some(move cmd)
+                    } else {
+                        if !batch_cmds.is_empty()
+                            && (batch_cmds.len() >= max_meta_batch_cmds
+                                || batch_keys + est_keys > max_meta_batch_keys
+                                || batch_bytes + e_bytes > max_meta_batch_bytes)
+                        {
+                            batch_keys = 0u64
+                            batch_bytes = 0u64
+                            if rt.flush_meta_apply_batch(
+                                mut batch_cmds,
+                                mut batch_meta,
+                                mut applied_results,
+                                "apply_batch bounded flush meta_kv reopen",
+                            ) is .Some(nr) {
+                                return .Err(nr)
+                            }
+                        }
+                        batch_meta.push((e_idx, e_term))
+                        batch_cmds.push((e_idx, move cmd))
+                        batch_keys += est_keys
+                        batch_bytes += e_bytes
+                        cur_applied_idx = e_idx
+                        handled_by_batch = true
+                        .None
                     }
                 } else {
-                    .None
+                    .Some(move cmd)
                 }
-            decoded_batch.push((entry.index, entry.term, cmd_len, move cmd_opt))
+            },
+            .None => .None,
+        }
+        if handled_by_batch {
+            continue
         }
 
-        if !decoded_batch.is_empty() {
-            let max_meta_batch_cmds: u64 = 64u64
-            let max_meta_batch_keys: u64 = 256u64
-            let max_meta_batch_bytes: u64 = 1_048_576u64
-            let applied_results: Vec<(u64, u64, Option<ProposeOutcome>)> =
-                Vec.with_capacity<(u64, u64, Option<ProposeOutcome>)>(decoded_batch.len())
-            let cur_applied_idx: u64 = std.sync.Shared.with_mutex<sanguine.meta.Engine, u64>(rt.meta_engine, { mut eng =>
-                eng.state.applied_index
-            })
-            let batch_meta: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(decoded_batch.len())
-            let batch_cmds: Vec<(u64, sanguine.s3.Command)> = Vec.with_capacity<(u64, sanguine.s3.Command)>(decoded_batch.len())
-            let batch_keys: u64 = 0u64
-            let batch_bytes: u64 = 0u64
+        // Flush any accumulated batchable run BEFORE executing a non-batchable / out-of-range entry.
+        if !batch_cmds.is_empty() {
+            batch_keys = 0u64
+            batch_bytes = 0u64
+            if rt.flush_meta_apply_batch(
+                mut batch_cmds,
+                mut batch_meta,
+                mut applied_results,
+                "apply_batch meta_kv reopen",
+            ) is .Some(nr) {
+                return .Err(nr)
+            }
+        }
 
-            for (e_idx, e_term, e_bytes, cmd_opt) in move decoded_batch {
-                // Idempotency guard after restart: entries already persisted in `DiskMetaStore`
-                // (`e_idx <= m/aidx`) must NOT be re-applied (prevents duplicate version IDs or
-                // CAS mismatches during WAL catch-up).
-                if e_idx <= cur_applied_idx {
-                    applied_results.push((e_idx, e_term, .None))
-                    continue
+        let outcome_opt: Option<ProposeOutcome> = match move rem_cmd_opt {
+            .Some(.SplitShard {
+                expected_epoch,
+                new_epoch,
+                source_group_id,
+                new_group_id,
+                start_hash,
+                split_hash,
+                end_hash,
+            }) => {
+                let spec: sanguine.raft.ShardSplitSpec = sanguine.raft.ShardSplitSpec {
+                    expected_epoch,
+                    new_epoch,
+                    source_group_id,
+                    new_group_id,
+                    start_hash,
+                    split_hash,
+                    end_hash,
                 }
-                let .Some(kv_box) = rt.meta_kv else {
-                    return rt.fail_closed_meta_kv("missing meta_kv on apply")
+                match rt.apply_shard_split_entry(spec, e_idx) {
+                    .Ok(out_v) => .Some(move out_v),
+                    .Err(nr) => return .Err(nr),
                 }
-
-                // Coalesce contiguous runs of batchable in-range S3 commands into ONE atomic
-                // `DiskMetaStore.apply_batch` (1 `F_BARRIERFSYNC` instead of N serial syncs!),
-                // strictly bounded by command count, touched keys, and encoded bytes.
-                let handled_by_batch: bool = false
-                let rem_cmd_opt: Option<sanguine.s3.Command> = match move cmd_opt {
-                    .Some(cmd) => {
-                        let in_range: bool = match rt.owned_range {
-                            .Some(rng) => sanguine.shard.s3_command_in_hash_range(cmd, rng.start_hash, rng.end_hash),
-                            .None => true,
-                        }
-                        if in_range && sanguine.meta.is_batchable_s3_command(cmd) {
-                            let est_keys: u64 = sanguine.meta.s3_command_estimated_keys(cmd)
-                            if est_keys > max_meta_batch_keys {
-                                // Oversized individual command (e.g. >256-key DeleteObjects): execute
-                                // solo outside multi-command coalescing so peak cache stays bounded.
-                                .Some(move cmd)
-                            } else {
-                            if !batch_cmds.is_empty()
-                                && (batch_cmds.len() >= max_meta_batch_cmds
-                                    || batch_keys + est_keys > max_meta_batch_keys
-                                    || batch_bytes + e_bytes > max_meta_batch_bytes)
-                            {
-                                let run_cmds: Vec<(u64, sanguine.s3.Command)> =
-                                    std.mem.replace<Vec<(u64, sanguine.s3.Command)>>(mut batch_cmds, [])
-                                let run_meta: Vec<(u64, u64)> =
-                                    std.mem.replace<Vec<(u64, u64)>>(mut batch_meta, [])
-                                batch_keys = 0u64
-                                batch_bytes = 0u64
-                                let batch_res_opt: Option<Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>> =
-                                    std.sync.Shared.with_mutex<
-                                        sanguine.meta.Engine,
-                                        Option<Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>>,
-                                    >(rt.meta_engine, { mut eng =>
-                                        provide { sanguine.store.MetaKv(kv_box) } {
-                                            try {
-                                                .Some(eng.apply_batch(move run_cmds)?)
-                                            } catch {
-                                                err => {
-                                                    eng.poisoned = true
-                                                    set_fast_read_until(rt.fast_read_until_ns, 0u64)
-                                                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply_batch error (group=${rt.group_id}): $err")
-                                                    .None
-                                                },
-                                            }
-                                        }
-                                    })
-                                let .Some(batch_res) = move batch_res_opt else {
-                                    return rt.fail_closed_meta_kv("apply_batch bounded flush meta_kv reopen")
-                                }
-                                let bi: u64 = 0u64
-                                for ares in move batch_res {
-                                    let (b_idx, b_term): (u64, u64) = run_meta[bi]
-                                    applied_results.push((b_idx, b_term, .Some(.Applied(move ares))))
-                                    bi += 1u64
-                                }
-                            }
-                            batch_meta.push((e_idx, e_term))
-                            batch_cmds.push((e_idx, move cmd))
-                            batch_keys += est_keys
-                            batch_bytes += e_bytes
-                            cur_applied_idx = e_idx
-                            handled_by_batch = true
-                            .None
-                            }
-                        } else {
-                            .Some(move cmd)
-                        }
-                    },
-                    .None => .None,
+            },
+            .Some(cmd) => {
+                let in_range: bool = match rt.owned_range {
+                    .Some(rng) => sanguine.shard.s3_command_in_hash_range(cmd, rng.start_hash, rng.end_hash),
+                    .None => true,
                 }
-                if handled_by_batch {
-                    continue
-                }
-
-                // Flush any accumulated batchable run BEFORE executing a non-batchable / out-of-range entry
-                // so strict Raft log application order is 100% preserved.
-                if !batch_cmds.is_empty() {
-                    let run_cmds: Vec<(u64, sanguine.s3.Command)> =
-                        std.mem.replace<Vec<(u64, sanguine.s3.Command)>>(mut batch_cmds, [])
-                    let run_meta: Vec<(u64, u64)> =
-                        std.mem.replace<Vec<(u64, u64)>>(mut batch_meta, [])
-                    batch_keys = 0u64
-                    batch_bytes = 0u64
-                    let batch_res_opt: Option<Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>> =
+                if !in_range {
+                    .Some(.EpochMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
+                } else {
+                    let apply_res: Option<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>> = if rt.meta_kv is .Some(kv_box) {
                         std.sync.Shared.with_mutex<
                             sanguine.meta.Engine,
-                            Option<Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>>,
+                            Option<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>,
                         >(rt.meta_engine, { mut eng =>
                             provide { sanguine.store.MetaKv(kv_box) } {
                                 try {
-                                    .Some(eng.apply_batch(move run_cmds)?)
+                                    .Some(eng.apply(move cmd, e_idx)?)
                                 } catch {
                                     err => {
                                         eng.poisoned = true
                                         set_fast_read_until(rt.fast_read_until_ns, 0u64)
-                                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply_batch error (group=${rt.group_id}): $err")
+                                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply error (group=${rt.group_id}): $err")
                                         .None
                                     },
                                 }
                             }
                         })
-                    let .Some(batch_res) = move batch_res_opt else {
-                        return rt.fail_closed_meta_kv("apply_batch meta_kv reopen")
-                    }
-                    let bi: u64 = 0u64
-                    for ares in move batch_res {
-                        let (b_idx, b_term): (u64, u64) = run_meta[bi]
-                        applied_results.push((b_idx, b_term, .Some(.Applied(move ares))))
-                        bi += 1u64
-                    }
-                }
-
-                let outcome_opt: Option<ProposeOutcome> = match move rem_cmd_opt {
-                    .Some(.SplitShard {
-                        expected_epoch,
-                        new_epoch,
-                        source_group_id,
-                        new_group_id,
-                        start_hash,
-                        split_hash,
-                        end_hash,
-                    }) => {
-                        let range_matches: bool = match rt.owned_range {
-                            .Some(rng) => rng.start_hash == start_hash && rng.end_hash == end_hash,
-                            .None => true,
-                        }
-                        if !range_matches {
-                            .Some(.EpochMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
-                        } else if source_group_id == rt.group_id && start_hash <= split_hash && split_hash < end_hash {
-                            // Invalidate leader lease and atomically stream-split `DiskMetaStore`
-                            // + `PrimaryMetaEngine` BEFORE spawning child shard or bumping `shard_epoch`.
-                            rt.invalidate_lease()
-                            let split_res: Option<Vec<u8>> =
-                                std.sync.Shared.with_mutex<sanguine.meta.Engine, Option<Vec<u8>>>(rt.meta_engine, { mut eng =>
-                                    provide { sanguine.store.MetaKv(kv_box) } {
-                                        try {
-                                            .Some(eng.split_by_hash_range(start_hash, split_hash, end_hash, e_idx)?)
-                                        } catch {
-                                            err => {
-                                                eng.poisoned = true
-                                                set_fast_read_until(rt.fast_read_until_ns, 0u64)
-                                                std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore split error (group=${rt.group_id}): $err")
-                                                .None
-                                            },
-                                        }
-                                    }
-                                })
-                            let .Some(right_snap_bytes) = move split_res else {
-                                return rt.fail_closed_meta_kv("split meta_kv reopen")
-                            }
-                            rt.owned_range = .Some(sanguine.raft.ShardRange {
-                                group_id: rt.group_id,
-                                start_hash,
-                                end_hash: split_hash,
-                            })
-                            let _ = std.sync.Shared.with_mutex<sanguine.store.Meta, bool>(kv_box, { mut ds =>
-                                try {
-                                    ds.flush()?
-                                    true
-                                } catch {
-                                    err => {
-                                        let _ = err
-                                        false
-                                    },
-                                }
-                            })
-
-                            let spec: sanguine.raft.ShardSplitSpec = sanguine.raft.ShardSplitSpec {
-                                expected_epoch,
-                                new_epoch,
-                                source_group_id,
-                                new_group_id,
-                                start_hash,
-                                split_hash,
-                                end_hash,
-                            }
-                            let updated_sm_opt: Option<sanguine.raft.ShardMap> = spawn_dynamic_group_inner(
-                                rt.store.data_dir,
-                                rt.raft.node_config.id,
-                                new_group_id,
-                                rt.raft.committed_config,
-                                .Some(move right_snap_bytes),
-                                .Some(spec),
-                                rt.meta,
-                                rt.pins,
-                                rt.obs,
-                                rt.shard_epoch,
-                                rt.dyn_shards,
-                                rt.shutdown,
-                            )
-                            if updated_sm_opt is .Some(new_sm) {
-                                let _ = try {
-                                    sanguine.store.save_shard_map(rt.store.data_dir, new_sm)?
-                                    true
-                                } catch {
-                                    err => {
-                                        std.sys.Stdio.eprintln("sanguine: failed to persist shard_map after split: $err")
-                                        false
-                                    },
-                                }
-                                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(rt.shard_epoch, { a =>
-                                    a.store(new_sm.epoch, std.sync.Ordering.Release)
-                                })
-                            }
-                            .Some(.Applied(.Ok(.SplitCommitted { new_group_id, new_epoch })))
-                        } else {
-                            .Some(.Applied(.Err(.InvalidRequest)))
-                        }
-                    },
-                    .Some(cmd) => {
-                        let in_range: bool = match rt.owned_range {
-                            .Some(rng) => sanguine.shard.s3_command_in_hash_range(cmd, rng.start_hash, rng.end_hash),
-                            .None => true,
-                        }
-                        if !in_range {
-                            .Some(.EpochMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
-                        } else {
-                            let apply_res: Option<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>> =
-                                std.sync.Shared.with_mutex<
-                                    sanguine.meta.Engine,
-                                    Option<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>,
-                                >(rt.meta_engine, { mut eng =>
-                                    provide { sanguine.store.MetaKv(kv_box) } {
-                                        try {
-                                            .Some(eng.apply(move cmd, e_idx)?)
-                                        } catch {
-                                            err => {
-                                                eng.poisoned = true
-                                                set_fast_read_until(rt.fast_read_until_ns, 0u64)
-                                                std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply error (group=${rt.group_id}): $err")
-                                                .None
-                                            },
-                                        }
-                                    }
-                                })
-                            let .Some(ares) = move apply_res else {
-                                return rt.fail_closed_meta_kv("apply meta_kv reopen")
-                            }
-                            .Some(.Applied(move ares))
-                        }
-                    },
-                    .None => .None,
-                }
-                cur_applied_idx = e_idx
-                applied_results.push((e_idx, e_term, move outcome_opt))
-            }
-
-            // Flush any trailing coalesced batchable run in ONE atomic `DiskMetaStore.apply_batch`.
-            if !batch_cmds.is_empty() {
-                let .Some(kv_box) = rt.meta_kv else {
-                    return rt.fail_closed_meta_kv("missing meta_kv on apply_batch tail")
-                }
-                let batch_res_opt: Option<Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>> =
-                    std.sync.Shared.with_mutex<
-                        sanguine.meta.Engine,
-                        Option<Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>>>,
-                    >(rt.meta_engine, { mut eng =>
-                        provide { sanguine.store.MetaKv(kv_box) } {
-                            try {
-                                .Some(eng.apply_batch(move batch_cmds)?)
-                            } catch {
-                                err => {
-                                    eng.poisoned = true
-                                    set_fast_read_until(rt.fast_read_until_ns, 0u64)
-                                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply_batch error (group=${rt.group_id}): $err")
-                                    .None
-                                },
-                            }
-                        }
-                    })
-                let .Some(batch_res) = move batch_res_opt else {
-                    return rt.fail_closed_meta_kv("apply_batch tail meta_kv reopen")
-                }
-                let bi: u64 = 0u64
-                for ares in move batch_res {
-                    let (b_idx, b_term): (u64, u64) = batch_meta[bi]
-                    applied_results.push((b_idx, b_term, .Some(.Applied(move ares))))
-                    bi += 1u64
-                }
-            }
-
-            for (e_idx, e_term, apply_out_opt) in move applied_results {
-                let kept_w: Vec<PendingWrite> = Vec.new_linear<PendingWrite>()
-                let old_w: Vec<PendingWrite> =
-                    std.mem.replace<Vec<PendingWrite>>(mut rt.pending_writes, Vec.new_linear<PendingWrite>())
-                for w in move old_w {
-                    let PendingWrite { log_index, term, reply } = move w
-                    if log_index == e_idx {
-                        let outcome: ProposeOutcome = if term == e_term {
-                            match apply_out_opt {
-                                .Some(o) => o.clone(),
-                                .None => .Unavailable,
-                            }
-                        } else {
-                            .NotLeader { leader_hint: rt.raft.leader_id }
-                        }
-                        let _ = reply.try_send(move outcome)
-                        std.sync.Sink.release<ProposeOutcome>(move reply)
                     } else {
-                        kept_w.push_linear(PendingWrite { log_index, term, reply: move reply })
+                        .None
                     }
+                    let .Some(ares) = move apply_res else {
+                        return .Err(rt.fail_closed_meta_kv("apply meta_kv reopen"))
+                    }
+                    .Some(.Applied(move ares))
                 }
-                replace_pending_writes(mut rt.pending_writes, move kept_w)
-            }
+            },
+            .None => .None,
+        }
+        cur_applied_idx = e_idx
+        applied_results.push((e_idx, e_term, move outcome_opt))
+    }
+
+    if !batch_cmds.is_empty() {
+        if rt.flush_meta_apply_batch(
+            mut batch_cmds,
+            mut batch_meta,
+            mut applied_results,
+            "apply_batch tail meta_kv reopen",
+        ) is .Some(nr) {
+            return .Err(nr)
         }
     }
 
-    if !rt.pending_configs.is_empty() {
-        let kept_c: Vec<PendingConfigChange> = Vec.new_linear<PendingConfigChange>()
-        let old_c: Vec<PendingConfigChange> =
-            std.mem.replace<Vec<PendingConfigChange>>(mut rt.pending_configs, Vec.new_linear<PendingConfigChange>())
-        for c in move old_c {
-            let PendingConfigChange { joint_index, term, reply } = move c
-            if !rt.raft.committed_config.is_joint() && rt.raft.committed_config_index > joint_index {
-                let _ = reply.try_send(.Committed(rt.raft.committed_config.clone()))
-                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-            } else if rt.raft.role != .Leader || rt.raft.current_term != term {
-                let _ = reply.try_send(.NotLeader { leader_hint: rt.raft.leader_id })
-                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+    for (e_idx, e_term, apply_out_opt) in move applied_results {
+        let kept_w: Vec<PendingWrite> = Vec.new_linear<PendingWrite>()
+        let old_w: Vec<PendingWrite> =
+            std.mem.replace<Vec<PendingWrite>>(mut rt.pending_writes, Vec.new_linear<PendingWrite>())
+        for w in move old_w {
+            let PendingWrite { log_index, term, reply } = move w
+            if log_index == e_idx {
+                let outcome: ProposeOutcome = if term == e_term {
+                    match apply_out_opt {
+                        .Some(o) => o.clone(),
+                        .None => .Unavailable,
+                    }
+                } else {
+                    .NotLeader { leader_hint: rt.raft.leader_id }
+                }
+                let _ = reply.try_send(move outcome)
+                std.sync.Sink.release<ProposeOutcome>(move reply)
             } else {
-                kept_c.push_linear(PendingConfigChange { joint_index, term, reply: move reply })
+                kept_w.push_linear(PendingWrite { log_index, term, reply: move reply })
             }
         }
-        replace_pending_configs(mut rt.pending_configs, move kept_c)
+        replace_pending_writes(mut rt.pending_writes, move kept_w)
     }
+    .Ok(max_applied)
+}
 
-    if rt.raft.role != .Leader && !rt.pending_writes.is_empty() {
-        abort_all_pending_writes(mut rt.pending_writes, .NotLeader(rt.raft.leader_id))
+pub fn RaftGroupRuntime.resolve_pending_configs(mut rt: RaftGroupRuntime) {
+    if rt.pending_configs.is_empty() {
+        return
     }
-
-    if max_applied > rt.raft.applied_index {
-        let advance_ok: bool = std.sync.Shared.with_mutex<sanguine.meta.Engine, bool>(rt.meta_engine, { mut eng =>
-            if max_applied > eng.state.applied_index {
-                if rt.meta_kv is .Some(kv_box) {
-                    let ok: bool = provide { sanguine.store.MetaKv(kv_box) } {
-                        try {
-                            sanguine.meta.meta_kv_set_applied_index(max_applied)?
-                            true
-                        } catch {
-                            err => {
-                                std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore applied_index error (group=${rt.group_id}): $err")
-                                false
-                            },
-                        }
-                    }
-                    if !ok {
-                        return false
-                    }
-                }
-                eng.state.applied_index = max_applied
-            }
-            true
-        })
-        if !advance_ok {
-            return rt.fail_closed_meta_kv("advance applied_index meta_kv reopen")
+    let kept_c: Vec<PendingConfigChange> = Vec.new_linear<PendingConfigChange>()
+    let old_c: Vec<PendingConfigChange> =
+        std.mem.replace<Vec<PendingConfigChange>>(mut rt.pending_configs, Vec.new_linear<PendingConfigChange>())
+    for c in move old_c {
+        let PendingConfigChange { joint_index, term, reply } = move c
+        if !rt.raft.committed_config.is_joint() && rt.raft.committed_config_index > joint_index {
+            let _ = reply.try_send(.Committed(rt.raft.committed_config.clone()))
+            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+        } else if rt.raft.role != .Leader || rt.raft.current_term != term {
+            let _ = reply.try_send(.NotLeader { leader_hint: rt.raft.leader_id })
+            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+        } else {
+            kept_c.push_linear(PendingConfigChange { joint_index, term, reply: move reply })
         }
     }
-    let ready_after_apply: Vec<sanguine.raft.ReadState> = rt.raft.mark_applied(max_applied)
-    let all_ready: Vec<sanguine.raft.ReadState> = out.ready_reads
-    for r in ready_after_apply {
-        all_ready.push(r)
-    }
+    replace_pending_configs(mut rt.pending_configs, move kept_c)
+}
 
+pub fn RaftGroupRuntime.resolve_ready_reads(
+    mut rt: RaftGroupRuntime,
+    all_ready: Vec<sanguine.raft.ReadState>,
+    aborted_reads: Vec<u64>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     let read_kv_failed: bool = false
     for rs in all_ready {
         let kept_r: Vec<PendingRead> = Vec.new_linear<PendingRead>()
@@ -2140,14 +2113,13 @@ pub fn RaftGroupRuntime.process_step_output(
     if read_kv_failed {
         return rt.fail_closed_meta_kv("read meta_kv reopen")
     }
-
-    if !out.aborted_reads.is_empty() {
+    if !aborted_reads.is_empty() {
         let kept_r: Vec<PendingRead> = Vec.new_linear<PendingRead>()
         let old_r: Vec<PendingRead> =
             std.mem.replace<Vec<PendingRead>>(mut rt.pending_reads, Vec.new_linear<PendingRead>())
         for pr in move old_r {
             let PendingRead { read_id, op, reply } = move pr
-            if out.aborted_reads.contains(read_id) {
+            if aborted_reads.contains(read_id) {
                 let _ = reply.try_send(.NotLeader { leader_hint: rt.raft.leader_id })
                 std.sync.Sink.release<S3ReadOutcome>(move reply)
             } else {
@@ -2156,91 +2128,173 @@ pub fn RaftGroupRuntime.process_step_output(
         }
         replace_pending_reads(mut rt.pending_reads, move kept_r)
     }
+    false
+}
 
-    if rt.snapshot_threshold > 0u64
-        && rt.raft.log.len() >= rt.snapshot_threshold
-        && rt.raft.applied_index > rt.raft.snapshot_index
-        && (rt.raft.applied_index - rt.raft.snapshot_index) >= rt.snapshot_threshold
+pub fn RaftGroupRuntime.maybe_compact_snapshot(
+    mut rt: RaftGroupRuntime,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if rt.snapshot_threshold == 0u64
+        || rt.raft.log.len() < rt.snapshot_threshold
+        || rt.raft.applied_index <= rt.raft.snapshot_index
+        || (rt.raft.applied_index - rt.raft.snapshot_index) < rt.snapshot_threshold
     {
-        let kv_snap_opt: Option<Vec<u8>> = if rt.meta_kv is .Some(kv_box) {
-            let exported: Option<Vec<u8>> = provide { sanguine.store.MetaKv(kv_box) } {
+        return false
+    }
+    let kv_snap_opt: Option<Vec<u8>> = if rt.meta_kv is .Some(kv_box) {
+        let exported: Option<Vec<u8>> = provide { sanguine.store.MetaKv(kv_box) } {
+            try {
+                .Some(sanguine.meta.meta_kv_export_full_snapshot()?)
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore snapshot export error (group=${rt.group_id}): $err")
+                    .None
+                },
+            }
+        }
+        let flush_ok: bool = if exported.is_some() {
+            std.sync.Shared.with_mutex<sanguine.store.Meta, bool>(kv_box, { mut ds =>
                 try {
-                    .Some(sanguine.meta.meta_kv_export_full_snapshot()?)
+                    ds.flush()?
+                    true
                 } catch {
                     err => {
-                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore snapshot export error (group=${rt.group_id}): $err")
-                        .None
+                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore flush error (group=${rt.group_id}): $err")
+                        false
                     },
                 }
-            }
-            let flush_ok: bool = if exported.is_some() {
-                std.sync.Shared.with_mutex<sanguine.store.Meta, bool>(kv_box, { mut ds =>
-                    try {
-                        ds.flush()?
-                        true
-                    } catch {
-                        err => {
-                            std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore flush error (group=${rt.group_id}): $err")
-                            false
-                        },
-                    }
-                })
-            } else {
-                false
-            }
-            if exported.is_some() && flush_ok {
-                move exported
-            } else {
-                .None
-            }
+            })
         } else {
-            .None
+            false
         }
-        let .Some(snap_bytes) = move kv_snap_opt else {
-            return rt.fail_closed_meta_kv("compaction meta_kv reopen")
+        if exported.is_some() && flush_ok { move exported } else { .None }
+    } else {
+        .None
+    }
+    let .Some(snap_bytes) = move kv_snap_opt else {
+        return rt.fail_closed_meta_kv("compaction meta_kv reopen")
+    }
+    let snap_idx: u64 = rt.raft.applied_index
+    let snap_term: u64 = rt.raft.term_at(snap_idx)
+    let tail_start: u64 = snap_idx - rt.raft.snapshot_index
+    let next_tail: Vec<sanguine.raft.LogEntry> = if tail_start < rt.raft.log.len() {
+        rt.raft.log.slice(tail_start, rt.raft.log.len())
+    } else {
+        []
+    }
+    let snap_cfg: sanguine.raft.ClusterConfig = rt.raft.config_at(snap_idx)
+    let candidate_snap: sanguine.raft.Snapshot = sanguine.raft.Snapshot {
+        last_included_index: snap_idx,
+        last_included_term: snap_term,
+        data: snap_bytes.clone(),
+        config: .Some(snap_cfg),
+    }
+    let compact_persisted: bool = try {
+        rt.store.save_snapshot_and_compact_with_fd(mut rt.wal_fd, candidate_snap, next_tail)?
+        true
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("sanguine: fail-closed compaction persist error: $err")
+            false
+        },
+    }
+    if compact_persisted {
+        let _ = rt.raft.compact_to(snap_idx, move snap_bytes)
+        rt.snapshots_taken += 1u64
+        false
+    } else {
+        // Fail closed on partial compaction error so subsequent WAL appends can never
+        // write to a stale-seq `wal.bin` behind an updated checkpoint mirror slot.
+        rt.invalidate_lease()
+        close_wal_fd(mut rt.wal_fd)
+        abort_all_pending_writes(mut rt.pending_writes, .Unavailable)
+        abort_all_pending_configs(mut rt.pending_configs, .Unavailable)
+        abort_all_pending_reads(mut rt.pending_reads, .Unavailable)
+        if rt.try_reopen("compaction reopen") {
+            return false
         }
-        let snap_idx: u64 = rt.raft.applied_index
-        let snap_term: u64 = rt.raft.term_at(snap_idx)
-        let tail_start: u64 = snap_idx - rt.raft.snapshot_index
-        let next_tail: Vec<sanguine.raft.LogEntry> = if tail_start < rt.raft.log.len() {
-            rt.raft.log.slice(tail_start, rt.raft.log.len())
-        } else {
-            []
-        }
-        let snap_cfg: sanguine.raft.ClusterConfig = rt.raft.config_at(snap_idx)
-        let candidate_snap: sanguine.raft.Snapshot = sanguine.raft.Snapshot {
-            last_included_index: snap_idx,
-            last_included_term: snap_term,
-            data: snap_bytes.clone(),
-            config: .Some(snap_cfg),
-        }
-        let compact_persisted: bool = try {
-            rt.store.save_snapshot_and_compact_with_fd(mut rt.wal_fd, candidate_snap, next_tail)?
-            true
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("sanguine: fail-closed compaction persist error: $err")
-                false
-            },
-        }
-        if compact_persisted {
-            let _ = rt.raft.compact_to(snap_idx, move snap_bytes)
-            rt.snapshots_taken += 1u64
-        } else {
-            // Fail closed on partial compaction error so subsequent WAL appends can never
-            // write to a stale-seq `wal.bin` behind an updated checkpoint mirror slot.
-            rt.invalidate_lease()
-            close_wal_fd(mut rt.wal_fd)
-            abort_all_pending_writes(mut rt.pending_writes, .Unavailable)
-            abort_all_pending_configs(mut rt.pending_configs, .Unavailable)
-            abort_all_pending_reads(mut rt.pending_reads, .Unavailable)
-            if rt.try_reopen("compaction reopen") {
-                return false
-            }
+        true
+    }
+}
+
+// Processes a `StepOutput` fail-closed:
+// Persists `HardState`, incoming `InstallSnapshot`, and WAL with `SyncMode.Stable` BEFORE
+// sending RPCs or applying state. Returns `true` (`needs_reopen`) if rollback reopen fails.
+pub fn RaftGroupRuntime.process_step_output(
+    mut rt: RaftGroupRuntime,
+    move out: sanguine.raft.StepOutput,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if rt.raft.role != .Leader || rt.raft.config.is_joint() || rt.raft.is_transferring_leader() {
+        rt.invalidate_lease()
+    }
+    let installed_snap_opt: Option<(u64, Vec<u8>)> = match rt.persist_step_durable(out) {
+        .Ok(opt) => move opt,
+        .Err(nr) => return nr,
+    }
+    if move installed_snap_opt is .Some((snap_idx, raw_snap_data)) {
+        if rt.install_snapshot_into_meta(snap_idx, move raw_snap_data) {
             return true
         }
     }
 
+    rt.track_leader_lease_round(out.messages)
+    sanguine.raft.stamp_group_output(rt.group_id, mut out)
+    send_envelopes_to_peers(rt.peers_out, rt.meta, rt.dyn_out, move out.messages)
+
+    if rt.raft.joint_configs_committed > rt.prev_joint_committed {
+        let delta: u64 = rt.raft.joint_configs_committed - rt.prev_joint_committed
+        rt.obs.raft_joint_configs.add(delta)
+        rt.prev_joint_committed = rt.raft.joint_configs_committed
+    }
+
+    let max_applied: u64 = match rt.apply_committed_entries(out.committed_entries) {
+        .Ok(idx) => idx,
+        .Err(nr) => return nr,
+    }
+    rt.resolve_pending_configs()
+    if rt.raft.role != .Leader && !rt.pending_writes.is_empty() {
+        abort_all_pending_writes(mut rt.pending_writes, .NotLeader(rt.raft.leader_id))
+    }
+
+    if max_applied > rt.raft.applied_index {
+        let advance_ok: bool = std.sync.Shared.with_mutex<sanguine.meta.Engine, bool>(rt.meta_engine, { mut eng =>
+            if max_applied > eng.state.applied_index {
+                if rt.meta_kv is .Some(kv_box) {
+                    let ok: bool = provide { sanguine.store.MetaKv(kv_box) } {
+                        try {
+                            sanguine.meta.meta_kv_set_applied_index(max_applied)?
+                            true
+                        } catch {
+                            err => {
+                                std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore applied_index error (group=${rt.group_id}): $err")
+                                false
+                            },
+                        }
+                    }
+                    if !ok {
+                        return false
+                    }
+                }
+                eng.state.applied_index = max_applied
+            }
+            true
+        })
+        if !advance_ok {
+            return rt.fail_closed_meta_kv("advance applied_index meta_kv reopen")
+        }
+    }
+
+    let ready_after_apply: Vec<sanguine.raft.ReadState> = rt.raft.mark_applied(max_applied)
+    let all_ready: Vec<sanguine.raft.ReadState> = out.ready_reads
+    for r in ready_after_apply {
+        all_ready.push(r)
+    }
+    if rt.resolve_ready_reads(all_ready, out.aborted_reads) {
+        return true
+    }
+    if rt.maybe_compact_snapshot() {
+        return true
+    }
     rt.sync_fast_read_until(false)
     false
 }
@@ -2444,6 +2498,258 @@ pub fn RaftGroupRuntime.apply_seed_snapshot(
     true
 }
 
+pub fn RaftGroupRuntime.handle_maintenance_state_request(
+    mut rt: RaftGroupRuntime,
+    needs_reopen: bool,
+    stale_cutoff_s: u64,
+    now_ms: u64,
+    lifecycle_day_ms: u64,
+    move reply: std.sync.Sink<MaintenanceSnapshot>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if needs_reopen || rt.meta_kv.is_none() {
+        // Fail closed: do NOT emit an empty digest set when metadata store is unavailable!
+        std.sync.Sink.release<MaintenanceSnapshot>(move reply)
+        return needs_reopen
+    }
+    let next_reopen: bool = needs_reopen
+    if rt.meta_kv is .Some(kv_box) {
+        let scan_opt: Option<sanguine.meta.MaintenanceScan> =
+            std.sync.Shared.with_mutex<sanguine.meta.Engine, Option<sanguine.meta.MaintenanceScan>>(rt.meta_engine, { mut eng =>
+                provide { sanguine.store.MetaKv(kv_box) } {
+                    try {
+                        .Some(eng.maintenance_scan(stale_cutoff_s, now_ms, lifecycle_day_ms)?)
+                    } catch {
+                        err => {
+                            std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore maintenance scan error (group=${rt.group_id}): $err")
+                            .None
+                        },
+                    }
+                }
+            })
+        if move scan_opt is .Some(mscan) {
+            let msnap: MaintenanceSnapshot = MaintenanceSnapshot {
+                role: rt.raft.role,
+                leader_id: rt.raft.leader_id,
+                commit_index: rt.raft.commit_index,
+                applied_index: rt.raft.applied_index,
+                has_stale_uploads: mscan.has_stale_uploads,
+                has_due_lifecycle: mscan.has_due_lifecycle,
+                referenced_digests: move mscan.referenced_digests,
+                ec_manifests: move mscan.ec_manifests,
+                due_notifications: move mscan.due_notifications,
+            }
+            let _ = reply.try_send(move msnap)
+        } else {
+            next_reopen = rt.fail_closed_meta_kv("maintenance scan meta_kv reopen")
+        }
+    }
+    std.sync.Sink.release<MaintenanceSnapshot>(move reply)
+    next_reopen
+}
+
+pub fn RaftGroupRuntime.handle_recv_envelope(
+    mut rt: RaftGroupRuntime,
+    move env: sanguine.raft.Envelope,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ack_from: u64 = env.from
+    let ack_info: Option<(u64, u64)> = match env.msg {
+        .AppendEntriesResponse { term, read_seq, .. } => .Some((term, read_seq)),
+        _ => .None,
+    }
+    let out: sanguine.raft.StepOutput = rt.raft.step(move env)
+    if ack_info is .Some((aterm, aseq)) {
+        if rt.raft.role == .Leader
+            && !rt.raft.config.is_joint()
+            && !rt.raft.is_transferring_leader()
+            && aterm == rt.raft.current_term
+            && aterm == rt.lease.round_term
+            && rt.lease.round_seq > 0u64
+            && aseq >= rt.lease.round_seq
+            && rt.raft.config.contains_voter(ack_from)
+        {
+            let _ = rt.lease.round_acks.insert(ack_from)
+            if rt.raft.config.has_quorum(rt.lease.round_acks, rt.raft.node_config.bugs) {
+                let cand: u64 = rt.lease.round_start_ns + LEADER_LEASE_NS
+                if cand > rt.lease.lease_until_ns {
+                    rt.lease.lease_until_ns = cand
+                }
+            }
+        }
+    }
+    rt.process_step_output(move out)
+}
+
+pub fn RaftGroupRuntime.handle_propose_batch(
+    mut rt: RaftGroupRuntime,
+    inbox: std.sync.Channel<RaftEvent>,
+    mut deferred: Vec<RaftEvent>,
+    move first_cmd: Vec<u8>,
+    move first_reply: std.sync.Sink<ProposeOutcome>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let batch_cmds: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(8u64)
+    let batch_replies: Vec<std.sync.Sink<ProposeOutcome>> = Vec.new_linear<std.sync.Sink<ProposeOutcome>>()
+    batch_cmds.push(move first_cmd)
+    batch_replies.push_linear(move first_reply)
+    while batch_cmds.len() < MAX_PROPOSE_BATCH {
+        match inbox.try_recv() {
+            .Ok(extra_ev) => {
+                match move extra_ev {
+                    .Propose { cmd_bytes: cb, reply: r } => {
+                        batch_cmds.push(move cb)
+                        batch_replies.push_linear(move r)
+                    },
+                    other => {
+                        deferred.push_linear(move other)
+                    },
+                }
+            },
+            .Err(_) => { break },
+        }
+    }
+    match rt.raft.propose_batch(move batch_cmds) {
+        .Ok((indices, out)) => {
+            let i: u64 = 0u64
+            for rep in move batch_replies {
+                rt.pending_writes.push_linear(PendingWrite {
+                    log_index: indices[i],
+                    term: rt.raft.current_term,
+                    reply: move rep,
+                })
+                i += 1u64
+            }
+            rt.process_step_output(move out)
+        },
+        .Err(.NotLeader { leader_hint }) => {
+            for rep in move batch_replies {
+                let _ = rep.try_send(.NotLeader { leader_hint })
+                std.sync.Sink.release<ProposeOutcome>(move rep)
+            }
+            false
+        },
+    }
+}
+
+pub fn RaftGroupRuntime.handle_config_change(
+    mut rt: RaftGroupRuntime,
+    new_voters: Vec<u64>,
+    move reply: std.sync.Sink<ConfigChangeOutcome>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    rt.invalidate_lease()
+    match rt.raft.propose_config_change(new_voters) {
+        .Ok((idx, out)) => {
+            rt.pending_configs.push_linear(PendingConfigChange {
+                joint_index: idx,
+                term: rt.raft.current_term,
+                reply: move reply,
+            })
+            rt.process_step_output(move out)
+        },
+        .Err(.NotLeader { leader_hint }) => {
+            let _ = reply.try_send(.NotLeader { leader_hint })
+            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+            false
+        },
+        .Err(.JointConfigInProgress) => {
+            let _ = reply.try_send(.JointInProgress)
+            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+            false
+        },
+        .Err(.EmptyVoters) => {
+            let _ = reply.try_send(.InvalidConfig)
+            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+            false
+        },
+    }
+}
+
+pub fn RaftGroupRuntime.handle_transfer_leader(
+    mut rt: RaftGroupRuntime,
+    target_id: u64,
+    move reply: std.sync.Sink<TransferLeaderOutcome>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    rt.invalidate_lease()
+    let tr: Result<sanguine.raft.StepOutput, sanguine.raft.LeaderTransferError> = rt.raft.transfer_leader(target_id)
+    match move tr {
+        .Ok(out) => {
+            let nr: bool = rt.process_step_output(out.clone())
+            let _ = reply.try_send(.Initiated)
+            std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+            nr
+        },
+        .Err(.TargetIsSelf) => {
+            let _ = reply.try_send(.AlreadyLeader)
+            std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+            false
+        },
+        .Err(.NotLeader { leader_hint }) => {
+            let _ = reply.try_send(.NotLeader { leader_hint })
+            std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+            false
+        },
+        .Err(.TargetNotVoter) => {
+            let _ = reply.try_send(.TargetNotVoter)
+            std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+            false
+        },
+        .Err(.JointConfigInProgress) => {
+            let _ = reply.try_send(.JointInProgress)
+            std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+            false
+        },
+    }
+}
+
+pub fn RaftGroupRuntime.handle_read_batch(
+    mut rt: RaftGroupRuntime,
+    inbox: std.sync.Channel<RaftEvent>,
+    mut deferred: Vec<RaftEvent>,
+    mut next_read_id: u64,
+    move first_op: S3ReadOp,
+    move first_reply: std.sync.Sink<S3ReadOutcome>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let batch_rids: Vec<u64> = Vec.with_capacity<u64>(8u64)
+    let batch_reads: Vec<PendingRead> = Vec.new_linear<PendingRead>()
+    let rid0: u64 = next_read_id
+    next_read_id += 1u64
+    batch_rids.push(rid0)
+    batch_reads.push_linear(PendingRead { read_id: rid0, op: move first_op, reply: move first_reply })
+    while batch_rids.len() < MAX_READ_BATCH {
+        match inbox.try_recv() {
+            .Ok(extra_ev) => {
+                match move extra_ev {
+                    .Read { op: o, reply: r } => {
+                        let rid: u64 = next_read_id
+                        next_read_id += 1u64
+                        batch_rids.push(rid)
+                        batch_reads.push_linear(PendingRead { read_id: rid, op: move o, reply: move r })
+                    },
+                    other => {
+                        deferred.push_linear(move other)
+                    },
+                }
+            },
+            .Err(_) => { break },
+        }
+    }
+    let rr: Result<sanguine.raft.StepOutput, sanguine.raft.NotLeaderError> = rt.raft.request_read_batch(batch_rids)
+    match move rr {
+        .Ok(out) => {
+            for pr in move batch_reads {
+                rt.pending_reads.push_linear(move pr)
+            }
+            rt.process_step_output(out.clone())
+        },
+        .Err(.NotLeader { leader_hint }) => {
+            for pr in move batch_reads {
+                let PendingRead { read_id: _, op: _, reply: rep } = move pr
+                let _ = rep.try_send(.NotLeader { leader_hint })
+                std.sync.Sink.release<S3ReadOutcome>(move rep)
+            }
+            false
+        },
+    }
+}
+
 priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let RaftEngineStart {
         group_id,
@@ -2588,9 +2894,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
 
         if move next_ev_opt is .Some(ev) {
             match move ev {
-                .Shutdown => {
-                    running = false
-                },
+                .Shutdown => { running = false },
                 .GetClusterInfo { reply } => {
                     let cinfo: ClusterInfo = ClusterInfo {
                         raft_id: rt.raft.node_config.id,
@@ -2605,46 +2909,9 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                     std.sync.Sink.release<ClusterInfo>(move reply)
                 },
                 .GetMaintenanceState { stale_cutoff_s, now_ms, lifecycle_day_ms, reply } => {
-                    if needs_reopen || rt.meta_kv.is_none() {
-                        // Fail closed: do NOT emit an empty digest set when metadata store is unavailable!
-                        std.sync.Sink.release<MaintenanceSnapshot>(move reply)
-                    } else if rt.meta_kv is .Some(kv_box) {
-                        let scan_opt: Option<sanguine.meta.MaintenanceScan> =
-                            std.sync.Shared.with_mutex<
-                                sanguine.meta.Engine,
-                                Option<sanguine.meta.MaintenanceScan>,
-                            >(rt.meta_engine, { mut eng =>
-                                provide { sanguine.store.MetaKv(kv_box) } {
-                                    try {
-                                        .Some(eng.maintenance_scan(stale_cutoff_s, now_ms, lifecycle_day_ms)?)
-                                    } catch {
-                                        err => {
-                                            std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore maintenance scan error (group=${rt.group_id}): $err")
-                                            .None
-                                        },
-                                    }
-                                }
-                            })
-                        if move scan_opt is .Some(mscan) {
-                            let msnap: MaintenanceSnapshot = MaintenanceSnapshot {
-                                role: rt.raft.role,
-                                leader_id: rt.raft.leader_id,
-                                commit_index: rt.raft.commit_index,
-                                applied_index: rt.raft.applied_index,
-                                has_stale_uploads: mscan.has_stale_uploads,
-                                has_due_lifecycle: mscan.has_due_lifecycle,
-                                referenced_digests: move mscan.referenced_digests,
-                                ec_manifests: move mscan.ec_manifests,
-                                due_notifications: move mscan.due_notifications,
-                            }
-                            let _ = reply.try_send(move msnap)
-                        } else {
-                            needs_reopen = rt.fail_closed_meta_kv("maintenance scan meta_kv reopen")
-                        }
-                        std.sync.Sink.release<MaintenanceSnapshot>(move reply)
-                    } else {
-                        std.sync.Sink.release<MaintenanceSnapshot>(move reply)
-                    }
+                    needs_reopen = rt.handle_maintenance_state_request(
+                        needs_reopen, stale_cutoff_s, now_ms, lifecycle_day_ms, move reply,
+                    )
                 },
                 .SeedSnapshot { snapshot } => {
                     if !needs_reopen && rt.raft.snapshot_index == 0u64 && rt.raft.log.is_empty() {
@@ -2655,32 +2922,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                 },
                 .RecvEnvelope(env) => {
                     if !needs_reopen {
-                        let ack_from: u64 = env.from
-                        let ack_info: Option<(u64, u64)> = match env.msg {
-                            .AppendEntriesResponse { term, read_seq, .. } => .Some((term, read_seq)),
-                            _ => .None,
-                        }
-                        let out: sanguine.raft.StepOutput = rt.raft.step(move env)
-                        if ack_info is .Some((aterm, aseq)) {
-                            if rt.raft.role == .Leader
-                                && !rt.raft.config.is_joint()
-                                && !rt.raft.is_transferring_leader()
-                                && aterm == rt.raft.current_term
-                                && aterm == rt.lease.round_term
-                                && rt.lease.round_seq > 0u64
-                                && aseq >= rt.lease.round_seq
-                                && rt.raft.config.contains_voter(ack_from)
-                            {
-                                let _ = rt.lease.round_acks.insert(ack_from)
-                                if rt.raft.config.has_quorum(rt.lease.round_acks, rt.raft.node_config.bugs) {
-                                    let cand: u64 = rt.lease.round_start_ns + LEADER_LEASE_NS
-                                    if cand > rt.lease.lease_until_ns {
-                                        rt.lease.lease_until_ns = cand
-                                    }
-                                }
-                            }
-                        }
-                        needs_reopen = rt.process_step_output(move out)
+                        needs_reopen = rt.handle_recv_envelope(move env)
                     }
                 },
                 .Propose { cmd_bytes, reply } => {
@@ -2688,47 +2930,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<ProposeOutcome>(move reply)
                     } else {
-                        let batch_cmds: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(8u64)
-                        let batch_replies: Vec<std.sync.Sink<ProposeOutcome>> =
-                            Vec.new_linear<std.sync.Sink<ProposeOutcome>>()
-                        batch_cmds.push(move cmd_bytes)
-                        batch_replies.push_linear(move reply)
-                        while batch_cmds.len() < MAX_PROPOSE_BATCH {
-                            match inbox.try_recv() {
-                                .Ok(extra_ev) => {
-                                    match move extra_ev {
-                                        .Propose { cmd_bytes: cb, reply: r } => {
-                                            batch_cmds.push(move cb)
-                                            batch_replies.push_linear(move r)
-                                        },
-                                        other => {
-                                            deferred.push_linear(move other)
-                                        },
-                                    }
-                                },
-                                .Err(_) => { break },
-                            }
-                        }
-                        match rt.raft.propose_batch(move batch_cmds) {
-                            .Ok((indices, out)) => {
-                                let i: u64 = 0u64
-                                for rep in move batch_replies {
-                                    rt.pending_writes.push_linear(PendingWrite {
-                                        log_index: indices[i],
-                                        term: rt.raft.current_term,
-                                        reply: move rep,
-                                    })
-                                    i += 1u64
-                                }
-                                needs_reopen = rt.process_step_output(out.clone())
-                            },
-                            .Err(.NotLeader { leader_hint }) => {
-                                for rep in move batch_replies {
-                                    let _ = rep.try_send(.NotLeader { leader_hint })
-                                    std.sync.Sink.release<ProposeOutcome>(move rep)
-                                }
-                            },
-                        }
+                        needs_reopen = rt.handle_propose_batch(inbox, mut deferred, move cmd_bytes, move reply)
                     }
                 },
                 .ProposeConfigChange { new_voters, reply } => {
@@ -2736,29 +2938,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<ConfigChangeOutcome>(move reply)
                     } else {
-                        rt.invalidate_lease()
-                        match rt.raft.propose_config_change(new_voters) {
-                            .Ok((idx, out)) => {
-                                rt.pending_configs.push_linear(PendingConfigChange {
-                                    joint_index: idx,
-                                    term: rt.raft.current_term,
-                                    reply: move reply,
-                                })
-                                needs_reopen = rt.process_step_output(out.clone())
-                            },
-                            .Err(.NotLeader { leader_hint }) => {
-                                let _ = reply.try_send(.NotLeader { leader_hint })
-                                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-                            },
-                            .Err(.JointConfigInProgress) => {
-                                let _ = reply.try_send(.JointInProgress)
-                                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-                            },
-                            .Err(.EmptyVoters) => {
-                                let _ = reply.try_send(.InvalidConfig)
-                                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-                            },
-                        }
+                        needs_reopen = rt.handle_config_change(new_voters, move reply)
                     }
                 },
                 .TransferLeader { target_id, reply } => {
@@ -2766,30 +2946,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<TransferLeaderOutcome>(move reply)
                     } else {
-                        rt.invalidate_lease()
-                        match rt.raft.transfer_leader(target_id) {
-                            .Ok(out) => {
-                                needs_reopen = rt.process_step_output(out.clone())
-                                let _ = reply.try_send(.Initiated)
-                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
-                            },
-                            .Err(.TargetIsSelf) => {
-                                let _ = reply.try_send(.AlreadyLeader)
-                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
-                            },
-                            .Err(.NotLeader { leader_hint }) => {
-                                let _ = reply.try_send(.NotLeader { leader_hint })
-                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
-                            },
-                            .Err(.TargetNotVoter) => {
-                                let _ = reply.try_send(.TargetNotVoter)
-                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
-                            },
-                            .Err(.JointConfigInProgress) => {
-                                let _ = reply.try_send(.JointInProgress)
-                                std.sync.Sink.release<TransferLeaderOutcome>(move reply)
-                            },
-                        }
+                        needs_reopen = rt.handle_transfer_leader(target_id, move reply)
                     }
                 },
                 .Read { op, reply } => {
@@ -2797,51 +2954,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<S3ReadOutcome>(move reply)
                     } else {
-                        let batch_rids: Vec<u64> = Vec.with_capacity<u64>(8u64)
-                        let batch_reads: Vec<PendingRead> = Vec.new_linear<PendingRead>()
-                        let rid0: u64 = next_read_id
-                        next_read_id += 1u64
-                        batch_rids.push(rid0)
-                        batch_reads.push_linear(PendingRead { read_id: rid0, op: move op, reply: move reply })
-                        while batch_rids.len() < MAX_READ_BATCH {
-                            match inbox.try_recv() {
-                                .Ok(extra_ev) => {
-                                    match move extra_ev {
-                                        .Read { op: o, reply: r } => {
-                                            let rid: u64 = next_read_id
-                                            next_read_id += 1u64
-                                            batch_rids.push(rid)
-                                            batch_reads.push_linear(PendingRead {
-                                                read_id: rid,
-                                                op: move o,
-                                                reply: move r,
-                                            })
-                                        },
-                                        other => {
-                                            deferred.push_linear(move other)
-                                        },
-                                    }
-                                },
-                                .Err(_) => { break },
-                            }
-                        }
-                        let rr: Result<sanguine.raft.StepOutput, sanguine.raft.NotLeaderError> =
-                            rt.raft.request_read_batch(batch_rids)
-                        match move rr {
-                            .Ok(out) => {
-                                for pr in move batch_reads {
-                                    rt.pending_reads.push_linear(move pr)
-                                }
-                                needs_reopen = rt.process_step_output(out.clone())
-                            },
-                            .Err(.NotLeader { leader_hint }) => {
-                                for pr in move batch_reads {
-                                    let PendingRead { read_id: _, op: _, reply: rep } = move pr
-                                    let _ = rep.try_send(.NotLeader { leader_hint })
-                                    std.sync.Sink.release<S3ReadOutcome>(move rep)
-                                }
-                            },
-                        }
+                        needs_reopen = rt.handle_read_batch(inbox, mut deferred, mut next_read_id, move op, move reply)
                     }
                 },
             }

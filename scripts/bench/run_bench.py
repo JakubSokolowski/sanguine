@@ -98,7 +98,7 @@ WORKLOADS: dict[str, dict[str, Any]] = {
         "obj_bytes": 64 * 1024,
         "prep_objects": 250,
     },
-    # --- M15.2: Small-Object Concurrency Sweep & 64 KiB / Delete ---
+    # --- Small-Object Concurrency Sweep & 64 KiB / Delete ---
     "put-4k-c1": {
         "cmd": "put",
         "args": ["--obj.size", "4KiB", "--concurrent", "1"],

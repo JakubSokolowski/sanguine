@@ -1841,12 +1841,12 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
     purge_versioned_bucket(c0, b_bkt)
 
 
-def test_m12_streaming_jbod_kv(c0: S3Client, c_alt: S3Client) -> None:
-    print("  [10/10] M12 streaming chunked I/O, JBOD fault isolation & pkg/kv listing...")
-    bkt = f"compat-m12-{int(time.time())}"
-    assert_eq(c0.request("PUT", f"/{bkt}")[0], 200, "Create M12 bucket")
+def test_streaming_jbod_kv(c0: S3Client, c_alt: S3Client) -> None:
+    print("  [10/10] Streaming chunked I/O, JBOD fault isolation & pkg/kv listing...")
+    bkt = f"compat-stream-{int(time.time())}"
+    assert_eq(c0.request("PUT", f"/{bkt}")[0], 200, "Create streaming bucket")
     ver_xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
-    assert_eq(c0.request("PUT", f"/{bkt}", query="versioning", body=ver_xml)[0], 200, "Enable versioning on M12 bucket")
+    assert_eq(c0.request("PUT", f"/{bkt}", query="versioning", body=ver_xml)[0], 200, "Enable versioning on streaming bucket")
 
     # 10a. Multi-chunk streaming PUT (>1 MiB across 5 chunks at 256 KiB), GET, cross-chunk Range & multi-range
     big = bytes(((i * 131 + 17) & 0xFF) for i in range(1_150_000))
@@ -1978,7 +1978,7 @@ def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     test_multi_tenant_auth_policy_acl_tagging(c0, c_alt)
     test_object_lock_and_notifications(c0, c_alt)
     test_browser_compat(c0, c_alt, ak, sk)
-    test_m12_streaming_jbod_kv(c0, c_alt)
+    test_streaming_jbod_kv(c0, c_alt)
     print("PASS: s3_conformance.py")
 
 

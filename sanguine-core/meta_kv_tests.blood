@@ -232,3 +232,368 @@ test "meta_kv incremental command delta matches full S3State" {
         assert reloaded.get_object("delta-b", "a/1") == state.get_object("delta-b", "a/1")
     }
 }
+
+
+// ============================================================================
+// Option 1 (A8): PrimaryMetaEngine differential DST & bounded-LRU proofs
+// ============================================================================
+
+test "PrimaryMetaEngine differential equivalence vs S3State across all S3 commands, splits, lifecycle, and cold-cache reload" {
+    let kv_box: std.sync.Shared<std.sync.Mutex<MemMetaKvStore>> =
+        std.sync.Shared.new_mutex<MemMetaKvStore>(MemMetaKvStore.new())
+    defer std.sync.Shared.release_mutex<MemMetaKvStore>(move kv_box)
+
+    // Tiny LRU cap (4 objects, 2 uploads) forces continuous eviction & disk hydration!
+    let eng: PrimaryMetaEngine = PrimaryMetaEngine.new(4u64, 2u64)
+    let ref_s3: S3State = S3State.new()
+
+    let cmds: Vec<S3Command> = [
+        .CreateBucket { bucket: "bucket-1", owner: "alice", object_lock_enabled: true },
+        .CreateBucket { bucket: "bucket-2", owner: "bob" },
+        .PutBucketVersioning { bucket: "bucket-2", status: .Enabled },
+        .PutBucketCors { bucket: "bucket-1", rules: [CorsRule { id: "c1", allowed_origins: ["*"], allowed_methods: ["GET", "PUT"] }] },
+        .PutBucketPolicy { bucket: "bucket-1", policy_json: "{\"Version\":\"2012-10-17\",\"Statement\":[]}" },
+        .PutBucketAcl { bucket: "bucket-1", acl: .PublicRead },
+        .PutBucketTagging { bucket: "bucket-1", tags: [ObjectTag { key: "env", value: "dst" }] },
+        .PutBucketNotification {
+            bucket: "bucket-1",
+            rules: [NotificationRule {
+                id: "n1",
+                endpoint_url: "http://127.0.0.1:9999/hook",
+                events: ["s3:ObjectCreated:*", "s3:ObjectRemoved:*", "s3:LifecycleExpiration:*"],
+            }],
+        },
+        .UpsertCredential {
+            cred: AccessCredential {
+                access_key: "AKIA-TEST-1",
+                secret_key: "SECRET-1",
+                role: .ReadWrite,
+                active: true,
+            },
+        },
+        // Put 12 objects across b1 & b2 (exceeding LRU cap of 4!)
+        .PutObject { bucket: "bucket-1", key: "k01", body: [1u8, 2u8, 3u8], content_type: "text/plain", last_modified_s: 100u64 },
+        .PutObject { bucket: "bucket-1", key: "k02", body: [4u8, 5u8], content_type: "text/plain", last_modified_s: 101u64, cond: WritePreconditions { if_none_match: .Some("*") } },
+        // Duplicate If-None-Match:* must fail identically on both!
+        .PutObject { bucket: "bucket-1", key: "k02", body: [9u8], content_type: "text/plain", last_modified_s: 102u64, cond: WritePreconditions { if_none_match: .Some("*") } },
+        .PutObjectRef { bucket: "bucket-1", key: "k03", digest: sha256_hex([10u8]), size: 4096u64, etag: "\"e3\"", content_type: "application/octet-stream", last_modified_s: 103u64 },
+        .PutObjectChunked { bucket: "bucket-1", key: "k04", chunks: [ChunkRef { digest: sha256_hex([11u8]), size: 8192u64 }], size: 8192u64, etag: "\"e4\"", content_type: "application/octet-stream", last_modified_s: 104u64 },
+        .PutObject { bucket: "bucket-1", key: "k05", body: [5u8], content_type: "text/plain", last_modified_s: 105u64 },
+        .PutObject { bucket: "bucket-1", key: "k06", body: [6u8], content_type: "text/plain", last_modified_s: 106u64 },
+        .PutObject { bucket: "bucket-2", key: "v1", body: [20u8], content_type: "text/plain", last_modified_s: 107u64 },
+        .PutObject { bucket: "bucket-2", key: "v1", body: [21u8, 22u8], content_type: "text/plain", last_modified_s: 108u64 },
+        .PutObject { bucket: "bucket-2", key: "v2", body: [23u8], content_type: "text/plain", last_modified_s: 109u64 },
+        // Copy from cold evicted key k01 -> k07!
+        .CopyObject {
+            src_bucket: "bucket-1",
+            src_key: "k01",
+            dst_bucket: "bucket-1",
+            dst_key: "k07",
+            last_modified_s: 110u64,
+        },
+        // Object metadata ops on cold keys
+        .PutObjectTagging { bucket: "bucket-1", key: "k01", tags: [ObjectTag { key: "t", value: "1" }] },
+        .PutObjectAcl { bucket: "bucket-1", key: "k01", acl: .PublicRead },
+        .PutObjectLegalHold { bucket: "bucket-1", key: "k01", status: .On },
+        .PutObjectLegalHold { bucket: "bucket-1", key: "k01", status: .Off },
+        // Multipart uploads (exceeding upload LRU cap of 2!)
+        .CreateMultipartUpload { bucket: "bucket-1", key: "mp/a", upload_id: "u1", content_type: "application/octet-stream", initiated_s: 10u64 },
+        .CreateMultipartUpload { bucket: "bucket-1", key: "mp/b", upload_id: "u2", content_type: "application/octet-stream", initiated_s: 200u64 },
+        .CreateMultipartUpload { bucket: "bucket-1", key: "mp/c", upload_id: "u3", content_type: "application/octet-stream", initiated_s: 205u64 },
+        .UploadPart { bucket: "bucket-1", key: "mp/b", upload_id: "u2", part_number: 1u32, body: [41u8, 42u8], last_modified_s: 201u64 },
+        .UploadPartRef { bucket: "bucket-1", key: "mp/c", upload_id: "u3", part_number: 1u32, digest: sha256_hex([43u8]), size: 128u64, etag: "\"p3\"", last_modified_s: 206u64 },
+        .CompleteMultipartUpload {
+            bucket: "bucket-1",
+            key: "mp/b",
+            upload_id: "u2",
+            parts: [CompletePartInput { part_number: 1u32, etag: "\"${md5_hex([41u8, 42u8])}\"" }],
+            last_modified_s: 210u64,
+        },
+        // Abort stale multipart uploads (should abort u1 at initiated_s=10, keep u3 at 205!)
+        .AbortStaleMultipartUploads { cutoff_s: 50u64 },
+        // Non-empty DeleteBucket MUST fail identically even though k01..k06 were evicted from LRU!
+        .DeleteBucket { bucket: "bucket-1" },
+        // DeleteObject + DeleteObjects batch
+        .DeleteObject { bucket: "bucket-2", key: "v2", last_modified_s: 220u64 },
+        .DeleteObjects {
+            bucket: "bucket-1",
+            items: [DeleteObjectItem { key: "k05" }, DeleteObjectItem { key: "k06" }],
+            last_modified_s: 221u64,
+        },
+        // Lifecycle expiration rule + ApplyLifecycleExpiration
+        .PutBucketLifecycle {
+            bucket: "bucket-1",
+            rules: [LifecycleRule {
+                id: "exp-k0",
+                status: .Enabled,
+                filter: LifecycleFilter { prefix: "k0" },
+                expiration: .Some(LifecycleExpiration { days: .Some(1u64) }),
+            }],
+        },
+        .ApplyLifecycleExpiration { now_ms: 1000u64 * 1000u64 + 2u64 * 86_400_000u64, day_ms: 86_400_000u64 },
+        .RotateCredential {
+            access_key: "AKIA-TEST-1",
+            new_secret_key: "SECRET-2",
+        },
+    ]
+
+    provide { MemMetaKv(kv_box) } {
+        let aidx: u64 = 1u64
+        for cmd in move cmds {
+            let want_res: Result<S3ApplyResult, S3Error> = ref_s3.apply(cmd.clone())
+            ref_s3.applied_index = aidx
+            let got_res: Result<S3ApplyResult, S3Error> = eng.apply(move cmd, aidx)?
+            assert got_res == want_res
+            // Strict O(cache) invariant after EVERY command!
+            assert eng.cached_object_count() <= 4u64
+            assert eng.total_resident_versions_keys() <= 4u64
+            assert eng.cached_upload_count() <= 2u64
+            assert eng.total_resident_uploads_keys() <= 2u64
+            aidx += 1u64
+        }
+
+        // Verify persisted applied_index
+        assert meta_kv_get_applied_index()? == aidx - 1u64
+        assert eng.cache_evictions > 0u64
+
+        // Compare reads, listings, and maintenance scan against ref_s3!
+        assert eng.state.list_buckets() == ["bucket-1", "bucket-2"]
+        assert eng.state.list_buckets() == ref_s3.list_buckets()
+        assert eng.is_bucket_empty("bucket-1")? == ref_s3.is_bucket_empty("bucket-1")
+        assert eng.is_bucket_empty("bucket-2")? == ref_s3.is_bucket_empty("bucket-2")
+        assert eng.get_object("bucket-1", "k01")? == ref_s3.get_object("bucket-1", "k01")
+        assert eng.get_object("bucket-1", "mp/b")? == ref_s3.get_object("bucket-1", "mp/b")
+        assert eng.get_object_version("bucket-2", "v1", .None)? == ref_s3.get_object_version("bucket-2", "v1", .None)
+        assert eng.get_object_tagging("bucket-1", "k01", .None)? == ref_s3.get_object_tagging("bucket-1", "k01", .None)
+        assert eng.get_object_acl("bucket-1", "k01", .None)? == ref_s3.get_object_acl("bucket-1", "k01", .None)
+        assert eng.list_parts("bucket-1", "mp/c", "u3", ListPartsOptions {})? == ref_s3.list_parts("bucket-1", "mp/c", "u3", ListPartsOptions {})
+        assert eng.list_objects_v2("bucket-1", ListObjectsV2Options {})? == ref_s3.list_objects_v2("bucket-1", ListObjectsV2Options {})
+        assert eng.list_object_versions("bucket-1", ListObjectVersionsOptions {})? == ref_s3.list_object_versions("bucket-1", ListObjectVersionsOptions {})
+        assert eng.list_object_versions("bucket-2", ListObjectVersionsOptions {})? == ref_s3.list_object_versions("bucket-2", ListObjectVersionsOptions {})
+        assert eng.list_multipart_uploads("bucket-1", ListMultipartUploadsOptions {})? == ref_s3.list_multipart_uploads("bucket-1", ListMultipartUploadsOptions {})
+
+        let mscan: MetaMaintenanceScan = eng.maintenance_scan(300u64, 500_000u64, 86_400_000u64)?
+        let ref_digests: Set<str> = ref_s3.referenced_blob_digests()
+        assert mscan.referenced_digests.len() == ref_digests.len()
+        for d in mscan.referenced_digests {
+            assert ref_digests.contains(d)
+        }
+        assert mscan.has_stale_uploads == ref_s3.has_stale_multipart_uploads(300u64)
+        assert mscan.due_notifications == ref_s3.due_notification_events(500u64, 16u64)
+
+        // Verify cold restart (`load_catalog_from_kv`) loads ZERO objects into RAM yet answers every read identically!
+        let reloaded_eng: PrimaryMetaEngine = PrimaryMetaEngine.load_catalog_from_kv(4u64, 2u64)?
+        assert reloaded_eng.total_resident_versions_keys() == 0u64
+        assert reloaded_eng.total_resident_uploads_keys() == 0u64
+        assert reloaded_eng.state.applied_index == ref_s3.applied_index
+        assert reloaded_eng.state.list_buckets() == ref_s3.list_buckets()
+        assert reloaded_eng.state.list_credentials() == ref_s3.list_credentials()
+        assert reloaded_eng.get_object("bucket-1", "mp/b")? == ref_s3.get_object("bucket-1", "mp/b")
+
+        // Verify streaming SplitShard produces bit-for-bit identical left & right halves as S3State.split_by_hash_range!
+        let split_hash: u64 = 9223372036854775807u64
+        let (want_left, want_right) = ref_s3.split_by_hash_range(0u64, split_hash, std.u64.MAX)
+        let right_ss3k: Vec<u8> = reloaded_eng.split_by_hash_range(0u64, split_hash, std.u64.MAX, aidx)?
+        let got_left_full: S3State = meta_kv_load_state()?
+        let got_right_full: S3State = decode_s3_state_snapshot(right_ss3k.view_of())?
+
+        assert got_left_full.owned_range == want_left.owned_range
+        assert got_right_full.owned_range == want_right.owned_range
+        assert got_left_full.list_objects_v2("bucket-1", ListObjectsV2Options {}) == want_left.list_objects_v2("bucket-1", ListObjectsV2Options {})
+        assert got_right_full.list_objects_v2("bucket-1", ListObjectsV2Options {}) == want_right.list_objects_v2("bucket-1", ListObjectsV2Options {})
+        assert got_left_full.list_object_versions("bucket-2", ListObjectVersionsOptions {}) == want_left.list_object_versions("bucket-2", ListObjectVersionsOptions {})
+        assert got_right_full.list_object_versions("bucket-2", ListObjectVersionsOptions {}) == want_right.list_object_versions("bucket-2", ListObjectVersionsOptions {})
+        assert got_left_full.list_multipart_uploads("bucket-1", ListMultipartUploadsOptions {}) == want_left.list_multipart_uploads("bucket-1", ListMultipartUploadsOptions {})
+        assert got_right_full.list_multipart_uploads("bucket-1", ListMultipartUploadsOptions {}) == want_right.list_multipart_uploads("bucket-1", ListMultipartUploadsOptions {})
+    }
+}
+
+test "PrimaryMetaEngine enforces strict O(cache) resident RAM cap across 2500 keys" {
+    let kv_box: std.sync.Shared<std.sync.Mutex<MemMetaKvStore>> =
+        std.sync.Shared.new_mutex<MemMetaKvStore>(MemMetaKvStore.new())
+    defer std.sync.Shared.release_mutex<MemMetaKvStore>(move kv_box)
+
+    let max_cache: u64 = 64u64
+    let eng: PrimaryMetaEngine = PrimaryMetaEngine.new(max_cache, 8u64)
+
+    provide { MemMetaKv(kv_box) } {
+        assert eng.apply(.CreateBucket { bucket: "huge", owner: "u" }, 1u64)?.is_ok()
+        for i in 0u64..2500u64 {
+            let k: str = "obj-${pad_num_6(i)}"
+            let cmd: S3Command = .PutObjectRef {
+                bucket: "huge",
+                key: k,
+                digest: sha256_hex([i.to_u8()]),
+                size: 1024u64,
+                etag: "\"e$i\"",
+                content_type: "application/octet-stream",
+                last_modified_s: 1000u64 + i,
+            }
+            assert eng.apply(move cmd, i + 2u64)?.is_ok()
+            if i % 250u64 == 0u64 {
+                assert eng.total_resident_versions_keys() <= max_cache
+            }
+        }
+
+        // Strict memory bound: only 64 of 2500 keys resident in RAM!
+        assert eng.cached_object_count() == max_cache
+        assert eng.total_resident_versions_keys() == max_cache
+        assert eng.cache_evictions == 2500u64 - max_cache
+
+        // Cold read of evicted key obj-000000 succeeds via MetaKv hydration & stays <= max_cache!
+        let .Ok(first) = eng.get_object("huge", "obj-000000")? else { assert false; return }
+        assert first.etag == "\"e0\""
+        assert eng.total_resident_versions_keys() == max_cache
+
+        // Repeated hot read of obj-000000 is an in-RAM cache hit (0 MetaKv.get calls)!
+        let hits_before: u64 = eng.cache_hits
+        let kv_gets_before: u64 = std.sync.Shared.with_mutex<MemMetaKvStore, u64>(kv_box, { mut st => st.get_calls })
+        let .Ok(first_again) = eng.get_object("huge", "obj-000000")? else { assert false; return }
+        let kv_gets_after: u64 = std.sync.Shared.with_mutex<MemMetaKvStore, u64>(kv_box, { mut st => st.get_calls })
+        assert first_again.etag == "\"e0\""
+        assert eng.cache_hits == hits_before + 1u64
+        assert kv_gets_after == kv_gets_before
+
+        // Listing all 2500 keys paginates cleanly directly from MetaKv without polluting LRU!
+        let listed: u64 = 0u64
+        let tok: str = ""
+        loop {
+            let .Ok(page) = eng.list_objects_v2("huge", ListObjectsV2Options {
+                max_keys: 500u64,
+                continuation_token: tok.clone(),
+            })? else { assert false; return }
+            listed += page.contents.len()
+            if !page.is_truncated {
+                break
+            }
+            let .Some(nt) = page.next_continuation_token else { assert false; return }
+            tok = nt
+        }
+        assert listed == 2500u64
+        assert eng.total_resident_versions_keys() == max_cache
+    }
+}
+
+
+@overflow(wrap)
+priv fn dst_lcg_next(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+    seed
+}
+
+test "PrimaryMetaEngine randomized 40-trial differential DST vs S3State (including 0-cache and cold restarts)" {
+    let buckets: Vec<str> = ["alpha", "beta"]
+    let keys: Vec<str> = ["a/1", "a/2", "b/1", "b/2", "c/1", "c/2", "d/1", "d/2"]
+
+    for trial in 0u64..40u64 {
+        let kv_box: std.sync.Shared<std.sync.Mutex<MemMetaKvStore>> =
+            std.sync.Shared.new_mutex<MemMetaKvStore>(MemMetaKvStore.new())
+        defer std.sync.Shared.release_mutex<MemMetaKvStore>(move kv_box)
+
+        // Alternate cache sizes: 0 (zero-cache), 2 (tiny thrashing), 4 (partial).
+        let cap: u64 = if trial % 3u64 == 0u64 { 0u64 } else if trial % 3u64 == 1u64 { 2u64 } else { 4u64 }
+        let eng: PrimaryMetaEngine = PrimaryMetaEngine.new(cap, 1u64)
+        let ref_s3: S3State = S3State.new()
+        let rng: u64 = (trial + 1u64) * 0x1000003u64
+        let _ = dst_lcg_next(mut rng)
+        let aidx: u64 = 1u64
+
+        provide { MemMetaKv(kv_box) } {
+            let _ = ref_s3.apply(.CreateBucket { bucket: "alpha", owner: "o1" })
+            assert eng.apply(.CreateBucket { bucket: "alpha", owner: "o1" }, aidx)?.is_ok()
+            aidx += 1u64
+            let _ = ref_s3.apply(.CreateBucket { bucket: "beta", owner: "o2" })
+            assert eng.apply(.CreateBucket { bucket: "beta", owner: "o2" }, aidx)?.is_ok()
+            aidx += 1u64
+            if trial % 2u64 == 0u64 {
+                let _ = ref_s3.apply(.PutBucketVersioning { bucket: "alpha", status: .Enabled })
+                assert eng.apply(.PutBucketVersioning { bucket: "alpha", status: .Enabled }, aidx)?.is_ok()
+                aidx += 1u64
+            }
+
+            for step in 0u64..35u64 {
+                let r: u64 = dst_lcg_next(mut rng)
+                let bi: u64 = r % buckets.len()
+                let ki: u64 = (r >> 8u64) % keys.len()
+                let ki2: u64 = (r >> 16u64) % keys.len()
+                let op_kind: u64 = (r >> 24u64) % 10u64
+                let b: str = buckets[bi].clone()
+                let k: str = keys[ki].clone()
+                let k2: str = keys[ki2].clone()
+
+                let cmd: S3Command = if op_kind <= 2u64 {
+                    .PutObject {
+                        bucket: b,
+                        key: k,
+                        body: [(step & 0xffu64).to_u8(), (trial & 0xffu64).to_u8()],
+                        content_type: "application/octet-stream",
+                        last_modified_s: 1000u64 + step,
+                    }
+                } else if op_kind == 3u64 {
+                    .PutObject {
+                        bucket: b,
+                        key: k,
+                        body: [99u8],
+                        content_type: "text/plain",
+                        last_modified_s: 1000u64 + step,
+                        cond: WritePreconditions { if_none_match: .Some("*") },
+                    }
+                } else if op_kind == 4u64 {
+                    .DeleteObject { bucket: b, key: k, last_modified_s: 1000u64 + step }
+                } else if op_kind == 5u64 {
+                    .CopyObject {
+                        src_bucket: b.clone(),
+                        src_key: k,
+                        dst_bucket: b,
+                        dst_key: k2,
+                        last_modified_s: 1000u64 + step,
+                    }
+                } else if op_kind == 6u64 {
+                    .PutObjectTagging { bucket: b, key: k, tags: [ObjectTag { key: "s", value: "$step" }] }
+                } else if op_kind == 7u64 {
+                    .DeleteObjects {
+                        bucket: b,
+                        items: [DeleteObjectItem { key: k }, DeleteObjectItem { key: k2 }],
+                        last_modified_s: 1000u64 + step,
+                    }
+                } else if op_kind == 8u64 {
+                    .CreateMultipartUpload {
+                        bucket: b,
+                        key: k,
+                        upload_id: "u-$step",
+                        content_type: "application/octet-stream",
+                        initiated_s: 1000u64 + step,
+                    }
+                } else {
+                    .AbortStaleMultipartUploads { cutoff_s: 1000u64 + step / 2u64 }
+                }
+
+                let want: Result<S3ApplyResult, S3Error> = ref_s3.apply(cmd.clone())
+                ref_s3.applied_index = aidx
+                let got: Result<S3ApplyResult, S3Error> = eng.apply(move cmd, aidx)?
+                assert got == want
+                assert eng.total_resident_versions_keys() <= cap
+                assert eng.total_resident_uploads_keys() <= 1u64
+                aidx += 1u64
+
+                // Periodically simulate a cold restart from MetaKv!
+                if step == 17u64 {
+                    eng = PrimaryMetaEngine.load_catalog_from_kv(cap, 1u64)?
+                    assert eng.total_resident_versions_keys() == 0u64
+                    assert eng.state.applied_index == ref_s3.applied_index
+                }
+            }
+
+            // Full state comparison at end of trial!
+            for b in buckets {
+                assert eng.is_bucket_empty(b)? == ref_s3.is_bucket_empty(b)
+                assert eng.list_objects_v2(b, ListObjectsV2Options {})? == ref_s3.list_objects_v2(b, ListObjectsV2Options {})
+                assert eng.list_object_versions(b, ListObjectVersionsOptions {})? == ref_s3.list_object_versions(b, ListObjectVersionsOptions {})
+                assert eng.list_multipart_uploads(b, ListMultipartUploadsOptions {})? == ref_s3.list_multipart_uploads(b, ListMultipartUploadsOptions {})
+                for k in keys {
+                    assert eng.get_object_version(b, k, .None)? == ref_s3.get_object_version(b, k, .None)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,1661 @@
+namespace sanguine_core
+
+// Disk-primary MetaKv state machine (`PrimaryMetaEngine`) with an O(1) bounded
+// hot-key LRU working set (`KeyLru`).
+//
+// Invariant:
+//   - `MetaKv` is the authoritative primary store for all object version stacks
+//     (`o/`), multipart uploads (`u/`, `uk/`), bucket headers/configs (`b/`, `l/`, `n/`),
+//     credentials (`c/`), notification outbox (`e/`), and Raft `applied_index` (`m/aidx`).
+//   - `PrimaryMetaEngine.state` keeps ONLY the tiny bounded catalog (`buckets` headers,
+//     `credentials`, `event_outbox`, counters, `owned_range`, `applied_index`) plus at
+//     most `obj_lru.max_entries` cached object version stacks and `up_lru.max_entries`
+//     cached multipart uploads in RAM (strict O(cache) memory regardless of total key count).
+//   - Every write hydrates only the touched key(s), executes the exact `S3State.apply`
+//     logic, persists the delta + `m/aidx` in one atomic `MetaKv.apply_batch`, and evicts
+//     excess LRU entries. Bulk ops (`AbortStaleMultipartUploads`, `ApplyLifecycleExpiration`,
+//     `SplitShard`, `maintenance_scan`) stream directly over `MetaKv` in bounded batches.
+
+pub const DEFAULT_META_CACHE_MAX_KEYS: u64 = 4096u64
+pub const DEFAULT_META_CACHE_MAX_UPLOADS: u64 = 256u64
+
+priv const LRU_NONE: u64 = 18446744073709551615u64
+priv const META_SCAN_BATCH: u64 = 128u64
+
+priv fn lru_composite_key(bucket: str, key: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bucket.len() + 1u64 + key.len())
+    b.push_str(bucket)
+    b.push_byte(0u8)
+    b.push_str(key)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "$bucket/$key",
+    }
+}
+
+priv struct LruNode {
+    bucket: str,
+    key: str,
+    map_key: str,
+    prev: u64,
+    next: u64,
+    alive: bool,
+}
+
+// Strict O(1) doubly-linked index-arena LRU tracker.
+pub struct KeyLru {
+    priv index: Map<str, u64>,
+    priv nodes: Vec<LruNode>,
+    priv free_slots: Vec<u64>,
+    priv head: u64,
+    priv tail: u64,
+    pub max_entries: u64,
+}
+
+pub fn KeyLru.new(max_entries: u64) -> KeyLru {
+    KeyLru {
+        index: Map.new(),
+        nodes: [],
+        free_slots: [],
+        head: LRU_NONE,
+        tail: LRU_NONE,
+        max_entries,
+    }
+}
+
+pub fn KeyLru.len(l: KeyLru) -> u64 {
+    l.index.len()
+}
+
+pub fn KeyLru.is_empty(l: KeyLru) -> bool {
+    l.index.is_empty()
+}
+
+pub fn KeyLru.contains(l: KeyLru, bucket: str, key: str) -> bool {
+    let mk: str = lru_composite_key(bucket, key)
+    l.index.contains(mk)
+}
+
+priv fn KeyLru.unlink_slot(mut l: KeyLru, slot: u64) {
+    let p: u64 = l.nodes[slot].prev
+    let n: u64 = l.nodes[slot].next
+    if p != LRU_NONE {
+        l.nodes[p].next = n
+    } else {
+        l.head = n
+    }
+    if n != LRU_NONE {
+        l.nodes[n].prev = p
+    } else {
+        l.tail = p
+    }
+    l.nodes[slot].prev = LRU_NONE
+    l.nodes[slot].next = LRU_NONE
+}
+
+priv fn KeyLru.link_head(mut l: KeyLru, slot: u64) {
+    l.nodes[slot].prev = LRU_NONE
+    l.nodes[slot].next = l.head
+    if l.head != LRU_NONE {
+        l.nodes[l.head].prev = slot
+    } else {
+        l.tail = slot
+    }
+    l.head = slot
+}
+
+pub fn KeyLru.touch(mut l: KeyLru, bucket: str, key: str) -> bool {
+    let mk: str = lru_composite_key(bucket, key)
+    let .Some(slot) = l.index.lookup(mk) else {
+        return false
+    }
+    if slot != l.head {
+        l.unlink_slot(slot)
+        l.link_head(slot)
+    }
+    true
+}
+
+// Inserts `(bucket, key)` at MRU head (or promotes it if already present) without evicting.
+// Call `pop_lru()` in a loop afterwards to enforce `max_entries`.
+pub fn KeyLru.insert_no_evict(mut l: KeyLru, bucket: str, key: str) {
+    let mk: str = lru_composite_key(bucket, key)
+    if l.index.lookup(mk) is .Some(slot) {
+        if slot != l.head {
+            l.unlink_slot(slot)
+            l.link_head(slot)
+        }
+        return
+    }
+    let node: LruNode = LruNode {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        map_key: mk.clone(),
+        prev: LRU_NONE,
+        next: LRU_NONE,
+        alive: true,
+    }
+    let slot: u64 = if !l.free_slots.is_empty() {
+        let s: u64 = l.free_slots[l.free_slots.len() - 1u64]
+        let _ = try { l.free_slots.pop()? } catch { NotFound { .. } => s }
+        l.nodes[s] = move node
+        s
+    } else {
+        let s: u64 = l.nodes.len()
+        l.nodes.push(move node)
+        s
+    }
+    l.index.insert(move mk, slot)
+    l.link_head(slot)
+}
+
+pub fn KeyLru.pop_lru(mut l: KeyLru) -> Option<(str, str)> {
+    let slot: u64 = l.tail
+    if slot == LRU_NONE {
+        return .None
+    }
+    let b: str = l.nodes[slot].bucket.clone()
+    let k: str = l.nodes[slot].key.clone()
+    let mk: str = l.nodes[slot].map_key.clone()
+    l.unlink_slot(slot)
+    let _ = l.index.remove(mk)
+    l.nodes[slot].alive = false
+    l.nodes[slot].bucket = ""
+    l.nodes[slot].key = ""
+    l.nodes[slot].map_key = ""
+    l.free_slots.push(slot)
+    .Some((b, k))
+}
+
+pub fn KeyLru.remove(mut l: KeyLru, bucket: str, key: str) -> bool {
+    let mk: str = lru_composite_key(bucket, key)
+    let .Some(slot) = l.index.remove(mk) else {
+        return false
+    }
+    l.unlink_slot(slot)
+    l.nodes[slot].alive = false
+    l.nodes[slot].bucket = ""
+    l.nodes[slot].key = ""
+    l.nodes[slot].map_key = ""
+    l.free_slots.push(slot)
+    true
+}
+
+pub fn KeyLru.remove_bucket(mut l: KeyLru, bucket: str) {
+    let to_del: Vec<str> = []
+    let cur: u64 = l.head
+    while cur != LRU_NONE {
+        if l.nodes[cur].bucket == bucket {
+            to_del.push(l.nodes[cur].key.clone())
+        }
+        cur = l.nodes[cur].next
+    }
+    for k in to_del {
+        let _ = l.remove(bucket, k)
+    }
+}
+
+pub fn KeyLru.clear(mut l: KeyLru) {
+    l.index = Map.new()
+    l.nodes = []
+    l.free_slots = []
+    l.head = LRU_NONE
+    l.tail = LRU_NONE
+}
+
+// ============================================================================
+// PrimaryMetaEngine
+// ============================================================================
+
+pub struct MetaMaintenanceScan {
+    pub referenced_digests: Vec<str>,
+    pub ec_manifests: Vec<EcShardManifest>,
+    pub has_stale_uploads: bool,
+    pub has_due_lifecycle: bool,
+    pub due_notifications: Vec<NotificationEvent>,
+}
+
+pub struct PrimaryMetaEngine {
+    pub state: S3State,
+    pub obj_lru: KeyLru,
+    pub up_lru: KeyLru,
+    pub cache_hits: u64 = 0u64,
+    pub cache_misses: u64 = 0u64,
+    pub cache_evictions: u64 = 0u64,
+}
+
+pub fn PrimaryMetaEngine.new(
+    max_cached_keys: u64 = DEFAULT_META_CACHE_MAX_KEYS,
+    max_cached_uploads: u64 = DEFAULT_META_CACHE_MAX_UPLOADS,
+) -> PrimaryMetaEngine {
+    PrimaryMetaEngine {
+        state: S3State.new(),
+        obj_lru: KeyLru.new(max_cached_keys),
+        up_lru: KeyLru.new(max_cached_uploads),
+    }
+}
+
+pub fn PrimaryMetaEngine.new_with_bugs(
+    bugs: S3Bugs,
+    max_cached_keys: u64 = DEFAULT_META_CACHE_MAX_KEYS,
+    max_cached_uploads: u64 = DEFAULT_META_CACHE_MAX_UPLOADS,
+) -> PrimaryMetaEngine {
+    PrimaryMetaEngine {
+        state: S3State.new_with_bugs(bugs),
+        obj_lru: KeyLru.new(max_cached_keys),
+        up_lru: KeyLru.new(max_cached_uploads),
+    }
+}
+
+pub fn PrimaryMetaEngine.cached_object_count(eng: PrimaryMetaEngine) -> u64 {
+    eng.obj_lru.len()
+}
+
+pub fn PrimaryMetaEngine.cached_upload_count(eng: PrimaryMetaEngine) -> u64 {
+    eng.up_lru.len()
+}
+
+pub fn PrimaryMetaEngine.total_resident_versions_keys(eng: PrimaryMetaEngine) -> u64 {
+    let total: u64 = 0u64
+    for bname in eng.state.buckets.keys_view() {
+        if eng.state.buckets.get_view(bname) is .Some(b) {
+            total += b.versions.len()
+        }
+    }
+    total
+}
+
+pub fn PrimaryMetaEngine.total_resident_uploads_keys(eng: PrimaryMetaEngine) -> u64 {
+    let total: u64 = 0u64
+    for bname in eng.state.buckets.keys_view() {
+        if eng.state.buckets.get_view(bname) is .Some(b) {
+            total += b.uploads.len()
+        }
+    }
+    total
+}
+
+pub fn PrimaryMetaEngine.clear_cache(mut eng: PrimaryMetaEngine) {
+    let bnames: Vec<str> = eng.state.list_buckets()
+    for bname in bnames {
+        if eng.state.buckets.remove(bname) is .Some(b) {
+            b.versions = Map.new()
+            b.uploads = Map.new()
+            eng.state.buckets.insert(bname.clone(), move b)
+        }
+    }
+    eng.obj_lru.clear()
+    eng.up_lru.clear()
+}
+
+priv fn scan_prefix_into_catalog(
+    mut state: S3State,
+    prefix: str,
+) needs { MetaKv } fails { MetaKvError } {
+    let pfx: Vec<u8> = kv_key_str(prefix)
+    let end: Vec<u8> = prefix_upper_bound(pfx.view_of())
+    let cursor: Vec<u8> = pfx
+    loop {
+        let batch: Vec<MetaKvEntry> = MetaKv.scan_range(cursor.view_of(), end.view_of(), META_SCAN_BATCH)?
+        if batch.is_empty() {
+            break
+        }
+        let n: u64 = batch.len()
+        let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+        for ent in move batch {
+            apply_catalog_kv_entry(mut state, ent.key.view_of(), ent.val.view_of())?
+        }
+        if n < META_SCAN_BATCH {
+            break
+        }
+        cursor = next_key_after(last_k.view_of())
+    }
+}
+
+priv fn apply_catalog_kv_entry(mut state: S3State, key: [u8], val: [u8]) fails { MetaKvError } {
+    if key.len() < 2u64 {
+        fail .Corrupt
+    }
+    let p0: u8 = key[0u64]
+    let p1: u8 = key[1u64]
+    if p0 == 'm' && p1 == '/' {
+        let mname: str = kv_key_suffix_str(key, 2u64)?
+        if mname == "vseq" {
+            state.next_version_seq = decode_u64_le_val(val)?
+        } else if mname == "eseq" {
+            state.next_event_seq = decode_u64_le_val(val)?
+        } else if mname == "rng" {
+            state.owned_range = decode_owned_range_val(val)?
+        } else if mname == "aidx" {
+            state.applied_index = decode_u64_le_val(val)?
+        }
+    } else if p0 == 'b' && p1 == '/' {
+        let hdr: KvBucketHeader = decode_bucket_header(val)?
+        if state.buckets.remove(hdr.name) is .Some(existing) {
+            existing.owner = hdr.owner
+            existing.versioning = hdr.versioning
+            existing.cors = move hdr.cors
+            existing.policy_json = hdr.policy_json
+            existing.acl = hdr.acl
+            existing.tags = move hdr.tags
+            existing.object_lock = hdr.object_lock
+            state.buckets.insert(hdr.name, move existing)
+        } else {
+            state.buckets.insert(
+                hdr.name.clone(),
+                BucketEntry {
+                    name: hdr.name,
+                    owner: hdr.owner,
+                    versioning: hdr.versioning,
+                    lifecycle: [],
+                    cors: move hdr.cors,
+                    policy_json: hdr.policy_json,
+                    acl: hdr.acl,
+                    tags: move hdr.tags,
+                    object_lock: hdr.object_lock,
+                    notification_rules: [],
+                    versions: Map.new(),
+                    uploads: Map.new(),
+                },
+            )
+        }
+    } else if p0 == 'l' && p1 == '/' {
+        let bname: str = kv_key_suffix_str(key, 2u64)?
+        let r: BinReader = BinReader { data: val, pos: 0u64 }
+        let rules: Vec<LifecycleRule> = try {
+            bin_read_lifecycle_rules(mut r)?
+        } catch {
+            err => {
+                let _ = err
+                fail .Corrupt
+            },
+        }
+        if state.buckets.remove(bname) is .Some(existing) {
+            existing.lifecycle = move rules
+            state.buckets.insert(bname, move existing)
+        }
+    } else if p0 == 'n' && p1 == '/' {
+        let bname: str = kv_key_suffix_str(key, 2u64)?
+        let r: BinReader = BinReader { data: val, pos: 0u64 }
+        let rules: Vec<NotificationRule> = try {
+            bin_read_notification_rules(mut r)?
+        } catch {
+            err => {
+                let _ = err
+                fail .Corrupt
+            },
+        }
+        if state.buckets.remove(bname) is .Some(existing) {
+            existing.notification_rules = move rules
+            state.buckets.insert(bname, move existing)
+        }
+    } else if p0 == 'c' && p1 == '/' {
+        let r: BinReader = BinReader { data: val, pos: 0u64 }
+        let cred: AccessCredential = try {
+            bin_read_access_credential(mut r)?
+        } catch {
+            err => {
+                let _ = err
+                fail .Corrupt
+            },
+        }
+        state.credentials.insert(cred.access_key.clone(), move cred)
+    } else if p0 == 'e' && p1 == '/' {
+        let r: BinReader = BinReader { data: val, pos: 0u64 }
+        let ev: NotificationEvent = try {
+            bin_read_notification_event(mut r)?
+        } catch {
+            err => {
+                let _ = err
+                fail .Corrupt
+            },
+        }
+        state.event_outbox.push(move ev)
+    }
+}
+
+// Loads ONLY the bounded catalog (`m/`, `b/`, `l/`, `n/`, `c/`, `e/`) from `MetaKv`.
+// Never scans `o/` or `u/`, so startup RAM and latency are O(buckets + credentials).
+pub fn PrimaryMetaEngine.load_catalog_from_kv(
+    max_cached_keys: u64 = DEFAULT_META_CACHE_MAX_KEYS,
+    max_cached_uploads: u64 = DEFAULT_META_CACHE_MAX_UPLOADS,
+) -> PrimaryMetaEngine needs { MetaKv } fails { MetaKvError } {
+    let state: S3State = S3State.new()
+    scan_prefix_into_catalog(mut state, "m/")?
+    scan_prefix_into_catalog(mut state, "b/")?
+    scan_prefix_into_catalog(mut state, "l/")?
+    scan_prefix_into_catalog(mut state, "n/")?
+    scan_prefix_into_catalog(mut state, "c/")?
+    scan_prefix_into_catalog(mut state, "e/")?
+    PrimaryMetaEngine {
+        state: move state,
+        obj_lru: KeyLru.new(max_cached_keys),
+        up_lru: KeyLru.new(max_cached_uploads),
+    }
+}
+
+// Hydrates `(bucket, key)` into `eng.state.buckets[bucket].versions` if not already
+// resident in `obj_lru`. Does NOT evict yet; callers invoke `enforce_cache_limits()`
+// after the operation finishes so multi-key ops never evict their own inputs mid-op.
+pub fn PrimaryMetaEngine.hydrate_object(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+) needs { MetaKv } fails { MetaKvError } {
+    if !eng.state.buckets.contains(bucket) {
+        return
+    }
+    if eng.obj_lru.touch(bucket, key) {
+        eng.cache_hits += 1u64
+        return
+    }
+    eng.cache_misses += 1u64
+    let raw_opt: Option<Vec<u8>> = MetaKv.get(kv_key_object(bucket, key).view_of())?
+    if raw_opt is .Some(raw) {
+        let stack: Vec<ObjectEntry> = decode_object_stack(raw.view_of())?
+        if !stack.is_empty() {
+            if eng.state.buckets.remove(bucket) is .Some(b) {
+                b.versions.insert(key.clone(), move stack)
+                eng.state.buckets.insert(bucket.clone(), move b)
+                eng.obj_lru.insert_no_evict(bucket, key)
+            }
+        }
+    }
+}
+
+pub fn PrimaryMetaEngine.hydrate_upload(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    upload_id: str,
+) needs { MetaKv } fails { MetaKvError } {
+    if !eng.state.buckets.contains(bucket) {
+        return
+    }
+    if eng.up_lru.touch(bucket, upload_id) {
+        eng.cache_hits += 1u64
+        return
+    }
+    eng.cache_misses += 1u64
+    let raw_opt: Option<Vec<u8>> = MetaKv.get(kv_key_upload(bucket, upload_id).view_of())?
+    if raw_opt is .Some(raw) {
+        let up: MultipartUpload = decode_multipart_upload(raw.view_of())?
+        if eng.state.buckets.remove(bucket) is .Some(b) {
+            b.uploads.insert(upload_id.clone(), move up)
+            eng.state.buckets.insert(bucket.clone(), move b)
+            eng.up_lru.insert_no_evict(bucket, upload_id)
+        }
+    }
+}
+
+pub fn PrimaryMetaEngine.enforce_cache_limits(mut eng: PrimaryMetaEngine) {
+    while eng.obj_lru.len() > eng.obj_lru.max_entries {
+        let .Some((eb, ek)) = eng.obj_lru.pop_lru() else {
+            break
+        }
+        if eng.state.buckets.remove(eb) is .Some(b) {
+            let _ = b.versions.remove(ek)
+            eng.state.buckets.insert(eb, move b)
+        }
+        eng.cache_evictions += 1u64
+    }
+    while eng.up_lru.len() > eng.up_lru.max_entries {
+        let .Some((eb, euid)) = eng.up_lru.pop_lru() else {
+            break
+        }
+        if eng.state.buckets.remove(eb) is .Some(b) {
+            let _ = b.uploads.remove(euid)
+            eng.state.buckets.insert(eb, move b)
+        }
+        eng.cache_evictions += 1u64
+    }
+}
+
+priv fn sync_object_lru_entry(mut eng: PrimaryMetaEngine, bucket: str, key: str) {
+    let has_stack: bool = match eng.state.buckets.get_view(bucket) {
+        .Some(b) => match b.versions.get_view(key) {
+            .Some(st) => !st.is_empty(),
+            .None => false,
+        },
+        .None => false,
+    }
+    if has_stack {
+        eng.obj_lru.insert_no_evict(bucket, key)
+    } else {
+        let _ = eng.obj_lru.remove(bucket, key)
+    }
+}
+
+priv fn sync_upload_lru_entry(mut eng: PrimaryMetaEngine, bucket: str, upload_id: str) {
+    let has_up: bool = match eng.state.buckets.get_view(bucket) {
+        .Some(b) => b.uploads.contains(upload_id),
+        .None => false,
+    }
+    if has_up {
+        eng.up_lru.insert_no_evict(bucket, upload_id)
+    } else {
+        let _ = eng.up_lru.remove(bucket, upload_id)
+    }
+}
+
+// ============================================================================
+// Single-key & catalog reads (O(1) RAM on cache hit, 1 KV lookup on miss)
+// ============================================================================
+
+pub fn PrimaryMetaEngine.is_bucket_empty(
+    eng: PrimaryMetaEngine,
+    bucket: str,
+) -> Result<bool, S3Error> needs { MetaKv } fails { MetaKvError } {
+    if !eng.state.buckets.contains(bucket) {
+        return .Err(.NoSuchBucket)
+    }
+    let pfx: Vec<u8> = kv_prefix_objects(bucket)
+    let end: Vec<u8> = prefix_upper_bound(pfx.view_of())
+    let first: Vec<MetaKvEntry> = MetaKv.scan_range(pfx.view_of(), end.view_of(), 1u64)?
+    .Ok(first.is_empty())
+}
+
+pub fn PrimaryMetaEngine.get_object(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+) -> Result<ObjectEntry, S3Error> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_object(bucket, key)?
+    let res: Result<ObjectEntry, S3Error> = eng.state.get_object(bucket, key)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.head_object(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+) -> Result<ObjectMeta, S3Error> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_object(bucket, key)?
+    let res: Result<ObjectMeta, S3Error> = eng.state.head_object(bucket, key)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.get_object_version(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<(ObjectEntry, bool), VersionLookupError> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_object(bucket, key)?
+    let res: Result<(ObjectEntry, bool), VersionLookupError> = eng.state.get_object_version(bucket, key, version_id)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.head_object_version(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<(ObjectMeta, bool), VersionLookupError> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_object(bucket, key)?
+    let res: Result<(ObjectMeta, bool), VersionLookupError> = eng.state.head_object_version(bucket, key, version_id)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.get_object_tagging(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<(Vec<ObjectTag>, Option<str>), VersionLookupError> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_object(bucket, key)?
+    let res: Result<(Vec<ObjectTag>, Option<str>), VersionLookupError> = eng.state.get_object_tagging(bucket, key, version_id)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.get_object_acl(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<(str, CannedAcl, Option<str>), VersionLookupError> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_object(bucket, key)?
+    let res: Result<(str, CannedAcl, Option<str>), VersionLookupError> = eng.state.get_object_acl(bucket, key, version_id)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.get_object_retention(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<(ObjectRetention, Option<str>), VersionLookupError> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_object(bucket, key)?
+    let res: Result<(ObjectRetention, Option<str>), VersionLookupError> = eng.state.get_object_retention(bucket, key, version_id)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.get_object_legal_hold(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<(LegalHoldStatus, Option<str>), VersionLookupError> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_object(bucket, key)?
+    let res: Result<(LegalHoldStatus, Option<str>), VersionLookupError> = eng.state.get_object_legal_hold(bucket, key, version_id)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.get_bucket_access_info(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> BucketAccessInfo needs { MetaKv } fails { MetaKvError } {
+    if !key.is_empty() {
+        eng.hydrate_object(bucket, key)?
+    }
+    let res: BucketAccessInfo = eng.state.get_bucket_access_info(bucket, key, version_id)
+    if !key.is_empty() {
+        eng.enforce_cache_limits()
+    }
+    res
+}
+
+pub fn PrimaryMetaEngine.list_parts(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+    upload_id: str,
+    opts: ListPartsOptions,
+) -> Result<ListPartsResult, S3Error> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_upload(bucket, upload_id)?
+    let res: Result<ListPartsResult, S3Error> = eng.state.list_parts(bucket, key, upload_id, opts)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.get_multipart_upload_checksum_algorithm(
+    mut eng: PrimaryMetaEngine,
+    bucket: str,
+    key: str,
+    upload_id: str,
+) -> Result<Option<ChecksumAlgorithm>, S3Error> needs { MetaKv } fails { MetaKvError } {
+    eng.hydrate_upload(bucket, upload_id)?
+    let res: Result<Option<ChecksumAlgorithm>, S3Error> =
+        eng.state.get_multipart_upload_checksum_algorithm(bucket, key, upload_id)
+    eng.enforce_cache_limits()
+    res
+}
+
+pub fn PrimaryMetaEngine.list_objects_v2(
+    eng: PrimaryMetaEngine,
+    bucket: str,
+    opts: ListObjectsV2Options,
+) -> Result<ListObjectsV2Result, S3Error> needs { MetaKv } fails { MetaKvError } {
+    let _ = eng
+    meta_kv_list_objects_v2(bucket, opts)?
+}
+
+pub fn PrimaryMetaEngine.list_object_versions(
+    eng: PrimaryMetaEngine,
+    bucket: str,
+    opts: ListObjectVersionsOptions,
+) -> Result<ListObjectVersionsResult, S3Error> needs { MetaKv } fails { MetaKvError } {
+    let _ = eng
+    meta_kv_list_object_versions(bucket, opts)?
+}
+
+pub fn PrimaryMetaEngine.list_multipart_uploads(
+    eng: PrimaryMetaEngine,
+    bucket: str,
+    opts: ListMultipartUploadsOptions,
+) -> Result<ListMultipartUploadsResult, S3Error> needs { MetaKv } fails { MetaKvError } {
+    let _ = eng
+    meta_kv_list_multipart_uploads(bucket, opts)?
+}
+
+// ============================================================================
+// Delta persistence helpers
+// ============================================================================
+
+priv enum DeltaTarget {
+    CreateBucket(str),
+    BucketHeader(str),
+    BucketLifecycle(str),
+    BucketNotification(str),
+    ObjectKey { bucket: str, key: str, may_emit_events: bool },
+    DeleteBatch { bucket: str, keys: Vec<str> },
+    CreateUpload { bucket: str, key: str, upload_id: str },
+    UpdateUpload { bucket: str, upload_id: str },
+    CompleteUpload { bucket: str, key: str, upload_id: str },
+    AbortUpload { bucket: str, key: str, upload_id: str },
+    CredentialUpsert(str),
+    CredentialRevoke(str),
+    AckEvents,
+    None,
+}
+
+priv fn push_engine_object_op(mut ops: Vec<MetaKvOp>, s: S3State, bucket: str, key: str) {
+    if s.buckets.get_view(bucket) is .Some(b) {
+        if b.versions.get_view(key) is .Some(stack) {
+            if !stack.is_empty() {
+                ops.push(.Put {
+                    key: kv_key_object(bucket, key),
+                    val: encode_object_stack(stack.clone(), s.bugs.drop_metadata_on_snapshot),
+                })
+                return
+            }
+        }
+    }
+    ops.push(.Delete { key: kv_key_object(bucket, key) })
+}
+
+priv fn push_engine_bucket_header_op(mut ops: Vec<MetaKvOp>, s: S3State, bucket: str) {
+    if s.buckets.get_view(bucket) is .Some(b) {
+        ops.push(.Put {
+            key: kv_key_bucket(bucket),
+            val: encode_bucket_header(b, s.bugs.drop_cors_on_snapshot),
+        })
+    } else {
+        ops.push(.Delete { key: kv_key_bucket(bucket) })
+    }
+}
+
+priv fn push_outbox_delta_ops(
+    mut ops: Vec<MetaKvOp>,
+    s: S3State,
+    prev_first_seq: Option<u64>,
+    prev_last_seq: u64,
+    prev_vseq: u64,
+    prev_eseq: u64,
+) needs { MetaKv } fails { MetaKvError } {
+    if s.next_version_seq != prev_vseq {
+        ops.push(.Put { key: kv_key_meta_vseq(), val: encode_u64_le_val(s.next_version_seq) })
+    }
+    if s.next_event_seq != prev_eseq {
+        ops.push(.Put { key: kv_key_meta_eseq(), val: encode_u64_le_val(s.next_event_seq) })
+    }
+    let cur_first_seq: Option<u64> = if s.event_outbox.is_empty() {
+        .None
+    } else {
+        .Some(s.event_outbox[0u64].seq)
+    }
+    let trimmed: bool = match (prev_first_seq, cur_first_seq) {
+        (.Some(old_f), .Some(new_f)) => new_f > old_f,
+        (.Some(_), .None) => true,
+        _ => false,
+    }
+    if trimmed {
+        let e_start: Vec<u8> = kv_key_str("e/")
+        let e_end: Vec<u8> = prefix_upper_bound(e_start.view_of())
+        let existing: Vec<MetaKvEntry> = MetaKv.scan_range(e_start.view_of(), e_end.view_of(), 0u64)?
+        for ent in existing {
+            ops.push(.Delete { key: ent.key.clone() })
+        }
+        for ev in s.event_outbox {
+            let eb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+            bin_push_notification_event(mut eb, ev)
+            ops.push(.Put { key: kv_key_event(ev.seq), val: std.bytes.Bytes.into_vec(move eb) })
+        }
+    } else {
+        for ev in s.event_outbox {
+            if ev.seq > prev_last_seq {
+                let eb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+                bin_push_notification_event(mut eb, ev)
+                ops.push(.Put { key: kv_key_event(ev.seq), val: std.bytes.Bytes.into_vec(move eb) })
+            }
+        }
+    }
+}
+
+priv fn delete_prefix_keys(prefix: [u8]) needs { MetaKv } fails { MetaKvError } {
+    let end: Vec<u8> = prefix_upper_bound(prefix)
+    let cursor: Vec<u8> = []
+    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len())
+    kb.push_bytes(prefix)
+    cursor = std.bytes.Bytes.into_vec(move kb)
+    loop {
+        let batch: Vec<MetaKvEntry> = MetaKv.scan_range(cursor.view_of(), end.view_of(), META_SCAN_BATCH)?
+        if batch.is_empty() {
+            break
+        }
+        let n: u64 = batch.len()
+        let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+        let ops: Vec<MetaKvOp> = Vec.with_capacity<MetaKvOp>(n)
+        for ent in move batch {
+            ops.push(.Delete { key: ent.key })
+        }
+        MetaKv.apply_batch(ops)?
+        if n < META_SCAN_BATCH {
+            break
+        }
+        cursor = next_key_after(last_k.view_of())
+    }
+}
+
+// ============================================================================
+// Streaming bulk commands: AbortStaleMultipartUploads, ApplyLifecycleExpiration,
+// SplitShard, and MaintenanceScan
+// ============================================================================
+
+priv fn engine_abort_stale_uploads(
+    mut eng: PrimaryMetaEngine,
+    cutoff_s: u64,
+    applied_index: u64,
+) -> u64 needs { MetaKv } fails { MetaKvError } {
+    let pfx: Vec<u8> = kv_key_str("u/")
+    let end: Vec<u8> = prefix_upper_bound(pfx.view_of())
+    let cursor: Vec<u8> = pfx
+    let removed: u64 = 0u64
+    let ops: Vec<MetaKvOp> = []
+    loop {
+        let batch: Vec<MetaKvEntry> = MetaKv.scan_range(cursor.view_of(), end.view_of(), META_SCAN_BATCH)?
+        if batch.is_empty() {
+            break
+        }
+        let n: u64 = batch.len()
+        let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+        for ent in move batch {
+            let (bname, uid): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
+            let up: MultipartUpload = decode_multipart_upload(ent.val.view_of())?
+            if up.initiated_s <= cutoff_s {
+                ops.push(.Delete { key: ent.key })
+                ops.push(.Delete { key: kv_key_upload_index(bname, up.key, uid) })
+                if eng.state.buckets.remove(bname) is .Some(b) {
+                    let _ = b.uploads.remove(uid)
+                    eng.state.buckets.insert(bname.clone(), move b)
+                }
+                let _ = eng.up_lru.remove(bname, uid)
+                removed += 1u64
+                flush_batch_if_full(mut ops)?
+            }
+        }
+        if n < META_SCAN_BATCH {
+            break
+        }
+        cursor = next_key_after(last_k.view_of())
+    }
+    ops.push(.Put { key: kv_key_meta_applied_index(), val: encode_u64_le_val(applied_index) })
+    MetaKv.apply_batch(ops)?
+    eng.state.applied_index = applied_index
+    removed
+}
+
+priv fn engine_apply_lifecycle(
+    mut eng: PrimaryMetaEngine,
+    now_ms: u64,
+    day_ms: u64,
+    applied_index: u64,
+) -> LifecycleApplyResult needs { MetaKv } fails { MetaKvError } {
+    let eff_day_ms: u64 = if day_ms == 0u64 { DEFAULT_LIFECYCLE_DAY_MS } else { day_ms }
+    let now_s: u64 = now_ms / 1000u64
+    let res: LifecycleApplyResult = LifecycleApplyResult {}
+    let prev_vseq: u64 = eng.state.next_version_seq
+    let prev_eseq: u64 = eng.state.next_event_seq
+    let prev_first_seq: Option<u64> = if eng.state.event_outbox.is_empty() {
+        .None
+    } else {
+        .Some(eng.state.event_outbox[0u64].seq)
+    }
+    let prev_last_seq: u64 = if eng.state.event_outbox.is_empty() {
+        0u64
+    } else {
+        eng.state.event_outbox[eng.state.event_outbox.len() - 1u64].seq
+    }
+    let drop_meta: bool = eng.state.bugs.drop_metadata_on_snapshot
+
+    let bnames: Vec<str> = eng.state.list_buckets()
+    for bname in bnames {
+        let rules_opt: Option<Vec<LifecycleRule>> = match eng.state.buckets.get_view(bname) {
+            .Some(b) => if b.lifecycle.is_empty() { .None } else { .Some(b.lifecycle.clone()) },
+            .None => .None,
+        }
+        let .Some(rules) = move rules_opt else {
+            continue
+        }
+        for rule in rules {
+            if rule.status != .Enabled {
+                continue
+            }
+
+            if rule.abort_incomplete_multipart_days is .Some(days) {
+                if rule.filter.tags.is_empty() {
+                    let up_pfx: Vec<u8> = kv_prefix_uploads(bname)
+                    let up_end: Vec<u8> = prefix_upper_bound(up_pfx.view_of())
+                    let up_cur: Vec<u8> = up_pfx
+                    let uops: Vec<MetaKvOp> = []
+                    loop {
+                        let batch: Vec<MetaKvEntry> = MetaKv.scan_range(up_cur.view_of(), up_end.view_of(), META_SCAN_BATCH)?
+                        if batch.is_empty() {
+                            break
+                        }
+                        let n: u64 = batch.len()
+                        let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+                        for ent in move batch {
+                            let (_, uid): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
+                            let up: MultipartUpload = decode_multipart_upload(ent.val.view_of())?
+                            if (rule.filter.prefix.is_empty() || up.key.starts_with(rule.filter.prefix))
+                                && now_ms >= up.initiated_s * 1000u64 + days * eff_day_ms
+                            {
+                                uops.push(.Delete { key: ent.key })
+                                uops.push(.Delete { key: kv_key_upload_index(bname, up.key, uid) })
+                                if eng.state.buckets.remove(bname) is .Some(b) {
+                                    let _ = b.uploads.remove(uid)
+                                    eng.state.buckets.insert(bname.clone(), move b)
+                                }
+                                let _ = eng.up_lru.remove(bname, uid)
+                                res.aborted_uploads += 1u64
+                                flush_batch_if_full(mut uops)?
+                            }
+                        }
+                        if n < META_SCAN_BATCH {
+                            break
+                        }
+                        up_cur = next_key_after(last_k.view_of())
+                    }
+                    if !uops.is_empty() {
+                        MetaKv.apply_batch(uops)?
+                    }
+                }
+            }
+
+            if rule.expiration.is_none() && rule.noncurrent_expiration.is_none() {
+                continue
+            }
+
+            // Snapshot bucket header (without objects/uploads) for event emission & versioning status.
+            let b_hdr_opt: Option<BucketEntry> = match eng.state.buckets.get_view(bname) {
+                .Some(b) => .Some(BucketEntry {
+                    name: b.name.clone(),
+                    owner: b.owner.clone(),
+                    versioning: b.versioning,
+                    lifecycle: [],
+                    cors: [],
+                    policy_json: .None,
+                    acl: b.acl,
+                    tags: [],
+                    object_lock: b.object_lock,
+                    notification_rules: b.notification_rules.clone(),
+                    versions: Map.new(),
+                    uploads: Map.new(),
+                }),
+                .None => .None,
+            }
+            let .Some(b_hdr) = move b_hdr_opt else {
+                continue
+            }
+
+            let obj_pfx: Vec<u8> = kv_prefix_objects(bname)
+            let pfx_len: u64 = obj_pfx.len()
+            let scan_pfx: Vec<u8> = kv_key_object(bname, rule.filter.prefix)
+            let scan_end: Vec<u8> = prefix_upper_bound(scan_pfx.view_of())
+            let cursor: Vec<u8> = scan_pfx
+            let oops: Vec<MetaKvOp> = []
+            loop {
+                let batch: Vec<MetaKvEntry> = MetaKv.scan_range(cursor.view_of(), scan_end.view_of(), 64u64)?
+                if batch.is_empty() {
+                    break
+                }
+                let n: u64 = batch.len()
+                let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+                for ent in move batch {
+                    let k: str = kv_key_suffix_str(ent.key.view_of(), pfx_len)?
+                    let stack: Vec<ObjectEntry> = decode_object_stack(ent.val.view_of())?
+                    let (next_stack_opt, changed) = lifecycle_apply_rule_to_stack(
+                        mut eng.state,
+                        b_hdr,
+                        k,
+                        move stack,
+                        rule,
+                        now_ms,
+                        eff_day_ms,
+                        now_s,
+                        mut res,
+                    )
+                    if changed {
+                        match move next_stack_opt {
+                            .Some(ns) => {
+                                oops.push(.Put {
+                                    key: ent.key,
+                                    val: encode_object_stack(ns, drop_meta),
+                                })
+                                if eng.obj_lru.contains(bname, k) {
+                                    if eng.state.buckets.remove(bname) is .Some(b) {
+                                        b.versions.insert(k.clone(), move ns)
+                                        eng.state.buckets.insert(bname.clone(), move b)
+                                    }
+                                }
+                            },
+                            .None => {
+                                oops.push(.Delete { key: ent.key })
+                                if eng.obj_lru.remove(bname, k) {
+                                    if eng.state.buckets.remove(bname) is .Some(b) {
+                                        let _ = b.versions.remove(k)
+                                        eng.state.buckets.insert(bname.clone(), move b)
+                                    }
+                                }
+                            },
+                        }
+                        flush_batch_if_full(mut oops)?
+                    }
+                }
+                if n < 64u64 {
+                    break
+                }
+                cursor = next_key_after(last_k.view_of())
+            }
+            if !oops.is_empty() {
+                MetaKv.apply_batch(oops)?
+            }
+        }
+    }
+
+    let meta_ops: Vec<MetaKvOp> = []
+    push_outbox_delta_ops(mut meta_ops, eng.state, prev_first_seq, prev_last_seq, prev_vseq, prev_eseq)?
+    meta_ops.push(.Put { key: kv_key_meta_applied_index(), val: encode_u64_le_val(applied_index) })
+    MetaKv.apply_batch(meta_ops)?
+    eng.state.applied_index = applied_index
+    res
+}
+
+// Streams source `MetaKv` into `[start_hash, split_hash]` (retained in place) and
+// `[split_hash + 1, end_hash]` (emitted directly into an `SS3K` snapshot payload).
+// Never constructs a full `S3State` in RAM.
+pub fn PrimaryMetaEngine.split_by_hash_range(
+    mut eng: PrimaryMetaEngine,
+    start_hash: u64,
+    split_hash: u64,
+    end_hash: u64,
+    applied_index: u64,
+) -> Vec<u8> needs { MetaKv } fails { MetaKvError } {
+    let drop_cors: bool = eng.state.bugs.drop_cors_on_snapshot
+    let w: KvSnapshotWriter = KvSnapshotWriter.new()
+
+    // 1. Write right-child catalog keys into SS3K stream.
+    let right_range: Option<(u64, u64)> = if split_hash < end_hash {
+        .Some((split_hash + 1u64, end_hash))
+    } else {
+        .None
+    }
+    w.push_entry(kv_key_meta_vseq().view_of(), encode_u64_le_val(eng.state.next_version_seq).view_of())
+    w.push_entry(kv_key_meta_eseq().view_of(), encode_u64_le_val(eng.state.next_event_seq).view_of())
+    w.push_entry(kv_key_meta_range().view_of(), encode_owned_range_val(right_range).view_of())
+    w.push_entry(kv_key_meta_applied_index().view_of(), encode_u64_le_val(0u64).view_of())
+
+    let bnames: Vec<str> = eng.state.list_buckets()
+    for bname in bnames {
+        if eng.state.buckets.get_view(bname) is .Some(b) {
+            w.push_entry(kv_key_bucket(bname).view_of(), encode_bucket_header(b, drop_cors).view_of())
+            let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            bin_push_lifecycle_rules(mut lb, b.lifecycle)
+            w.push_entry(kv_key_lifecycle(bname).view_of(), lb.view_of())
+            let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+            bin_push_notification_rules(mut nb, b.notification_rules)
+            w.push_entry(kv_key_notification(bname).view_of(), nb.view_of())
+        }
+    }
+
+    for c in eng.state.list_credentials() {
+        let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        bin_push_access_credential(mut cb, c)
+        w.push_entry(kv_key_credential(c.access_key).view_of(), cb.view_of())
+    }
+
+    // Partition notification outbox events.
+    let left_events: Vec<NotificationEvent> = []
+    let del_ops: Vec<MetaKvOp> = []
+    for ev in eng.state.event_outbox {
+        let h: u64 = hash_object_key(ev.bucket, ev.key)
+        if hash_in_range(h, start_hash, split_hash) {
+            left_events.push(ev.clone())
+        } else {
+            if split_hash < end_hash && hash_in_range(h, split_hash + 1u64, end_hash) {
+                let eb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+                bin_push_notification_event(mut eb, ev)
+                w.push_entry(kv_key_event(ev.seq).view_of(), eb.view_of())
+            }
+            del_ops.push(.Delete { key: kv_key_event(ev.seq) })
+            flush_batch_if_full(mut del_ops)?
+        }
+    }
+    eng.state.event_outbox = move left_events
+
+    // 2. Stream `o/` objects in bounded batches.
+    let o_pfx: Vec<u8> = kv_key_str("o/")
+    let o_end: Vec<u8> = prefix_upper_bound(o_pfx.view_of())
+    let o_cur: Vec<u8> = o_pfx
+    loop {
+        let batch: Vec<MetaKvEntry> = MetaKv.scan_range(o_cur.view_of(), o_end.view_of(), META_SCAN_BATCH)?
+        if batch.is_empty() {
+            break
+        }
+        let n: u64 = batch.len()
+        let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+        for ent in move batch {
+            let (bname, okey): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
+            let h: u64 = hash_object_key(bname, okey)
+            if !hash_in_range(h, start_hash, split_hash) {
+                if split_hash < end_hash && hash_in_range(h, split_hash + 1u64, end_hash) {
+                    w.push_entry(ent.key.view_of(), ent.val.view_of())
+                }
+                del_ops.push(.Delete { key: ent.key })
+                if eng.obj_lru.remove(bname, okey) {
+                    if eng.state.buckets.remove(bname) is .Some(b) {
+                        let _ = b.versions.remove(okey)
+                        eng.state.buckets.insert(bname.clone(), move b)
+                    }
+                }
+                flush_batch_if_full(mut del_ops)?
+            }
+        }
+        if n < META_SCAN_BATCH {
+            break
+        }
+        o_cur = next_key_after(last_k.view_of())
+    }
+
+    // 3. Stream `u/` multipart uploads in bounded batches.
+    let u_pfx: Vec<u8> = kv_key_str("u/")
+    let u_end: Vec<u8> = prefix_upper_bound(u_pfx.view_of())
+    let u_cur: Vec<u8> = u_pfx
+    loop {
+        let batch: Vec<MetaKvEntry> = MetaKv.scan_range(u_cur.view_of(), u_end.view_of(), META_SCAN_BATCH)?
+        if batch.is_empty() {
+            break
+        }
+        let n: u64 = batch.len()
+        let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+        for ent in move batch {
+            let (bname, uid): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
+            let up: MultipartUpload = decode_multipart_upload(ent.val.view_of())?
+            let h: u64 = hash_object_key(bname, up.key)
+            if !hash_in_range(h, start_hash, split_hash) {
+                let idx_k: Vec<u8> = kv_key_upload_index(bname, up.key, uid)
+                if split_hash < end_hash && hash_in_range(h, split_hash + 1u64, end_hash) {
+                    w.push_entry(ent.key.view_of(), ent.val.view_of())
+                    w.push_entry(idx_k.view_of(), std.bytes.of_str(uid).view_of())
+                }
+                del_ops.push(.Delete { key: ent.key })
+                del_ops.push(.Delete { key: move idx_k })
+                if eng.up_lru.remove(bname, uid) {
+                    if eng.state.buckets.remove(bname) is .Some(b) {
+                        let _ = b.uploads.remove(uid)
+                        eng.state.buckets.insert(bname.clone(), move b)
+                    }
+                }
+                flush_batch_if_full(mut del_ops)?
+            }
+        }
+        if n < META_SCAN_BATCH {
+            break
+        }
+        u_cur = next_key_after(last_k.view_of())
+    }
+
+    // 4. Persist narrowed source owned_range + applied_index atomically.
+    eng.state.owned_range = .Some((start_hash, split_hash))
+    eng.state.applied_index = applied_index
+    del_ops.push(.Put { key: kv_key_meta_range(), val: encode_owned_range_val(eng.state.owned_range) })
+    del_ops.push(.Put { key: kv_key_meta_applied_index(), val: encode_u64_le_val(applied_index) })
+    MetaKv.apply_batch(del_ops)?
+
+    w.finish()
+}
+
+// Streams `o/` and `u/` prefixes in bounded batches to produce the exact same
+// GC references, EC manifests, stale-upload / lifecycle flags, and due notifications
+// as `S3State`, without hydrating objects into RAM.
+pub fn PrimaryMetaEngine.maintenance_scan(
+    eng: PrimaryMetaEngine,
+    stale_cutoff_s: u64,
+    now_ms: u64,
+    lifecycle_day_ms: u64,
+) -> MetaMaintenanceScan needs { MetaKv } fails { MetaKvError } {
+    let refs: Set<str> = Set.new()
+    let seen_ec: Set<str> = Set.new()
+    let ec_manifests: Vec<EcShardManifest> = []
+    let has_stale: bool = false
+    let has_due_lc: bool = false
+    let eff_day_ms: u64 = if lifecycle_day_ms == 0u64 { DEFAULT_LIFECYCLE_DAY_MS } else { lifecycle_day_ms }
+    let now_s: u64 = now_ms / 1000u64
+
+    // Stream all object stacks `o/`
+    let o_pfx: Vec<u8> = kv_key_str("o/")
+    let o_end: Vec<u8> = prefix_upper_bound(o_pfx.view_of())
+    let o_cur: Vec<u8> = o_pfx
+    loop {
+        let batch: Vec<MetaKvEntry> = MetaKv.scan_range(o_cur.view_of(), o_end.view_of(), META_SCAN_BATCH)?
+        if batch.is_empty() {
+            break
+        }
+        let n: u64 = batch.len()
+        let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+        for ent in move batch {
+            let (bname, okey): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
+            let stack: Vec<ObjectEntry> = decode_object_stack(ent.val.view_of())?
+            if stack.is_empty() {
+                continue
+            }
+            if eng.state.bugs.gc_ignore_noncurrent_versions {
+                let top: ObjectEntry = stack[stack.len() - 1u64].clone()
+                collect_entry_digests(mut refs, top)
+                collect_entry_ec_manifests(mut seen_ec, mut ec_manifests, top)
+            } else {
+                for si in 0u64..stack.len() {
+                    let e: ObjectEntry = stack[si].clone()
+                    collect_entry_digests(mut refs, e)
+                    collect_entry_ec_manifests(mut seen_ec, mut ec_manifests, e)
+                }
+            }
+            if now_ms > 0u64 && !has_due_lc {
+                if eng.state.buckets.get_view(bname) is .Some(b) {
+                    if !b.lifecycle.is_empty() {
+                        for rule in b.lifecycle {
+                            if rule.status == .Enabled
+                                && (rule.expiration.is_some() || rule.noncurrent_expiration.is_some())
+                                && (rule.filter.prefix.is_empty() || okey.starts_with(rule.filter.prefix))
+                            {
+                                if lifecycle_stack_has_due_work(stack, rule, now_ms, eff_day_ms, now_s, eng.state.bugs) {
+                                    has_due_lc = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if n < META_SCAN_BATCH {
+            break
+        }
+        o_cur = next_key_after(last_k.view_of())
+    }
+
+    // Stream all multipart uploads `u/`
+    let u_pfx: Vec<u8> = kv_key_str("u/")
+    let u_end: Vec<u8> = prefix_upper_bound(u_pfx.view_of())
+    let u_cur: Vec<u8> = u_pfx
+    loop {
+        let batch: Vec<MetaKvEntry> = MetaKv.scan_range(u_cur.view_of(), u_end.view_of(), META_SCAN_BATCH)?
+        if batch.is_empty() {
+            break
+        }
+        let n: u64 = batch.len()
+        let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+        for ent in move batch {
+            let (bname, _): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
+            let up: MultipartUpload = decode_multipart_upload(ent.val.view_of())?
+            if stale_cutoff_s > 0u64 && up.initiated_s <= stale_cutoff_s {
+                has_stale = true
+            }
+            if now_ms > 0u64 && !has_due_lc {
+                if eng.state.buckets.get_view(bname) is .Some(b) {
+                    if !b.lifecycle.is_empty() {
+                        for rule in b.lifecycle {
+                            if rule.status == .Enabled && rule.filter.tags.is_empty() {
+                                if rule.abort_incomplete_multipart_days is .Some(days) {
+                                    if (rule.filter.prefix.is_empty() || up.key.starts_with(rule.filter.prefix))
+                                        && now_ms >= up.initiated_s * 1000u64 + days * eff_day_ms
+                                    {
+                                        has_due_lc = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for pn in up.parts.keys_view() {
+                if up.parts.get_view(pn) is .Some(part) {
+                    if !part.digest.is_empty() {
+                        let _ = refs.insert(part.digest.clone())
+                    }
+                    if part.ec is .Some(pm) {
+                        push_ec_digests(mut refs, pm)
+                        if !pm.shard_digests.is_empty() && seen_ec.insert(ec_manifest_key(pm)) {
+                            ec_manifests.push(pm.clone())
+                        }
+                    }
+                    collect_chunk_digests(mut refs, part.chunks)
+                    collect_chunk_ec_manifests(mut seen_ec, mut ec_manifests, part.chunks)
+                }
+            }
+        }
+        if n < META_SCAN_BATCH {
+            break
+        }
+        u_cur = next_key_after(last_k.view_of())
+    }
+
+    let ref_vec: Vec<str> = Vec.with_capacity<str>(refs.len())
+    for d in refs.items_view() {
+        ref_vec.push(d.clone())
+    }
+    let due_notifs: Vec<NotificationEvent> = if now_ms > 0u64 {
+        eng.state.due_notification_events(now_s, 16u64)
+    } else {
+        []
+    }
+    MetaMaintenanceScan {
+        referenced_digests: move ref_vec,
+        ec_manifests: move ec_manifests,
+        has_stale_uploads: has_stale,
+        has_due_lifecycle: has_due_lc,
+        due_notifications: move due_notifs,
+    }
+}
+
+// ============================================================================
+// PrimaryMetaEngine.apply — authoritative command execution backed by MetaKv
+// ============================================================================
+
+pub fn PrimaryMetaEngine.apply(
+    mut eng: PrimaryMetaEngine,
+    move cmd: S3Command,
+    applied_index: u64,
+) -> Result<S3ApplyResult, S3Error> needs { MetaKv } fails { MetaKvError } {
+    // 1. Handle commands that require prefix checks or full-prefix streaming directly.
+    match cmd {
+        .DeleteBucket { bucket } => {
+            if !eng.state.buckets.contains(bucket) {
+                meta_kv_set_applied_index(applied_index)?
+                eng.state.applied_index = applied_index
+                return .Err(.NoSuchBucket)
+            }
+            if !eng.state.bugs.allow_non_empty_bucket_delete {
+                let empty: bool = match eng.is_bucket_empty(bucket)? {
+                    .Ok(e) => e,
+                    .Err(e) => {
+                        meta_kv_set_applied_index(applied_index)?
+                        eng.state.applied_index = applied_index
+                        return .Err(e)
+                    },
+                }
+                if !empty {
+                    meta_kv_set_applied_index(applied_index)?
+                    eng.state.applied_index = applied_index
+                    return .Err(.BucketNotEmpty)
+                }
+            } else {
+                delete_prefix_keys(kv_prefix_objects(bucket).view_of())?
+            }
+            // Always clear any residual multipart uploads under a deleted bucket.
+            delete_prefix_keys(kv_prefix_uploads(bucket).view_of())?
+            delete_prefix_keys(kv_prefix_upload_index(bucket).view_of())?
+            let _ = eng.state.buckets.remove(bucket)
+            eng.obj_lru.remove_bucket(bucket)
+            eng.up_lru.remove_bucket(bucket)
+            let ops: Vec<MetaKvOp> = [
+                .Delete { key: kv_key_bucket(bucket) },
+                .Delete { key: kv_key_lifecycle(bucket) },
+                .Delete { key: kv_key_notification(bucket) },
+                .Put { key: kv_key_meta_applied_index(), val: encode_u64_le_val(applied_index) },
+            ]
+            MetaKv.apply_batch(ops)?
+            eng.state.applied_index = applied_index
+            return .Ok(.Unit)
+        },
+        .AbortStaleMultipartUploads { cutoff_s } => {
+            let _ = engine_abort_stale_uploads(mut eng, cutoff_s, applied_index)?
+            return .Ok(.Unit)
+        },
+        .ApplyLifecycleExpiration { now_ms, day_ms } => {
+            let lres: LifecycleApplyResult = engine_apply_lifecycle(mut eng, now_ms, day_ms, applied_index)?
+            return .Ok(.LifecycleApplied(lres))
+        },
+        .SplitShard { new_epoch, new_group_id, start_hash, split_hash, end_hash, .. } => {
+            let _ = eng.split_by_hash_range(start_hash, split_hash, end_hash, applied_index)?
+            return .Ok(.SplitCommitted { new_group_id, new_epoch })
+        },
+        _ => (),
+    }
+
+    // 2. Hydrate only the key(s) touched by this command and capture lightweight delta target.
+    let target: DeltaTarget = match cmd {
+        .CreateBucket { bucket, .. } => .CreateBucket(bucket.clone()),
+        .PutObject { bucket, key, .. } => {
+            eng.hydrate_object(bucket, key)?
+            .ObjectKey { bucket: bucket.clone(), key: key.clone(), may_emit_events: true }
+        },
+        .PutObjectRef { bucket, key, .. } => {
+            eng.hydrate_object(bucket, key)?
+            .ObjectKey { bucket: bucket.clone(), key: key.clone(), may_emit_events: true }
+        },
+        .PutObjectEc { bucket, key, .. } => {
+            eng.hydrate_object(bucket, key)?
+            .ObjectKey { bucket: bucket.clone(), key: key.clone(), may_emit_events: true }
+        },
+        .PutObjectChunked { bucket, key, .. } => {
+            eng.hydrate_object(bucket, key)?
+            .ObjectKey { bucket: bucket.clone(), key: key.clone(), may_emit_events: true }
+        },
+        .DeleteObject { bucket, key, .. } => {
+            eng.hydrate_object(bucket, key)?
+            .ObjectKey { bucket: bucket.clone(), key: key.clone(), may_emit_events: true }
+        },
+        .DeleteObjects { bucket, items, .. } => {
+            let keys: Vec<str> = Vec.with_capacity<str>(items.len())
+            for item in items {
+                eng.hydrate_object(bucket, item.key)?
+                keys.push(item.key.clone())
+            }
+            .DeleteBatch { bucket: bucket.clone(), keys: move keys }
+        },
+        .CopyObject { src_bucket, src_key, dst_bucket, dst_key, .. } => {
+            eng.hydrate_object(src_bucket, src_key)?
+            eng.hydrate_object(dst_bucket, dst_key)?
+            .ObjectKey { bucket: dst_bucket.clone(), key: dst_key.clone(), may_emit_events: true }
+        },
+        .CreateMultipartUpload { bucket, key, upload_id, .. } => {
+            eng.hydrate_upload(bucket, upload_id)?
+            .CreateUpload { bucket: bucket.clone(), key: key.clone(), upload_id: upload_id.clone() }
+        },
+        .UploadPart { bucket, upload_id, .. } => {
+            eng.hydrate_upload(bucket, upload_id)?
+            .UpdateUpload { bucket: bucket.clone(), upload_id: upload_id.clone() }
+        },
+        .UploadPartRef { bucket, upload_id, .. } => {
+            eng.hydrate_upload(bucket, upload_id)?
+            .UpdateUpload { bucket: bucket.clone(), upload_id: upload_id.clone() }
+        },
+        .UploadPartEc { bucket, upload_id, .. } => {
+            eng.hydrate_upload(bucket, upload_id)?
+            .UpdateUpload { bucket: bucket.clone(), upload_id: upload_id.clone() }
+        },
+        .UploadPartChunked { bucket, upload_id, .. } => {
+            eng.hydrate_upload(bucket, upload_id)?
+            .UpdateUpload { bucket: bucket.clone(), upload_id: upload_id.clone() }
+        },
+        .CompleteMultipartUpload { bucket, key, upload_id, .. } => {
+            eng.hydrate_upload(bucket, upload_id)?
+            eng.hydrate_object(bucket, key)?
+            .CompleteUpload { bucket: bucket.clone(), key: key.clone(), upload_id: upload_id.clone() }
+        },
+        .AbortMultipartUpload { bucket, key, upload_id } => {
+            eng.hydrate_upload(bucket, upload_id)?
+            .AbortUpload { bucket: bucket.clone(), key: key.clone(), upload_id: upload_id.clone() }
+        },
+        .PutBucketVersioning { bucket, .. }
+        | .PutBucketPolicy { bucket, .. }
+        | .DeleteBucketPolicy { bucket }
+        | .PutBucketAcl { bucket, .. }
+        | .PutBucketTagging { bucket, .. }
+        | .DeleteBucketTagging { bucket }
+        | .PutBucketObjectLock { bucket, .. }
+        | .PutBucketCors { bucket, .. }
+        | .DeleteBucketCors { bucket } => .BucketHeader(bucket.clone()),
+        .PutBucketLifecycle { bucket, .. }
+        | .DeleteBucketLifecycle { bucket } => .BucketLifecycle(bucket.clone()),
+        .PutBucketNotification { bucket, .. } => .BucketNotification(bucket.clone()),
+        .PutObjectTagging { bucket, key, .. }
+        | .DeleteObjectTagging { bucket, key, .. }
+        | .PutObjectAcl { bucket, key, .. }
+        | .PutObjectRetention { bucket, key, .. }
+        | .PutObjectLegalHold { bucket, key, .. } => {
+            eng.hydrate_object(bucket, key)?
+            .ObjectKey { bucket: bucket.clone(), key: key.clone(), may_emit_events: false }
+        },
+        .UpsertCredential { cred } => .CredentialUpsert(cred.access_key.clone()),
+        .RotateCredential { access_key, .. } => .CredentialUpsert(access_key.clone()),
+        .UpdateCredential { access_key, .. } => .CredentialUpsert(access_key.clone()),
+        .RevokeCredential { access_key } => .CredentialRevoke(access_key.clone()),
+        .AckNotificationEvents { .. } => .AckEvents,
+        _ => .None,
+    }
+
+    let prev_vseq: u64 = eng.state.next_version_seq
+    let prev_eseq: u64 = eng.state.next_event_seq
+    let prev_first_seq: Option<u64> = if eng.state.event_outbox.is_empty() {
+        .None
+    } else {
+        .Some(eng.state.event_outbox[0u64].seq)
+    }
+    let prev_last_seq: u64 = if eng.state.event_outbox.is_empty() {
+        0u64
+    } else {
+        eng.state.event_outbox[eng.state.event_outbox.len() - 1u64].seq
+    }
+
+    // 3. Execute the authoritative `S3State.apply` logic over the hydrated working set.
+    let res: Result<S3ApplyResult, S3Error> = eng.state.apply(move cmd)
+
+    // 4. Build one atomic `MetaKv` batch for the mutation + `m/aidx`.
+    let ops: Vec<MetaKvOp> = []
+    if res.is_ok() {
+        match target {
+            .CreateBucket(bucket) => {
+                push_engine_bucket_header_op(mut ops, eng.state, bucket)
+                if eng.state.buckets.get_view(bucket) is .Some(b) {
+                    let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                    bin_push_lifecycle_rules(mut lb, b.lifecycle)
+                    ops.push(.Put { key: kv_key_lifecycle(bucket), val: std.bytes.Bytes.into_vec(move lb) })
+                    let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                    bin_push_notification_rules(mut nb, b.notification_rules)
+                    ops.push(.Put { key: kv_key_notification(bucket), val: std.bytes.Bytes.into_vec(move nb) })
+                }
+            },
+            .BucketHeader(bucket) => push_engine_bucket_header_op(mut ops, eng.state, bucket),
+            .BucketLifecycle(bucket) => {
+                if eng.state.buckets.get_view(bucket) is .Some(b) {
+                    let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                    bin_push_lifecycle_rules(mut lb, b.lifecycle)
+                    ops.push(.Put { key: kv_key_lifecycle(bucket), val: std.bytes.Bytes.into_vec(move lb) })
+                }
+            },
+            .BucketNotification(bucket) => {
+                if eng.state.buckets.get_view(bucket) is .Some(b) {
+                    let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                    bin_push_notification_rules(mut nb, b.notification_rules)
+                    ops.push(.Put { key: kv_key_notification(bucket), val: std.bytes.Bytes.into_vec(move nb) })
+                }
+            },
+            .ObjectKey { bucket, key, may_emit_events } => {
+                push_engine_object_op(mut ops, eng.state, bucket, key)
+                sync_object_lru_entry(mut eng, bucket, key)
+                if may_emit_events {
+                    push_outbox_delta_ops(mut ops, eng.state, prev_first_seq, prev_last_seq, prev_vseq, prev_eseq)?
+                }
+            },
+            .DeleteBatch { bucket, keys } => {
+                let seen_k: Set<str> = Set.new()
+                for k in keys {
+                    if seen_k.insert(k.clone()) {
+                        push_engine_object_op(mut ops, eng.state, bucket, k)
+                        sync_object_lru_entry(mut eng, bucket, k)
+                    }
+                }
+                push_outbox_delta_ops(mut ops, eng.state, prev_first_seq, prev_last_seq, prev_vseq, prev_eseq)?
+            },
+            .CreateUpload { bucket, key, upload_id } => {
+                if eng.state.buckets.get_view(bucket) is .Some(b) {
+                    if b.uploads.get_view(upload_id) is .Some(up) {
+                        ops.push(.Put {
+                            key: kv_key_upload(bucket, upload_id),
+                            val: encode_multipart_upload(up.clone(), eng.state.bugs.drop_metadata_on_snapshot),
+                        })
+                        ops.push(.Put {
+                            key: kv_key_upload_index(bucket, key, upload_id),
+                            val: std.bytes.of_str(upload_id),
+                        })
+                    }
+                }
+                sync_upload_lru_entry(mut eng, bucket, upload_id)
+            },
+            .UpdateUpload { bucket, upload_id } => {
+                if eng.state.buckets.get_view(bucket) is .Some(b) {
+                    if b.uploads.get_view(upload_id) is .Some(up) {
+                        ops.push(.Put {
+                            key: kv_key_upload(bucket, upload_id),
+                            val: encode_multipart_upload(up.clone(), eng.state.bugs.drop_metadata_on_snapshot),
+                        })
+                    }
+                }
+                sync_upload_lru_entry(mut eng, bucket, upload_id)
+            },
+            .CompleteUpload { bucket, key, upload_id } => {
+                let still_live: bool = match eng.state.buckets.get_view(bucket) {
+                    .Some(b) => b.uploads.contains(upload_id),
+                    .None => false,
+                }
+                if !still_live {
+                    ops.push(.Delete { key: kv_key_upload(bucket, upload_id) })
+                    ops.push(.Delete { key: kv_key_upload_index(bucket, key, upload_id) })
+                }
+                sync_upload_lru_entry(mut eng, bucket, upload_id)
+                push_engine_object_op(mut ops, eng.state, bucket, key)
+                sync_object_lru_entry(mut eng, bucket, key)
+                push_outbox_delta_ops(mut ops, eng.state, prev_first_seq, prev_last_seq, prev_vseq, prev_eseq)?
+            },
+            .AbortUpload { bucket, key, upload_id } => {
+                let still_live: bool = match eng.state.buckets.get_view(bucket) {
+                    .Some(b) => b.uploads.contains(upload_id),
+                    .None => false,
+                }
+                if !still_live {
+                    ops.push(.Delete { key: kv_key_upload(bucket, upload_id) })
+                    ops.push(.Delete { key: kv_key_upload_index(bucket, key, upload_id) })
+                }
+                sync_upload_lru_entry(mut eng, bucket, upload_id)
+            },
+            .CredentialUpsert(access_key) => {
+                if eng.state.credentials.get_view(access_key) is .Some(c) {
+                    let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+                    bin_push_access_credential(mut cb, c)
+                    ops.push(.Put { key: kv_key_credential(access_key), val: std.bytes.Bytes.into_vec(move cb) })
+                }
+            },
+            .CredentialRevoke(access_key) => {
+                if !eng.state.credentials.contains(access_key) {
+                    ops.push(.Delete { key: kv_key_credential(access_key) })
+                }
+            },
+            .AckEvents => {
+                let e_start: Vec<u8> = kv_key_str("e/")
+                let e_end: Vec<u8> = prefix_upper_bound(e_start.view_of())
+                let existing: Vec<MetaKvEntry> = MetaKv.scan_range(e_start.view_of(), e_end.view_of(), 0u64)?
+                for ent in existing {
+                    ops.push(.Delete { key: ent.key.clone() })
+                }
+                for ev in eng.state.event_outbox {
+                    let eb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+                    bin_push_notification_event(mut eb, ev)
+                    ops.push(.Put { key: kv_key_event(ev.seq), val: std.bytes.Bytes.into_vec(move eb) })
+                }
+            },
+            .None => (),
+        }
+    }
+
+    ops.push(.Put { key: kv_key_meta_applied_index(), val: encode_u64_le_val(applied_index) })
+    MetaKv.apply_batch(ops)?
+    eng.state.applied_index = applied_index
+
+    // 5. Enforce strict O(cache) working-set cap after every command (even on S3Error).
+    eng.enforce_cache_limits()
+    res
+}

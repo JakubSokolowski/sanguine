@@ -877,10 +877,12 @@ def start_target(
                 {
                     "MINIO_ROOT_USER": ACCESS_KEY,
                     "MINIO_ROOT_PASSWORD": SECRET_KEY,
-                    "MINIO_CI_CD": "1",
                 }
             )
             if target == "minio-jbod4":
+                # Required by MinIO to allow 4 local subdirectories on one OS mount
+                # for local EC:2 simulation (mirrors RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true).
+                env["MINIO_CI_CD"] = "1"
                 vol_args = []
                 for di in range(4):
                     dd = work_dir / f"disk{di}"
@@ -1279,8 +1281,15 @@ def build_markdown(
         _emit_pair_table(lines, "Summary Comparison (Sanguine vs MinIO)", "sanguine", "minio", "Sanguine", "MinIO", suite, results)
 
     if {"sanguine-jbod4", "rustfs-jbod4", "minio-jbod4"}.issubset(targets):
+        lines.append(
+            "> **Redundancy Disclosure:** `sanguine-jbod4` stripes 1x blobs across 4 local `DATA_DIRS` "
+            "(no local erasure parity, ~1.0x storage amp), whereas `rustfs-jbod4` and `minio-jbod4` run "
+            "4-drive Reed-Solomon erasure coding (`EC:2`, ~2.0x storage amp, 2-drive fault tolerance). "
+            "For an apples-to-apples erasure-coded comparison, see `sanguine-3node` (EC `2+1`, 1.50x storage amp)."
+        )
+        lines.append("")
         _emit_3way_table(
-            "4-Drive Local JBOD 3-Way Comparison (`jbod4`)",
+            "4-Drive Local Storage Comparison (`sanguine-jbod4` 1x stripe vs `rustfs-jbod4` EC:2 vs `minio-jbod4` EC:2)",
             "sanguine-jbod4",
             "rustfs-jbod4",
             "minio-jbod4",
@@ -1288,13 +1297,21 @@ def build_markdown(
     elif {"sanguine-jbod4", "rustfs-jbod4"}.issubset(targets):
         _emit_pair_table(
             lines,
-            "4-Drive JBOD Comparison (`sanguine-jbod4` vs `rustfs-jbod4`)",
+            "4-Drive JBOD Comparison (`sanguine-jbod4` 1x stripe vs `rustfs-jbod4` EC:2)",
             "sanguine-jbod4",
             "rustfs-jbod4",
-            "Sanguine JBOD4",
-            "RustFS JBOD4",
+            "Sanguine JBOD4 (1x)",
+            "RustFS JBOD4 (EC:2)",
             suite,
             results,
+        )
+
+    if {"sanguine-3node", "rustfs-jbod4", "minio-jbod4"}.issubset(targets):
+        _emit_3way_table(
+            "Erasure-Coded Comparison (`sanguine-3node` 3-node EC 2+1 vs `rustfs-jbod4` 4-drive EC:2 vs `minio-jbod4` 4-drive EC:2)",
+            "sanguine-3node",
+            "rustfs-jbod4",
+            "minio-jbod4",
         )
 
     for cluster_t in ("sanguine-3node", "sanguine-3node-rep", "sanguine-3node-leader"):

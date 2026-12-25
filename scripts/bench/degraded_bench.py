@@ -773,8 +773,8 @@ def main() -> int:
     results["sanguine_ec_follower_kill"] = r1
     p += 10
     print(
-        f"    healthy={r1['healthy_reads']['ops_s']} ops/s (p99={r1['healthy_reads']['latency']['p99_ms']}ms) -> "
-        f"degraded={r1['degraded_reads']['ops_s']} ops/s (p99={r1['degraded_reads']['latency']['p99_ms']}ms, "
+        f"    healthy={r1['healthy_reads']['ops_s']} ops/s (p99={r1['healthy_reads']['latency']['p99_ms']}ms, errs={r1['healthy_reads']['errors']}) -> "
+        f"degraded={r1['degraded_reads']['ops_s']} ops/s (p99={r1['degraded_reads']['latency']['p99_ms']}ms, errs={r1['degraded_reads']['errors']}, "
         f"ratio={r1['degraded_throughput_ratio']}x), recon={r1['ec_shards_reconstructed_during_degraded']}, "
         f"repaired={r1['ec_shards_repaired_after_restart']}, rejoin_mttr={r1['node_rejoin_mttr_ms']}ms, "
         f"data_loss={r1['data_loss']}",
@@ -797,7 +797,7 @@ def main() -> int:
     p += 10
     print(
         f"    add={r3['add_status']} ({r3['add_duration_ms']}ms), rem={r3['remove_status']} ({r3['remove_duration_ms']}ms), "
-        f"fg={r3['foreground_ops_s']} ops/s (p99={r3['foreground_latency']['p99_ms']}ms), lost={r3['lost_writes']}",
+        f"fg={r3['foreground_ops_s']} ops/s (p99={r3['foreground_latency']['p99_ms']}ms, fg_errs={r3['foreground_errors']}), lost={r3['lost_writes']}",
         flush=True,
     )
 
@@ -818,8 +818,8 @@ def main() -> int:
         results["rustfs_jbod4_drive_loss"] = r5
         p += 10
         print(
-            f"    healthy={r5['healthy_reads']['ops_s']} ops/s (p99={r5['healthy_reads']['latency']['p99_ms']}ms) -> "
-            f"degraded={r5['degraded_reads']['ops_s']} ops/s (p99={r5['degraded_reads']['latency']['p99_ms']}ms, "
+            f"    healthy={r5['healthy_reads']['ops_s']} ops/s (p99={r5['healthy_reads']['latency']['p99_ms']}ms, errs={r5['healthy_reads']['errors']}) -> "
+            f"degraded={r5['degraded_reads']['ops_s']} ops/s (p99={r5['degraded_reads']['latency']['p99_ms']}ms, errs={r5['degraded_reads']['errors']}, "
             f"ratio={r5['degraded_throughput_ratio']}x), data_loss={r5['data_loss']}",
             flush=True,
         )
@@ -830,8 +830,8 @@ def main() -> int:
         results["minio_jbod4_drive_loss"] = r6
         p += 10
         print(
-            f"    healthy={r6['healthy_reads']['ops_s']} ops/s (p99={r6['healthy_reads']['latency']['p99_ms']}ms) -> "
-            f"degraded={r6['degraded_reads']['ops_s']} ops/s (p99={r6['degraded_reads']['latency']['p99_ms']}ms, "
+            f"    healthy={r6['healthy_reads']['ops_s']} ops/s (p99={r6['healthy_reads']['latency']['p99_ms']}ms, errs={r6['healthy_reads']['errors']}) -> "
+            f"degraded={r6['degraded_reads']['ops_s']} ops/s (p99={r6['degraded_reads']['latency']['p99_ms']}ms, errs={r6['degraded_reads']['errors']}, "
             f"ratio={r6['degraded_throughput_ratio']}x), data_loss={r6['data_loss']}",
             flush=True,
         )

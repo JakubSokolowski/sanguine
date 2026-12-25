@@ -67,7 +67,7 @@ import {
   doJbodDriveFaultIsolationOracle,
   doStreamingLargeObjectOracle,
   doStreamingSnapshotAndKvListingOracle,
-} from "./oracles/m12-streaming-jbod-kv";
+} from "./oracles/streaming-jbod-kv";
 
 await waitForClusterReady();
 savescum.setupComplete();
@@ -113,9 +113,9 @@ const features = savescum.swarmFeatures(
     "bucket_cors",
     "presigned_post",
     "multirange_and_cond_delete",
-    "m12_streaming_io",
-    "m12_jbod_fault_isolation",
-    "m12_kv_streaming_snapshots",
+    "streaming_io",
+    "jbod_fault_isolation",
+    "kv_streaming_snapshots",
     "cas_high_concurrency",
     "cross_shard_list_snapshot",
     "delete_bucket_rollback_meta",
@@ -338,20 +338,20 @@ const weightedActions: WeightedAction[] = [
     run: doMultiRangeAndCondDeleteCheck,
   },
   {
-    id: "m12_streaming_io",
-    enabled: () => features.m12_streaming_io,
+    id: "streaming_io",
+    enabled: () => features.streaming_io,
     weight: 2,
     run: doStreamingLargeObjectOracle,
   },
   {
-    id: "m12_jbod_fault_isolation",
-    enabled: () => features.m12_jbod_fault_isolation,
+    id: "jbod_fault_isolation",
+    enabled: () => features.jbod_fault_isolation,
     weight: 2,
     run: doJbodDriveFaultIsolationOracle,
   },
   {
-    id: "m12_kv_streaming_snapshots",
-    enabled: () => features.m12_kv_streaming_snapshots,
+    id: "kv_streaming_snapshots",
+    enabled: () => features.kv_streaming_snapshots,
     weight: 2,
     run: doStreamingSnapshotAndKvListingOracle,
   },

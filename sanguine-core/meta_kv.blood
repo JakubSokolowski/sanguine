@@ -30,6 +30,24 @@ pub struct Entry {
     pub val: Vec<u8>,
 }
 
+// The listed fields of one object version.
+@derive(Eq, Show)
+pub struct ListVersionEntry {
+    pub version_id: str,
+    pub is_delete_marker: bool,
+    pub size: u64,
+    pub etag: str,
+    pub last_modified_s: u64,
+}
+
+// The listed fields of one object key.
+@derive(Eq, Show)
+pub struct ListRow {
+    pub key: str,
+    pub latest: ListVersionEntry,
+    pub older: Vec<ListVersionEntry> = [], // newest first; empty unless all versions were asked for
+}
+
 pub service Kv {
     fn get(key: [u8]) -> Option<Vec<u8>> fails { Error }
     fn put(key: [u8], val: [u8]) fails { Error }
@@ -38,6 +56,9 @@ pub service Kv {
     // Lexicographic range scan for keys in [start_key, end_key) (empty end_key = unbounded),
     // stopping after at most `limit` entries (0 = unbounded).
     fn scan_range(start_key: [u8], end_key: [u8], limit: u64) -> Vec<Entry> fails { Error }
+    // The same scan over object records, projected to what listings report (`project_list_row`) while
+    // the values are still borrowed from the store. Fails `Corrupt` on a malformed record.
+    fn scan_list_rows(start_key: [u8], end_key: [u8], limit: u64, all_versions: bool) -> Vec<ListRow> fails { Error }
     fn clear_all() fails { Error }
 }
 
@@ -196,6 +217,20 @@ pub fn MemStore.scan_range(
     out
 }
 
+pub fn MemStore.scan_list_rows(
+    mut st: MemStore,
+    start_key: [u8],
+    end_key: [u8],
+    limit: u64,
+    all_versions: bool,
+) -> Vec<ListRow> fails { Error } {
+    let out: Vec<ListRow> = []
+    for e in st.scan_range(start_key, end_key, limit) {
+        out.push(project_list_row(e.val.view_of(), all_versions)?)
+    }
+    out
+}
+
 pub fn MemStore.clear_all(mut st: MemStore) {
     st.entries.clear()
 }
@@ -232,6 +267,16 @@ pub layer MemKv(store: std.sync.Shared<std.sync.Mutex<MemStore>>): Kv {
         std.sync.Shared.with_mutex<MemStore, Vec<Entry>>(store, { mut st =>
             st.scan_range(start_key, end_key, limit)
         })
+    }
+    fn scan_list_rows(start_key: [u8], end_key: [u8], limit: u64, all_versions: bool) -> Vec<ListRow> fails { Error } {
+        let res: Result<Vec<ListRow>, Error> =
+            std.sync.Shared.with_mutex<MemStore, Result<Vec<ListRow>, Error>>(store, { mut st =>
+                try { .Ok(st.scan_list_rows(start_key, end_key, limit, all_versions)?) } catch { err => .Err(err) }
+            })
+        match move res {
+            .Ok(rows) => move rows,
+            .Err(e) => fail e,
+        }
     }
     fn clear_all() {
         std.sync.Shared.with_mutex<MemStore, ()>(store, { mut st =>
@@ -476,6 +521,35 @@ pub fn decode_object_stack(raw: [u8]) -> Vec<sanguine.s3.ObjectEntry> fails { Er
             fail .Corrupt
         },
     }
+}
+
+// Decodes only the listed fields of an object record (a version stack, oldest first). Stored stacks are
+// never empty: a key without versions has no record.
+pub fn project_list_row(raw: [u8], all_versions: bool) -> ListRow fails { Error } {
+    let r: sanguine.codec.BinReader = sanguine.codec.BinReader { data: raw, pos: 0u64 }
+    let older: Vec<ListVersionEntry> = []
+    let latest: Option<(str, ListVersionEntry)> = try {
+        let count: u64 = sanguine.codec.bin_read_u64_le(mut r)?
+        let last: Option<(str, ListVersionEntry)> = .None
+        for i in 0u64..count {
+            let is_latest: bool = i + 1u64 == count
+            let got: Option<(str, ListVersionEntry)> = sanguine.codec.bin_read_listed_version(mut r, all_versions || is_latest)?
+            if is_latest {
+                last = move got
+            } else if move got is .Some((_, v)) {
+                older.push(move v)
+            }
+        }
+        last
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some((key, top)) = move latest else { fail .Corrupt }
+    older.reverse()
+    ListRow { key, latest: move top, older: move older }
 }
 
 pub fn encode_multipart_upload(up: sanguine.s3.MultipartUpload, drop_meta: bool) -> Vec<u8> {
@@ -1199,8 +1273,6 @@ pub fn meta_kv_list_objects(
     let bhdr: KvBucketHeader = decode_bucket_header(braw.view_of())?
     let effective_max: u64 = if options.max_keys > 1000u64 { 1000u64 } else { options.max_keys }
 
-    let obj_pfx: Vec<u8> = kv_prefix_objects(bucket)
-    let pfx_len: u64 = obj_pfx.len()
     let full_pfx: Vec<u8> = kv_key_object(bucket, options.prefix)
     let scan_end: Vec<u8> = prefix_upper_bound(full_pfx.view_of())
 
@@ -1216,37 +1288,38 @@ pub fn meta_kv_list_objects(
         full_pfx
     }
 
-    let contents: Vec<sanguine.s3.ObjectEntry> = []
+    let contents: Vec<sanguine.s3.ListV2Entry> = []
     let common_prefixes: Vec<str> = []
     let is_truncated: bool = false
     let last_emitted: Option<str> = .None
     let emitted: u64 = 0u64
 
     if effective_max > 0u64 {
-        let batch_cap: u64 = std.num.clamp<u64>(effective_max + 2u64, 16u64, 128u64)
+        // Without a delimiter one scan covers the page. With one, a scan often stops at the first
+        // common prefix, so read less ahead.
+        let batch_cap: u64 = if options.delimiter.is_empty() {
+            effective_max + 2u64
+        } else {
+            std.num.clamp<u64>(effective_max + 2u64, 16u64, 128u64)
+        }
         let done: bool = false
         while !done {
             if !scan_end.is_empty() && bytes_cmp(seek_key.view_of(), scan_end.view_of()) != .Less {
                 break
             }
-            let batch: Vec<Entry> = Kv.scan_range(seek_key.view_of(), scan_end.view_of(), batch_cap)?
+            let batch: Vec<ListRow> = Kv.scan_list_rows(seek_key.view_of(), scan_end.view_of(), batch_cap, false)?
             if batch.is_empty() {
                 break
             }
             let batch_len: u64 = batch.len()
             let jumped: bool = false
-            let last_raw_k: Vec<u8> = batch[batch_len - 1u64].key.clone()
+            let last_key: str = batch[batch_len - 1u64].key.clone()
 
-            for ent in move batch {
-                let k: str = kv_key_suffix_str(ent.key.view_of(), pfx_len)?
-                let stack: Vec<sanguine.s3.ObjectEntry> = decode_object_stack(ent.val.view_of())?
-                if stack.is_empty() {
+            for row in move batch {
+                if row.latest.is_delete_marker {
                     continue
                 }
-                let top: sanguine.s3.ObjectEntry = stack[stack.len() - 1u64].clone()
-                if top.is_delete_marker() {
-                    continue
-                }
+                let ListRow { key: k, latest: top, older: _ } = move row
 
                 if !options.delimiter.is_empty() {
                     let suffix_start: u64 = options.prefix.len()
@@ -1283,8 +1356,8 @@ pub fn meta_kv_list_objects(
                     done = true
                     break
                 }
-                contents.push(move top)
-                last_emitted = .Some(k)
+                last_emitted = .Some(k.clone())
+                contents.push(sanguine.s3.ListV2Entry { key: move k, size: top.size, etag: top.etag, last_modified_s: top.last_modified_s })
                 emitted += 1u64
             }
 
@@ -1295,7 +1368,7 @@ pub fn meta_kv_list_objects(
                 if batch_len < batch_cap {
                     break
                 }
-                seek_key = next_key_after(last_raw_k.view_of())
+                seek_key = next_key_after(kv_key_object(bucket, last_key).view_of())
             }
         }
     }
@@ -1328,8 +1401,6 @@ pub fn meta_kv_list_object_versions(
     }
     let effective_max: u64 = if options.max_keys > 1000u64 { 1000u64 } else { options.max_keys }
 
-    let obj_pfx: Vec<u8> = kv_prefix_objects(bucket)
-    let pfx_len: u64 = obj_pfx.len()
     let full_pfx: Vec<u8> = kv_key_object(bucket, options.prefix)
     let scan_end: Vec<u8> = prefix_upper_bound(full_pfx.view_of())
 
@@ -1354,16 +1425,16 @@ pub fn meta_kv_list_object_versions(
             if !scan_end.is_empty() && bytes_cmp(seek_key.view_of(), scan_end.view_of()) != .Less {
                 break
             }
-            let batch: Vec<Entry> = Kv.scan_range(seek_key.view_of(), scan_end.view_of(), batch_cap)?
+            let batch: Vec<ListRow> = Kv.scan_list_rows(seek_key.view_of(), scan_end.view_of(), batch_cap, true)?
             if batch.is_empty() {
                 break
             }
             let batch_len: u64 = batch.len()
             let jumped: bool = false
-            let last_raw_k: Vec<u8> = batch[batch_len - 1u64].key.clone()
+            let last_scanned: str = batch[batch_len - 1u64].key.clone()
 
-            for ent in move batch {
-                let k: str = kv_key_suffix_str(ent.key.view_of(), pfx_len)?
+            for row in batch {
+                let k: str = row.key
 
                 if !options.delimiter.is_empty() {
                     let suffix_start: u64 = options.prefix.len()
@@ -1401,19 +1472,13 @@ pub fn meta_kv_list_object_versions(
                     }
                 }
 
-                let stack: Vec<sanguine.s3.ObjectEntry> = decode_object_stack(ent.val.view_of())?
-                if stack.is_empty() {
-                    continue
-                }
                 let passed_vid_marker: bool =
                     options.key_marker.is_empty() || k != options.key_marker || options.version_id_marker.is_empty()
-                let idx: u64 = stack.len()
-                while idx > 0u64 {
-                    idx -= 1u64
-                    let entry: sanguine.s3.ObjectEntry = stack[idx].clone()
-                    let is_latest: bool = idx == stack.len() - 1u64
+                for vi in 0u64..=row.older.len() {
+                    let is_latest: bool = vi == 0u64
+                    let v: ListVersionEntry = if is_latest { row.latest.clone() } else { row.older[vi - 1u64].clone() }
                     if !passed_vid_marker {
-                        if entry.version_id == options.version_id_marker {
+                        if v.version_id == options.version_id_marker {
                             passed_vid_marker = true
                         }
                         continue
@@ -1423,25 +1488,25 @@ pub fn meta_kv_list_object_versions(
                         done = true
                         break
                     }
-                    if entry.is_delete_marker() {
+                    last_key = k.clone()
+                    last_vid = v.version_id.clone()
+                    if v.is_delete_marker {
                         delete_markers.push(sanguine.s3.DeleteMarkerSummary {
-                            key: entry.key.clone(),
-                            version_id: entry.version_id.clone(),
+                            key: k.clone(),
+                            version_id: v.version_id,
                             is_latest,
-                            last_modified_s: entry.last_modified_s,
+                            last_modified_s: v.last_modified_s,
                         })
                     } else {
                         versions.push(sanguine.s3.ObjectVersionSummary {
-                            key: entry.key.clone(),
-                            version_id: entry.version_id.clone(),
+                            key: k.clone(),
+                            version_id: v.version_id,
                             is_latest,
-                            last_modified_s: entry.last_modified_s,
-                            etag: entry.etag.clone(),
-                            size: entry.effective_size(),
+                            last_modified_s: v.last_modified_s,
+                            etag: v.etag,
+                            size: v.size,
                         })
                     }
-                    last_key = entry.key
-                    last_vid = entry.version_id
                     emitted += 1u64
                 }
                 if done {
@@ -1456,7 +1521,7 @@ pub fn meta_kv_list_object_versions(
                 if batch_len < batch_cap {
                     break
                 }
-                seek_key = next_key_after(last_raw_k.view_of())
+                seek_key = next_key_after(kv_key_object(bucket, last_scanned).view_of())
             }
         }
     }

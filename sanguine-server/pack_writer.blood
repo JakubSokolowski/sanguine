@@ -4,9 +4,15 @@ priv const MAX_PACK_BATCH: u64 = 64u64
 priv const MAX_PACK_BATCH_BYTES: u64 = 33_554_432u64 // 32 MiB cap per batch (groups up to 8x 4 MiB streaming chunks into 1 fsync)
 priv const PACK_OP_TIMEOUT_NS: u64 = 3_000_000_000u64
 
+priv const DEL_STATE_PENDING: u64 = 0u64
+priv const DEL_STATE_COMMITTING: u64 = 1u64
+priv const DEL_STATE_CANCELLED: u64 = 2u64
+
 pub linear enum PackWriterMsg {
     Put { digest: str, data: Vec<u8>, reply: std.sync.Sink<bool> },
-    Delete { digest: str, reply: std.sync.Sink<bool> },
+    PutFramed { digest: str, frame: sanguine_store.EncodedPackFrame, force_overwrite: bool, reply: std.sync.Sink<bool> },
+    Delete { digest: str, state: std.sync.Shared<std.sync.Atomic<u64>>, reply: std.sync.Sink<bool> },
+    Reopen { state: std.sync.Shared<std.sync.Atomic<u64>>, reply: std.sync.Sink<bool> },
     Shutdown,
 }
 
@@ -16,7 +22,17 @@ pub fn release_pack_writer_msg(move msg: PackWriterMsg) {
             let _ = reply.try_send(false)
             std.sync.Sink.release<bool>(move reply)
         },
-        .Delete { digest: _, reply } => {
+        .PutFramed { digest: _, frame: _, force_overwrite: _, reply } => {
+            let _ = reply.try_send(false)
+            std.sync.Sink.release<bool>(move reply)
+        },
+        .Delete { digest: _, state, reply } => {
+            std.sync.Shared.release_atomic<u64>(move state)
+            let _ = reply.try_send(false)
+            std.sync.Sink.release<bool>(move reply)
+        },
+        .Reopen { state, reply } => {
+            std.sync.Shared.release_atomic<u64>(move state)
             let _ = reply.try_send(false)
             std.sync.Sink.release<bool>(move reply)
         },
@@ -105,6 +121,73 @@ pub fn PackHandle.is_multi_drive(p: PackHandle) -> bool {
     }
 }
 
+// For single-drive mode, returns `false` if drive 0 is currently marked offline in `JbodPool`,
+// preventing callers from consulting stale in-memory `pack.index` entries before pack reopen (H6).
+priv fn is_single_drive_healthy(pack: PackHandle) -> bool {
+    match pack.jbod {
+        .Some(j) => std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+            pool.healthy_drive_blobs_dir(0u64).is_some()
+        }),
+        .None => true,
+    }
+}
+
+// Probes offline JBOD drives and rebuilds each returning drive's `PackStore` index & FDs from
+// disk BEFORE transitioning the drive to `Healthy` (H6: guarantees no concurrent request can
+// read or acknowledge writes against unlinked descriptors).
+pub fn pack_probe_and_reopen_offline_drives(
+    pack: PackHandle,
+    include_admin_offline: bool = false,
+) -> u64 needs { std.sys.Fs } {
+    let .Some(j) = pack.jbod else {
+        return 0u64
+    }
+    let ready: Vec<(u64, u64)> = std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, u64)>>(j, { mut pool =>
+        pool.probe_offline_candidates(include_admin_offline)
+    })
+    let recovered: u64 = 0u64
+    for (didx, expected_ep) in ready {
+        // Reserve canonical `blobs_dir` identity under JbodPool mutex BEFORE reopening (M7)
+        // so two aliased offline drives cannot reopen the same physical directory.
+        let res_opt: Option<str> = std.sync.Shared.with_mutex<sanguine_store.JbodPool, Option<str>>(j, { mut pool =>
+            pool.try_begin_drive_recovery(didx, expected_ep, include_admin_offline)
+        })
+        let .Some(canon_b) = move res_opt else {
+            continue
+        }
+        let reopened: bool = pack_reopen_drive(pack, didx)
+        let ok: bool = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+            pool.end_drive_recovery(canon_b)
+            if reopened {
+                pool.mark_drive_healthy_if_epoch(didx, expected_ep, include_admin_offline)
+            } else {
+                false
+            }
+        })
+        if ok {
+            recovered += 1u64
+        }
+    }
+    recovered
+}
+
+priv fn pack_ranked_healthy_drives_or_recover(
+    pack: PackHandle,
+    j: std.sync.Shared<std.sync.Mutex<sanguine_store.JbodPool>>,
+    digest: str,
+) -> Vec<(u64, str)> needs { std.sys.Fs } {
+    let out: Vec<(u64, str)> = std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, str)>>(j, { mut pool =>
+        pool.ranked_healthy_drives(digest)
+    })
+    if out.is_empty() {
+        let _ = pack_probe_and_reopen_offline_drives(pack, false)
+        return std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, str)>>(j, { mut pool =>
+            pool.ranked_healthy_drives(digest)
+        })
+    }
+    out
+}
+
 priv fn jbod_put_blob_prehashed(
     pack: PackHandle,
     blobs_dir: str,
@@ -114,10 +197,7 @@ priv fn jbod_put_blob_prehashed(
 ) -> sanguine_store.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { sanguine_store.StoreError } {
     match pack.jbod {
         .Some(j) => {
-            let candidates: Vec<(u64, str)> =
-                std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, str)>>(j, { mut pool =>
-                    pool.ranked_healthy_drives_or_probe(digest)
-                })
+            let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
             if candidates.is_empty() {
                 fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() })
             }
@@ -172,10 +252,7 @@ pub fn pack_put_blob_staged(
     }
     match pack.jbod {
         .Some(j) => {
-            let candidates: Vec<(u64, str)> =
-                std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, str)>>(j, { mut pool =>
-                    pool.ranked_healthy_drives_or_probe(digest)
-                })
+            let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
             if candidates.is_empty() {
                 fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() })
             }
@@ -244,19 +321,64 @@ priv fn pack_writer_enqueue_msg(
     mut batch_bytes: u64,
     mut ops: Vec<sanguine_store.PackBatchOp>,
     mut replies: Vec<std.sync.Sink<bool>>,
+    mut reopen_replies: Vec<std.sync.Sink<bool>>,
 ) {
     match move msg {
         .Shutdown => {
             running = false
+        },
+        .Reopen { state, reply } => {
+            // Atomically claim the reopen (PENDING -> COMMITTING, M7): if the caller already
+            // timed out and cancelled it (CANCELLED), skip executing so an aliased drive cannot
+            // begin reopening after the reservation is released.
+            let claimed: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
+                let (_, ok) = a.compare_exchange(
+                    DEL_STATE_PENDING,
+                    DEL_STATE_COMMITTING,
+                    std.sync.Ordering.AcqRel,
+                    std.sync.Ordering.Acquire,
+                )
+                ok
+            })
+            std.sync.Shared.release_atomic<u64>(move state)
+            if claimed {
+                reopen_replies.push_linear(move reply)
+            } else {
+                let _ = reply.try_send(false)
+                std.sync.Sink.release<bool>(move reply)
+            }
         },
         .Put { digest, data, reply } => {
             batch_bytes += data.len()
             ops.push(sanguine_store.PackBatchOp { is_delete: false, digest, data })
             replies.push_linear(move reply)
         },
-        .Delete { digest, reply } => {
-            ops.push(sanguine_store.PackBatchOp { is_delete: true, digest, data: [] })
+        .PutFramed { digest, frame, force_overwrite, reply } => {
+            batch_bytes += frame.frame_len()
+            ops.push(sanguine_store.PackBatchOp { is_delete: false, digest, data: [], encoded_frame: .Some(move frame), force_overwrite })
             replies.push_linear(move reply)
+        },
+        .Delete { digest, state, reply } => {
+            // Atomically claim the delete (PENDING -> COMMITTING, H5): if the caller already
+            // timed out and cancelled it (CANCELLED), skip executing so a delayed delete can
+            // never remove a subsequently acknowledged blob.
+            let claimed: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
+                let (_, ok) = a.compare_exchange(
+                    DEL_STATE_PENDING,
+                    DEL_STATE_COMMITTING,
+                    std.sync.Ordering.AcqRel,
+                    std.sync.Ordering.Acquire,
+                )
+                ok
+            })
+            std.sync.Shared.release_atomic<u64>(move state)
+            if claimed {
+                ops.push(sanguine_store.PackBatchOp { is_delete: true, digest, data: [] })
+                replies.push_linear(move reply)
+            } else {
+                let _ = reply.try_send(false)
+                std.sync.Sink.release<bool>(move reply)
+            }
         },
     }
 }
@@ -289,63 +411,137 @@ pub fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys.
 
         let ops: Vec<sanguine_store.PackBatchOp> = Vec.with_capacity<sanguine_store.PackBatchOp>(8u64)
         let replies: Vec<std.sync.Sink<bool>> = Vec.new_linear<std.sync.Sink<bool>>()
+        let reopen_replies: Vec<std.sync.Sink<bool>> = Vec.new_linear<std.sync.Sink<bool>>()
         let batch_bytes: u64 = 0u64
 
-        pack_writer_enqueue_msg(move first_msg, mut running, mut batch_bytes, mut ops, mut replies)
+        pack_writer_enqueue_msg(move first_msg, mut running, mut batch_bytes, mut ops, mut replies, mut reopen_replies)
 
-        while running && ops.len() < MAX_PACK_BATCH && batch_bytes < MAX_PACK_BATCH_BYTES {
+        while running && reopen_replies.is_empty() && ops.len() < MAX_PACK_BATCH && batch_bytes < MAX_PACK_BATCH_BYTES {
             match rx.try_recv() {
                 .Ok(extra) => {
-                    pack_writer_enqueue_msg(move extra, mut running, mut batch_bytes, mut ops, mut replies)
+                    pack_writer_enqueue_msg(move extra, mut running, mut batch_bytes, mut ops, mut replies, mut reopen_replies)
                 },
                 .Err(_) => { break },
             }
         }
 
-        if ops.is_empty() {
+        if !ops.is_empty() {
+            let commit_res: Result<Vec<bool>, sanguine_store.StoreError> = try {
+                .Ok(writer.commit_batch(index, ops)?)
+            } catch {
+                err => {
+                    if err is .Io(ioe) {
+                        if sanguine_store.is_drive_fault_io(ioe) {
+                            if jbod is .Some(j) {
+                                let now_ns: u64 = std.sys.Clock.now()
+                                let _ = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+                                    pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
+                                })
+                            }
+                        }
+                    }
+                    std.sys.Stdio.eprintln("sanguine: pack writer commit error: $err")
+                    .Err(err)
+                },
+            }
+
+            match move commit_res {
+                .Ok(flags) => {
+                    let i: u64 = 0u64
+                    for rep in move replies {
+                        let ok: bool = if i < flags.len() { flags[i] } else { false }
+                        let _ = rep.try_send(ok)
+                        std.sync.Sink.release<bool>(move rep)
+                        i += 1u64
+                    }
+                },
+                .Err(_) => {
+                    for rep in move replies {
+                        let _ = rep.try_send(false)
+                        std.sync.Sink.release<bool>(move rep)
+                    }
+                },
+            }
+        } else {
             replies.drain_with { move r =>
                 let _ = r.try_send(false)
                 std.sync.Sink.release<bool>(move r)
             }
-            continue
         }
 
-        let commit_res: Result<Vec<bool>, sanguine_store.StoreError> = try {
-            .Ok(writer.commit_batch(index, ops)?)
-        } catch {
-            err => {
-                if err is .Io(ioe) {
-                    if sanguine_store.is_drive_fault_io(ioe) {
-                        if jbod is .Some(j) {
-                            let now_ns: u64 = std.sys.Clock.now()
-                            let _ = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
-                                pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
-                            })
-                        }
-                    }
-                }
-                std.sys.Stdio.eprintln("sanguine: pack writer commit error: $err")
-                .Err(err)
-            },
+        if !reopen_replies.is_empty() {
+            let reopen_ok: bool = writer.reopen_from_disk(index)
+            reopen_replies.drain_with { move rr =>
+                let _ = rr.try_send(reopen_ok)
+                std.sync.Sink.release<bool>(move rr)
+            }
+        } else {
+            reopen_replies.drain_with { move rr =>
+                let _ = rr.try_send(false)
+                std.sync.Sink.release<bool>(move rr)
+            }
         }
+    }
+}
 
-        match move commit_res {
-            .Ok(flags) => {
-                let i: u64 = 0u64
-                for rep in move replies {
-                    let ok: bool = if i < flags.len() { flags[i] } else { false }
-                    let _ = rep.try_send(ok)
-                    std.sync.Sink.release<bool>(move rep)
-                    i += 1u64
+// Sends a cancellable Reopen to a `PackWriter` (M7): if `recv_timeout` fires, atomically
+// transitions `PENDING -> CANCELLED` so the queued reopen will NEVER run; if `PackWriter`
+// already claimed it (`COMMITTING`), blocks until `reopen_from_disk` completes so the caller
+// never releases its `recovering_blobs_dirs` reservation while a reopen is still in flight.
+priv fn send_pack_reopen(tx: std.sync.Sink<PackWriterMsg>) -> bool {
+    let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+    defer { std.sync.Channel.release<bool>(move ch) }
+    let state: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(DEL_STATE_PENDING)
+    defer { std.sync.Shared.release_atomic<u64>(move state) }
+    match tx.try_send(.Reopen { state: state.share(), reply: ch.sink() }) {
+        .Ok(_) => match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
+            .Ok(v) => v,
+            .Err(.Closed) => false,
+            .Err(.Timeout) => {
+                let cancelled: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
+                    let (_, ok) = a.compare_exchange(
+                        DEL_STATE_PENDING,
+                        DEL_STATE_CANCELLED,
+                        std.sync.Ordering.AcqRel,
+                        std.sync.Ordering.Acquire,
+                    )
+                    ok
+                })
+                if cancelled {
+                    false
+                } else {
+                    // Writer already claimed this reopen (`DEL_STATE_COMMITTING`); wait for completion
+                    // before returning so the caller holds its recovery reservation until reopen ends.
+                    try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
                 }
             },
-            .Err(_) => {
-                for rep in move replies {
-                    let _ = rep.try_send(false)
-                    std.sync.Sink.release<bool>(move rep)
-                }
-            },
-        }
+        },
+        .Err(.Full { item }) => {
+            release_pack_writer_msg(move item)
+            false
+        },
+        .Err(.Closed { item }) => {
+            release_pack_writer_msg(move item)
+            false
+        },
+    }
+}
+
+pub fn pack_reopen_drive(pack: PackHandle, drive_idx: u64) -> bool {
+    match pack.drive_packs {
+        .Some(dps) => {
+            let .Some(pos) = find_drive_pack_pos(dps, drive_idx) else {
+                return false
+            }
+            send_pack_reopen(dps[pos].tx)
+        },
+        .None => {
+            if drive_idx == 0u64 {
+                send_pack_reopen(pack.tx)
+            } else {
+                false
+            }
+        },
     }
 }
 
@@ -399,37 +595,25 @@ pub fn pack_put_blob_async(
         let .Some(pos) = target_pos_opt else {
             return .Fallback(move owned)
         }
+        let frame: sanguine_store.EncodedPackFrame = sanguine_store.encode_pack_put_frame(digest, owned.view_of())
         let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
         let sink: std.sync.Sink<bool> = ch.sink()
-        return match dps[pos].tx.try_send(.Put { digest: digest.clone(), data: move owned, reply: move sink }) {
+        return match dps[pos].tx.try_send(.PutFramed { digest: digest.clone(), frame: move frame, force_overwrite: false, reply: move sink }) {
             .Ok(_) => .Pending(move ch),
             .Err(.Full { item }) => {
                 std.sync.Channel.release<bool>(move ch)
-                match move item {
-                    .Put { digest: _, data, reply } => {
-                        std.sync.Sink.release<bool>(move reply)
-                        .Fallback(move data)
-                    },
-                    other => {
-                        release_pack_writer_msg(move other)
-                        .Fallback([])
-                    },
-                }
+                release_pack_writer_msg(move item)
+                .Fallback(move owned)
             },
             .Err(.Closed { item }) => {
                 std.sync.Channel.release<bool>(move ch)
-                match move item {
-                    .Put { digest: _, data, reply } => {
-                        std.sync.Sink.release<bool>(move reply)
-                        .Fallback(move data)
-                    },
-                    other => {
-                        release_pack_writer_msg(move other)
-                        .Fallback([])
-                    },
-                }
+                release_pack_writer_msg(move item)
+                .Fallback(move owned)
             },
         }
+    }
+    if !is_single_drive_healthy(pack) {
+        return .Fallback(move owned)
     }
     let already: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(pack.index, { mut idx =>
         idx.contains(digest)
@@ -437,35 +621,20 @@ pub fn pack_put_blob_async(
     if already {
         return .AlreadyPresent
     }
+    let frame: sanguine_store.EncodedPackFrame = sanguine_store.encode_pack_put_frame(digest, owned.view_of())
     let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
     let sink: std.sync.Sink<bool> = ch.sink()
-    match pack.tx.try_send(.Put { digest: digest.clone(), data: move owned, reply: move sink }) {
+    match pack.tx.try_send(.PutFramed { digest: digest.clone(), frame: move frame, force_overwrite: false, reply: move sink }) {
         .Ok(_) => .Pending(move ch),
         .Err(.Full { item }) => {
             std.sync.Channel.release<bool>(move ch)
-            match move item {
-                .Put { digest: _, data, reply } => {
-                    std.sync.Sink.release<bool>(move reply)
-                    .Fallback(move data)
-                },
-                other => {
-                    release_pack_writer_msg(move other)
-                    .Fallback([])
-                },
-            }
+            release_pack_writer_msg(move item)
+            .Fallback(move owned)
         },
         .Err(.Closed { item }) => {
             std.sync.Channel.release<bool>(move ch)
-            match move item {
-                .Put { digest: _, data, reply } => {
-                    std.sync.Sink.release<bool>(move reply)
-                    .Fallback(move data)
-                },
-                other => {
-                    release_pack_writer_msg(move other)
-                    .Fallback([])
-                },
-            }
+            release_pack_writer_msg(move item)
+            .Fallback(move owned)
         },
     }
 }
@@ -495,10 +664,7 @@ pub fn pack_put_blob_prehashed(
     if pack.is_multi_drive() {
         if pack.jbod is .Some(j) {
             if pack.drive_packs is .Some(dps) {
-                let candidates: Vec<(u64, str)> =
-                    std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, str)>>(j, { mut pool =>
-                        pool.ranked_healthy_drives_or_probe(digest)
-                    })
+                let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
                 for (didx, _) in candidates {
                     if find_drive_pack_pos(dps, didx) is .Some(pos) {
                         let already: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(dps[pos].index, { mut idx =>
@@ -509,12 +675,13 @@ pub fn pack_put_blob_prehashed(
                         }
                     }
                 }
+                let frame_base: sanguine_store.EncodedPackFrame = sanguine_store.encode_pack_put_frame(digest, data)
                 for (didx, _) in candidates {
                     if find_drive_pack_pos(dps, didx) is .Some(pos) {
                         let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
                         let sink: std.sync.Sink<bool> = ch.sink()
-                        let owned: Vec<u8> = copy_slice_to_vec(data)
-                        let sent: bool = match dps[pos].tx.try_send(.Put { digest: digest.clone(), data: move owned, reply: move sink }) {
+                        let frame_copy: sanguine_store.EncodedPackFrame = frame_base.clone()
+                        let sent: bool = match dps[pos].tx.try_send(.PutFramed { digest: digest.clone(), frame: move frame_copy, force_overwrite: false, reply: move sink }) {
                             .Ok(_) => true,
                             .Err(.Full { item }) => {
                                 release_pack_writer_msg(move item)
@@ -544,6 +711,9 @@ pub fn pack_put_blob_prehashed(
         return jbod_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?
     }
 
+    if !is_single_drive_healthy(pack) {
+        return jbod_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?
+    }
     let already: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(pack.index, { mut idx =>
         idx.contains(digest)
     })
@@ -554,8 +724,8 @@ pub fn pack_put_blob_prehashed(
     let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
     defer { std.sync.Channel.release<bool>(move ch) }
     let sink: std.sync.Sink<bool> = ch.sink()
-    let owned: Vec<u8> = copy_slice_to_vec(data)
-    match pack.tx.try_send(.Put { digest: digest.clone(), data: move owned, reply: move sink }) {
+    let frame: sanguine_store.EncodedPackFrame = sanguine_store.encode_pack_put_frame(digest, data)
+    match pack.tx.try_send(.PutFramed { digest: digest.clone(), frame: move frame, force_overwrite: false, reply: move sink }) {
         .Ok(_) => (),
         .Err(.Full { item }) => {
             release_pack_writer_msg(move item)
@@ -569,6 +739,196 @@ pub fn pack_put_blob_prehashed(
     match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
         .Ok(true) => sanguine_store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() },
         _ => jbod_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?,
+    }
+}
+
+pub fn pack_put_blob_on_drive(
+    pack: PackHandle,
+    blobs_dir: str,
+    drive_idx: u64,
+    digest: str,
+    etag: str,
+    data: [u8],
+) -> sanguine_store.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { sanguine_store.StoreError } {
+    if !sanguine_core.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    let .Some(j) = pack.jbod else {
+        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() })
+    }
+    let bdir_opt: Option<str> = std.sync.Shared.with_mutex<sanguine_store.JbodPool, Option<str>>(j, { mut pool =>
+        pool.healthy_drive_blobs_dir(drive_idx)
+    })
+    let .Some(bdir) = bdir_opt else {
+        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() })
+    }
+    if data.len() <= sanguine_store.PACK_MAX_BLOB_BYTES {
+        if pack.drive_packs is .Some(dps) {
+            if find_drive_pack_pos(dps, drive_idx) is .Some(pos) {
+                // Verify existing indexed shard bytes on disk before counting as durable (C1):
+                // a previously corrupted packed shard MUST NOT satisfy EC write quorum.
+                let existing_h: Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)> =
+                    std.sync.Shared.with_mutex<
+                        sanguine_store.PackIndex,
+                        Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+                    >(dps[pos].index, { mut idx => idx.lookup_read_handle(digest) })
+                let had_existing: bool = existing_h.is_some()
+                let verified_existing: bool = if move existing_h is .Some((loc, fd_sh)) {
+                    try {
+                        let got: Vec<u8> = sanguine_store.read_packed_blob_with_handle(digest, loc, move fd_sh)?
+                        got.len() == data.len()
+                    } catch {
+                        err => {
+                            let _ = err
+                            false
+                        },
+                    }
+                } else {
+                    false
+                }
+                if verified_existing {
+                    let still_healthy: bool = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+                        pool.healthy_drive_blobs_dir(drive_idx).is_some()
+                    })
+                    if still_healthy {
+                        return sanguine_store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
+                    }
+                    fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
+                }
+
+                // If `had_existing && !verified_existing`, the indexed shard is corrupt on disk:
+                // set `force_overwrite: true` so `PackWriterState.commit_batch` bypasses index
+                // deduplication and appends a fresh CRC32C-verified replacement frame (C1)!
+                let frame: sanguine_store.EncodedPackFrame = sanguine_store.encode_pack_put_frame(digest, data)
+                let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+                let sink: std.sync.Sink<bool> = ch.sink()
+                let sent: bool = match dps[pos].tx.try_send(.PutFramed {
+                    digest: digest.clone(),
+                    frame: move frame,
+                    force_overwrite: had_existing,
+                    reply: move sink,
+                }) {
+                    .Ok(_) => true,
+                    .Err(.Full { item }) => {
+                        release_pack_writer_msg(move item)
+                        false
+                    },
+                    .Err(.Closed { item }) => {
+                        release_pack_writer_msg(move item)
+                        false
+                    },
+                }
+                if sent {
+                    let ok: bool = match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
+                        .Ok(v) => v,
+                        _ => false,
+                    }
+                    std.sync.Channel.release<bool>(move ch)
+                    // Distinguish real PackWriter storage failure from queue saturation (C1):
+                    // if the PackWriter accepted and failed the write (e.g. EIO marking the drive
+                    // offline), fail closed immediately instead of writing a loose blob to an
+                    // offline drive.
+                    if !ok {
+                        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
+                    }
+                    let still_healthy: bool = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+                        pool.healthy_drive_blobs_dir(drive_idx).is_some()
+                    })
+                    if !still_healthy {
+                        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
+                    }
+                    return sanguine_store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
+                }
+                std.sync.Channel.release<bool>(move ch)
+            }
+        }
+    }
+    // Re-check drive health before loose fallback (strictly pinned to `bdir`, never another drive).
+    let still_healthy_pre: bool = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+        pool.healthy_drive_blobs_dir(drive_idx).is_some()
+    })
+    if !still_healthy_pre {
+        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
+    }
+    let res: Result<sanguine_store.BlobMeta, sanguine_store.StoreError> = try {
+        .Ok(sanguine_store.put_blob_prehashed_at(bdir, digest, etag, data)?)
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(meta) => {
+            let still_healthy_post: bool = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+                pool.healthy_drive_blobs_dir(drive_idx).is_some()
+            })
+            if !still_healthy_post {
+                fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
+            }
+            meta
+        },
+        .Err(.Io(ioe)) => {
+            if sanguine_store.is_drive_fault_io(ioe) {
+                let now_ns: u64 = std.sys.Clock.now()
+                let _ = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+                    pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
+                })
+            }
+            fail .Io(ioe.clone())
+        },
+        .Err(other) => fail other.clone(),
+    }
+}
+
+// Physically reads and SHA-256-verifies `digest` on `drive_idx` (packed or loose),
+// ensuring corrupt or unlinked-segment entries are never treated as healthy during EC healing (H6).
+pub fn pack_verify_blob_on_drive(
+    pack: PackHandle,
+    drive_idx: u64,
+    digest: str,
+    expected_len: u64,
+) -> bool needs { std.sys.Fs } {
+    if !sanguine_core.is_valid_digest(digest) {
+        return false
+    }
+    let .Some(j) = pack.jbod else {
+        return false
+    }
+    let bdir_opt: Option<str> = std.sync.Shared.with_mutex<sanguine_store.JbodPool, Option<str>>(j, { mut pool =>
+        pool.healthy_drive_blobs_dir(drive_idx)
+    })
+    let .Some(bdir) = bdir_opt else {
+        return false
+    }
+    if pack.drive_packs is .Some(dps) {
+        if find_drive_pack_pos(dps, drive_idx) is .Some(pos) {
+            let h_opt: Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)> =
+                std.sync.Shared.with_mutex<
+                    sanguine_store.PackIndex,
+                    Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+                >(dps[pos].index, { mut p_idx => p_idx.lookup_read_handle(digest) })
+            if move h_opt is .Some((loc, fd_sh)) {
+                let ok_p: bool = try {
+                    let b: Vec<u8> = sanguine_store.read_packed_blob_with_handle(digest, loc, move fd_sh)?
+                    b.len() == expected_len
+                } catch {
+                    err => {
+                        let _ = err
+                        false
+                    },
+                }
+                if ok_p {
+                    return true
+                }
+            }
+        }
+    }
+    try {
+        let b: Vec<u8> = sanguine_store.get_blob_at(bdir, digest)?
+        b.len() == expected_len
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
     }
 }
 
@@ -597,7 +957,9 @@ pub fn pack_get_blob(
     if !sanguine_core.is_valid_digest(digest) {
         fail .InvalidDigest
     }
-    if !pack.is_multi_drive() {
+    let checked_single_pack: bool = false
+    if !pack.is_multi_drive() && is_single_drive_healthy(pack) {
+        checked_single_pack = true
         let handle_opt: Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)> =
             std.sync.Shared.with_mutex<
                 sanguine_store.PackIndex,
@@ -616,17 +978,49 @@ pub fn pack_get_blob(
     }
     match pack.jbod {
         .Some(j) => {
-            let candidates: Vec<(u64, str)> =
-                std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, str)>>(j, { mut pool =>
-                    pool.ranked_healthy_drives_or_probe(digest)
-                })
+            let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
             if candidates.is_empty() {
                 fail .BlobNotFound
             }
             let saw_corrupt: bool = false
             let last_io: Option<std.sys.IoError> = .None
-            for (idx, bdir) in candidates {
-                if pack.drive_packs is .Some(dps) {
+            let faulted_drives: Set<u64> = Set.new()
+            // If single-drive auto-recovery just brought the primary drive back online, check the
+            // rebuilt single-drive `pack.index` before falling back to loose blobs (H6).
+            if !checked_single_pack && !pack.is_multi_drive() && pack.drive_packs.is_none() {
+                let handle_opt: Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)> =
+                    std.sync.Shared.with_mutex<
+                        sanguine_store.PackIndex,
+                        Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+                    >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
+                if move handle_opt is .Some((loc, fd_sh)) {
+                    let p_res: Result<Vec<u8>, sanguine_store.StoreError> = try {
+                        .Ok(sanguine_store.read_packed_blob_with_handle(digest, loc, move fd_sh)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match move p_res {
+                        .Ok(bytes) => return move bytes,
+                        .Err(.CorruptBlob) => { saw_corrupt = true },
+                        .Err(.Io(ioe)) => {
+                            if sanguine_store.is_drive_fault_io(ioe) {
+                                let (didx, _) = candidates[0]
+                                let now_ns: u64 = std.sys.Clock.now()
+                                let _ = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+                                    pool.mark_drive_offline(didx, now_ns, "$ioe")
+                                })
+                                let _ = faulted_drives.insert(didx)
+                                last_io = .Some(ioe.clone())
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            }
+            // Pass 1: check all healthy drives' in-memory PackIndex first (zero syscalls on miss,
+            // critical for local JBOD4 EC where shards live on non-HRW disjoint drives).
+            if pack.drive_packs is .Some(dps) {
+                for (idx, _) in candidates {
                     if find_drive_pack_pos(dps, idx) is .Some(pos) {
                         let handle_opt: Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)> =
                             std.sync.Shared.with_mutex<
@@ -641,20 +1035,29 @@ pub fn pack_get_blob(
                             }
                             match move p_res {
                                 .Ok(bytes) => return move bytes,
+                                .Err(.CorruptBlob) => {
+                                    saw_corrupt = true
+                                },
                                 .Err(.Io(ioe)) => {
                                     if sanguine_store.is_drive_fault_io(ioe) {
                                         let now_ns: u64 = std.sys.Clock.now()
                                         let _ = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
                                             pool.mark_drive_offline(idx, now_ns, "$ioe")
                                         })
+                                        let _ = faulted_drives.insert(idx)
                                         last_io = .Some(ioe.clone())
-                                        continue
                                     }
                                 },
                                 .Err(_) => (),
                             }
                         }
                     }
+                }
+            }
+            // Pass 2: loose blob fallback across remaining healthy drives (skipping any drive faulted in Pass 1).
+            for (idx, bdir) in candidates {
+                if faulted_drives.contains(idx) {
+                    continue
                 }
                 let res: Result<Vec<u8>, sanguine_store.StoreError> = try {
                     .Ok(sanguine_store.get_blob_at(bdir, digest)?)
@@ -706,7 +1109,9 @@ pub fn pack_get_blob_range(
     if len == 0u64 {
         return []
     }
-    if !pack.is_multi_drive() {
+    let checked_single_pack: bool = false
+    if !pack.is_multi_drive() && is_single_drive_healthy(pack) {
+        checked_single_pack = true
         let handle_opt: Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)> =
             std.sync.Shared.with_mutex<
                 sanguine_store.PackIndex,
@@ -725,16 +1130,48 @@ pub fn pack_get_blob_range(
     }
     match pack.jbod {
         .Some(j) => {
-            let candidates: Vec<(u64, str)> =
-                std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, str)>>(j, { mut pool =>
-                    pool.ranked_healthy_drives_or_probe(digest)
-                })
+            let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
             if candidates.is_empty() {
                 fail .BlobNotFound
             }
+            let saw_corrupt: bool = false
             let last_io: Option<std.sys.IoError> = .None
-            for (idx, bdir) in candidates {
-                if pack.drive_packs is .Some(dps) {
+            let faulted_drives: Set<u64> = Set.new()
+            // If single-drive auto-recovery just brought the primary drive back online, check the
+            // rebuilt single-drive `pack.index` before falling back to loose blobs (H6).
+            if !checked_single_pack && !pack.is_multi_drive() && pack.drive_packs.is_none() {
+                let handle_opt: Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)> =
+                    std.sync.Shared.with_mutex<
+                        sanguine_store.PackIndex,
+                        Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+                    >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
+                if move handle_opt is .Some((loc, fd_sh)) {
+                    let p_res: Result<Vec<u8>, sanguine_store.StoreError> = try {
+                        .Ok(sanguine_store.read_packed_blob_range_with_handle(digest, loc, move fd_sh, offset, len)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match move p_res {
+                        .Ok(bytes) => return move bytes,
+                        .Err(.CorruptBlob) => { saw_corrupt = true },
+                        .Err(.Io(ioe)) => {
+                            if sanguine_store.is_drive_fault_io(ioe) {
+                                let (didx, _) = candidates[0]
+                                let now_ns: u64 = std.sys.Clock.now()
+                                let _ = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+                                    pool.mark_drive_offline(didx, now_ns, "$ioe")
+                                })
+                                let _ = faulted_drives.insert(didx)
+                                last_io = .Some(ioe.clone())
+                            }
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            }
+            // Pass 1: check all healthy drives' in-memory PackIndex first (zero syscalls on miss).
+            if pack.drive_packs is .Some(dps) {
+                for (idx, _) in candidates {
                     if find_drive_pack_pos(dps, idx) is .Some(pos) {
                         let handle_opt: Option<(sanguine_store.PackLoc, std.sync.Shared<std.os.Fd>)> =
                             std.sync.Shared.with_mutex<
@@ -749,20 +1186,29 @@ pub fn pack_get_blob_range(
                             }
                             match move p_res {
                                 .Ok(bytes) => return move bytes,
+                                .Err(.CorruptBlob) => {
+                                    saw_corrupt = true
+                                },
                                 .Err(.Io(ioe)) => {
                                     if sanguine_store.is_drive_fault_io(ioe) {
                                         let now_ns: u64 = std.sys.Clock.now()
                                         let _ = std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
                                             pool.mark_drive_offline(idx, now_ns, "$ioe")
                                         })
+                                        let _ = faulted_drives.insert(idx)
                                         last_io = .Some(ioe.clone())
-                                        continue
                                     }
                                 },
                                 .Err(_) => (),
                             }
                         }
                     }
+                }
+            }
+            // Pass 2: loose blob range fallback across remaining healthy drives.
+            for (idx, bdir) in candidates {
+                if faulted_drives.contains(idx) {
+                    continue
                 }
                 let res: Result<Vec<u8>, sanguine_store.StoreError> = try {
                     .Ok(sanguine_store.get_blob_range_at(bdir, digest, offset, len)?)
@@ -772,6 +1218,9 @@ pub fn pack_get_blob_range(
                 match move res {
                     .Ok(bytes) => return move bytes,
                     .Err(.BlobNotFound) => (),
+                    .Err(.CorruptBlob) => {
+                        saw_corrupt = true
+                    },
                     .Err(.Io(ioe)) => {
                         if sanguine_store.is_drive_fault_io(ioe) {
                             let now_ns: u64 = std.sys.Clock.now()
@@ -783,6 +1232,9 @@ pub fn pack_get_blob_range(
                     },
                     .Err(other) => fail other.clone(),
                 }
+            }
+            if saw_corrupt {
+                fail .CorruptBlob
             }
             if move last_io is .Some(ioe) {
                 fail .Io(move ioe)
@@ -801,7 +1253,9 @@ pub fn pack_has_blob(
     if !sanguine_core.is_valid_digest(digest) {
         return false
     }
-    if !pack.is_multi_drive() {
+    let checked_single_pack: bool = false
+    if !pack.is_multi_drive() && is_single_drive_healthy(pack) {
+        checked_single_pack = true
         let in_pack: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(pack.index, { mut idx =>
             idx.contains(digest)
         })
@@ -811,12 +1265,17 @@ pub fn pack_has_blob(
     }
     match pack.jbod {
         .Some(j) => {
-            let candidates: Vec<(u64, str)> =
-                std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, str)>>(j, { mut pool =>
-                    pool.ranked_healthy_drives_or_probe(digest)
+            let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
+            if !checked_single_pack && !pack.is_multi_drive() && pack.drive_packs.is_none() && !candidates.is_empty() {
+                let in_p0: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(pack.index, { mut p_idx =>
+                    p_idx.contains(digest)
                 })
-            for (didx, bdir) in candidates {
-                if pack.drive_packs is .Some(dps) {
+                if in_p0 {
+                    return true
+                }
+            }
+            if pack.drive_packs is .Some(dps) {
+                for (didx, _) in candidates {
                     if find_drive_pack_pos(dps, didx) is .Some(pos) {
                         let in_p: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(dps[pos].index, { mut p_idx =>
                             p_idx.contains(digest)
@@ -826,6 +1285,8 @@ pub fn pack_has_blob(
                         }
                     }
                 }
+            }
+            for (_, bdir) in candidates {
                 if sanguine_store.has_blob_at(bdir, digest) {
                     return true
                 }
@@ -850,6 +1311,15 @@ pub fn pack_list_blobs(
         let all_p: Vec<str> = []
         if pack.drive_packs is .Some(dps) {
             for dp in dps {
+                let drv_healthy: bool = match pack.jbod {
+                    .Some(j) => std.sync.Shared.with_mutex<sanguine_store.JbodPool, bool>(j, { mut pool =>
+                        pool.healthy_drive_blobs_dir(dp.drive_idx).is_some()
+                    }),
+                    .None => true,
+                }
+                if !drv_healthy {
+                    continue
+                }
                 let ds: Vec<str> = std.sync.Shared.with_mutex<sanguine_store.PackIndex, Vec<str>>(dp.index, { mut idx =>
                     idx.list_digests()
                 })
@@ -859,10 +1329,12 @@ pub fn pack_list_blobs(
             }
         }
         all_p
-    } else {
+    } else if is_single_drive_healthy(pack) {
         std.sync.Shared.with_mutex<sanguine_store.PackIndex, Vec<str>>(pack.index, { mut idx =>
             idx.list_digests()
         })
+    } else {
+        []
     }
     if packed.is_empty() {
         return loose
@@ -883,6 +1355,48 @@ pub fn pack_list_blobs(
     out
 }
 
+// Sends a cancellable Delete to a `PackWriter` (H5): if `recv_timeout` fires, atomically
+// transitions `PENDING -> CANCELLED` so the queued delete will NEVER run; if `PackWriter`
+// already transitioned it to `COMMITTING`, blocks until `commit_batch` completes so GC never
+// clears `sweeping` while a delete is still in flight.
+priv fn send_cancellable_pack_delete(tx: std.sync.Sink<PackWriterMsg>, digest: str) -> bool {
+    let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+    defer { std.sync.Channel.release<bool>(move ch) }
+    let state: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(DEL_STATE_PENDING)
+    defer { std.sync.Shared.release_atomic<u64>(move state) }
+    match tx.try_send(.Delete { digest: digest.clone(), state: state.share(), reply: ch.sink() }) {
+        .Ok(_) => match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
+            .Ok(ok) => ok,
+            .Err(.Closed) => false,
+            .Err(.Timeout) => {
+                let cancelled: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
+                    let (_, ok) = a.compare_exchange(
+                        DEL_STATE_PENDING,
+                        DEL_STATE_CANCELLED,
+                        std.sync.Ordering.AcqRel,
+                        std.sync.Ordering.Acquire,
+                    )
+                    ok
+                })
+                if cancelled {
+                    false
+                } else {
+                    // Writer already claimed this delete (`DEL_STATE_COMMITTING`); wait for completion.
+                    try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
+                }
+            },
+        },
+        .Err(.Full { item }) => {
+            release_pack_writer_msg(move item)
+            false
+        },
+        .Err(.Closed { item }) => {
+            release_pack_writer_msg(move item)
+            false
+        },
+    }
+}
+
 pub fn pack_delete_blob(
     pack: PackHandle,
     blobs_dir: str,
@@ -892,52 +1406,36 @@ pub fn pack_delete_blob(
         fail .InvalidDigest
     }
     let deleted_packed: bool = false
-    if !pack.is_multi_drive() {
+    let checked_single_pack: bool = false
+    if !pack.is_multi_drive() && is_single_drive_healthy(pack) {
+        checked_single_pack = true
         let in_pack: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(pack.index, { mut idx =>
             idx.contains(digest)
         })
         if in_pack {
-            let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-            defer { std.sync.Channel.release<bool>(move ch) }
-            let sink: std.sync.Sink<bool> = ch.sink()
-            match pack.tx.try_send(.Delete { digest: digest.clone(), reply: move sink }) {
-                .Ok(_) => {
-                    deleted_packed = match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
-                        .Ok(ok) => ok,
-                        _ => false,
-                    }
-                },
-                .Err(.Full { item }) => { release_pack_writer_msg(move item) },
-                .Err(.Closed { item }) => { release_pack_writer_msg(move item) },
-            }
+            deleted_packed = send_cancellable_pack_delete(pack.tx, digest)
         }
     }
     let deleted_loose: bool = match pack.jbod {
         .Some(j) => {
-            let candidates: Vec<(u64, str)> =
-                std.sync.Shared.with_mutex<sanguine_store.JbodPool, Vec<(u64, str)>>(j, { mut pool =>
-                    pool.ranked_healthy_drives_or_probe(digest)
-                })
+            let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
             let removed_any: bool = false
+            if !checked_single_pack && !pack.is_multi_drive() && pack.drive_packs.is_none() && !candidates.is_empty() {
+                let in_p0: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(pack.index, { mut idx =>
+                    idx.contains(digest)
+                })
+                if in_p0 && send_cancellable_pack_delete(pack.tx, digest) {
+                    removed_any = true
+                }
+            }
             for (idx, bdir) in candidates {
                 if pack.drive_packs is .Some(dps) {
                     if find_drive_pack_pos(dps, idx) is .Some(pos) {
                         let in_p: bool = std.sync.Shared.with_mutex<sanguine_store.PackIndex, bool>(dps[pos].index, { mut p_idx =>
                             p_idx.contains(digest)
                         })
-                        if in_p {
-                            let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-                            let sink: std.sync.Sink<bool> = ch.sink()
-                            match dps[pos].tx.try_send(.Delete { digest: digest.clone(), reply: move sink }) {
-                                .Ok(_) => {
-                                    if ch.recv_timeout(PACK_OP_TIMEOUT_NS) is .Ok(true) {
-                                        removed_any = true
-                                    }
-                                },
-                                .Err(.Full { item }) => { release_pack_writer_msg(move item) },
-                                .Err(.Closed { item }) => { release_pack_writer_msg(move item) },
-                            }
-                            std.sync.Channel.release<bool>(move ch)
+                        if in_p && send_cancellable_pack_delete(dps[pos].tx, digest) {
+                            removed_any = true
                         }
                     }
                 }

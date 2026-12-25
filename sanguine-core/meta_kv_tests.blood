@@ -597,3 +597,137 @@ test "PrimaryMetaEngine randomized 40-trial differential DST vs S3State (includi
         }
     }
 }
+
+test "M17.5: PrimaryMetaEngine.apply_batch coalesced commit matches S3State across CAS conflicts and same-key Put-Delete-Put" {
+    let kv_box: std.sync.Shared<std.sync.Mutex<MemMetaKvStore>> =
+        std.sync.Shared.new_mutex<MemMetaKvStore>(MemMetaKvStore.new())
+    defer std.sync.Shared.release_mutex<MemMetaKvStore>(move kv_box)
+
+    let eng: PrimaryMetaEngine = PrimaryMetaEngine.new(2u64, 2u64)
+    let ref_s3: S3State = S3State.new()
+
+    provide { MemMetaKv(kv_box) } {
+        // Seed initial bucket & keys, then force eviction of `k1` from tiny LRU (cap=2).
+        let seed_cmds: Vec<S3Command> = [
+            .CreateBucket { bucket: "b-batch", owner: "root" },
+            .PutObject { bucket: "b-batch", key: "k1", body: [1u8, 2u8], content_type: "text/plain", last_modified_s: 10u64 },
+            .PutObject { bucket: "b-batch", key: "k2", body: [3u8], content_type: "text/plain", last_modified_s: 11u64 },
+            .PutObject { bucket: "b-batch", key: "k3", body: [4u8], content_type: "text/plain", last_modified_s: 12u64 },
+        ]
+        for i in 0u64..seed_cmds.len() {
+            let want = ref_s3.apply(seed_cmds[i].clone())
+            ref_s3.applied_index = i + 1u64
+            let got = eng.apply(seed_cmds[i].clone(), i + 1u64)?
+            assert got == want
+        }
+
+        // Single coalesced Raft commit batch containing:
+        // 1. Delete cold `k1` (which exists on disk, evicted from LRU)
+        // 2. CAS Put `k1` with `If-None-Match: *` (MUST SUCCEED — must NOT re-hydrate stale disk `k1`!)
+        // 3. Second CAS Put `k1` with `If-None-Match: *` (MUST FAIL with PreconditionFailed!)
+        // 4. Overwrite `k2`, Delete `k3`, Create `k4`
+        let batch_cmds: Vec<S3Command> = [
+            .DeleteObject { bucket: "b-batch", key: "k1", last_modified_s: 20u64 },
+            .PutObject {
+                bucket: "b-batch",
+                key: "k1",
+                body: [9u8, 9u8, 9u8],
+                content_type: "application/octet-stream",
+                last_modified_s: 21u64,
+                cond: WritePreconditions { if_none_match: .Some("*") },
+            },
+            .PutObject {
+                bucket: "b-batch",
+                key: "k1",
+                body: [8u8],
+                content_type: "application/octet-stream",
+                last_modified_s: 22u64,
+                cond: WritePreconditions { if_none_match: .Some("*") },
+            },
+            .PutObject { bucket: "b-batch", key: "k2", body: [30u8, 31u8], content_type: "text/plain", last_modified_s: 23u64 },
+            .DeleteObject { bucket: "b-batch", key: "k3", last_modified_s: 24u64 },
+            .PutObject { bucket: "b-batch", key: "k4", body: [40u8], content_type: "text/plain", last_modified_s: 25u64 },
+        ]
+        for c in batch_cmds {
+            assert is_batchable_s3_command(c)
+        }
+
+        let want_results: Vec<Result<S3ApplyResult, S3Error>> = []
+        let indexed_batch: Vec<(u64, S3Command)> = []
+        for i in 0u64..batch_cmds.len() {
+            want_results.push(ref_s3.apply(batch_cmds[i].clone()))
+            ref_s3.applied_index = 5u64 + i
+            indexed_batch.push((5u64 + i, batch_cmds[i].clone()))
+        }
+        let got_results: Vec<Result<S3ApplyResult, S3Error>> = eng.apply_batch(move indexed_batch)?
+        assert got_results == want_results
+        assert eng.state.applied_index == 10u64
+        assert eng.total_resident_versions_keys() <= 2u64
+
+        // Cold restart from MetaKv MUST match S3State identically!
+        let cold: PrimaryMetaEngine = PrimaryMetaEngine.load_catalog_from_kv(2u64, 2u64)?
+        assert cold.state.applied_index == 10u64
+        assert cold.list_objects_v2("b-batch", ListObjectsV2Options {})? == ref_s3.list_objects_v2("b-batch", ListObjectsV2Options {})
+        for k in ["k1", "k2", "k3", "k4"] {
+            assert cold.get_object_version("b-batch", k, .None)? == ref_s3.get_object_version("b-batch", k, .None)
+        }
+
+        // M5: invalid batch (non-batchable DeleteBucket OR non-monotonic index) MUST fail cleanly
+        // BEFORE mutating any state or poisoning the engine.
+        let bad_cmd_rejected: bool = try {
+            let _ = cold.apply_batch([(11u64, .DeleteBucket { bucket: "b-batch" })])?
+            false
+        } catch {
+            MetaKvError.Corrupt => true,
+            _ => ?,
+        }
+        assert bad_cmd_rejected
+        assert !cold.poisoned
+        assert cold.state.applied_index == 10u64
+
+        let bad_idx_rejected: bool = try {
+            let _ = cold.apply_batch([(10u64, .PutObject { bucket: "b-batch", key: "k9", body: [1u8], content_type: "text/plain", last_modified_s: 30u64 })])?
+            false
+        } catch {
+            MetaKvError.Corrupt => true,
+            _ => ?,
+        }
+        assert bad_idx_rejected
+        assert !cold.poisoned
+
+        // H3: notification outbox trim WITHIN one apply_batch MUST NOT resurrect trimmed events on restart.
+        let rules: Vec<NotificationRule> = []
+        for ri in 0u64..100u64 {
+            rules.push(NotificationRule {
+                id: "r-$ri",
+                endpoint_url: "http://127.0.0.1:9999/h-$ri",
+                events: ["s3:ObjectCreated:*"],
+            })
+        }
+        let _ = ref_s3.apply(.PutBucketNotification { bucket: "b-batch", rules: rules.clone() })
+        ref_s3.applied_index = 11u64
+        let _ = cold.apply(.PutBucketNotification { bucket: "b-batch", rules }, 11u64)?
+
+        // 45 PUTs x 100 matching rules = 4,500 events > MAX_NOTIFICATION_OUTBOX (4,096) in ONE batch!
+        let notif_batch: Vec<(u64, S3Command)> = []
+        for pi in 0u64..45u64 {
+            let c: S3Command = .PutObject {
+                bucket: "b-batch",
+                key: "ev-$pi",
+                body: [1u8],
+                content_type: "text/plain",
+                last_modified_s: 100u64 + pi,
+            }
+            let _ = ref_s3.apply(c.clone())
+            ref_s3.applied_index = 12u64 + pi
+            notif_batch.push((12u64 + pi, move c))
+        }
+        let _ = cold.apply_batch(move notif_batch)?
+        assert cold.state.event_outbox.len() == ref_s3.event_outbox.len()
+        assert cold.state.event_outbox.len() <= 4096u64
+
+        let reloaded_ob: PrimaryMetaEngine = PrimaryMetaEngine.load_catalog_from_kv(2u64, 2u64)?
+        assert reloaded_ob.state.event_outbox.len() == ref_s3.event_outbox.len()
+        assert reloaded_ob.state.event_outbox[0u64].seq == ref_s3.event_outbox[0u64].seq
+    }
+}

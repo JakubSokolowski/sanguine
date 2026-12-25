@@ -449,6 +449,7 @@ HEAD2HEAD_SUITE = [
 ALL_TARGETS = (
     "sanguine",
     "sanguine-jbod4",
+    "sanguine-jbod4-ec",
     "sanguine-3node",
     "sanguine-3node-leader",
     "sanguine-3node-rep",
@@ -737,7 +738,7 @@ def start_target(
     data_dirs: list[Path] = []
 
     try:
-        if target in ("sanguine", "sanguine-jbod4"):
+        if target in ("sanguine", "sanguine-jbod4", "sanguine-jbod4-ec"):
             data_dir = work_dir / "data"
             data_dir.mkdir()
             data_dirs.append(data_dir)
@@ -753,10 +754,10 @@ def start_target(
                     "SANGUINE_ACCESS_KEY": ACCESS_KEY,
                     "SANGUINE_SECRET_KEY": SECRET_KEY,
                     "SANGUINE_AUTH_MODE": "sigv4",
-                    "SANGUINE_STORAGE_MODE": "replicated",
+                    "SANGUINE_STORAGE_MODE": "ec" if target == "sanguine-jbod4-ec" else "replicated",
                 }
             )
-            if target == "sanguine-jbod4":
+            if target in ("sanguine-jbod4", "sanguine-jbod4-ec"):
                 drives = []
                 for di in range(4):
                     dd = work_dir / f"disk{di}"
@@ -764,6 +765,9 @@ def start_target(
                     data_dirs.append(dd)
                     drives.append(str(dd))
                 env["DATA_DIRS"] = ",".join(drives)
+            if target == "sanguine-jbod4-ec":
+                env["SANGUINE_EC_DATA_SHARDS"] = "2"
+                env["SANGUINE_EC_PARITY_SHARDS"] = "2"
             env.update(extra_sanguine_env)
             lf = open(log_path, "wb")
             p = subprocess.Popen([str(sanguine_bin)], env=env, stdout=lf, stderr=subprocess.STDOUT)
@@ -1279,6 +1283,22 @@ def build_markdown(
         _emit_pair_table(lines, "Summary Comparison (Sanguine vs RustFS)", "sanguine", "rustfs", "Sanguine", "RustFS", suite, results)
     elif {"sanguine", "minio"}.issubset(targets):
         _emit_pair_table(lines, "Summary Comparison (Sanguine vs MinIO)", "sanguine", "minio", "Sanguine", "MinIO", suite, results)
+
+    if {"sanguine-jbod4-ec", "rustfs-jbod4", "minio-jbod4"}.issubset(targets):
+        lines.append(
+            "> **4-Drive EC:2 Topology Disclosure:** All three targets run 4-drive Reed-Solomon `EC:2` "
+            "(2.00x parity, 2-drive fault tolerance) over 4 local directories on a single NVMe volume "
+            "(`sanguine-jbod4-ec` uses `DATA_DIRS=disk0..disk3` for EC shards plus a separate `DATA_DIR` "
+            "for Raft WAL + `DiskMetaStore`; `rustfs-jbod4` uses `RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true`; "
+            "`minio-jbod4` uses `MINIO_CI_CD=1`)."
+        )
+        lines.append("")
+        _emit_3way_table(
+            "4-Drive Local EC:2 Comparison (`sanguine-jbod4-ec` 2+2 vs `rustfs-jbod4` EC:2 vs `minio-jbod4` EC:2)",
+            "sanguine-jbod4-ec",
+            "rustfs-jbod4",
+            "minio-jbod4",
+        )
 
     if {"sanguine-jbod4", "rustfs-jbod4", "minio-jbod4"}.issubset(targets):
         lines.append(

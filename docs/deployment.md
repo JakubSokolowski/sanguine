@@ -36,6 +36,7 @@ Sanguine supports two content-addressed blob storage modes per node (configurabl
 | `SANGUINE_GC_GRACE_MS` | `3000` | Grace window before unreferenced blobs are unlinked |
 | `SANGUINE_REPAIR_INTERVAL_MS` | `500` | Background anti-entropy pull/push + EC shard reconstruction interval |
 | `SANGUINE_UPLOAD_TTL_SECS` | `30` | TTL before abandoned multipart uploads are deterministically reaped |
+| `SANGUINE_UPLOAD_INFLIGHT_BYTES` | `201326592` | Node-wide budget for upload chunk bytes, encoded shards and pack frames held in RAM by running uploads (minimum 16 MiB); uploads wait for budget and answer `SlowDown` after 30 s |
 | `SANGUINE_INITIAL_VOTERS` | *(all peers)* | Comma-separated initial Raft voting node IDs (allows booting non-voting standbys) |
 | `SANGUINE_LIFECYCLE_DAY_MS` | `86400000` | Duration of one lifecycle expiration day in milliseconds (lower in tests) |
 

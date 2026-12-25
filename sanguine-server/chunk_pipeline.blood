@@ -1,0 +1,485 @@
+namespace sanguine.server
+
+// Concurrent chunk storage for streaming uploads, for every topology: single node, local JBOD-EC,
+// and multi-node EC or Replicated. While the connection worker receives chunk N+1 and runs the
+// serial object MD5, forked jobs hash, encode and durably store the chunks before it.
+//
+// Rules that hold for every upload:
+//   - a chunk's write pins are taken before any deduplication or write, and the upload keeps them
+//     until its metadata has committed (or the upload failed);
+//   - results are assembled by chunk ordinal, and one missing or failed chunk fails the upload;
+//   - every job is joined before the upload answers, whatever went wrong;
+//   - just before the metadata proposal, each chunk is checked again: its local drives must be
+//     healthy in the same epoch, and its remote copies still protected from the peers' GC;
+//   - bytes held by running jobs come out of one node-wide budget.
+
+// Jobs one upload may have running or queued at a time.
+priv const UPLOAD_PIPELINE_DEPTH: u64 = 4u64
+// Default node-wide budget for chunk bytes, encoded shards and pack frames held by running jobs.
+pub const DEFAULT_UPLOAD_INFLIGHT_BYTES: u64 = 201_326_592u64 // 192 MiB
+// How long an upload waits for budget before it answers `SlowDown`.
+priv const UPLOAD_ADMISSION_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+priv linear struct ChunkJob {
+    h: RaftHandle,
+    ordinal: u64,
+    // `header_space` reserved bytes, then the payload.
+    buf: std.bytes.Bytes,
+    header_space: u64,
+    charge: u64,
+}
+
+priv fn release_chunk_job(move j: ChunkJob) needs { std.sys.Fs, std.sys.Net } {
+    let ChunkJob { h, ordinal: _, buf: _, header_space: _, charge } = move j
+    release_upload_bytes(h, charge)
+    h.release()
+}
+
+priv struct StoredChunk {
+    ordinal: u64,
+    res: Result<sanguine.s3.ChunkRef, sanguine.s3.Error>,
+    pins: Vec<str>,
+    placement: ChunkPlacement,
+}
+
+// What an upload must keep until its metadata commits.
+pub struct UploadProgress {
+    priv assembly: sanguine.s3.ChunkAssembly,
+    priv pins: Vec<str>,
+    priv placements: Vec<ChunkPlacement>,
+}
+
+pub fn UploadProgress.new() -> UploadProgress {
+    UploadProgress { assembly: sanguine.s3.ChunkAssembly.new(), pins: [], placements: [] }
+}
+
+pub fn UploadProgress.release_pins(p: UploadProgress, h: RaftHandle, now_ns: u64) {
+    unpin_write_digests(h.pins, p.pins, now_ns)
+}
+
+priv fn UploadProgress.record(mut p: UploadProgress, move sc: StoredChunk) {
+    for d in sc.pins {
+        p.pins.push(d.clone())
+    }
+    p.placements.push(sc.placement.clone())
+    p.assembly.complete(sc.ordinal, sc.res.clone())
+}
+
+priv fn try_admit_upload_bytes(h: RaftHandle, n: u64) -> bool {
+    std.sync.Shared.with_mutex<sanguine.s3.ByteBudget, bool>(h.upload_budget, { mut b => b.try_admit(n) })
+}
+
+priv fn release_upload_bytes(h: RaftHandle, n: u64) {
+    std.sync.Shared.with_mutex<sanguine.s3.ByteBudget, ()>(h.upload_budget, { mut b => b.release(n) })
+}
+
+// Peak bytes one chunk job holds: the chunk itself plus what it encodes from it.
+priv fn chunk_job_bytes(mode: StorageMode, header_space: u64, payload: u64) -> u64 {
+    match mode {
+        // The chunk while it is encoded into `k+m` shards, each `1/k` of it and framed in place.
+        .Ec { data_shards, parity_shards } => {
+            let k: u64 = std.num.max<u64>(1u64, data_shards.to_u64())
+            payload + (payload / k + 1u64) * (k + parity_shards.to_u64())
+        },
+        // Framed in place on a single node; otherwise the peers' copy plus the local frame.
+        .Replicated => if header_space > 0u64 { payload } else { payload * 2u64 },
+    }
+}
+
+// Bytes to reserve in front of each chunk so a single-node Replicated chunk is framed in place.
+pub fn upload_chunk_header_space(h: RaftHandle, meta: StaticNodeMeta, chunk_size: u64) -> u64 {
+    if meta.storage_mode == .Replicated
+        && chunk_size <= sanguine.store.PACK_MAX_BLOB_BYTES
+        && h.peers_snapshot().is_empty()
+    {
+        sanguine.store.PACK_FRAME_HEADER_BYTES
+    } else {
+        0u64
+    }
+}
+
+// Hashes, pins, encodes and durably stores one chunk. Never returns `.Ok` without durable quorum.
+priv fn run_chunk_job(move j: ChunkJob) -> StoredChunk needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let ChunkJob { h, ordinal, buf, header_space, charge } = move j
+    defer {
+        release_upload_bytes(h, charge)
+        h.release()
+    }
+    let sc: StoredChunk = StoredChunk {
+        ordinal,
+        res: .Err(.ServiceUnavailable),
+        pins: [],
+        placement: ChunkPlacement {},
+    }
+    if is_shutdown(h.shutdown) {
+        return sc
+    }
+    let meta: StaticNodeMeta = std.sync.Shared.with<StaticNodeMeta, StaticNodeMeta>(h.static_meta, { m => m.clone() })
+    match meta.storage_mode {
+        .Ec { data_shards, parity_shards } =>
+            store_ec_chunk(h, meta, data_shards, parity_shards, move buf, header_space, mut sc),
+        .Replicated => store_replicated_chunk(h, meta, move buf, header_space, mut sc),
+    }
+    sc
+}
+
+priv fn upload_voter_peers(h: RaftHandle, meta: StaticNodeMeta) -> Vec<PeerInfo> {
+    let peers: Vec<PeerInfo> = h.peers_snapshot()
+    if peers.is_empty() { [] } else { filter_voter_peers(peers, h.active_voters(), meta.raft_id) }
+}
+
+priv fn store_ec_chunk(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    data_shards: u8,
+    parity_shards: u8,
+    move buf: std.bytes.Bytes,
+    header_space: u64,
+    mut sc: StoredChunk,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let size: u64 = buf.len() - header_space
+    let encoded: Option<sanguine.erasure.EcStripe> =
+        encode_framed_stripe(buf.view_range(header_space, buf.len()), data_shards, parity_shards)
+    let .Some(stripe) = move encoded else {
+        sc.res = .Err(.InternalError)
+        return
+    }
+    // The shards replace the chunk; free it before the disk and network waits.
+    buf = std.bytes.Bytes.new()
+    if !pin_write_digests(h.pins, stripe.manifest.shard_digests, mut sc.pins, std.sys.Clock.now()) {
+        return
+    }
+    match place_ec_stripe(
+        h.pack,
+        meta.raft_id,
+        meta.blobs_dir,
+        upload_voter_peers(h, meta),
+        meta.creds.secret_key,
+        data_shards,
+        move stripe,
+        h.shutdown,
+        h.peer_pool,
+    ) {
+        .Ok((manifest, placement)) => {
+            note_ec_encoded(h)
+            sc.placement = move placement
+            sc.res = .Ok(sanguine.s3.ChunkRef { digest: "", size, ec: .Some(move manifest) })
+        },
+        .Err(err) => { sc.res = .Err(err) },
+    }
+}
+
+priv fn store_replicated_chunk(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    move buf: std.bytes.Bytes,
+    header_space: u64,
+    mut sc: StoredChunk,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let size: u64 = buf.len() - header_space
+    let digest: str = sanguine.checksum.sha256_hex(buf.view_range(header_space, buf.len()))
+    if !pin_write_digests(h.pins, [digest.clone()], mut sc.pins, std.sys.Clock.now()) {
+        return
+    }
+    let chunk: sanguine.s3.ChunkRef = sanguine.s3.ChunkRef { digest: digest.clone(), size, ec: .None }
+
+    // Membership may have changed since the buffer was laid out, so decide on the current peers.
+    if h.peers_snapshot().is_empty() {
+        let stored: Option<Option<sanguine.store.DriveAck>> = try {
+            if header_space == sanguine.store.PACK_FRAME_HEADER_BYTES {
+                let frame: sanguine.store.EncodedPackFrame = sanguine.store.seal_pack_put_frame(digest, move buf)
+                .Some(pack_store_sealed(h.pack, meta.blobs_dir, digest, move frame)?)
+            } else {
+                let (_, ack) = pack_put_blob_tracked(h.pack, meta.blobs_dir, digest, "", buf.view_range(header_space, buf.len()))?
+                .Some(ack)
+            }
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        let .Some(ack) = stored else { return }
+        if ack is .Some(da) { sc.placement.local.push(da) }
+        sc.res = .Ok(move chunk)
+        return
+    }
+
+    let payload: Vec<u8> = if header_space == 0u64 {
+        std.bytes.Bytes.into_vec(move buf)
+    } else {
+        let copy: Vec<u8> = std.Vec.with_capacity_u8(size)
+        copy.push_bytes(buf.view_range(header_space, buf.len()))
+        move copy
+    }
+    let shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move payload)
+    defer { std.sync.Shared.release<Vec<u8>>(move shared) }
+    match place_blob_on_quorum(
+        h.pack,
+        meta.blobs_dir,
+        upload_voter_peers(h, meta),
+        meta.creds.secret_key,
+        shared,
+        digest,
+        h.shutdown,
+        h.peer_pool,
+    ) {
+        .Ok(placement) => {
+            sc.placement = move placement
+            sc.res = .Ok(move chunk)
+        },
+        .Err(err) => { sc.res = .Err(err) },
+    }
+}
+
+// One pipeline lane: runs jobs until the upload closes the queue.
+priv fn run_chunk_lane(
+    jobs: std.sync.Shared<std.sync.Channel<ChunkJob>>,
+    done: std.sync.Sink<StoredChunk>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    loop {
+        let got: Result<ChunkJob, std.sync.RecvTimeoutError> =
+            std.sync.Shared.with<std.sync.Channel<ChunkJob>, Result<ChunkJob, std.sync.RecvTimeoutError>>(jobs, { ch =>
+                ch.recv_timeout(1_000_000_000u64)
+            })
+        match move got {
+            // `done` has room for every job the upload lets in, so this never blocks or drops.
+            .Ok(j) => { let _ = done.try_send(run_chunk_job(move j)) },
+            .Err(.Timeout) => (),
+            .Err(.Closed) => return,
+        }
+    }
+}
+
+// Reads `body` to its end and stores its chunks concurrently, recording every result in `progress`.
+// Every job has finished and every lane is joined before this returns, on success and on any error.
+pub fn store_upload_chunks(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut body: UploadBody,
+    header_space: u64,
+    prefix: [u8],
+    mut progress: UploadProgress,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let queue: std.sync.Channel<ChunkJob> = std.sync.Channel.new<ChunkJob>(UPLOAD_PIPELINE_DEPTH)
+    let submit: std.sync.Sink<ChunkJob> = queue.sink()
+    let jobs: std.sync.Shared<std.sync.Channel<ChunkJob>> = std.sync.Shared.new<std.sync.Channel<ChunkJob>>(move queue)
+    let done: std.sync.Channel<StoredChunk> = std.sync.Channel.new<StoredChunk>(UPLOAD_PIPELINE_DEPTH)
+    let done_tx: std.sync.Sink<StoredChunk> = done.sink()
+    defer {
+        std.sync.Sink.release<ChunkJob>(move submit)
+        std.sync.Shared.release_with<std.sync.Channel<ChunkJob>>(move jobs, { move ch =>
+            std.sync.Channel.close_drain<ChunkJob>(move ch, { move j => release_chunk_job(move j) })
+        })
+        std.sync.Sink.release<StoredChunk>(move done_tx)
+        std.sync.Channel.release<StoredChunk>(move done)
+    }
+    scope {
+        let lanes: Vec<std.tasks.Task<(), std.tasks.NoError>> =
+            Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let in_flight: u64 = 0u64
+        while !progress.assembly.has_failed() {
+            let next: Option<std.bytes.Bytes> = match body.next_chunk(fd, mut poller_opt, prefix, h.shutdown) {
+                .Ok(c) => move c,
+                .Err(err) => {
+                    progress.assembly.fail_with(err)
+                    break
+                },
+            }
+            let .Some(buf) = move next else { break }
+            let charge: u64 = chunk_job_bytes(meta.storage_mode, header_space, buf.len() - header_space)
+            if !admit_chunk(h, charge, done, mut in_flight, mut progress) {
+                break
+            }
+            let job: ChunkJob = ChunkJob {
+                h: h.share(),
+                ordinal: progress.assembly.open_slot(),
+                buf: move buf,
+                header_space,
+                charge,
+            }
+            if in_flight == 0u64 && body.at_end() {
+                // A single or last chunk has nothing left to overlap with: skip the hand-over.
+                progress.record(run_chunk_job(move job))
+                break
+            }
+            match submit.try_send(move job) {
+                .Ok(_) => { in_flight += 1u64 },
+                .Err(.Full { item }) => {
+                    release_chunk_job(move item)
+                    progress.assembly.fail_with(.InternalError)
+                },
+                .Err(.Closed { item }) => {
+                    release_chunk_job(move item)
+                    progress.assembly.fail_with(.InternalError)
+                },
+            }
+            if lanes.len() < in_flight {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let js: std.sync.Shared<std.sync.Channel<ChunkJob>> = jobs.share()
+                    let tx: std.sync.Sink<StoredChunk> = done_tx.share()
+                    defer {
+                        std.sync.Shared.release_with<std.sync.Channel<ChunkJob>>(move js, { move ch =>
+                            std.sync.Channel.close_drain<ChunkJob>(move ch, { move j => release_chunk_job(move j) })
+                        })
+                        std.sync.Sink.release<StoredChunk>(move tx)
+                    }
+                    run_chunk_lane(js, tx)
+                }
+                lanes.push_linear(move t)
+            }
+            if renew_remote_pins(h, meta, mut progress.placements) is .Err(err) {
+                progress.assembly.fail_with(err)
+            }
+        }
+        while in_flight > 0u64 {
+            collect_chunk(done, mut in_flight, mut progress)
+        }
+        std.sync.Sink.close<ChunkJob>(submit)
+        for t in move lanes {
+            std.tasks.Task.join_ok<()>(move t)
+        }
+    }
+}
+
+// Waits for one running job and records its result.
+priv fn collect_chunk(
+    done: std.sync.Channel<StoredChunk>,
+    mut in_flight: u64,
+    mut progress: UploadProgress,
+) requires in_flight > 0 {
+    let got: Option<StoredChunk> = try { .Some(done.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+    in_flight -= 1u64
+    match got {
+        .Some(sc) => progress.record(sc.clone()),
+        .None => progress.assembly.fail_with(.InternalError),
+    }
+}
+
+// Backpressure for one more chunk: waits until this upload has a free lane and the node has `charge`
+// bytes of budget. Returns `false` when the upload has failed or the wait timed out.
+priv fn admit_chunk(
+    h: RaftHandle,
+    charge: u64,
+    done: std.sync.Channel<StoredChunk>,
+    mut in_flight: u64,
+    mut progress: UploadProgress,
+) -> bool needs { std.sys.Clock } {
+    let give_up_ns: u64 = std.sys.Clock.now() + UPLOAD_ADMISSION_TIMEOUT_NS
+    loop {
+        if progress.assembly.has_failed() {
+            return false
+        }
+        if in_flight < UPLOAD_PIPELINE_DEPTH && try_admit_upload_bytes(h, charge) {
+            return true
+        }
+        if in_flight > 0u64 {
+            collect_chunk(done, mut in_flight, mut progress)
+        } else if is_shutdown(h.shutdown) || std.sys.Clock.now() >= give_up_ns {
+            progress.assembly.fail_with(.SlowDown)
+        } else {
+            // Only other uploads hold budget; their jobs finish without needing anything from us.
+            std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000i64 })
+        }
+    }
+}
+
+// Extends the peers' GC protection for chunks whose last confirmation is more than a third of the
+// grace window old. A peer that no longer holds a chunk fails the upload; an unreachable peer only
+// leaves its chunks unconfirmed, and `confirm_upload` decides whether they are still covered.
+priv fn renew_remote_pins(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    mut placements: Vec<ChunkPlacement>,
+) -> Result<(), sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let due: Vec<u64> = []
+    let by_peer: Map<u64, Vec<str>> = Map.new()
+    for i in 0u64..placements.len() {
+        if placements[i].remote.is_empty()
+            || !sanguine.s3.remote_pin_renewal_due(placements[i].remote_since_ns, now_ns, meta.gc_grace_ns)
+        {
+            continue
+        }
+        due.push(i)
+        for r in placements[i].remote {
+            by_peer.push_entry(r.peer_id, r.digest.clone())
+        }
+    }
+    if due.is_empty() {
+        return .Ok(())
+    }
+    let peers: Vec<PeerInfo> = h.peers_snapshot()
+    let confirmed: Set<u64> = Set.new()
+    for pid in by_peer.keys_view() {
+        if find_peer_info(peers, pid) is .Some(p) {
+            if by_peer.get_view(pid) is .Some(digests) {
+                match renew_blob_pins_on_peer(p, meta.creds.secret_key, digests, h.shutdown, h.peer_pool) {
+                    .Some(missing) => {
+                        if !missing.is_empty() {
+                            return .Err(.ServiceUnavailable)
+                        }
+                        let _ = confirmed.insert(pid)
+                    },
+                    .None => (),
+                }
+            }
+        }
+    }
+    for i in due {
+        let all_confirmed: bool = for r in placements[i].remote {
+            if !confirmed.contains(r.peer_id) { break false }
+        } else {
+            true
+        }
+        if all_confirmed {
+            placements[i].remote_since_ns = now_ns
+        }
+    }
+    .Ok(())
+}
+
+priv fn placement_drives_live(h: RaftHandle, placements: Vec<ChunkPlacement>) -> bool {
+    let .Some(jb) = h.pack.jbod else { return true }
+    std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(jb, { mut pool =>
+        for p in placements {
+            if p.min_live_local > 0u64 {
+                if pool.count_live_acks(p.local) < p.min_live_local { return false }
+            } else {
+                for a in p.local {
+                    if pool.healthy_epoch(a.drive_idx) != .Some(a.epoch) { return false }
+                }
+            }
+        }
+        true
+    })
+}
+
+// Final gate before the metadata proposal. Returns the chunks in upload order only when every chunk
+// is stored, its local drives are live in the same epoch, and its remote copies stay protected long
+// enough for the peers to apply the new reference.
+pub fn UploadProgress.confirm(
+    mut p: UploadProgress,
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+) -> Result<Vec<sanguine.s3.ChunkRef>, sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let chunks: Vec<sanguine.s3.ChunkRef> = match p.assembly.finish() {
+        .Ok(cs) => move cs,
+        .Err(err) => return .Err(err),
+    }
+    if renew_remote_pins(h, meta, mut p.placements) is .Err(err) {
+        return .Err(err)
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    for pl in p.placements {
+        if !pl.remote.is_empty() && !sanguine.s3.remote_pin_covers_commit(pl.remote_since_ns, now_ns, meta.gc_grace_ns) {
+            return .Err(.ServiceUnavailable)
+        }
+    }
+    if !placement_drives_live(h, p.placements) {
+        return .Err(.ServiceUnavailable)
+    }
+    .Ok(move chunks)
+}

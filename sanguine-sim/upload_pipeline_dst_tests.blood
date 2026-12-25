@@ -1,0 +1,378 @@
+namespace sanguine.sim
+
+// Tier-1 DST for concurrent upload chunk storage: chunks finish in any order, some fail, the local
+// drives fault and come back wiped, and every peer runs its own garbage collector while a slow
+// client is still sending. The coordinator follows the server's rules (`ByteBudget`,
+// `ChunkAssembly`, remote pin leases, drive epochs). The oracle looks at the modelled disks.
+
+priv const UP_GRACE_NS: u64 = 3_000_000_000u64
+priv const UP_TICK_NS: u64 = 50_000_000u64
+priv const UP_DEPTH: u64 = 4u64
+
+@derive(Copy, Eq, Show)
+priv struct UpRules {
+    renew_remote_pins: bool = true,
+    check_drive_epochs: bool = true,
+}
+
+priv struct UpPeer {
+    recent_ns: Map<str, u64>, // blobs on disk -> last write or renewal
+    gc: sanguine.s3.BlobGcTracker,
+    live: Set<str>,
+    unreachable_until_ns: u64,
+}
+
+priv struct UpJob {
+    ordinal: u64,
+    digest: str,
+    charge: u64,
+    done_ns: u64,
+    fails: bool,
+    started_ns: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct UpStats {
+    committed: u64 = 0u64,
+    refused: u64 = 0u64,
+    renewals: u64 = 0u64,
+    swept: u64 = 0u64,
+    out_of_order: u64 = 0u64,
+    drive_losses: u64 = 0u64,
+}
+
+priv fn up_gc_cycle(mut p: UpPeer, now_ns: u64, mut swept: u64) {
+    let recent: Set<str> = Set.new()
+    let disk: Vec<str> = []
+    for d in p.recent_ns.keys_view() {
+        disk.push(d.clone())
+        if now_ns - (p.recent_ns.lookup(d) ?? 0u64) < UP_GRACE_NS {
+            let _ = recent.insert(d.clone())
+        }
+    }
+    for d in p.gc.plan_sweep(1u64, now_ns, disk, p.live, Set.new(), recent) {
+        let _ = p.recent_ns.remove(d)
+        p.gc.record_swept(d)
+        swept += 1u64
+    }
+}
+
+// Runs one upload to two peers (quorum: both, so any lost copy is visible). Returns a violation.
+priv fn up_run_remote(seed: u64, rules: UpRules, mut st: UpStats) -> Option<str> {
+    let rng: u64 = seed * 2u64 + 1u64
+    let now_ns: u64 = 10_000_000_000u64
+    let peers: Vec<UpPeer> = []
+    for _ in 0u64..2u64 {
+        peers.push(UpPeer {
+            recent_ns: Map.new(),
+            gc: sanguine.s3.BlobGcTracker.new(sanguine.s3.GcConfig { grace_ns: UP_GRACE_NS }),
+            live: Set.new(),
+            unreachable_until_ns: 0u64,
+        })
+    }
+    let chunks: u64 = 1u64 + xorshift64_next(mut rng) % 24u64
+    let client_gap_ns: u64 = (xorshift64_next(mut rng) % 12u64) * 100_000_000u64
+    let fail_pct: u64 = if xorshift64_next(mut rng) % 4u64 == 0u64 { 4u64 } else { 0u64 }
+    let budget: sanguine.s3.ByteBudget = sanguine.s3.ByteBudget { limit: 40u64 }
+    let asm: sanguine.s3.ChunkAssembly = sanguine.s3.ChunkAssembly.new()
+    let running: Vec<UpJob> = []
+    let confirmed: Vec<(u64, u64, str)> = [] // (ordinal, confirmed_ns, digest)
+    let sent: u64 = 0u64
+    let next_chunk_ns: u64 = now_ns
+    let last_done: Option<u64> = .None
+
+    let committed: Option<Vec<sanguine.s3.ChunkRef>> = .None
+    for tick in 0u64..4_000u64 {
+        now_ns += UP_TICK_NS
+        // Peers: brief outages and a GC cycle every 500 ms, independent of the upload.
+        for i in 0u64..peers.len() {
+            if xorshift64_next(mut rng) % 200u64 == 0u64 {
+                peers[i].unreachable_until_ns = now_ns + (xorshift64_next(mut rng) % 5u64) * 500_000_000u64
+            }
+            if tick % 10u64 == i { up_gc_cycle(mut peers[i], now_ns, mut st.swept) }
+        }
+
+        // Finished jobs, in whatever order their latency gives.
+        let still: Vec<UpJob> = []
+        for j in std.mem.replace<Vec<UpJob>>(mut running, []) {
+            if j.done_ns > now_ns {
+                still.push(j.clone())
+                continue
+            }
+            budget.release(j.charge)
+            if j.fails {
+                asm.complete(j.ordinal, .Err(.ServiceUnavailable))
+                continue
+            }
+            for i in 0u64..peers.len() { peers[i].recent_ns.insert(j.digest.clone(), now_ns) }
+            if last_done is .Some(prev) {
+                if j.ordinal < prev { st.out_of_order += 1u64 }
+            }
+            last_done = .Some(j.ordinal)
+            confirmed.push((j.ordinal, j.started_ns, j.digest.clone()))
+            asm.complete(j.ordinal, .Ok(sanguine.s3.ChunkRef { digest: j.digest.clone(), size: j.ordinal + 1u64, ec: .None }))
+        }
+        running = move still
+
+        // Renewal, as the coordinator does between chunks and before the commit.
+        let held: Vec<(u64, u64, str)> = []
+        for (ord, since, d) in confirmed {
+            let next_since: u64 = since
+            if rules.renew_remote_pins && sanguine.s3.remote_pin_renewal_due(since, now_ns, UP_GRACE_NS) {
+                let reached: bool = true
+                for i in 0u64..peers.len() {
+                    if peers[i].unreachable_until_ns > now_ns {
+                        reached = false
+                    } else if peers[i].recent_ns.contains(d) {
+                        peers[i].recent_ns.insert(d.clone(), now_ns)
+                    } else {
+                        asm.fail_with(.ServiceUnavailable)
+                    }
+                }
+                if reached {
+                    next_since = now_ns
+                    st.renewals += 1u64
+                }
+            }
+            held.push((ord, next_since, d.clone()))
+        }
+        confirmed = move held
+
+        if sent == chunks || asm.has_failed() {
+            if !running.is_empty() {
+                continue
+            }
+            if asm.finish() is .Ok(refs) {
+                let covered: bool = true
+                for (_, since, _) in confirmed {
+                    if rules.renew_remote_pins && !sanguine.s3.remote_pin_covers_commit(since, now_ns, UP_GRACE_NS) {
+                        covered = false
+                    }
+                }
+                if covered { committed = .Some(refs.clone()) }
+            }
+            break
+        }
+        // The client delivers the next chunk; admission may hold it back.
+        if now_ns >= next_chunk_ns && running.len() < UP_DEPTH {
+            let charge: u64 = 5u64 + xorshift64_next(mut rng) % 20u64
+            if budget.try_admit(charge) {
+                if budget.used > budget.limit && !running.is_empty() {
+                    return .Some("budget exceeded with ${running.len()} jobs running")
+                }
+                let ord: u64 = asm.open_slot()
+                running.push(UpJob {
+                    ordinal: ord,
+                    digest: "chunk-$seed-$ord",
+                    charge,
+                    done_ns: now_ns + (1u64 + xorshift64_next(mut rng) % 12u64) * UP_TICK_NS,
+                    fails: xorshift64_next(mut rng) % 100u64 < fail_pct,
+                    started_ns: now_ns,
+                })
+                sent += 1u64
+                next_chunk_ns = now_ns + client_gap_ns
+            }
+        }
+    }
+    if budget.used != 0u64 {
+        return .Some("budget leaked ${budget.used} bytes")
+    }
+    let .Some(refs) = committed else {
+        // A refused upload leaves only orphans, and the peers' GC reclaims every one of them.
+        st.refused += 1u64
+        for i in 0u64..peers.len() {
+            for step in 1u64..40u64 {
+                up_gc_cycle(mut peers[i], now_ns + step * 500_000_000u64, mut st.swept)
+            }
+            if !peers[i].recent_ns.is_empty() {
+                return .Some("peer $i never collected ${peers[i].recent_ns.len()} orphan chunks")
+            }
+        }
+        return .None
+    }
+    st.committed += 1u64
+    if refs.len() != chunks {
+        return .Some("committed ${refs.len()} of $chunks chunks")
+    }
+    // The reference reaches each peer up to a third of the grace window later. GC keeps running.
+    for i in 0u64..peers.len() {
+        let lag_ns: u64 = xorshift64_next(mut rng) % (UP_GRACE_NS / 3u64)
+        for step in 0u64..8u64 {
+            up_gc_cycle(mut peers[i], now_ns + lag_ns * step / 8u64, mut st.swept)
+        }
+        for r in refs { let _ = peers[i].live.insert(r.digest.clone()) }
+        for step in 1u64..40u64 {
+            up_gc_cycle(mut peers[i], now_ns + lag_ns + step * 500_000_000u64, mut st.swept)
+        }
+    }
+    for pos in 0u64..refs.len() {
+        if refs[pos].digest != "chunk-$seed-$pos" || refs[pos].size != pos + 1u64 {
+            return .Some("chunk $pos of the object is ${refs[pos].digest}")
+        }
+        for i in 0u64..peers.len() {
+            if !peers[i].recent_ns.contains(refs[pos].digest) {
+                return .Some("peer $i collected chunk $pos of a committed object")
+            }
+        }
+    }
+    .None
+}
+
+test "DST: long uploads keep every remote chunk alive through peer GC until the metadata commits" {
+    let st: UpStats = UpStats {}
+    for seed in 1u64..400u64 {
+        let violation: Option<str> = up_run_remote(seed, UpRules {}, mut st)
+        assert violation == .None
+    }
+    // Non-vacuous: slow uploads outlived the grace window, jobs finished out of order, some failed.
+    assert st.committed > 150u64
+    assert st.refused > 10u64
+    assert st.renewals > 100u64
+    assert st.swept > 20u64
+    assert st.out_of_order > 100u64
+}
+
+test "DST has teeth: without pin renewal a peer collects chunks of an upload that later commits" {
+    let st: UpStats = UpStats {}
+    let caught: bool = for seed in 1u64..400u64 {
+        if up_run_remote(seed, UpRules { renew_remote_pins: false }, mut st) is .Some(why) {
+            assert why.contains("collected chunk")
+            break true
+        }
+    } else {
+        false
+    }
+    assert caught
+}
+
+// One 2+2 stripe per chunk on four local drives. Drives fault and return wiped while later chunks are
+// still arriving. A committed stripe must still have at least two shards on real media.
+priv fn up_run_drives(seed: u64, rules: UpRules, mut st: UpStats) -> Option<str> needs { std.sys.Fs } {
+    let rng: u64 = seed * 2u64 + 1u64
+    let pool: sanguine.store.Drives = sanguine.store.Drives.open(["/u$seed/a", "/u$seed/b", "/u$seed/c", "/u$seed/d"])
+    let media: Vec<Set<str>> = [Set.new(), Set.new(), Set.new(), Set.new()]
+    let stripes: Vec<Vec<sanguine.store.DriveAck>> = []
+    let chunks: u64 = 2u64 + xorshift64_next(mut rng) % 10u64
+    let refused: bool = false
+    for c in 0u64..chunks {
+        let before: Vec<Option<u64>> = []
+        for d in 0u64..4u64 { before.push(pool.healthy_epoch(d)) }
+        // A fault may land before, during (after `before` was read) or after this chunk's writes.
+        for d in 0u64..4u64 {
+            let r: u64 = xorshift64_next(mut rng) % 100u64
+            if r < 4u64 && pool.healthy_epoch(d).is_some() {
+                let _ = pool.mark_drive_offline(d, c, "sim EIO")
+                media[d] = Set.new()
+                st.drive_losses += 1u64
+            } else if r < 20u64 && pool.healthy_epoch(d).is_none() {
+                let _ = pool.mark_drive_healthy(d)
+            }
+        }
+        let acks: Vec<sanguine.store.DriveAck> = []
+        for d in 0u64..4u64 {
+            if before[d] is .Some(epoch) {
+                let unchanged: bool = pool.healthy_epoch(d) == .Some(epoch)
+                if unchanged || !rules.check_drive_epochs {
+                    if pool.healthy_epoch(d).is_some() { let _ = media[d].insert("s$c") }
+                    acks.push(sanguine.store.DriveAck { drive_idx: d, epoch: pool.drives[d].state_epoch })
+                }
+            }
+        }
+        if pool.count_live_acks(acks) < 2u64 {
+            refused = true
+            break
+        }
+        stripes.push(move acks)
+    }
+    if !refused {
+        for acks in stripes {
+            let live: u64 = if rules.check_drive_epochs {
+                pool.count_live_acks(acks)
+            } else {
+                acks.len()
+            }
+            if live < 2u64 { refused = true }
+        }
+    }
+    if refused {
+        st.refused += 1u64
+        return .None
+    }
+    st.committed += 1u64
+    for c in 0u64..stripes.len() {
+        let holders: u64 = 0u64
+        for d in 0u64..4u64 {
+            if media[d].contains("s$c") { holders += 1u64 }
+        }
+        if holders < 2u64 {
+            return .Some("committed stripe $c survives on only $holders drives")
+        }
+    }
+    .None
+}
+
+test "DST: an upload never commits a stripe whose drives were lost or wiped since the write" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        let st: UpStats = UpStats {}
+        for seed in 1u64..250u64 {
+            let violation: Option<str> = up_run_drives(seed, UpRules {}, mut st)
+            assert violation == .None
+        }
+        assert st.committed > 80u64
+        assert st.refused > 10u64
+        assert st.drive_losses > 40u64
+
+        let caught: bool = for seed in 1u64..250u64 {
+            if up_run_drives(seed + 10_000u64, UpRules { check_drive_epochs: false }, mut st).is_some() {
+                break true
+            }
+        } else {
+            false
+        }
+        assert caught
+    }
+}
+
+test "chunk assembly refuses missing, duplicate, unknown and failed slots and keeps the first error" {
+    let chunk: sanguine.s3.ChunkRef = sanguine.s3.ChunkRef { digest: "d", size: 1u64, ec: .None }
+    let empty: sanguine.s3.ChunkAssembly = sanguine.s3.ChunkAssembly.new()
+    assert empty.finish() == .Ok([])
+
+    let missing: sanguine.s3.ChunkAssembly = sanguine.s3.ChunkAssembly.new()
+    let a: u64 = missing.open_slot()
+    let _ = missing.open_slot()
+    missing.complete(a, .Ok(chunk.clone()))
+    assert !missing.has_failed()
+    assert missing.finish().is_err()
+
+    let duplicate: sanguine.s3.ChunkAssembly = sanguine.s3.ChunkAssembly.new()
+    let s: u64 = duplicate.open_slot()
+    duplicate.complete(s, .Ok(chunk.clone()))
+    duplicate.complete(s, .Ok(chunk.clone()))
+    assert duplicate.finish().is_err()
+
+    let unknown: sanguine.s3.ChunkAssembly = sanguine.s3.ChunkAssembly.new()
+    unknown.complete(3u64, .Ok(chunk.clone()))
+    assert unknown.finish().is_err()
+
+    let failed: sanguine.s3.ChunkAssembly = sanguine.s3.ChunkAssembly.new()
+    let f: u64 = failed.open_slot()
+    failed.fail_with(.EntityTooLarge)
+    failed.complete(f, .Err(.ServiceUnavailable))
+    assert failed.finish() == .Err(.EntityTooLarge)
+}
+
+test "byte budget admits one oversized request alone and never overcommits otherwise" {
+    let b: sanguine.s3.ByteBudget = sanguine.s3.ByteBudget { limit: 10u64 }
+    assert b.try_admit(25u64)
+    assert !b.try_admit(1u64)
+    b.release(25u64)
+    assert b.used == 0u64
+    assert b.try_admit(6u64)
+    assert !b.try_admit(5u64)
+    assert b.try_admit(4u64)
+    assert !b.try_admit(1u64)
+    b.release(6u64)
+    b.release(4u64)
+    assert b.used == 0u64
+}

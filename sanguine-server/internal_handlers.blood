@@ -190,6 +190,78 @@ priv fn maybe_forward_to_leader(
     s3_err_response(.ServiceUnavailable, resource, req_id, is_head)
 }
 
+// Stores a blob or shard sent by a peer. `framed` holds `PACK_FRAME_HEADER_BYTES` reserved bytes and
+// then the body, whose SHA-256 is `body_hash`.
+priv fn store_peer_blob(
+    h: RaftHandle,
+    blobs_dir: str,
+    digest: str,
+    body_hash: str,
+    move framed: std.bytes.Bytes,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    if body_hash != digest {
+        // Malformed address or bytes that do not hash to it: nothing is stored.
+        return http.Response.empty(400u16)
+    }
+    if !pin_write_digest(h.pins, digest, std.sys.Clock.now()) {
+        return http.Response.empty(503u16)
+    }
+    defer { unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
+    let payload_len: u64 = framed.len() - sanguine.store.PACK_FRAME_HEADER_BYTES
+    try {
+        if payload_len <= sanguine.store.PACK_MAX_BLOB_BYTES {
+            let _ = pack_store_sealed(h.pack, blobs_dir, digest, sanguine.store.seal_pack_put_frame(digest, move framed))?
+        } else {
+            let body: [u8] = framed.view_range(sanguine.store.PACK_FRAME_HEADER_BYTES, framed.len())
+            let _ = pack_put_blob_prehashed(h.pack, blobs_dir, digest, "", body)?
+        }
+        http.Response.empty(200u16)
+    } catch {
+        err => {
+            let _ = err
+            http.Response.empty(500u16)
+        },
+    }
+}
+
+// `PUT /_internal/blob/{digest}` read straight from the socket into a pack frame buffer, so a peer's
+// 4 MiB chunk is held once instead of once per layer. Returns whether the connection may be reused.
+priv fn handle_internal_blob_put(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    fd: std.os.Fd,
+    req: http.Request,
+    prefix: [u8],
+    keep_alive: bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let poller_opt: Option<std.sys.Poller> = .None
+    defer { close_opt_poller(mut poller_opt) }
+    let body_len: u64 = req.head.content_length
+    let framed: std.bytes.Bytes = sanguine.store.new_pack_frame_buffer(body_len)
+    framed.push_bytes(prefix[0u64..std.num.min<u64>(prefix.len(), body_len)])
+    let full: u64 = sanguine.store.PACK_FRAME_HEADER_BYTES + body_len
+    while framed.len() < full {
+        match stream_recv_some(fd, mut poller_opt, mut framed, std.num.min<u64>(STREAM_IO_CHUNK_BYTES, full - framed.len()), h.shutdown) {
+            .Ok(0u64) => return false,
+            .Ok(_) => (),
+            .Err(_) => return false,
+        }
+    }
+    // One SHA-256 pass serves both the request MAC and the content-address check.
+    let body_hash: str = sanguine.checksum.sha256_hex(framed.view_range(sanguine.store.PACK_FRAME_HEADER_BYTES, full))
+    let target: str = std.bytes.to_str(req.path()) ?? ""
+    let resp: http.Response = match verify_internal_rpc_auth_prehashed(meta.creds.secret_key, http.Method.Put, target, req, body_hash) {
+        .Some(tok) => sign_forwarded_http_response(
+            meta.creds.secret_key,
+            tok,
+            false,
+            store_peer_blob(h, meta.blobs_dir, req.param(0u64) ?? "", body_hash, move framed),
+        ),
+        .None => http.Response.empty(403u16),
+    }
+    write_http_response_to_fd(fd, mut poller_opt, resp, false, keep_alive, h.shutdown) && keep_alive
+}
+
 priv fn handle_internal_blob_route(
     h: RaftHandle,
     blobs_dir: str,
@@ -200,30 +272,18 @@ priv fn handle_internal_blob_route(
     let target_path: str = std.bytes.to_str(req.path()) ?? ""
     let target_query: str = std.bytes.to_str(req.query()) ?? ""
     let auth_target: str = if target_query.is_empty() { target_path.clone() } else { "$target_path?$target_query" }
-    let .Some(req_tok) = verify_internal_rpc_auth_tok(meta.creds.secret_key, req.method(), auth_target, req) else {
+    // One SHA-256 pass serves both the request MAC and, for a PUT, the content-address check.
+    let body_hash: str = sanguine.checksum.sha256_hex(req.body_bytes())
+    let .Some(req_tok) = verify_internal_rpc_auth_prehashed(meta.creds.secret_key, req.method(), auth_target, req, body_hash) else {
         return http.Response.empty(403u16)
     }
     let is_head: bool = req.method() == http.Method.Head
 
     let resp: http.Response = if rid == ROUTE_INTERNAL_BLOB_PUT {
         let digest: str = req.param(0u64) ?? ""
-        let raw_body: [u8] = req.body_bytes()
-        if !pin_write_digest(h.pins, digest, std.sys.Clock.now()) {
-            return sign_forwarded_http_response(meta.creds.secret_key, req_tok, is_head, http.Response.empty(503u16))
-        }
-        defer { unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
-        try {
-            let _ = pack_put_blob_verified(h.pack, blobs_dir, digest, raw_body)?
-            http.Response.empty(200u16)
-        } catch {
-            sanguine.store.Error.InvalidDigest => http.Response.empty(400u16),
-            sanguine.store.Error.DigestMismatch => http.Response.empty(400u16),
-            sanguine.store.Error.Io(_) => http.Response.empty(500u16),
-            sanguine.store.Error.CorruptHardState => http.Response.empty(500u16),
-            sanguine.store.Error.CorruptLog => http.Response.empty(500u16),
-            sanguine.store.Error.BlobNotFound => http.Response.empty(500u16),
-            sanguine.store.Error.CorruptBlob => http.Response.empty(500u16),
-        }
+        let framed: std.bytes.Bytes = sanguine.store.new_pack_frame_buffer(req.body_bytes().len())
+        framed.push_bytes(req.body_bytes())
+        store_peer_blob(h, blobs_dir, digest, body_hash, move framed)
     } else if rid == ROUTE_INTERNAL_BLOB_GET {
         let digest: str = req.param(0u64) ?? ""
         pin_read_digests(h.pins, [digest.clone()])
@@ -257,7 +317,7 @@ priv fn handle_internal_blob_route(
             match parsed_opt {
                 .None => http.Response.empty(400u16),
                 .Some((off, rlen)) => try {
-                    let bytes: Vec<u8> = pack_get_blob_range(h.pack, blobs_dir, digest, off, rlen)?
+                    let bytes: Vec<u8> = pack_get_blob_range(h.pack, blobs_dir, digest, off, rlen)?.into_vec()
                     if bytes.len() != rlen {
                         http.Response.empty(404u16)
                     } else {
@@ -308,6 +368,27 @@ priv fn handle_internal_blob_route(
             if sanguine.checksum.is_valid_digest(d) && !pack_has_blob(h.pack, blobs_dir, d) {
                 out_buf.push_str(d)
                 out_buf.push_byte('\n')
+            }
+        }
+        http.Response.bytes(200u16, std.bytes.Bytes.into_vec(move out_buf))
+            .with_content_type("text/plain")
+    } else if rid == ROUTE_INTERNAL_BLOBS_PIN {
+        // A coordinator still streaming an upload renews the write grace of chunks it already put
+        // here. Pin first: that waits out a sweep in progress, so "present" cannot race a delete.
+        let raw_list: str = std.bytes.to_str(req.body_bytes()) ?? ""
+        let out_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        for line in raw_list.lines() {
+            let d: str = line.trim()
+            if !sanguine.checksum.is_valid_digest(d) {
+                continue
+            }
+            let pinned: bool = pin_write_digest(h.pins, d, std.sys.Clock.now())
+            if !pinned || !pack_has_blob(h.pack, blobs_dir, d) {
+                out_buf.push_str(d)
+                out_buf.push_byte('\n')
+            }
+            if pinned {
+                unpin_write_digest(h.pins, d, std.sys.Clock.now())
             }
         }
         http.Response.bytes(200u16, std.bytes.Bytes.into_vec(move out_buf))

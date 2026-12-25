@@ -11,6 +11,7 @@ Comprehensive, reproducible S3 benchmark suite comparing **Sanguine** (`--releas
 | `scripts/bench/degraded_bench.py` | Live fault-injection & resilience suite: follower `SIGKILL` + degraded EC reconstruction + healing MTTR, leader `SIGKILL` failover MTTR & linearizability, live online `3 -> 4 -> 3` Raft §6 Joint Consensus membership rotation, GC churn reclamation, and 4-drive single-drive loss comparison |
 | `scripts/bench/docker-compose.bench.yml` | Standardized container benchmark topologies with pinned CPU/RAM budgets (`--profile sanguine`, `--profile rustfs`, `--profile minio`) |
 | `sanguine-core/core_bench.blood` | `blood bench` micro-benchmarks for pure `GF(2^8)` Reed-Solomon EC (`2+1`, `4+2` encode/decode), slicing-by-8 `CRC32C`/`CRC64NVME`, streaming `MD5`, and `SHA-256` |
+| `scripts/bench/hw_ceiling_probe.c` | Fail-closed C hardware & OS ceiling probe (RAM memcpy, HW SHA-256/CRC32C/MD5, verified NEON `GF(2^8)`, SigV4 crypto, cold NVMe `F_NOCACHE`/`O_DIRECT`, hot page cache, `F_FULLFSYNC`/`F_BARRIERFSYNC`/`fsync`/`fdatasync` curves, and 2-process loopback TCP) backing [`docs/performance-north-star.md`](../../docs/performance-north-star.md) |
 
 ## Prerequisites
 
@@ -72,6 +73,14 @@ python3 scripts/bench/degraded_bench.py --out /tmp/sanguine-degraded
 
 # 7. Pure Compute Kernel Micro-Benchmarks (RS EC GF(2^8), CRC32C, CRC64NVME, MD5, SHA-256)
 blood bench sanguine-core/core_bench.blood --samples 7 --min-ms 150
+
+# 8. Host Hardware & OS Ceiling Probe
+# macOS arm64:
+clang -O3 -Wall -Wextra -march=armv8.2-a+crc+crypto scripts/bench/hw_ceiling_probe.c -o /tmp/hw_ceiling_probe -lpthread
+/tmp/hw_ceiling_probe /tmp
+# Linux x86_64 (add -march=armv8.2-a+crc on arm64; pass an NVMe filesystem dir for O_DIRECT):
+cc -O3 -Wall -Wextra scripts/bench/hw_ceiling_probe.c -o /tmp/hw_ceiling_probe -lpthread -lcrypto
+/tmp/hw_ceiling_probe /var/tmp
 ```
 
-See [`docs/benchmarks.md`](../../docs/benchmarks.md) for full methodology, S3 benchmarking best practices, durability-parity disclosures, and published results.
+See [`docs/benchmarks.md`](../../docs/benchmarks.md) for full methodology, S3 benchmarking best practices, durability-parity disclosures, and published results, and [`docs/performance-north-star.md`](../../docs/performance-north-star.md) for the OS/hardware performance roofline and zero-shortcut roadmap.

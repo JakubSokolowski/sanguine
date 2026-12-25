@@ -348,6 +348,44 @@ async function postAdminDrives(node: NodeTarget, bodyObj: Record<string, unknown
   return res?.status ?? null;
 }
 
+function isValidAdminDrivesPayload(p: AdminDrivesPayload): boolean {
+  if (
+    !Number.isInteger(p.drives_total) ||
+    p.drives_total < 1 ||
+    !Number.isInteger(p.drives_healthy) ||
+    p.drives_healthy < 0 ||
+    !Number.isInteger(p.drives_offline) ||
+    p.drives_offline < 0 ||
+    p.drives_healthy + p.drives_offline !== p.drives_total ||
+    !Array.isArray(p.drives) ||
+    p.drives.length !== p.drives_total
+  ) {
+    return false;
+  }
+  let healthy = 0;
+  let offline = 0;
+  for (const d of p.drives) {
+    if (
+      !Number.isInteger(d.index) ||
+      d.index < 0 ||
+      typeof d.root_dir !== "string" ||
+      d.root_dir.length === 0 ||
+      !Number.isInteger(d.error_count) ||
+      d.error_count < 0
+    ) {
+      return false;
+    }
+    if (d.status === "healthy") {
+      healthy += 1;
+    } else if (d.status === "offline") {
+      offline += 1;
+    } else {
+      return false;
+    }
+  }
+  return healthy === p.drives_healthy && offline === p.drives_offline;
+}
+
 /**
  * M12.2 Oracle: Multi-disk JBOD pool inspection, per-drive offline fault isolation,
  * failover reads/writes while degraded, and drive recovery via `/_admin/drives`.
@@ -357,17 +395,27 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
   const peer = pickNode(target.index);
   jbodSeq += 1;
 
-  const initial = await fetchAdminDrives(target);
-  if (initial === null) return;
+  let current = await fetchAdminDrives(target);
+  if (current === null) return;
 
-  const shapeOk =
-    initial.drives_total >= 1 &&
-    initial.drives_healthy >= 1 &&
-    Array.isArray(initial.drives) &&
-    initial.drives.length === initial.drives_total;
+  // Under single-volume containers (`DATA_DIRS=/data/disk0,/data/disk1` on `/data`),
+  // a transient `disk_io_error`/`disk_full` can mark all drives offline simultaneously.
+  // Validate response/accounting invariants unconditionally, then probe offline drives
+  // so any already-healed transient fault recovers before the manual isolation check.
+  let shapeOk = isValidAdminDrivesPayload(current);
+  if (shapeOk && current.drives_offline > 0) {
+    const probeStatus = await postAdminDrives(target, { action: "probe" });
+    if (probeStatus === 200) {
+      const afterProbe = await fetchAdminDrives(target);
+      if (afterProbe !== null) {
+        current = afterProbe;
+        shapeOk = isValidAdminDrivesPayload(current);
+      }
+    }
+  }
   savescum.always("m12_jbod_admin_drives_valid", shapeOk, {
     node: target.nodeId,
-    initial,
+    initial: current,
   });
   if (shapeOk) savescum.reachable("m12_jbod_drives_admin_ok");
 
@@ -392,7 +440,7 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
 
   // If multi-drive pool has >=2 healthy drives, isolate drive 1 offline, verify
   // reads & writes continue cleanly without crashing, then restore drive 1 online.
-  if (initial.drives_total >= 2 && initial.drives_healthy >= 2) {
+  if (current.drives_total >= 2 && current.drives_healthy >= 2) {
     const offStatus = await postAdminDrives(target, {
       action: "offline",
       drive_index: 1,
@@ -402,7 +450,11 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
       try {
         const degraded = await fetchAdminDrives(target);
         if (degraded !== null) {
-          const degOk = degraded.drives_offline >= 1 && degraded.drives_healthy >= 1;
+          const drive1 = degraded.drives.find((d) => d.index === 1);
+          const degOk =
+            isValidAdminDrivesPayload(degraded) &&
+            degraded.drives_offline >= 1 &&
+            drive1?.status === "offline";
           savescum.always("m12_jbod_drive_marked_offline", degOk, {
             node: target.nodeId,
             degraded,

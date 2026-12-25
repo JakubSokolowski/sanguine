@@ -5,6 +5,8 @@ priv const MAX_READ_BATCH: u64 = 64u64
 // 100 ms conservative monotonic quorum lease (3x safety margin under election_timeout_min = 300 ms).
 priv const LEADER_LEASE_NS: u64 = 100_000_000u64
 priv const LEASE_MAX_TICK_STALL_NS: u64 = 150_000_000u64
+// Retry interval (in 50 ms Raft ticks) for self-healing a degraded/poisoned DiskMetaStore.
+priv const META_KV_HEAL_INTERVAL_TICKS: u64 = 10u64
 
 priv struct LeaderLeaseTracker {
     round_seq: u64,
@@ -421,13 +423,42 @@ priv fn open_meta_kv_for_group(
     data_dir: str,
     group_id: u64,
     init_s3: sanguine_core.S3State,
+    reset_first: bool = false,
 ) -> Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>> needs { std.sys.Fs, std.sys.Stdio } {
     let kv_dir: str = sanguine_store.meta_kv_dir_for_group(data_dir, group_id)
-    let opened: Option<sanguine_store.DiskMetaStore> = try {
+    if reset_first {
+        sanguine_store.DiskMetaStore.reset_dir(kv_dir)
+    }
+    let needs_reset_retry: bool = false
+    let first_open: Option<sanguine_store.DiskMetaStore> = try {
         .Some(sanguine_store.DiskMetaStore.open(kv_dir)?)
     } catch {
+        sanguine_core.MetaKvError.Corrupt => {
+            std.sys.Stdio.eprintln("sanguine: DiskMetaStore corrupt on open (group=$group_id); resetting derived KV index")
+            needs_reset_retry = true
+            .None
+        },
         err => {
             std.sys.Stdio.eprintln("sanguine: DiskMetaStore open warning (group=$group_id): $err")
+            if !reset_first {
+                needs_reset_retry = true
+            }
+            .None
+        },
+    }
+    let opened: Option<sanguine_store.DiskMetaStore> = match move first_open {
+        .Some(ds) => .Some(move ds),
+        .None => if needs_reset_retry {
+            sanguine_store.DiskMetaStore.reset_dir(kv_dir)
+            try {
+                .Some(sanguine_store.DiskMetaStore.open(kv_dir)?)
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: DiskMetaStore reset open warning (group=$group_id): $err")
+                    .None
+                },
+            }
+        } else {
             .None
         },
     }
@@ -456,80 +487,88 @@ priv fn open_meta_kv_for_group(
     .Some(move kv_box)
 }
 
+// Evaluates `op` via `DiskMetaStore` ONLY when `meta_kv_synced` is true and the store is healthy.
+// Returns `(outcome, kv_failed)` where `kv_failed == true` signals the caller to immediately
+// mark `DiskMetaStore` out-of-sync and close it so future reads fall back to authoritative `S3State`.
 priv fn eval_read_op_with_kv(
     s3: sanguine_core.S3State,
     meta_kv_opt: Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>>,
+    meta_kv_synced: bool,
     op: S3ReadOp,
-) -> S3ReadOutcome needs { std.sys.Fs } {
-    if meta_kv_opt is .Some(kv_box) {
-        let kv_res: Option<S3ReadOutcome> = provide { sanguine_store.DiskMetaKv(kv_box) } {
-            try {
-                match op {
-                    .ListBuckets => .Some(.Buckets(sanguine_core.meta_kv_list_buckets()?)),
-                    .ListObjectsV2 { bucket, opts, .. } => {
-                        match sanguine_core.meta_kv_list_objects_v2(bucket, opts)? {
-                            .Ok(res) => .Some(.ListV2(move res)),
-                            .Err(e) => .Some(.S3Err(e)),
-                        }
+) -> (S3ReadOutcome, bool) needs { std.sys.Fs } {
+    let kv_failed: bool = false
+    if meta_kv_synced {
+        if meta_kv_opt is .Some(kv_box) {
+            let kv_res: Option<S3ReadOutcome> = provide { sanguine_store.DiskMetaKv(kv_box) } {
+                try {
+                    match op {
+                        .ListBuckets => .Some(.Buckets(sanguine_core.meta_kv_list_buckets()?)),
+                        .ListObjectsV2 { bucket, opts, .. } => {
+                            match sanguine_core.meta_kv_list_objects_v2(bucket, opts)? {
+                                .Ok(res) => .Some(.ListV2(move res)),
+                                .Err(e) => .Some(.S3Err(e)),
+                            }
+                        },
+                        .ListObjectVersions { bucket, opts, .. } => {
+                            match sanguine_core.meta_kv_list_object_versions(bucket, opts)? {
+                                .Ok(res) => .Some(.ListVersions(move res)),
+                                .Err(e) => .Some(.S3Err(e)),
+                            }
+                        },
+                        .ListMultipartUploads { bucket, opts, .. } => {
+                            match sanguine_core.meta_kv_list_multipart_uploads(bucket, opts)? {
+                                .Ok(res) => .Some(.ListMultipartUploads(move res)),
+                                .Err(e) => .Some(.S3Err(e)),
+                            }
+                        },
+                        .HeadObject { bucket, key } => {
+                            match sanguine_core.meta_kv_head_object_version(bucket, key, .None)? {
+                                .Ok((meta, _)) => .Some(.Head(move meta)),
+                                .Err(.S3(e)) => .Some(.S3Err(e)),
+                                .Err(.DeleteMarkerCurrent { .. }) => .Some(.S3Err(.NoSuchKey)),
+                                .Err(.DeleteMarkerVersion { .. }) => .Some(.S3Err(.MethodNotAllowed)),
+                            }
+                        },
+                        .HeadObjectVersion { bucket, key, version_id } => {
+                            match sanguine_core.meta_kv_head_object_version(bucket, key, version_id)? {
+                                .Ok((meta, bucket_versioned)) => .Some(.HeadVersion { meta: move meta, bucket_versioned }),
+                                .Err(.S3(e)) => .Some(.S3Err(e)),
+                                .Err(.DeleteMarkerCurrent { version_id: vid }) => .Some(.DeleteMarkerCurrent { version_id: vid }),
+                                .Err(.DeleteMarkerVersion { version_id: vid }) => .Some(.DeleteMarkerVersion { version_id: vid }),
+                            }
+                        },
+                        .GetObjectMeta { bucket, key } => {
+                            match sanguine_core.meta_kv_get_object_version(bucket, key, .None)? {
+                                .Ok((entry, _)) => .Some(.ObjMeta(move entry)),
+                                .Err(.S3(e)) => .Some(.S3Err(e)),
+                                .Err(.DeleteMarkerCurrent { .. }) => .Some(.S3Err(.NoSuchKey)),
+                                .Err(.DeleteMarkerVersion { .. }) => .Some(.S3Err(.MethodNotAllowed)),
+                            }
+                        },
+                        .GetObjectVersionMeta { bucket, key, version_id } => {
+                            match sanguine_core.meta_kv_get_object_version(bucket, key, version_id)? {
+                                .Ok((entry, bucket_versioned)) => .Some(.ObjMetaVersion { entry: move entry, bucket_versioned }),
+                                .Err(.S3(e)) => .Some(.S3Err(e)),
+                                .Err(.DeleteMarkerCurrent { version_id: vid }) => .Some(.DeleteMarkerCurrent { version_id: vid }),
+                                .Err(.DeleteMarkerVersion { version_id: vid }) => .Some(.DeleteMarkerVersion { version_id: vid }),
+                            }
+                        },
+                        _ => .None,
+                    }
+                } catch {
+                    err => {
+                        let _ = err
+                        kv_failed = true
+                        .None
                     },
-                    .ListObjectVersions { bucket, opts, .. } => {
-                        match sanguine_core.meta_kv_list_object_versions(bucket, opts)? {
-                            .Ok(res) => .Some(.ListVersions(move res)),
-                            .Err(e) => .Some(.S3Err(e)),
-                        }
-                    },
-                    .ListMultipartUploads { bucket, opts, .. } => {
-                        match sanguine_core.meta_kv_list_multipart_uploads(bucket, opts)? {
-                            .Ok(res) => .Some(.ListMultipartUploads(move res)),
-                            .Err(e) => .Some(.S3Err(e)),
-                        }
-                    },
-                    .HeadObject { bucket, key } => {
-                        match sanguine_core.meta_kv_head_object_version(bucket, key, .None)? {
-                            .Ok((meta, _)) => .Some(.Head(move meta)),
-                            .Err(.S3(e)) => .Some(.S3Err(e)),
-                            .Err(.DeleteMarkerCurrent { .. }) => .Some(.S3Err(.NoSuchKey)),
-                            .Err(.DeleteMarkerVersion { .. }) => .Some(.S3Err(.MethodNotAllowed)),
-                        }
-                    },
-                    .HeadObjectVersion { bucket, key, version_id } => {
-                        match sanguine_core.meta_kv_head_object_version(bucket, key, version_id)? {
-                            .Ok((meta, bucket_versioned)) => .Some(.HeadVersion { meta: move meta, bucket_versioned }),
-                            .Err(.S3(e)) => .Some(.S3Err(e)),
-                            .Err(.DeleteMarkerCurrent { version_id: vid }) => .Some(.DeleteMarkerCurrent { version_id: vid }),
-                            .Err(.DeleteMarkerVersion { version_id: vid }) => .Some(.DeleteMarkerVersion { version_id: vid }),
-                        }
-                    },
-                    .GetObjectMeta { bucket, key } => {
-                        match sanguine_core.meta_kv_get_object_version(bucket, key, .None)? {
-                            .Ok((entry, _)) => .Some(.ObjMeta(move entry)),
-                            .Err(.S3(e)) => .Some(.S3Err(e)),
-                            .Err(.DeleteMarkerCurrent { .. }) => .Some(.S3Err(.NoSuchKey)),
-                            .Err(.DeleteMarkerVersion { .. }) => .Some(.S3Err(.MethodNotAllowed)),
-                        }
-                    },
-                    .GetObjectVersionMeta { bucket, key, version_id } => {
-                        match sanguine_core.meta_kv_get_object_version(bucket, key, version_id)? {
-                            .Ok((entry, bucket_versioned)) => .Some(.ObjMetaVersion { entry: move entry, bucket_versioned }),
-                            .Err(.S3(e)) => .Some(.S3Err(e)),
-                            .Err(.DeleteMarkerCurrent { version_id: vid }) => .Some(.DeleteMarkerCurrent { version_id: vid }),
-                            .Err(.DeleteMarkerVersion { version_id: vid }) => .Some(.DeleteMarkerVersion { version_id: vid }),
-                        }
-                    },
-                    _ => .None,
                 }
-            } catch {
-                err => {
-                    let _ = err
-                    .None
-                },
+            }
+            if move kv_res is .Some(out) {
+                return (move out, false)
             }
         }
-        if move kv_res is .Some(out) {
-            return move out
-        }
     }
-    eval_read_op(s3, op)
+    (eval_read_op(s3, op), kv_failed)
 }
 
 priv fn spawn_dynamic_group_inner(
@@ -839,6 +878,8 @@ priv linear struct RaftGroupRuntime {
     store: sanguine_store.LocalStore,
     wal_fd: Option<std.os.Fd>,
     meta_kv: Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>>,
+    meta_kv_synced: bool,
+    meta_kv_retry_ticks: u64,
     initial_config: sanguine_raft.ClusterConfig,
     peers_out: Vec<PeerOutbound>,
     meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
@@ -862,6 +903,87 @@ priv linear struct RaftGroupRuntime {
 priv fn RaftGroupRuntime.invalidate_lease(mut rt: RaftGroupRuntime) {
     rt.lease.invalidate()
     set_fast_read_until(rt.fast_read_until_ns, 0u64)
+}
+
+// Immediately marks this group's `DiskMetaStore` out-of-sync and closes it so ALL
+// subsequent `MetaKv` reads and snapshot exports fall back to authoritative `S3State`.
+priv fn RaftGroupRuntime.invalidate_meta_kv(mut rt: RaftGroupRuntime) needs { std.sys.Fs } {
+    rt.meta_kv_synced = false
+    rt.meta_kv_retry_ticks = 0u64
+    if rt.meta_kv is .Some(kv_box) {
+        std.sync.Shared.with_mutex<sanguine_store.DiskMetaStore, ()>(kv_box, { mut ds =>
+            ds.mark_poisoned()
+        })
+    }
+    close_meta_kv(mut rt.meta_kv)
+}
+
+// Re-syncs `DiskMetaStore` from authoritative `S3State`, or attempts clean reopen+sync
+// self-healing if it was previously invalidated. Re-enables `meta_kv_synced` ONLY after
+// a full sync succeeds without error.
+priv fn RaftGroupRuntime.sync_or_heal_meta_kv_from_state(
+    mut rt: RaftGroupRuntime,
+    state: sanguine_core.S3State,
+    context: str,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if rt.meta_kv_synced {
+        if rt.meta_kv is .Some(kv_box) {
+            let kv_ok: bool = provide { sanguine_store.DiskMetaKv(kv_box) } {
+                try {
+                    sanguine_core.meta_kv_sync_from_state(state)?
+                    true
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("sanguine: DiskMetaStore $context sync warning (group=${rt.group_id}): $err")
+                        false
+                    },
+                }
+            }
+            if kv_ok {
+                return
+            }
+            rt.invalidate_meta_kv()
+            return
+        }
+    }
+    close_meta_kv(mut rt.meta_kv)
+    let healed: Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>> =
+        open_meta_kv_for_group(rt.store.data_dir, rt.group_id, state, true)
+    rt.meta_kv_synced = healed.is_some()
+    rt.meta_kv_retry_ticks = 0u64
+    let prev: Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>> =
+        std.mem.replace<Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>>>(mut rt.meta_kv, move healed)
+    if move prev is .Some(kv_box) {
+        std.sync.Shared.release_mutex_with<sanguine_store.DiskMetaStore>(move kv_box, { move ds =>
+            ds.close_quiet()
+        })
+    }
+}
+
+priv fn RaftGroupRuntime.try_heal_meta_kv(mut rt: RaftGroupRuntime) needs { std.sys.Fs, std.sys.Stdio } {
+    if rt.meta_kv_synced && rt.meta_kv.is_some() {
+        return
+    }
+    rt.meta_kv_retry_ticks += 1u64
+    if rt.meta_kv_retry_ticks < META_KV_HEAL_INTERVAL_TICKS {
+        return
+    }
+    rt.meta_kv_retry_ticks = 0u64
+    let cur_s3: sanguine_core.S3State =
+        std.sync.Shared.with_mutex<sanguine_core.S3State, sanguine_core.S3State>(rt.shared_s3, { mut s3_slot =>
+            s3_slot.clone()
+        })
+    close_meta_kv(mut rt.meta_kv)
+    let healed: Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>> =
+        open_meta_kv_for_group(rt.store.data_dir, rt.group_id, cur_s3, true)
+    rt.meta_kv_synced = healed.is_some()
+    let prev: Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>> =
+        std.mem.replace<Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>>>(mut rt.meta_kv, move healed)
+    if move prev is .Some(kv_box) {
+        std.sync.Shared.release_mutex_with<sanguine_store.DiskMetaStore>(move kv_box, { move ds =>
+            ds.close_quiet()
+        })
+    }
 }
 
 priv fn RaftGroupRuntime.sync_fast_read_until(mut rt: RaftGroupRuntime, needs_reopen: bool) {
@@ -1019,9 +1141,11 @@ priv fn RaftGroupRuntime.try_reopen(
                 std.sync.Shared.with_mutex<sanguine_core.S3State, sanguine_core.S3State>(rt.shared_s3, { mut s3_slot =>
                     s3_slot.clone()
                 })
-            close_meta_kv(mut rt.meta_kv)
+            rt.invalidate_meta_kv()
             let next_kv: Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>> =
                 open_meta_kv_for_group(rt.store.data_dir, rt.group_id, kv_init)
+            rt.meta_kv_synced = next_kv.is_some()
+            rt.meta_kv_retry_ticks = 0u64
             let prev_kv: Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>> =
                 std.mem.replace<Option<std.sync.Shared<std.sync.Mutex<sanguine_store.DiskMetaStore>>>>(mut rt.meta_kv, move next_kv)
             if move prev_kv is .Some(kv_box) {
@@ -1049,6 +1173,8 @@ priv fn RaftGroupRuntime.release(move rt: RaftGroupRuntime) needs { std.sys.Fs }
         store: _,
         wal_fd,
         meta_kv,
+        meta_kv_synced: _,
+        meta_kv_retry_ticks: _,
         initial_config: _,
         peers_out,
         meta,
@@ -1201,7 +1327,7 @@ priv fn RaftGroupRuntime.process_step_output(
         } else if rt.owned_range is .Some(rng) {
             new_s3.owned_range = .Some((rng.start_hash, rng.end_hash))
         }
-        if rt.meta_kv is .Some(kv_box) {
+        if rt.meta_kv_synced && rt.meta_kv is .Some(kv_box) {
             let is_ss3k: bool = raw_snap_data.len() >= 4u64
                 && raw_snap_data[0u64] == 0x4bu8
                 && raw_snap_data[1u64] == 0x33u8
@@ -1227,14 +1353,16 @@ priv fn RaftGroupRuntime.process_step_output(
                     true
                 } catch {
                     err => {
-                        std.sys.Stdio.eprintln("sanguine: DiskMetaStore install warning: $err")
+                        std.sys.Stdio.eprintln("sanguine: DiskMetaStore install warning (group=${rt.group_id}): $err")
                         false
                     },
                 }
             }
             if !kv_ok {
-                close_meta_kv(mut rt.meta_kv)
+                rt.invalidate_meta_kv()
             }
+        } else {
+            rt.sync_or_heal_meta_kv_from_state(new_s3, "install")
         }
         std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(rt.shared_s3, { mut s3_slot =>
             s3_slot = move new_s3
@@ -1373,22 +1501,7 @@ priv fn RaftGroupRuntime.process_step_output(
                                 })
                             }
 
-                            if rt.meta_kv is .Some(kv_box) {
-                                let kv_ok: bool = provide { sanguine_store.DiskMetaKv(kv_box) } {
-                                    try {
-                                        sanguine_core.meta_kv_sync_from_state(left_s3)?
-                                        true
-                                    } catch {
-                                        err => {
-                                            std.sys.Stdio.eprintln("sanguine: DiskMetaStore split sync warning: $err")
-                                            false
-                                        },
-                                    }
-                                }
-                                if !kv_ok {
-                                    close_meta_kv(mut rt.meta_kv)
-                                }
-                            }
+                            rt.sync_or_heal_meta_kv_from_state(left_s3, "split")
                             std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(rt.shared_s3, { mut s3_slot =>
                                 s3_slot = move left_s3
                             })
@@ -1411,36 +1524,45 @@ priv fn RaftGroupRuntime.process_step_output(
                         if !in_range {
                             .Some(.EpochMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
                         } else {
-                            let cmd_for_kv: Option<sanguine_core.S3Command> = if rt.meta_kv.is_some() {
+                            let cmd_for_kv: Option<sanguine_core.S3Command> = if rt.meta_kv_synced && rt.meta_kv.is_some() {
                                 .Some(cmd.clone())
                             } else {
                                 .None
                             }
-                            let ares: Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error> =
-                                std.sync.Shared.with_mutex<
-                                    sanguine_core.S3State,
-                                    Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>,
-                                >(rt.shared_s3, { mut s3_ref =>
-                                    let r: Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error> = s3_ref.apply(move cmd)
-                                    if r.is_ok() {
-                                        if rt.meta_kv is .Some(kv_box) {
-                                            if move cmd_for_kv is .Some(kcmd) {
-                                                let _ = provide { sanguine_store.DiskMetaKv(kv_box) } {
-                                                    try {
-                                                        sanguine_core.meta_kv_sync_command_delta(s3_ref, kcmd)?
-                                                        true
-                                                    } catch {
-                                                        err => {
-                                                            std.sys.Stdio.eprintln("sanguine: DiskMetaStore delta warning: $err")
-                                                            false
-                                                        },
-                                                    }
+                            let (ares, kv_delta_failed): (
+                                Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>,
+                                bool,
+                            ) = std.sync.Shared.with_mutex<
+                                sanguine_core.S3State,
+                                (Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error>, bool),
+                            >(rt.shared_s3, { mut s3_ref =>
+                                let r: Result<sanguine_core.S3ApplyResult, sanguine_core.S3Error> = s3_ref.apply(move cmd)
+                                let delta_failed: bool = false
+                                if r.is_ok() && rt.meta_kv_synced {
+                                    if rt.meta_kv is .Some(kv_box) {
+                                        if move cmd_for_kv is .Some(kcmd) {
+                                            let ok: bool = provide { sanguine_store.DiskMetaKv(kv_box) } {
+                                                try {
+                                                    sanguine_core.meta_kv_sync_command_delta(s3_ref, kcmd)?
+                                                    true
+                                                } catch {
+                                                    err => {
+                                                        std.sys.Stdio.eprintln("sanguine: DiskMetaStore delta warning (group=${rt.group_id}): $err")
+                                                        false
+                                                    },
                                                 }
+                                            }
+                                            if !ok {
+                                                delta_failed = true
                                             }
                                         }
                                     }
-                                    move r
-                                })
+                                }
+                                (move r, delta_failed)
+                            })
+                            if kv_delta_failed {
+                                rt.invalidate_meta_kv()
+                            }
                             .Some(.Applied(move ares))
                         }
                     },
@@ -1519,9 +1641,9 @@ priv fn RaftGroupRuntime.process_step_output(
                     let _ = reply.try_send(.EpochMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
                     std.sync.Sink.release<S3ReadOutcome>(move reply)
                 } else {
-                    let (res, pinned): (S3ReadOutcome, Vec<str>) =
-                        std.sync.Shared.with_mutex<sanguine_core.S3State, (S3ReadOutcome, Vec<str>)>(rt.shared_s3, { mut s3_ref =>
-                            let r_out: S3ReadOutcome = eval_read_op_with_kv(s3_ref, rt.meta_kv, op)
+                    let (res, pinned, kv_read_failed): (S3ReadOutcome, Vec<str>, bool) =
+                        std.sync.Shared.with_mutex<sanguine_core.S3State, (S3ReadOutcome, Vec<str>, bool)>(rt.shared_s3, { mut s3_ref =>
+                            let (r_out, kv_err) = eval_read_op_with_kv(s3_ref, rt.meta_kv, rt.meta_kv_synced, op)
                             let digs: Vec<str> = match r_out {
                                 .ObjMeta(entry) => {
                                     let d: Vec<str> = extract_entry_digests(entry)
@@ -1535,8 +1657,11 @@ priv fn RaftGroupRuntime.process_step_output(
                                 },
                                 _ => [],
                             }
-                            (move r_out, move digs)
+                            (move r_out, move digs, kv_err)
                         })
+                    if kv_read_failed {
+                        rt.invalidate_meta_kv()
+                    }
                     let sent_ok: bool = match reply.try_send(move res) {
                         .Ok(_) => true,
                         .Err(_) => false,
@@ -1574,31 +1699,44 @@ priv fn RaftGroupRuntime.process_step_output(
         && rt.raft.applied_index > rt.raft.snapshot_index
         && (rt.raft.applied_index - rt.raft.snapshot_index) >= rt.snapshot_threshold
     {
-        let kv_snap_opt: Option<Vec<u8>> = if rt.meta_kv is .Some(kv_box) {
+        let kv_snap_failed: bool = false
+        let kv_snap_opt: Option<Vec<u8>> = if rt.meta_kv_synced && rt.meta_kv is .Some(kv_box) {
             let exported: Option<Vec<u8>> = provide { sanguine_store.DiskMetaKv(kv_box) } {
                 try {
                     .Some(sanguine_core.meta_kv_export_full_snapshot()?)
                 } catch {
                     err => {
-                        std.sys.Stdio.eprintln("sanguine: DiskMetaStore snapshot export fallback: $err")
+                        std.sys.Stdio.eprintln("sanguine: DiskMetaStore snapshot export fallback (group=${rt.group_id}): $err")
                         .None
                     },
                 }
             }
-            let _ = std.sync.Shared.with_mutex<sanguine_store.DiskMetaStore, bool>(kv_box, { mut ds =>
-                try {
-                    ds.flush()?
-                    true
-                } catch {
-                    err => {
-                        let _ = err
-                        false
-                    },
-                }
-            })
-            move exported
+            let flush_ok: bool = if exported.is_some() {
+                std.sync.Shared.with_mutex<sanguine_store.DiskMetaStore, bool>(kv_box, { mut ds =>
+                    try {
+                        ds.flush()?
+                        true
+                    } catch {
+                        err => {
+                            std.sys.Stdio.eprintln("sanguine: DiskMetaStore flush warning (group=${rt.group_id}): $err")
+                            false
+                        },
+                    }
+                })
+            } else {
+                false
+            }
+            if exported.is_some() && flush_ok {
+                move exported
+            } else {
+                kv_snap_failed = true
+                .None
+            }
         } else {
             .None
+        }
+        if kv_snap_failed {
+            rt.invalidate_meta_kv()
         }
         let snap_bytes: Vec<u8> = match move kv_snap_opt {
             .Some(b) => move b,
@@ -1795,22 +1933,7 @@ priv fn RaftGroupRuntime.apply_seed_snapshot(
     } else if rt.owned_range is .Some(rng) {
         s3.owned_range = .Some((rng.start_hash, rng.end_hash))
     }
-    if rt.meta_kv is .Some(kv_box) {
-        let kv_ok: bool = provide { sanguine_store.DiskMetaKv(kv_box) } {
-            try {
-                sanguine_core.meta_kv_sync_from_state(s3)?
-                true
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("sanguine: DiskMetaStore seed sync warning: $err")
-                    false
-                },
-            }
-        }
-        if !kv_ok {
-            close_meta_kv(mut rt.meta_kv)
-        }
-    }
+    rt.sync_or_heal_meta_kv_from_state(s3, "seed")
     std.sync.Shared.with_mutex<sanguine_core.S3State, ()>(rt.shared_s3, { mut s3_slot =>
         s3_slot = move s3
     })
@@ -1884,6 +2007,7 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         init_rand,
     )
 
+    let meta_kv_synced: bool = meta_kv.is_some()
     let rt: RaftGroupRuntime = RaftGroupRuntime {
         group_id,
         owned_range,
@@ -1897,6 +2021,8 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
         store: move store,
         wal_fd: .None,
         meta_kv: move meta_kv,
+        meta_kv_synced,
+        meta_kv_retry_ticks: 0u64,
         initial_config,
         peers_out: move peers_out,
         meta: move meta,
@@ -2237,6 +2363,7 @@ pub fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.
                     needs_reopen = false
                 }
             } else {
+                rt.try_heal_meta_kv()
                 let r_tick: u64 = xorshift64(mut rt.rng_state)
                 let out: sanguine_raft.StepOutput = rt.raft.tick(r_tick)
                 needs_reopen = rt.process_step_output(move out)

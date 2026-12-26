@@ -756,6 +756,7 @@ def scenario_jbod4_degraded_drive(
             deadline = time.monotonic() + dur_s
             lats: list[float] = []
             ok = corrupt = errs = 0
+            seen: Counter[str] = Counter()
             lock = threading.Lock()
             keys = list(expected_hashes.keys())
 

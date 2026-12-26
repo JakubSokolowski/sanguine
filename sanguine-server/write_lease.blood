@@ -1,0 +1,288 @@
+namespace sanguine.server
+
+// The blobs one request has written, kept safe from garbage collection until the command that
+// references them has committed or can no longer commit. `sanguine-core/blob_lease.blood` explains the
+// protocol; this is the writer's side of it, on this node and on its peers.
+
+pub struct WriteLeases {
+    group_id: u64, // whose log the command goes to
+    // Write pins held on this node: collection waits for them while the request runs.
+    priv pins: Vec<str>,
+    // Smallest fence value this node granted for `pins`.
+    priv local_fence: Option<u64>,
+    priv placements: Vec<ChunkPlacement>,
+    // Before this time `renew` does not ask peers again: one could not be reached.
+    priv retry_ns: u64,
+}
+
+// Pause after a peer did not answer a renewal. A renewal has at least a whole fence period to succeed.
+priv const LEASE_RETRY_NS: u64 = 250_000_000u64
+
+pub fn WriteLeases.new(group_id: u64) -> WriteLeases {
+    WriteLeases { group_id, pins: [], local_fence: .None, placements: [], retry_ns: 0u64 }
+}
+
+priv fn min_fence(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min<u64>(x, y)),
+        (.Some(x), .None) => .Some(x),
+        (.None, y) => y,
+    }
+}
+
+// Pins and leases `digests` on this node. Must come before any deduplication or write of them. On
+// `false` some may be pinned already; `release` lets go of exactly what is held.
+pub fn WriteLeases.pin_local(mut l: WriteLeases, pins: PinShards, digests: Vec<str>, now_ns: u64) -> bool {
+    let .Some(fence) = pins.current_fence(l.group_id) else { return false }
+    l.local_fence = min_fence(l.local_fence, .Some(fence))
+    pin_write_digests(pins, digests, mut l.pins, now_ns, .Some(sanguine.s3.BlobLease { group_id: l.group_id, fence }))
+}
+
+// The lease to ask other holders for: for this group, at the value this node knows.
+pub fn WriteLeases.lease(l: WriteLeases) -> Option<sanguine.s3.BlobLease> {
+    match l.local_fence {
+        .Some(fence) => .Some(sanguine.s3.BlobLease { group_id: l.group_id, fence }),
+        .None => .None,
+    }
+}
+
+pub fn WriteLeases.add_placement(mut l: WriteLeases, move p: ChunkPlacement) {
+    l.placements.push(move p)
+}
+
+pub fn WriteLeases.absorb(mut l: WriteLeases, other: WriteLeases) {
+    for d in other.pins { l.pins.push(d.clone()) }
+    l.local_fence = min_fence(l.local_fence, other.local_fence)
+    for p in other.placements { l.placements.push(p.clone()) }
+}
+
+// Drops the write pins. The leases stay on record at every holder and run out by themselves, so a
+// command whose proposal timed out is still covered if it commits later.
+pub fn WriteLeases.release(l: WriteLeases, pins: PinShards, now_ns: u64) {
+    unpin_write_digests(pins, l.pins, now_ns)
+}
+
+// The fence value the command has to carry: the smallest one any holder granted.
+pub fn WriteLeases.token(l: WriteLeases) -> Option<u64> {
+    let t: Option<u64> = l.local_fence
+    for p in l.placements {
+        for r in p.remote { t = min_fence(t, r.fence) }
+    }
+    t
+}
+
+// Renews what has aged. Cheap when nothing has, so callers run it whenever they are waiting anyway.
+//
+// A lease only needs renewal once the fence has moved past the value it was granted at. Peers that
+// grant no lease (they run an older version) protect a blob for one grace window instead, which is
+// renewed after a third of it. `.Err` when a peer has lost a blob. A peer that cannot be reached
+// leaves its leases as they are, and `secure` or the fence decides whether that is still good enough.
+pub fn WriteLeases.renew(
+    mut l: WriteLeases,
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    all: bool = false,
+) -> Result<(), sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let .Some(fence) = h.pins.current_fence(l.group_id) else { return .Err(.ServiceUnavailable) }
+    if !all {
+        // A holder that is ahead of this node has already seen a later value. With `all` the grants on
+        // record may be for another group, whose values mean nothing here.
+        for p in l.placements {
+            for r in p.remote { fence = std.num.max<u64>(fence, r.fence ?? 0u64) }
+        }
+    }
+    let lease: sanguine.s3.BlobLease = sanguine.s3.BlobLease { group_id: l.group_id, fence }
+    if l.local_fence is .Some(held) && (all || held < fence) {
+        h.pins.regrant(l.pins, lease)
+        l.local_fence = .Some(fence)
+    }
+
+    let now_ns: u64 = std.sys.Clock.now()
+    if now_ns < l.retry_ns && !all {
+        return .Ok(())
+    }
+    let by_peer: Map<u64, Vec<str>> = Map.new()
+    for p in l.placements {
+        for r in p.remote {
+            let due: bool = match r.fence {
+                .Some(granted) => granted < fence,
+                .None => sanguine.s3.remote_pin_renewal_due(r.since_ns, now_ns, meta.gc_grace_ns),
+            }
+            if all || due { by_peer.push_entry(r.peer_id, r.digest.clone()) }
+        }
+    }
+    if by_peer.is_empty() {
+        return .Ok(())
+    }
+    let peers: Vec<PeerInfo> = h.peers_snapshot()
+    for pid in by_peer.keys_view() {
+        if find_peer_info(peers, pid) is .Some(peer) && by_peer.get_view(pid) is .Some(digests) {
+            match renew_leases_on_peer(peer, meta.creds.secret_key, lease, digests, h.shutdown, h.peer_pool) {
+                .Some(ans) => {
+                    if !ans.missing.is_empty() {
+                        return .Err(.ServiceUnavailable)
+                    }
+                    let renewed: Set<str> = Set.new()
+                    for i in 0u64..digests.len() { let _ = renewed.insert(digests[i].clone()) }
+                    for i in 0u64..l.placements.len() {
+                        for j in 0u64..l.placements[i].remote.len() {
+                            let r: RemoteAck = l.placements[i].remote[j].clone()
+                            if r.peer_id == pid && renewed.contains(r.digest) {
+                                l.placements[i].remote[j] = RemoteAck { peer_id: pid, digest: r.digest, fence: ans.fence, since_ns: now_ns }
+                            }
+                        }
+                    }
+                },
+                .None => { l.retry_ns = std.sys.Clock.now() + LEASE_RETRY_NS },
+            }
+        }
+    }
+    .Ok(())
+}
+
+// Final gate before the command is proposed to `group_id`: every lease is for that group and recent,
+// every local copy is on a drive that has stayed healthy since the write.
+//
+// The answer may be stale the moment it is given. That is fine for the leases: the command carries
+// `token()`, and its group refuses it if they ran out meanwhile.
+pub fn WriteLeases.secure(
+    mut l: WriteLeases,
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    group_id: u64,
+) -> Result<(), sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    // After a shard split the key may belong to another group, whose fence is a counter of its own.
+    // Leases for the old group prove nothing there, so every holder has to grant a new one now.
+    let moved: bool = l.group_id != group_id
+    let asked_ns: u64 = std.sys.Clock.now()
+    l.group_id = group_id
+    l.retry_ns = 0u64
+    if l.renew(h, meta, moved) is .Err(err) {
+        return .Err(err)
+    }
+    if moved {
+        for p in l.placements {
+            for r in p.remote {
+                if r.since_ns < asked_ns { return .Err(.ServiceUnavailable) }
+            }
+        }
+    }
+    if l.token() is .Some(token) {
+        if !sanguine.s3.gc_lease_holds(token, h.pins.current_fence(group_id) ?? std.u64.MAX) {
+            return .Err(.ServiceUnavailable)
+        }
+    }
+    let now_ns: u64 = std.sys.Clock.now()
+    for p in l.placements {
+        for r in p.remote {
+            if r.fence.is_none() && !sanguine.s3.remote_pin_covers_commit(r.since_ns, now_ns, meta.gc_grace_ns) {
+                return .Err(.ServiceUnavailable)
+            }
+        }
+    }
+    if !placement_drives_live(h, l.placements) {
+        return .Err(.ServiceUnavailable)
+    }
+    .Ok(())
+}
+
+// Leases blobs that some other object already references, so a new reference can be committed without
+// copying them. Returns `false`, leaving the caller to store the bytes again, unless each digest is
+// held and leased by at least `copies` nodes.
+pub fn WriteLeases.adopt(
+    mut l: WriteLeases,
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    digests: Vec<str>,
+    copies: u64,
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let holders: Vec<u64> = []
+    if !l.pin_local(h.pins, digests, std.sys.Clock.now()) {
+        return false
+    }
+    for d in digests {
+        holders.push(if pack_has_blob(h.pack, meta.blobs_dir, d) { 1u64 } else { 0u64 })
+    }
+    let .Some(lease) = l.lease() else { return false }
+    let placement: ChunkPlacement = ChunkPlacement {}
+    for peer in h.peers_snapshot() {
+        let now_ns: u64 = std.sys.Clock.now()
+        if renew_leases_on_peer(peer, meta.creds.secret_key, lease, digests, h.shutdown, h.peer_pool) is .Some(ans) {
+            for i in 0u64..digests.len() {
+                if !ans.missing.contains(digests[i]) {
+                    holders[i] += 1u64
+                    placement.remote.push(RemoteAck { peer_id: peer.id, digest: digests[i].clone(), fence: ans.fence, since_ns: now_ns })
+                }
+            }
+        }
+    }
+    l.add_placement(move placement)
+    for n in holders {
+        if n < copies { return false }
+    }
+    true
+}
+
+priv fn placement_drives_live(h: RaftHandle, placements: Vec<ChunkPlacement>) -> bool {
+    let .Some(jb) = h.pack.jbod else { return true }
+    std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(jb, { mut pool =>
+        for p in placements {
+            if p.min_live_local > 0u64 {
+                if pool.count_live_acks(p.local) < p.min_live_local { return false }
+            } else {
+                for a in p.local {
+                    if pool.healthy_epoch(a.drive_idx) != .Some(a.epoch) { return false }
+                }
+            }
+        }
+        true
+    })
+}
+
+// Proposes a command that references leased blobs to the group that owns the key, on this node.
+pub fn propose_leased(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    bucket: str,
+    key: str,
+    mut leases: WriteLeases,
+    move cmd: sanguine.s3.Command,
+) -> (u64, ProposeOutcome) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let gid: u64 = leases.group_id
+    let tokened: sanguine.s3.Command = move cmd
+    for _ in 0u64..4u64 {
+        if leases.secure(h, meta, gid) is .Err(err) {
+            return (gid, .Applied(.Err(err)))
+        }
+        tokened = tokened.with_gc_token(leases.token())
+        match h.propose_for(gid, tokened.clone()) {
+            .EpochMismatch { .. } => { gid = h.route_key(bucket, key) },
+            other => return (gid, move other),
+        }
+    }
+    (gid, .Unavailable)
+}
+
+// The same through the group's leader, wherever it is, without forwarding any payload bytes.
+pub fn commit_leased_to_shard(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    bucket: str,
+    key: str,
+    mut leases: WriteLeases,
+    move cmd: sanguine.s3.Command,
+) -> sanguine.shard.CommandReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let tokened: sanguine.s3.Command = move cmd
+    for _ in 0u64..4u64 {
+        let gid: u64 = h.route_key(bucket, key)
+        if leases.secure(h, meta, gid) is .Err(err) {
+            return .S3Err(err)
+        }
+        tokened = tokened.with_gc_token(leases.token())
+        match shard_propose_cmd(h, meta, gid, tokened) {
+            .EpochMismatch { .. } => continue,
+            rep => return move rep,
+        }
+    }
+    .Unavailable
+}

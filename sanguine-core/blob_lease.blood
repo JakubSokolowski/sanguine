@@ -1,0 +1,202 @@
+namespace sanguine.s3
+
+// Write leases: why garbage collection never removes a blob that a later commit references.
+//
+// A blob is durable on several nodes before the command that references it is proposed, and that
+// command may commit much later: the coordinator can stall, the proposal can time out and still be
+// in the log, a new leader can commit it after an election. No timer on the node that holds the blob
+// can tell when it is safe to collect. The order of the Raft log can:
+//
+//   - every group replicates one counter, the GC fence (`State.gc_fence`), which only the command
+//     `AdvanceGcFence` moves, by one;
+//   - a node that stores or renews a blob for a writer of group `g` grants a lease: it records the
+//     fence value `f` of `g` with the blob and tells the writer `f`;
+//   - the writer puts the smallest `f` it was granted into its command as `gc_token`;
+//   - applying the command is refused once the fence has reached `gc_token + 2`;
+//   - the node collects the blob only when it is unreferenced in an applied state whose fence has
+//     reached `f + 2`.
+//
+// Commands applied before that state are visible in it, and every later one that relies on the lease
+// is refused, on all replicas alike. Stalls, late commits and clock differences do not matter.
+//
+// The value a node grants is a promise, not an observation, so any value keeps the argument valid. A
+// node that has just joined or lags behind would grant an old one, and the writer's token would run out
+// at once. So the writer sends the value it knows, and the holder grants the higher of the two. It must
+// be a value the log has really reached, because of the rule for restarts below.
+//
+// Leases live in memory. After a restart nobody knows which blobs were leased, so a node first asks
+// the group's log for the current fence, which is at least any value it had granted, and treats
+// every blob without a record as leased at that value (`GcFenceGate`).
+
+// `AdvanceGcFence { expected: GC_FENCE_READ }` never matches, so it only reads the fence through the log.
+pub const GC_FENCE_READ: u64 = std.u64.MAX
+
+// Whether a lease granted at fence value `granted` still holds at `fence`. Refusing commands and
+// collecting blobs both use this one rule, so they can never overlap.
+pub fn gc_lease_holds(granted: u64, fence: u64) -> bool {
+    fence <= granted || fence - granted < 2u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct BlobLease {
+    pub group_id: u64,
+    pub fence: u64,
+}
+
+// The leases one node has granted, by blob.
+pub struct BlobLeases {
+    priv by_digest: Map<str, Vec<BlobLease>>,
+}
+
+pub fn BlobLeases.new() -> BlobLeases {
+    BlobLeases { by_digest: Map.new() }
+}
+
+pub fn BlobLeases.len(l: BlobLeases) -> u64 {
+    l.by_digest.len()
+}
+
+// Records a lease. A renewal keeps the higher fence value of the two.
+pub fn BlobLeases.grant(mut l: BlobLeases, digest: str, lease: BlobLease) {
+    let held: Vec<BlobLease> = l.by_digest.remove(digest) ?? []
+    let known: bool = for h in mut held {
+        if h.group_id == lease.group_id {
+            h.fence = std.num.max<u64>(h.fence, lease.fence)
+            break true
+        }
+    } else {
+        false
+    }
+    if !known { held.push(lease) }
+    l.by_digest.insert(digest.clone(), move held)
+}
+
+// Whether some writer may still commit a reference to `digest`. `fences` are the values of the
+// applied states whose references were read. A group missing there proves nothing, so its lease holds.
+pub fn BlobLeases.protects(l: BlobLeases, digest: str, fences: Map<u64, u64>) -> bool {
+    let .Some(held) = l.by_digest.get_view(digest) else { return false }
+    for i in 0u64..held.len() {
+        let h: BlobLease = held[i]
+        match fences.lookup(h.group_id) {
+            .Some(f) => { if gc_lease_holds(h.fence, f) { return true } },
+            .None => return true,
+        }
+    }
+    false
+}
+
+// Forgets the leases that have run out and returns the blobs that are still protected.
+pub fn BlobLeases.settle(mut l: BlobLeases, fences: Map<u64, u64>) -> Vec<str> {
+    let held: Vec<str> = []
+    let done: Vec<str> = []
+    for d in l.by_digest.keys_view() {
+        if l.protects(d, fences) { held.push(d.clone()) } else { done.push(d.clone()) }
+    }
+    for d in done { let _ = l.by_digest.remove(d) }
+    held
+}
+
+@derive(Copy)
+priv struct GatedGroup {
+    base: Option<u64>,
+    seen: u64,
+    seen_ns: u64,
+}
+
+// One node's view of its groups' fences: when it may collect blobs it has no lease record for, and
+// when the fences have to move for collection to go on.
+pub struct GcFenceGate {
+    priv groups: Map<u64, GatedGroup>,
+}
+
+pub fn GcFenceGate.new() -> GcFenceGate {
+    GcFenceGate { groups: Map.new() }
+}
+
+// Notes the fence of a group's applied state, read at `now_ns`.
+pub fn GcFenceGate.observe(mut g: GcFenceGate, group_id: u64, fence: u64, now_ns: u64) {
+    match g.groups.remove(group_id) {
+        .Some(prev) => {
+            let moved: bool = fence != prev.seen
+            g.groups.insert(group_id, GatedGroup {
+                base: prev.base,
+                seen: fence,
+                seen_ns: if moved { now_ns } else { prev.seen_ns },
+            })
+        },
+        .None => g.groups.insert(group_id, GatedGroup { base: .None, seen: fence, seen_ns: now_ns }),
+    }
+}
+
+// Records the fence value the group's log returned after this node started.
+pub fn GcFenceGate.set_base(mut g: GcFenceGate, group_id: u64, fence: u64) {
+    if g.groups.remove(group_id) is .Some(prev) {
+        g.groups.insert(group_id, GatedGroup {
+            base: .Some(prev.base ?? fence),
+            seen: prev.seen,
+            seen_ns: prev.seen_ns,
+        })
+    }
+}
+
+pub fn GcFenceGate.needs_base(g: GcFenceGate, group_id: u64) -> bool {
+    match g.groups.get_view(group_id) {
+        .Some(s) => s.base.is_none(),
+        .None => false,
+    }
+}
+
+// Whether blobs without a lease record may be collected: every lease this node may have granted
+// before it started has run out in each of `group_ids`.
+pub fn GcFenceGate.is_open(g: GcFenceGate, group_ids: Vec<u64>) -> bool {
+    for gid in group_ids {
+        let passed: bool = match g.groups.get_view(gid) {
+            .Some(s) => match s.base {
+                .Some(b) => !gc_lease_holds(b, s.seen),
+                .None => false,
+            },
+            .None => false,
+        }
+        if !passed { return false }
+    }
+    true
+}
+
+// The `expected` value of the next `AdvanceGcFence` for the group once its fence has rested for
+// `period_ns`. Every node may ask: the first proposal wins and the others change nothing.
+pub fn GcFenceGate.due_advance(g: GcFenceGate, group_id: u64, now_ns: u64, period_ns: u64) -> Option<u64> {
+    let .Some(s) = g.groups.get_view(group_id) else { return .None }
+    if now_ns >= s.seen_ns && now_ns - s.seen_ns >= period_ns { .Some(s.seen) } else { .None }
+}
+
+// The fence value the command was leased under, for commands that reference blobs written before it.
+pub fn Command.gc_token(cmd: Command) -> Option<u64> {
+    match cmd {
+        .PutObjectRef { gc_token, .. } => gc_token,
+        .PutObjectEc { gc_token, .. } => gc_token,
+        .PutObjectChunked { gc_token, .. } => gc_token,
+        .UploadPartRef { gc_token, .. } => gc_token,
+        .UploadPartEc { gc_token, .. } => gc_token,
+        .UploadPartChunked { gc_token, .. } => gc_token,
+        _ => .None,
+    }
+}
+
+// The same command under another token. Commands that reference no fresh blob are returned as they are.
+pub fn Command.with_gc_token(move cmd: Command, gc_token: Option<u64>) -> Command {
+    match move cmd {
+        .PutObjectRef { bucket, key, digest, size, etag, content_type, last_modified_s, cond, tags, metadata, checksums, acl, retention, legal_hold, is_copy, gc_token: _ } =>
+            .PutObjectRef { bucket, key, digest, size, etag, content_type, last_modified_s, cond, tags, metadata, checksums, acl, retention, legal_hold, is_copy, gc_token },
+        .PutObjectEc { bucket, key, ec, etag, content_type, last_modified_s, cond, tags, metadata, checksums, acl, retention, legal_hold, is_copy, gc_token: _ } =>
+            .PutObjectEc { bucket, key, ec, etag, content_type, last_modified_s, cond, tags, metadata, checksums, acl, retention, legal_hold, is_copy, gc_token },
+        .PutObjectChunked { bucket, key, chunks, size, etag, content_type, last_modified_s, cond, tags, metadata, checksums, acl, retention, legal_hold, is_copy, gc_token: _ } =>
+            .PutObjectChunked { bucket, key, chunks, size, etag, content_type, last_modified_s, cond, tags, metadata, checksums, acl, retention, legal_hold, is_copy, gc_token },
+        .UploadPartRef { bucket, key, upload_id, part_number, digest, size, etag, last_modified_s, checksums, gc_token: _ } =>
+            .UploadPartRef { bucket, key, upload_id, part_number, digest, size, etag, last_modified_s, checksums, gc_token },
+        .UploadPartEc { bucket, key, upload_id, part_number, ec, etag, last_modified_s, checksums, gc_token: _ } =>
+            .UploadPartEc { bucket, key, upload_id, part_number, ec, etag, last_modified_s, checksums, gc_token },
+        .UploadPartChunked { bucket, key, upload_id, part_number, chunks, size, etag, last_modified_s, checksums, gc_token: _ } =>
+            .UploadPartChunked { bucket, key, upload_id, part_number, chunks, size, etag, last_modified_s, checksums, gc_token },
+        other => other,
+    }
+}

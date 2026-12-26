@@ -50,6 +50,16 @@ priv fn build_signed_extra_headers(
     out
 }
 
+priv fn assert_head_answer(resp_opt: Option<PeerHttpResponse>, status: u16, content_length: Option<str>) {
+    let .Some(resp) = resp_opt else {
+        assert false
+        return
+    }
+    assert resp.status == status
+    assert resp.body.is_empty()
+    assert resp.headers.lookup("content-length") == content_length
+}
+
 test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and recovery" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-srv-")?
@@ -162,6 +172,7 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
             max_forwards: 2u64,
             pack: PackHandle { index: shared_pack_index.share(), tx: pack_tx.share() },
             peer_pool: shared_peer_pool.share(),
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
         }
         let pack_start_box: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> =
             std.sync.Shared.new_mutex<Option<PackWriterStart>>(.Some(PackWriterStart {
@@ -290,7 +301,8 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
             let body: Vec<u8> = std.bytes.of_str("distributed-s3-payload-bytes")
             let body_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move body.clone())
             defer { std.sync.Shared.release<Vec<u8>>(move body_shared) }
-            let bmeta: sanguine.store.BlobMeta = match replicate_blob_quorum_shared(handle.pack, blobs_dir, [], DEFAULT_SECRET_KEY, body_shared, shared_shutdown, shared_peer_pool) {
+            let bleases: WriteLeases = WriteLeases.new(0u64)
+            let bmeta: sanguine.store.BlobMeta = match replicate_blob_quorum_shared(handle.pack, blobs_dir, [], DEFAULT_SECRET_KEY, body_shared, shared_shutdown, shared_peer_pool, mut bleases) {
                 .Ok(m) => m,
                 .Err(_) => {
                     assert false
@@ -366,32 +378,50 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
         let obs: SanguineObs = SanguineObs.new(22u64)?
         defer { obs.release() }
 
-        let (bound, srv_handle) = http.BoundServer.bind(http.ServerConfig {
-            addr: http.LOOPBACK,
-            port: 0u16,
-            config: http.Config { max_body: 33_554_432u64 },
-            drain_ms: 15u64,
-        })?
-        defer { srv_handle.release() }
-        let bound_port: u16 = bound.port()
-
-        let bound_box: std.sync.Shared<std.sync.Mutex<Option<http.BoundServer>>> =
-            std.sync.Shared.new_mutex<Option<http.BoundServer>>(.Some(move bound))
+        // The production front end: one accept reactor plus the streaming worker pool.
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0u16), std.sys.ListenOptions {})?
+        let port_res: Result<u16, std.sys.IoError> = try {
+            std.sys.Net.set_nonblocking(listener, true)?
+            .Ok(std.sys.Net.local_port(listener)?)
+        } catch {
+            err => .Err(err),
+        }
+        let listener_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> =
+            std.sync.Shared.new_mutex<Option<std.os.Fd>>(.Some(move listener))
+        let (work_chans, reactor_sinks, owner_sinks) = new_stream_queues(64u64)
+        let return_ch: std.sync.Channel<ReturnedConn> = std.sync.Channel.new<ReturnedConn>(64u64)
+        let return_tx: std.sync.Sink<ReturnedConn> = return_ch.sink()
+        let work_box: std.sync.Shared<std.sync.Mutex<Option<StreamWorkChannels>>> =
+            std.sync.Shared.new_mutex<Option<StreamWorkChannels>>(.Some(move work_chans))
+        let waker_box: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> =
+            std.sync.Shared.new_mutex<Option<std.sys.Waker>>(.None)
+        let return_box: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<ReturnedConn>>>> =
+            std.sync.Shared.new_mutex<Option<std.sync.Channel<ReturnedConn>>>(.Some(move return_ch))
+        let sinks_box: std.sync.Shared<std.sync.Mutex<Option<StreamReactorStart>>> =
+            std.sync.Shared.new_mutex<Option<StreamReactorStart>>(.Some(move reactor_sinks))
         defer {
-            std.sync.Shared.release_mutex_with<Option<http.BoundServer>>(move bound_box, { move opt =>
-                match move opt {
-                    .Some(b) => b.close(),
-                    .None => (),
+            std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move listener_box, { move opt =>
+                if move opt is .Some(lfd) { std.sys.Net.close_quiet(move lfd) }
+            })
+            std.sync.Shared.release_mutex_with<Option<StreamReactorStart>>(move sinks_box, { move opt =>
+                if move opt is .Some(st) { release_stream_reactor_start(move st) }
+            })
+            close_and_release_stream_reactor_start(move owner_sinks)
+            std.sync.Sink.close<ReturnedConn>(return_tx)
+            std.sync.Sink.release<ReturnedConn>(move return_tx)
+            std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move waker_box, { move opt =>
+                if move opt is .Some(w) { w.release() }
+            })
+            std.sync.Shared.release_mutex_with<Option<StreamWorkChannels>>(move work_box, { move opt =>
+                if move opt is .Some(ch) { close_drain_stream_work_channels(move ch) }
+            })
+            std.sync.Shared.release_mutex_with<Option<std.sync.Channel<ReturnedConn>>>(move return_box, { move opt =>
+                if move opt is .Some(ch) {
+                    std.sync.Channel.close_drain<ReturnedConn>(move ch, { move rc => release_returned_conn(move rc) })
                 }
             })
         }
-
-        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
-            offload: http.OffloadOptions { max_in_flight: 16u64 },
-            workers: 2u64,
-            max_response_bytes: 67_108_864u64,
-        })?
-        defer { pool.release() }
+        let .Ok(bound_port) = port_res else { assert false; return }
 
         let (pack_index, pack_writer_state) = sanguine.store.open_pack_store(blobs_dir)?
         let shared_pack_index: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
@@ -500,6 +530,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 max_forwards: 2u64,
                 pack: PackHandle { index: shared_pack_index.share(), tx: pack_tx.share() },
                 peer_pool: shared_peer_pool.share(),
+                upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
             })
         let pack_start_box: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> =
             std.sync.Shared.new_mutex<Option<PackWriterStart>>(.Some(PackWriterStart {
@@ -571,14 +602,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
             })
         }
 
-        provide {
-            http.SseHub.None,
-            http.Ticker.None,
-            http.PipeLane.None,
-            SanguineWorker(handle_box),
-            SanguineExchange(reactor_box),
-            http.WorkerLane.FromPool(pool),
-        } {
+        {
             scope {
                 let pack_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                     let pb: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> = pack_start_box.share()
@@ -600,9 +624,37 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                     }
                 }
                 let worker_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let p: http.WorkerPool = pool.share()
-                    defer { p.release() }
-                    http.WorkerPool.run(p)
+                    let wb: std.sync.Shared<std.sync.Mutex<Option<StreamWorkChannels>>> = work_box.share()
+                    let hb: std.sync.Shared<std.sync.Mutex<RaftHandle>> = handle_box.share()
+                    let rb: std.sync.Shared<std.sync.Mutex<ReactorHandle>> = reactor_box.share()
+                    let rtx: std.sync.Sink<ReturnedConn> = return_tx.share()
+                    let rwb: std.sync.Shared<std.sync.Mutex<Option<std.sys.Waker>>> = waker_box.share()
+                    let sd: std.sync.Shared<std.sync.Atomic<bool>> = shared_shutdown.share()
+                    defer {
+                        std.sync.Shared.release_mutex_with<Option<StreamWorkChannels>>(move wb, { move opt =>
+                            if move opt is .Some(ch) { close_drain_stream_work_channels(move ch) }
+                        })
+                        std.sync.Shared.release_mutex_with<RaftHandle>(move hb, { move h => h.release() })
+                        std.sync.Shared.release_mutex_with<ReactorHandle>(move rb, { move r => r.release() })
+                        std.sync.Sink.release<ReturnedConn>(move rtx)
+                        std.sync.Shared.release_mutex_with<Option<std.sys.Waker>>(move rwb, { move opt =>
+                            if move opt is .Some(w) { w.release() }
+                        })
+                        std.sync.Shared.release_atomic<bool>(move sd)
+                    }
+                    let chans_opt: Option<StreamWorkChannels> =
+                        std.sync.Shared.with_mutex<Option<StreamWorkChannels>, Option<StreamWorkChannels>>(wb, { mut slot =>
+                            std.mem.replace<Option<StreamWorkChannels>>(mut slot, .None)
+                        })
+                    if move chans_opt is .Some(chans) {
+                        let wh: RaftHandle = std.sync.Shared.with_mutex<RaftHandle, RaftHandle>(hb, { mut r => r.share() })
+                        let wr: ReactorHandle = std.sync.Shared.with_mutex<ReactorHandle, ReactorHandle>(rb, { mut r => r.share() })
+                        defer {
+                            wh.release()
+                            wr.release()
+                        }
+                        run_stream_worker_pool(2u64, 0u64, 0u64, 1u64, wh, wr, move chans, rtx, rwb, sd, 65_536u64, 1_073_741_824u64)
+                    }
                 }
                 let raft_task: std.tasks.Task<(), std.tasks.NoError> = fork {
                     let rb: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> = raft_start_box.share()
@@ -623,34 +675,21 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                         .None => (),
                     }
                 }
+                let srv_failed: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+                defer { std.sync.Shared.release_atomic<bool>(move srv_failed) }
                 let srv_task: std.tasks.Task<(), std.tasks.NoError> = fork {
-                    let bb: std.sync.Shared<std.sync.Mutex<Option<http.BoundServer>>> = bound_box.share()
-                    defer {
-                        std.sync.Shared.release_mutex_with<Option<http.BoundServer>>(move bb, { move opt =>
-                            match move opt {
-                                .Some(b) => b.close(),
-                                .None => (),
-                            }
-                        })
-                    }
-                    let b_opt: Option<http.BoundServer> =
-                        std.sync.Shared.with_mutex<Option<http.BoundServer>, Option<http.BoundServer>>(bb, { mut slot =>
-                            std.mem.replace<Option<http.BoundServer>>(mut slot, .None)
-                        })
-                    match move b_opt {
-                        .Some(b) => {
-                            let _ = try { b.run()?; true } catch {
-                                std.sys.IoError { .. } => false,
-                                http.RouteConflict.Duplicate { .. } => false,
-                                http.RouteConflict.AmbiguousParam { .. } => false,
-                                http.RouteConflict.AmbiguousAffix { .. } => false,
-                                http.RouteConflict.DuplicateRouteId { .. } => false,
-                                http.RouteConflict.InvalidPattern { .. } => false,
-                                http.RouteConflict.BacktrackLimitExceeded { .. } => false,
-                            }
-                        },
-                        .None => (),
-                    }
+                    let fl: std.sync.Shared<std.sync.Atomic<bool>> = srv_failed.share()
+                    defer { std.sync.Shared.release_atomic<bool>(move fl) }
+                    run_srv_reactor_task(
+                        listener_box.share(),
+                        reactor_box.share(),
+                        return_box.share(),
+                        sinks_box.share(),
+                        false,
+                        waker_box.share(),
+                        shared_shutdown.share(),
+                        fl,
+                    )
                 }
 
                 let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
@@ -733,6 +772,57 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 } else {
                     assert false
                 }
+
+                // One keep-alive connection across several worker turns: more requests than one turn
+                // serves, interleaved with a route only the reactor answers, so the connection is
+                // handed back and picked up again without losing or reordering an answer.
+                for i in 0u64..40u64 {
+                    if i % 7u64 == 3u64 {
+                        let r_mid = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/healthz", "", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
+                        assert r_mid is .Some(PeerHttpResponse { status: 200u16, .. })
+                    }
+                    let r_turn = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Head, "/e2e-bucket/obj.bin", head_hdrs, [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
+                    assert_head_answer(r_turn, 200u16, .Some("42"))
+                }
+
+                check_pipelined_upload(bound_port, host_hdr, now_s)
+                check_raft_rpc_beside_stuck_uploads(bound_port, host_hdr, now_s)
+
+                // `HEAD` lengths come from metadata alone: sizes above the old 64 MiB placeholder cap
+                // are exact, and no blob needs to exist for these synthetic objects.
+                let chunk_dig: str = sanguine.checksum.sha256_hex(b"synthetic chunk")
+                let huge_len: u64 = 5_368_709_123u64 // just above 5 GiB
+                let hb_h: RaftHandle = std.sync.Shared.with_mutex<RaftHandle, RaftHandle>(handle_box, { mut r => r.share() })
+                defer { hb_h.release() }
+                check_uploads_with_inline_forks(hb_h)
+                check_leases_after_a_shard_move(hb_h)
+                check_granted_fences(hb_h)
+                let (_, huge_out) = hb_h.propose_for_key("e2e-bucket", "huge.bin", 0u64, .PutObjectChunked {
+                    bucket: "e2e-bucket",
+                    key: "huge.bin",
+                    chunks: [sanguine.s3.ChunkRef { digest: chunk_dig.clone(), size: huge_len, ec: .None }],
+                    size: huge_len,
+                    etag: "\"0123456789abcdef0123456789abcdef\"",
+                    content_type: "application/octet-stream",
+                    last_modified_s: now_s,
+                    cond: sanguine.s3.WritePreconditions {},
+                })
+                assert huge_out is .Applied(.Ok(_))
+                let huge_hdrs: str = build_signed_extra_headers(http.Method.Head, "/e2e-bucket/huge.bin", "", host_hdr, "", [], now_s)
+                let r_huge = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Head, "/e2e-bucket/huge.bin", huge_hdrs, [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
+                assert_head_answer(r_huge, 200u16, .Some("5368709123"))
+                let r_huge_304 = peer_http_exchange_with_ip(
+                    "127.0.0.1", .None, bound_port, http.Method.Head, "/e2e-bucket/huge.bin",
+                    build_signed_extra_headers(http.Method.Head, "/e2e-bucket/huge.bin", "", host_hdr, "If-None-Match: \"0123456789abcdef0123456789abcdef\"\r\n", [], now_s),
+                    [], 500u64, 2000u64, shared_shutdown, shared_peer_pool,
+                )
+                assert_head_answer(r_huge_304, 304u16, .None)
+                let r_head_404 = peer_http_exchange_with_ip(
+                    "127.0.0.1", .None, bound_port, http.Method.Head, "/e2e-bucket/absent.bin",
+                    build_signed_extra_headers(http.Method.Head, "/e2e-bucket/absent.bin", "", host_hdr, "", [], now_s),
+                    [], 500u64, 2000u64, shared_shutdown, shared_peer_pool,
+                )
+                assert_head_answer(r_head_404, 404u16, .Some("0"))
 
                 let creds: sanguine.auth.SigV4Credentials = sanguine.auth.SigV4Credentials {
                     access_key: DEFAULT_ACCESS_KEY,
@@ -837,7 +927,8 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 } else {
                     assert false
                 }
-                let big_dig: str = sanguine.checksum.sha256_hex(big_body.view_of())
+                // `large.bin` above the 64 KiB chunk size is stored as chunks; `obj.bin` is one blob.
+                let big_dig: str = sanguine.checksum.sha256_hex(payload.view_of())
                 let absent_dig: str = sanguine.checksum.sha256_hex(std.bytes.of_str("definitely-absent-blob").view_of())
                 let probe_body: Vec<u8> = std.bytes.of_str("$big_dig\n$absent_dig\n")
                 // Unauthenticated internal RPCs must be rejected with 403.
@@ -847,6 +938,18 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 assert r_raft_unauth is .Some(PeerHttpResponse { status: 403u16, .. })
                 let r_blob_unauth = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/_internal/blob/$big_dig", "", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert r_blob_unauth is .Some(PeerHttpResponse { status: 403u16, .. })
+
+                let r_pin_unauth = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Post, "/_internal/blobs/pin", "Content-Type: text/plain\r\n", probe_body.view_of(), 500u64, 2000u64, shared_shutdown, shared_peer_pool)
+                assert r_pin_unauth is .Some(PeerHttpResponse { status: 403u16, .. })
+                // A renewal reports exactly the digests this node cannot protect.
+                let pin_hdrs: str = sign_internal_rpc_headers(DEFAULT_SECRET_KEY, http.Method.Post, "/_internal/blobs/pin", probe_body.view_of(), "Content-Type: text/plain\r\n")
+                let r_pin = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Post, "/_internal/blobs/pin", pin_hdrs, probe_body.view_of(), 500u64, 2000u64, shared_shutdown, shared_peer_pool)
+                if r_pin is .Some(resp) {
+                    assert resp.status == 200u16
+                    assert (std.bytes.to_str(resp.body.view_of()) ?? "").trim() == absent_dig
+                } else {
+                    assert false
+                }
 
                 let miss_hdrs: str = sign_internal_rpc_headers(DEFAULT_SECRET_KEY, http.Method.Post, "/_internal/blobs/missing", probe_body.view_of(), "Content-Type: text/plain\r\n")
                 let r_miss = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Post, "/_internal/blobs/missing", miss_hdrs, probe_body.view_of(), 500u64, 2000u64, shared_shutdown, shared_peer_pool)
@@ -913,8 +1016,6 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 let aborted = peer_http_exchange_with_ip("127.0.0.1", .None, bound_port, http.Method.Get, "/healthz", "", [], 500u64, 2000u64, shared_shutdown, shared_peer_pool)
                 assert aborted.is_none()
 
-                srv_handle.shutdown()
-                pool.close()
                 match tx.try_send(.Shutdown) {
                     .Ok(_) => (),
                     .Err(.Full { item }) => release_raft_event(move item),
@@ -1082,6 +1183,7 @@ test "Multi-Raft 4-group epoch-1 registry exposes gid 0..3 for routing, snapshot
             max_forwards: 2u64,
             pack: PackHandle { index: shared_pack_index.share(), tx: pack_tx.share() },
             peer_pool: shared_peer_pool.share(),
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
         }
         defer {
             handle.release()
@@ -1230,6 +1332,51 @@ test "verify_signed_peer_response catches 1-bit corruption in ShardCmdReply and 
     assert verify_signed_peer_response(secret, req_tok, false, unsigned_peer).is_none()
 }
 
+priv fn wire_headers_of(resp: http.Response) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    if !resp.content_type.is_empty() {
+        m.insert("content-type", resp.content_type.trim())
+    }
+    for line in resp.headers.split("\r\n") {
+        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+        if colon_opt is .Some(cpos) {
+            m.insert(std.text.ascii_lower_str(line[0u64..cpos].trim()), line[cpos + 1u64..line.len()].trim())
+        }
+    }
+    m
+}
+
+test "forwarded HEAD signs and verifies the true representation length, above 64 MiB too" {
+    let secret: str = DEFAULT_SECRET_KEY
+    let (_, tok) = sign_shard_rpc_headers_with_tok(secret, "/bucket/huge.bin", [])
+    for (status, len) in [(200u16, 0u64), (200u16, 42u64), (200u16, 67_108_865u64), (206u16, 5_368_709_123u64)] {
+        let answer: http.Response = with_head_content_length(http.Response.empty(status), len)
+            .with_content_type("application/octet-stream")
+            .with_header("ETag", "\"abc\"")
+        assert answer.body.is_empty()
+        assert head_content_length(answer) == .Some(len)
+        let signed: http.Response = sign_forwarded_http_response(secret, tok, true, move answer)
+        let wire: Map<str, str> = wire_headers_of(signed)
+        assert wire.lookup("content-length") == .Some("$len")
+        let good: PeerHttpResponse = PeerHttpResponse { status, headers: wire.clone(), body: [] }
+        assert verify_signed_peer_response(secret, tok, true, good) == .Some(len)
+
+        // Any change to the length on the wire breaks the response MAC.
+        let forged: Map<str, str> = wire.clone()
+        forged.insert("content-length", "${len + 1u64}")
+        assert verify_signed_peer_response(secret, tok, true, PeerHttpResponse { status, headers: move forged, body: [] }).is_none()
+        let stripped: Map<str, str> = wire.clone()
+        let _ = stripped.remove("content-length")
+        let without: Option<u64> = verify_signed_peer_response(secret, tok, true, PeerHttpResponse { status, headers: move stripped, body: [] })
+        assert if len == 0u64 { without == .Some(0u64) } else { without.is_none() }
+    }
+    // A user cannot smuggle a length through metadata: only the exact header name counts.
+    let sneaky: http.Response = http.Response.empty(200u16)
+        .with_header("x-amz-meta-content-length", "7")
+        .with_header("X-Content-Length", "9")
+    assert head_content_length(sneaky) == .None
+}
+
 test "resolve_initial_owned_range recovers pre-split range on pre-compaction restart and validates scatter expected_range" {
     let sm1: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
     let .Some(r1) = sm1.find_range(1u64) else { assert false; return }
@@ -1360,7 +1507,7 @@ test "sigterm guard start stop and shutdown_requested work cleanly" {
 
 test "local 4-drive JBOD4 EC (2+2) disjoint placement, sub-chunk Range, and 1-drive + 2-drive loss recovery" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-m17-jbod4-ec-")?
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-jbod4-ec-")?
         defer {
             let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
         }
@@ -1479,6 +1626,8 @@ test "local 4-drive JBOD4 EC (2+2) disjoint placement, sub-chunk Range, and 1-dr
             let payload_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(payload.clone())
             defer { std.sync.Shared.release<Vec<u8>>(move payload_shared) }
 
+            pins.publish_fence(0u64, 0u64)
+            let leases: WriteLeases = WriteLeases.new(0u64)
             let .Ok((manifest, _)) = replicate_ec_quorum_shared(
                 pack,
                 1u64,
@@ -1489,6 +1638,7 @@ test "local 4-drive JBOD4 EC (2+2) disjoint placement, sub-chunk Range, and 1-dr
                 2u8,
                 payload_shared,
                 pins,
+                mut leases,
                 shutdown,
                 peer_pool,
             ) else {
@@ -1573,7 +1723,7 @@ test "local 4-drive JBOD4 EC (2+2) disjoint placement, sub-chunk Range, and 1-dr
             let zero_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(zero_payload.clone())
             defer { std.sync.Shared.release<Vec<u8>>(move zero_shared) }
             let .Ok((deg_m, _)) = replicate_ec_quorum_shared(
-                pack, 1u64, primary_blobs, [], "test-secret", 2u8, 2u8, zero_shared, pins, shutdown, peer_pool
+                pack, 1u64, primary_blobs, [], "test-secret", 2u8, 2u8, zero_shared, pins, mut leases, shutdown, peer_pool
             ) else { assert false; return }
             assert deg_m.shard_digests[0u64] == deg_m.shard_digests[2u64]
 
@@ -1708,7 +1858,8 @@ test "RaftGroupRuntime.process_step_output aborts discarded step immediately whe
             shard_epoch: move shard_epoch,
             dyn_shards: move dyn_shards,
             shutdown: move shutdown,
-            lease: LeaderLeaseTracker.new(),
+            lease: sanguine.raft.LeaderLease.new(),
+            propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
             store: move store,
             wal_fd: .None,
             meta_kv: .None,

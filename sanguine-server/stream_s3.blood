@@ -1,6 +1,7 @@
 namespace sanguine.server
 
 priv const STREAM_IO_CHUNK_BYTES: u64 = 262_144u64 // 256 KiB socket read slices
+priv const STREAM_MIN_UPLOAD_BYTES: u64 = 262_144u64 // smaller uploads take the buffered path
 priv const STREAM_IO_TIMEOUT_NS: u64 = 30_000_000_000u64 // 30s per-progress I/O deadline
 
 priv fn stream_send_all2(
@@ -103,6 +104,44 @@ priv fn stream_recv_some(
     }
 }
 
+// Like `stream_recv_some`, but gives up quietly at `until_ns`: `.Ok(.None)` means nothing came by then.
+priv fn stream_recv_until(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    until_ns: u64,
+) -> Result<Option<u64>, bool> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if is_shutdown(shutdown) {
+            return .Err(false)
+        }
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut into, max_bytes)?)
+        } catch {
+            err => .Err(err),
+        }
+        match got {
+            .Ok(n) => return .Ok(.Some(n)),
+            .Err(err) => {
+                if err.kind != .WouldBlock {
+                    return .Err(false)
+                }
+            },
+        }
+        if !poll_fd_ready_lazy(
+            mut poller_opt,
+            fd,
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            until_ns,
+            shutdown,
+        ) {
+            return if std.sys.Clock.now() >= until_ns { .Ok(.None) } else { .Err(false) }
+        }
+    }
+}
+
 priv fn close_opt_poller(mut poller_opt: Option<std.sys.Poller>) needs { std.sys.Poll } {
     let prev: Option<std.sys.Poller> = std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None)
     if move prev is .Some(p) {
@@ -114,7 +153,7 @@ priv fn build_http_response_head_bytes(
     status: u16,
     content_type: str,
     extra_headers: str,
-    content_len: u64,
+    content_len: Option<u64>,
     keep_alive: bool,
 ) -> std.bytes.Bytes needs { std.sys.Clock } {
     let head_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64 + extra_headers.len())
@@ -135,9 +174,12 @@ priv fn build_http_response_head_bytes(
         head_buf.push_str(extra_headers)
     }
     if status != 204u16 && status != 304u16 && status >= 200u16 {
-        head_buf.push_str("Content-Length: ")
-        head_buf.push_u64(content_len)
-        head_buf.push_str("\r\n")
+        // `.None`: a `HEAD` handler already put the exact line into `extra_headers`.
+        if content_len is .Some(cl) {
+            head_buf.push_str("Content-Length: ")
+            head_buf.push_u64(cl)
+            head_buf.push_str("\r\n")
+        }
     }
     if keep_alive {
         head_buf.push_str("Connection: keep-alive\r\n\r\n")
@@ -157,7 +199,7 @@ priv fn write_http_response_head_only(
     keep_alive: bool,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let head_buf: std.bytes.Bytes = build_http_response_head_bytes(status, content_type, extra_headers, content_len, keep_alive)
+    let head_buf: std.bytes.Bytes = build_http_response_head_bytes(status, content_type, extra_headers, .Some(content_len), keep_alive)
     stream_send_all(fd, mut poller_opt, head_buf.view_of(), shutdown)
 }
 
@@ -171,7 +213,7 @@ priv fn write_http_response_head_and_body(
     keep_alive: bool,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let head_buf: std.bytes.Bytes = build_http_response_head_bytes(status, content_type, extra_headers, body.len(), keep_alive)
+    let head_buf: std.bytes.Bytes = build_http_response_head_bytes(status, content_type, extra_headers, .Some(body.len()), keep_alive)
     stream_send_all2(fd, mut poller_opt, head_buf.view_of(), body, shutdown)
 }
 
@@ -192,148 +234,16 @@ priv fn write_http_response_to_fd(
     } else {
         ""
     }
-    let head_buf: std.bytes.Bytes = build_http_response_head_bytes(resp.status, eff_ct, resp.headers, body_bytes.len(), keep_alive)
+    let content_len: Option<u64> = if is_head && head_content_length(resp).is_some() {
+        .None
+    } else {
+        .Some(body_bytes.len())
+    }
+    let head_buf: std.bytes.Bytes = build_http_response_head_bytes(resp.status, eff_ct, resp.headers, content_len, keep_alive)
     if has_rep && !is_head && !body_bytes.is_empty() {
         return stream_send_all2(fd, mut poller_opt, head_buf.view_of(), body_bytes, shutdown)
     }
     stream_send_all(fd, mut poller_opt, head_buf.view_of(), shutdown)
-}
-
-priv fn drain_one_pending_pack(mut pending: Vec<std.sync.Channel<bool>>) -> bool {
-    let old: Vec<std.sync.Channel<bool>> =
-        std.mem.replace<Vec<std.sync.Channel<bool>>>(mut pending, Vec.new_linear<std.sync.Channel<bool>>())
-    let first: Option<std.sync.Channel<bool>> = .None
-    let rest: Vec<std.sync.Channel<bool>> = Vec.new_linear<std.sync.Channel<bool>>()
-    for ch in move old {
-        match move first {
-            .None => { first = .Some(move ch) },
-            .Some(kept) => {
-                first = .Some(move kept)
-                rest.push_linear(move ch)
-            },
-        }
-    }
-    let prev: Vec<std.sync.Channel<bool>> = std.mem.replace<Vec<std.sync.Channel<bool>>>(mut pending, move rest)
-    prev.drain_with { move ch => std.sync.Channel.release<bool>(move ch) }
-    match move first {
-        .Some(ch) => pack_wait_async_put(move ch),
-        .None => true,
-    }
-}
-
-priv fn drain_all_pending_packs(mut pending: Vec<std.sync.Channel<bool>>) -> bool {
-    let old: Vec<std.sync.Channel<bool>> =
-        std.mem.replace<Vec<std.sync.Channel<bool>>>(mut pending, Vec.new_linear<std.sync.Channel<bool>>())
-    let all_ok: bool = true
-    for ch in move old {
-        if !pack_wait_async_put(move ch) {
-            all_ok = false
-        }
-    }
-    all_ok
-}
-
-priv fn store_single_chunk_durable(
-    h: RaftHandle,
-    meta: StaticNodeMeta,
-    move chunk_bytes: Vec<u8>,
-    precomputed_digest: Option<str>,
-    mut pinned_digests: Vec<str>,
-    is_final_chunk: bool,
-    mut staged_dirs: Vec<str>,
-    mut pending_packs: Vec<std.sync.Channel<bool>>,
-) -> Result<sanguine.s3.ChunkRef, sanguine.s3.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
-    let chunk_len: u64 = chunk_bytes.len()
-    // Fast single-node replicated path: 4-deep pipelined async PackStore (1-drive & JBOD drive packs)
-    // or lock-free staged Ordered writes + final Stable barrier.
-    if meta.storage_mode == .Replicated {
-        let peers: Vec<PeerInfo> = h.peers_snapshot()
-        if peers.is_empty() {
-            let digest: str = match precomputed_digest {
-                .Some(d) => d.clone(),
-                .None => sanguine.checksum.sha256_hex(chunk_bytes.view_of()),
-            }
-            if chunk_len <= sanguine.store.PACK_MAX_BLOB_BYTES {
-                while pending_packs.len() >= 4u64 {
-                    if !drain_one_pending_pack(mut pending_packs) {
-                        return .Err(.ServiceUnavailable)
-                    }
-                }
-                // Acquire write pin before pack deduplication/enqueue so a concurrent GC sweep
-                // cannot delete a deduplicated digest right after `.AlreadyPresent`.
-                if !pin_write_digest(h.pins, digest, std.sys.Clock.now()) {
-                    return .Err(.ServiceUnavailable)
-                }
-                pinned_digests.push(digest.clone())
-                match pack_put_blob_async(h.pack, digest, move chunk_bytes) {
-                    .AlreadyPresent => {
-                        return .Ok(sanguine.s3.ChunkRef { digest, size: chunk_len, ec: .None })
-                    },
-                    .Pending(ch) => {
-                        pending_packs.push_linear(move ch)
-                        return .Ok(sanguine.s3.ChunkRef { digest, size: chunk_len, ec: .None })
-                    },
-                    .Fallback(fb_bytes) => {
-                        chunk_bytes = move fb_bytes
-                    },
-                }
-            } else {
-                if !pin_write_digest(h.pins, digest, std.sys.Clock.now()) {
-                    return .Err(.ServiceUnavailable)
-                }
-                pinned_digests.push(digest.clone())
-            }
-            let put_res: Result<sanguine.store.BlobMeta, sanguine.store.Error> = try {
-                if is_final_chunk {
-                    .Ok(pack_put_blob_prehashed(h.pack, meta.blobs_dir, digest, "", chunk_bytes.view_of())?)
-                } else {
-                    .Ok(pack_put_blob_staged(h.pack, meta.blobs_dir, digest, "", chunk_bytes.view_of(), mut staged_dirs)?)
-                }
-            } catch {
-                err => .Err(err),
-            }
-            return match put_res {
-                .Ok(bmeta) => .Ok(sanguine.s3.ChunkRef {
-                    digest: bmeta.digest,
-                    size: bmeta.size,
-                    ec: .None,
-                }),
-                .Err(_) => .Err(.ServiceUnavailable),
-            }
-        }
-    }
-
-    let payload_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move chunk_bytes)
-    defer { std.sync.Shared.release<Vec<u8>>(move payload_shared) }
-    match store_payload_durable(h, meta, payload_shared) {
-        .Ok(.Ec { manifest, .. }) => {
-            let now_ns: u64 = std.sys.Clock.now()
-            for sd in manifest.shard_digests {
-                if !pin_write_digest(h.pins, sd, now_ns) {
-                    return .Err(.ServiceUnavailable)
-                }
-                pinned_digests.push(sd.clone())
-            }
-            .Ok(sanguine.s3.ChunkRef {
-                digest: "",
-                size: chunk_len,
-                ec: .Some(move manifest),
-            })
-        },
-        .Ok(.Replicated { meta: bmeta }) => {
-            let now_ns: u64 = std.sys.Clock.now()
-            if !pin_write_digest(h.pins, bmeta.digest, now_ns) {
-                return .Err(.ServiceUnavailable)
-            }
-            pinned_digests.push(bmeta.digest.clone())
-            .Ok(sanguine.s3.ChunkRef {
-                digest: bmeta.digest,
-                size: bmeta.size,
-                ec: .None,
-            })
-        },
-        .Err(err) => .Err(err),
-    }
 }
 
 priv struct StreamingAuthResult {
@@ -356,11 +266,11 @@ priv fn authenticate_streaming_upload_head(
         })
     }
     let now_s: u64 = wall_epoch_s()
-    let all_hdrs: Vec<(str, str)> = extract_all_headers(req)
-    if !sanguine.auth.has_sigv4_auth(all_hdrs, query_str) {
+    let params: sanguine.auth.SigV4Params = sanguine.auth.SigV4Params.parse(extract_all_headers(req), query_str)
+    if !params.has_auth() {
         return .Ok(StreamingAuthResult { principal: .Anonymous })
     }
-    let ak_opt: Option<str> = sanguine.auth.extract_sigv4_access_key(all_hdrs, query_str)
+    let ak_opt: Option<str> = params.access_key()
     let (principal, sig_creds): (sanguine.auth.Principal, sanguine.auth.SigV4Credentials) = match ak_opt {
         .Some(ak) if std.crypto.ct_eq(std.bytes.of_str(ak).view_of(), std.bytes.of_str(meta.creds.access_key).view_of()) =>
             (.Root { access_key: meta.creds.access_key.clone() }, meta.creds.clone()),
@@ -392,7 +302,7 @@ priv fn authenticate_streaming_upload_head(
         "PUT",
         path_str,
         query_str,
-        all_hdrs,
+        params,
         sig_creds,
         now_s,
         cached_k,
@@ -454,6 +364,14 @@ priv fn should_stream_upload(
     if req.head.chunked || req.head.content_length > chunk_size {
         return true
     }
+    // Medium bodies stream too: they are hashed while they arrive and framed without a copy, and in
+    // a cluster only metadata travels to the shard leader. A header-signed request without
+    // `x-amz-content-sha256` needs its whole body before the signature can be checked.
+    if req.head.content_length >= STREAM_MIN_UPLOAD_BYTES
+        && (req.header("x-amz-content-sha256").is_some() || req.header("authorization").is_none())
+    {
+        return true
+    }
     if req.header("x-amz-content-sha256") is .Some(cs) {
         if cs.starts_with("STREAMING-") && req.head.content_length > 1_048_576u64 {
             return true
@@ -492,44 +410,33 @@ priv fn should_stream_download(
     !t.bucket.is_empty() && !t.key.is_empty()
 }
 
-// Commits a metadata-only `S3Command` (`PutObjectChunked` or `UploadPartChunked`) to the
-// owning shard leader — either locally or via `/_internal/shard/{gid}/cmd` without forwarding payload bytes.
-priv fn commit_chunked_cmd_to_shard(
-    h: RaftHandle,
-    meta: StaticNodeMeta,
-    bucket: str,
-    key: str,
-    cmd: sanguine.s3.Command,
-) -> sanguine.shard.CommandReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    for _ in 0u64..4u64 {
-        let gid: u64 = h.route_key(bucket, key)
-        let rep: sanguine.shard.CommandReply = shard_propose_cmd(h, meta, gid, cmd)
-        match rep {
-            .EpochMismatch { .. } => continue,
-            _ => return rep,
-        }
-    }
-    .Unavailable
-}
-
 priv struct StreamReqMeta {
     bucket: str,
     key: str,
     resource: str,
     req_id: str,
     traceparent: str,
+    op: str, // metrics label
+    start_ns: u64,
+}
+
+// Counts an early error answer in the request metrics, so a `503` on an upload is never invisible.
+priv fn observe_stream_error(h: RaftHandle, rm: StreamReqMeta, status: u16) needs { std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    h.obs.observe_http(rm.op, status, if now_ns >= rm.start_ns { now_ns - rm.start_ns } else { 0u64 })
 }
 
 priv fn send_stream_s3_error(
+    h: RaftHandle,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
     err: sanguine.s3.Error,
     rm: StreamReqMeta,
     keep_alive: bool,
-    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let resp: http.Response = s3_err_response(err, rm.resource, rm.req_id).with_header("traceparent", rm.traceparent)
-    write_http_response_to_fd(fd, mut poller_opt, resp, false, keep_alive, shutdown) && keep_alive
+    observe_stream_error(h, rm, resp.status)
+    write_http_response_to_fd(fd, mut poller_opt, resp, false, keep_alive, h.shutdown) && keep_alive
 }
 
 priv fn send_stream_cors_error(
@@ -555,6 +462,7 @@ priv fn send_stream_cors_error(
         false,
         err_resp.with_header("traceparent", rm.traceparent),
     )
+    observe_stream_error(h, rm, resp.status)
     write_http_response_to_fd(fd, mut poller_opt, resp, false, keep_alive, h.shutdown) && keep_alive
 }
 
@@ -662,24 +570,22 @@ priv fn parse_streaming_upload_spec(
     })
 }
 
+// Checks a fully received body against everything the client declared about it: decoded length
+// (`aws-chunked`), `x-amz-content-sha256`, `Content-MD5` and the flexible checksum.
 priv fn verify_streaming_upload_digests(
     req: http.Request,
-    expected_decoded_len: Option<u64>,
-    expected_sha256: Option<str>,
-    total_decoded_bytes: u64,
-    mut sha_hasher: sanguine.checksum.StreamingSha256,
-    md5_hasher: sanguine.checksum.StreamingMd5,
+    auth: StreamingAuthResult,
+    sums: UploadBodySummary,
+    body_sha256: Option<str>,
     all_hdrs: Vec<(str, str)>,
-    aws_dec_opt: Option<sanguine.auth.StreamingAwsChunkedDecoder>,
-    move ck_hasher_opt: Option<sanguine.checksum.StreamingChecksum>,
 ) -> Result<sanguine.checksum.ObjectChecksums, sanguine.s3.Error> {
-    if expected_decoded_len is .Some(want_dcl) {
-        if total_decoded_bytes != want_dcl {
+    if auth.expected_decoded_len is .Some(want_dcl) {
+        if sums.total != want_dcl {
             return .Err(.InvalidArgument)
         }
     }
-    if expected_sha256 is .Some(want_sha) {
-        let actual_sha256: str = sha_hasher.finish_hex()
+    if auth.expected_sha256 is .Some(want_sha) {
+        let actual_sha256: str = body_sha256 ?? sanguine.checksum.sha256_hex(b"")
         if !std.crypto.ct_eq(
             std.bytes.of_str(std.text.ascii_lower_str(actual_sha256)).view_of(),
             std.bytes.of_str(std.text.ascii_lower_str(want_sha.trim())).view_of(),
@@ -688,29 +594,98 @@ priv fn verify_streaming_upload_digests(
         }
     }
     if req.header("content-md5") is .Some(want_md5) {
-        if want_md5.trim().is_empty() || md5_hasher.finish_base64() != want_md5.trim() {
+        if want_md5.trim().is_empty() || sums.md5_base64 != want_md5.trim() {
             return .Err(.BadDigest)
         }
     }
-    let verified_trailers: Vec<(str, str)> = match aws_dec_opt {
-        .Some(ad) => ad.trailers(),
-        .None => [],
-    }
-    let final_ck_req: sanguine.checksum.Request = match sanguine.checksum.parse_checksum_request(all_hdrs, verified_trailers) {
+    let final_ck_req: sanguine.checksum.Request = match sanguine.checksum.parse_checksum_request(all_hdrs, sums.trailers) {
         .Ok(cr) => cr,
         .Err(err) => return .Err(err),
     }
-    match move ck_hasher_opt {
-        .Some(ckh) => {
-            let actual_b64: str = ckh.finish_base64()
+    match sums.checksum {
+        .Some((algo, actual_b64)) => {
             if final_ck_req.expected_value is .Some(exp_v) {
                 if exp_v.trim() != actual_b64 {
                     return .Err(.BadDigest)
                 }
             }
-            .Ok(sanguine.checksum.ObjectChecksums.from_single(ckh.algo, actual_b64))
+            .Ok(sanguine.checksum.ObjectChecksums.from_single(algo, actual_b64))
         },
         .None => .Ok(sanguine.checksum.ObjectChecksums {}),
+    }
+}
+
+// The metadata command for a stored upload. One chunk is recorded exactly like a buffered object or
+// part: a plain blob or EC stripe.
+priv fn build_streaming_upload_cmd(
+    rm: StreamReqMeta,
+    move spec: StreamingUploadSpec,
+    move chunks: Vec<sanguine.s3.ChunkRef>,
+    size: u64,
+    etag: str,
+    move checksums: sanguine.checksum.ObjectChecksums,
+    now_s: u64,
+) -> sanguine.s3.Command {
+    let single: Option<StoredPayload> = if chunks.len() == 1u64 {
+        let only: sanguine.s3.ChunkRef = chunks[0u64]
+        match only.ec {
+            .Some(m) => .Some(.Ec { manifest: m.clone(), etag: etag.clone() }),
+            .None => .Some(.Replicated {
+                meta: sanguine.store.BlobMeta { digest: only.digest.clone(), size: only.size, etag: etag.clone() },
+            }),
+        }
+    } else {
+        .None
+    }
+    if spec.upload_id_opt is .Some(uid) {
+        return match move single {
+            .Some(stored) =>
+                build_upload_part_cmd(rm.bucket, rm.key, uid, spec.part_number, move stored, now_s, move checksums),
+            .None => .UploadPartChunked {
+                bucket: rm.bucket.clone(),
+                key: rm.key.clone(),
+                upload_id: uid.clone(),
+                part_number: spec.part_number,
+                chunks: move chunks,
+                size,
+                etag: etag.clone(),
+                last_modified_s: now_s,
+                checksums: move checksums,
+            },
+        }
+    }
+    match move single {
+        .Some(stored) => build_put_object_cmd(
+            rm.bucket,
+            rm.key,
+            move stored,
+            spec.content_type,
+            now_s,
+            spec.cond,
+            move spec.tags,
+            move spec.metadata,
+            move checksums,
+            spec.acl,
+            spec.retention,
+            spec.legal_hold,
+        ),
+        .None => .PutObjectChunked {
+            bucket: rm.bucket.clone(),
+            key: rm.key.clone(),
+            chunks: move chunks,
+            size,
+            etag: etag.clone(),
+            content_type: spec.content_type,
+            last_modified_s: now_s,
+            cond: spec.cond,
+            tags: move spec.tags,
+            metadata: move spec.metadata,
+            checksums: move checksums,
+            acl: spec.acl,
+            retention: spec.retention,
+            legal_hold: spec.legal_hold,
+            is_copy: false,
+        },
     }
 }
 
@@ -745,7 +720,8 @@ priv fn build_streaming_upload_response(
 }
 
 // Streams a multi-GB `PutObject` or `UploadPart` directly from `fd` into fixed-size content-addressed
-// chunks / EC stripes with strict O(chunk_size) RAM. Returns `true` if the connection is clean for keep-alive.
+// chunks / EC stripes with strict O(chunk_size) RAM. Returns the bytes that follow the request on the
+// connection when it can carry another one, and `.None` when it has to be closed.
 priv fn handle_streaming_upload(
     h: RaftHandle,
     meta: StaticNodeMeta,
@@ -755,7 +731,7 @@ priv fn handle_streaming_upload(
     chunk_size: u64,
     max_object_bytes: u64,
     keep_alive: bool,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let poller_opt: Option<std.sys.Poller> = .None
     defer { close_opt_poller(mut poller_opt) }
 
@@ -772,27 +748,30 @@ priv fn handle_streaming_upload(
         resource: "/${s3_target.bucket}/${s3_target.key}",
         req_id,
         traceparent,
+        op: "PUT",
+        start_ns: req_start_ns,
     }
 
     if !h.try_acquire_s3_slot(false) {
         let resp: http.Response = s3_err_response(.SlowDown, rm.resource, rm.req_id)
             .with_header("Retry-After", "0")
             .with_header("traceparent", rm.traceparent)
+        observe_stream_error(h, rm, resp.status)
         let _ = write_http_response_to_fd(fd, mut poller_opt, resp, false, false, h.shutdown)
-        return false
+        return .None
     }
     defer { h.release_s3_slot(false) }
 
     if !req.head.chunked && req.head.content_length > max_object_bytes {
-        let _ = send_stream_s3_error(fd, mut poller_opt, .EntityTooLarge, rm, false, h.shutdown)
-        return false
+        let _ = send_stream_s3_error(h, fd, mut poller_opt, .EntityTooLarge, rm, false)
+        return .None
     }
 
     let auth: StreamingAuthResult = match authenticate_streaming_upload_head(h, meta, req, path_str, query_str) {
         .Ok(a) => move a,
         .Err(err) => {
             let _ = send_stream_cors_error(h, meta, fd, mut poller_opt, req, http.Method.Put, s3_err_response(err, rm.resource, rm.req_id), rm, false)
-            return false
+            return .None
         },
     }
 
@@ -807,377 +786,77 @@ priv fn handle_streaming_upload(
         route_gid,
     ) is .Err(aerr) {
         let _ = send_stream_cors_error(h, meta, fd, mut poller_opt, req, http.Method.Put, s3_err_response(aerr, rm.resource, rm.req_id), rm, false)
-        return false
+        return .None
     }
 
     let spec: StreamingUploadSpec = match parse_streaming_upload_spec(h, req, rm, query_str, route_gid) {
         .Ok(sp) => move sp,
         .Err(err) => {
-            let _ = send_stream_s3_error(fd, mut poller_opt, err, rm, false, h.shutdown)
-            return false
+            let _ = send_stream_s3_error(h, fd, mut poller_opt, err, rm, false)
+            return .None
         },
     }
 
     if req.head.expect_continue {
         if !stream_send_all(fd, mut poller_opt, b"HTTP/1.1 100 Continue\r\n\r\n", h.shutdown) {
-            return false
+            return .None
         }
     }
 
-    let md5_hasher: sanguine.checksum.StreamingMd5 = sanguine.checksum.StreamingMd5.new()
-    let sha_hasher: sanguine.checksum.StreamingSha256 = sanguine.checksum.StreamingSha256.new()
-    let ck_hasher_opt: Option<sanguine.checksum.StreamingChecksum> = match spec.stream_ck_algo {
-        .Some(a) => .Some(sanguine.checksum.StreamingChecksum.new(a)),
-        .None => .None,
+    // A single Replicated chunk is addressed by the SHA-256 of the whole body, so a signed payload
+    // hash can be checked against it instead of hashing the body twice.
+    let one_replicated_chunk: bool = meta.storage_mode == .Replicated
+        && !req.head.chunked
+        && auth.aws_chunked.is_none()
+        && req.head.content_length <= chunk_size
+    let header_space: u64 = upload_chunk_header_space(h, meta, chunk_size)
+    let body: UploadBody = UploadBody.new(
+        UploadBodyOptions {
+            chunk_size,
+            max_object_bytes,
+            header_space,
+            http_chunked: req.head.chunked,
+            content_length: req.head.content_length,
+            hash_sha256: auth.expected_sha256.is_some() && !one_replicated_chunk,
+            checksum_algorithm: spec.stream_ck_algo,
+        },
+        std.mem.replace<Option<sanguine.auth.StreamingAwsChunkedDecoder>>(mut auth.aws_chunked, .None),
+    )
+    // Holds every pin and lease until the metadata proposal below has been answered.
+    let progress: UploadProgress = UploadProgress.new(route_gid)
+    defer { progress.leases.release(h.pins, std.sys.Clock.now()) }
+    store_upload_chunks(h, meta, fd, mut poller_opt, mut body, header_space, body_prefix, mut progress)
+    let stored_chunks: Vec<sanguine.s3.ChunkRef> = match progress.assembly.finish() {
+        .Ok(cs) => move cs,
+        .Err(err) => {
+            let _ = send_stream_cors_error(h, meta, fd, mut poller_opt, req, http.Method.Put, s3_err_response(err, rm.resource, rm.req_id), rm, false)
+            return .None
+        },
     }
 
-    let pinned_digests: Vec<str> = []
-    defer {
-        let done_ns: u64 = std.sys.Clock.now()
-        let n_p: u64 = pinned_digests.len()
-        for pi in 0u64..n_p {
-            unpin_write_digest(h.pins, pinned_digests[pi], done_ns)
-        }
+    // The body has been read to its end, so what is left belongs to the next request.
+    let leftover: std.bytes.Bytes = body.leftover(body_prefix)
+    let sums: UploadBodySummary = UploadBody.finish(move body)
+    let body_sha256: Option<str> = if one_replicated_chunk && !stored_chunks.is_empty() {
+        .Some(stored_chunks[0u64].digest.clone())
+    } else {
+        sums.sha256_hex
     }
-
-    let stored_chunks: Vec<sanguine.s3.ChunkRef> = []
-    let staged_dirs: Vec<str> = []
-    let pending_packs: Vec<std.sync.Channel<bool>> = Vec.new_linear<std.sync.Channel<bool>>()
-    defer {
-        pending_packs.drain_with { move ch => std.sync.Channel.release<bool>(move ch) }
-    }
-    let need_full_sha256: bool = auth.expected_sha256.is_some()
-    let chunk_sha: std.crypto.Sha256 = std.crypto.Sha256.new()
-    let chunk_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.num.min<u64>(chunk_size, 4_194_304u64))
-    let decoded_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STREAM_IO_CHUNK_BYTES)
-    let wire_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STREAM_IO_CHUNK_BYTES)
-    let http_chunked: bool = req.head.chunked
-    let http_dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
-    let aws_dec_opt: Option<sanguine.auth.StreamingAwsChunkedDecoder> = move auth.aws_chunked
-    let content_rem: u64 = if http_chunked { 0u64 } else { req.head.content_length }
-    let total_decoded_bytes: u64 = 0u64
-    let stream_err: Option<sanguine.s3.Error> = .None
-    let stream_done: bool = !http_chunked && content_rem == 0u64
-
-    // Feed initial prefix bytes that arrived with the HTTP request head.
-    let prefix_pos: u64 = 0u64
-    let use_wire_direct: bool = !http_chunked && aws_dec_opt.is_none()
-    loop {
-        if use_wire_direct {
-            let prev_len: u64 = chunk_buf.len()
-            let space_left: u64 = chunk_size - prev_len
-            if prefix_pos < body_prefix.len() {
-                let take: u64 = std.num.min<u64>(
-                    body_prefix.len() - prefix_pos,
-                    std.num.min<u64>(content_rem, space_left),
-                )
-                chunk_buf.push_bytes(body_prefix[prefix_pos..prefix_pos + take])
-                prefix_pos += take
-                content_rem -= take
-            } else if !stream_done {
-                let ask: u64 = std.num.min<u64>(STREAM_IO_CHUNK_BYTES, std.num.min<u64>(content_rem, space_left))
-                if ask == 0u64 {
-                    stream_done = true
-                } else {
-                    match stream_recv_some(fd, mut poller_opt, mut chunk_buf, ask, h.shutdown) {
-                        .Ok(0u64) => {
-                            stream_err = .Some(.InvalidRequest)
-                            break
-                        },
-                        .Ok(n) => {
-                            content_rem -= n
-                        },
-                        .Err(_) => {
-                            stream_err = .Some(.InvalidRequest)
-                            break
-                        },
-                    }
-                }
-            }
-            if content_rem == 0u64 {
-                stream_done = true
-            }
-            let new_len: u64 = chunk_buf.len()
-            if new_len > prev_len {
-                let added: u64 = new_len - prev_len
-                total_decoded_bytes += added
-                if total_decoded_bytes > max_object_bytes {
-                    stream_err = .Some(.EntityTooLarge)
-                    break
-                }
-                let fresh: [u8] = chunk_buf.view_range(prev_len, new_len)
-                md5_hasher.update(fresh)
-                if !chunk_sha.is_wiped() {
-                    chunk_sha.update(fresh)
-                }
-                if need_full_sha256 {
-                    sha_hasher.update(fresh)
-                }
-                let cur_ck: Option<sanguine.checksum.StreamingChecksum> =
-                    std.mem.replace<Option<sanguine.checksum.StreamingChecksum>>(mut ck_hasher_opt, .None)
-                if move cur_ck is .Some(ckh) {
-                    ckh.update(fresh)
-                    ck_hasher_opt = .Some(move ckh)
-                }
-            }
-            if chunk_buf.len() >= chunk_size {
-                let is_last: bool = stream_done
-                let raw32: [u8; 32] = chunk_sha.finish()
-                chunk_sha = std.crypto.Sha256.new()
-                let c_digest: str = std.enc.hex_str(raw32)
-                let next_cap: u64 = if stream_done { 0u64 } else { std.num.min<u64>(chunk_size, content_rem) }
-                let flush_vec: Vec<u8> = std.bytes.Bytes.into_vec(
-                    std.mem.replace<std.bytes.Bytes>(mut chunk_buf, std.bytes.Bytes.with_capacity(next_cap)),
-                )
-                match store_single_chunk_durable(h, meta, move flush_vec, .Some(c_digest), mut pinned_digests, is_last, mut staged_dirs, mut pending_packs) {
-                    .Ok(cref) => stored_chunks.push(move cref),
-                    .Err(e) => {
-                        stream_err = .Some(e)
-                        break
-                    },
-                }
-            }
-            if stream_done {
-                break
-            }
-            continue
-        }
-
-        wire_scratch.clear()
-        if prefix_pos < body_prefix.len() {
-            let take: u64 = if http_chunked {
-                body_prefix.len() - prefix_pos
-            } else {
-                std.num.min<u64>(body_prefix.len() - prefix_pos, content_rem)
-            }
-            wire_scratch.push_bytes(body_prefix[prefix_pos..prefix_pos + take])
-            prefix_pos += take
-            if !http_chunked {
-                content_rem -= take
-            }
-        } else if !stream_done {
-            let ask: u64 = if http_chunked {
-                STREAM_IO_CHUNK_BYTES
-            } else {
-                std.num.min<u64>(STREAM_IO_CHUNK_BYTES, content_rem)
-            }
-            if ask == 0u64 {
-                stream_done = true
-            } else {
-                match stream_recv_some(fd, mut poller_opt, mut wire_scratch, ask, h.shutdown) {
-                    .Ok(0u64) => {
-                        stream_err = .Some(.InvalidRequest)
-                        break
-                    },
-                    .Ok(n) => {
-                        if !http_chunked {
-                            content_rem -= n
-                        }
-                    },
-                    .Err(_) => {
-                        stream_err = .Some(.InvalidRequest)
-                        break
-                    },
-                }
-            }
-        }
-
-        let aws_finished: bool = false
-        decoded_scratch.clear()
-        let raw_payload_slice: std.bytes.Bytes = std.bytes.Bytes.new()
-        if http_chunked {
-            if !wire_scratch.is_empty() {
-                let feed_ok: bool = try {
-                    let _ = http_dec.feed(wire_scratch.view_of(), mut raw_payload_slice)?
-                    true
-                } catch {
-                    http.BadReply { .. } => false,
-                }
-                if !feed_ok {
-                    stream_err = .Some(.InvalidRequest)
-                    break
-                }
-                if http_dec.is_done() {
-                    stream_done = true
-                }
-            }
-        } else {
-            raw_payload_slice.push_bytes(wire_scratch.view_of())
-            if content_rem == 0u64 {
-                stream_done = true
-            }
-        }
-
-        let cur_aws: Option<sanguine.auth.StreamingAwsChunkedDecoder> =
-            std.mem.replace<Option<sanguine.auth.StreamingAwsChunkedDecoder>>(mut aws_dec_opt, .None)
-        match move cur_aws {
-            .Some(aws_dec) => {
-                if !raw_payload_slice.is_empty() || stream_done {
-                    match aws_dec.feed(raw_payload_slice.view_of(), mut decoded_scratch) {
-                        .Ok(done_flag) => {
-                            aws_finished = done_flag
-                        },
-                        .Err(e) => {
-                            stream_err = .Some(e)
-                            aws_dec_opt = .Some(move aws_dec)
-                            break
-                        },
-                    }
-                }
-                aws_dec_opt = .Some(move aws_dec)
-            },
-            .None => {
-                decoded_scratch.push_bytes(raw_payload_slice.view_of())
-            },
-        }
-
-        let d_view: [u8] = decoded_scratch.view_of()
-        if !d_view.is_empty() {
-            total_decoded_bytes += d_view.len()
-            if total_decoded_bytes > max_object_bytes {
-                stream_err = .Some(.EntityTooLarge)
-                break
-            }
-            md5_hasher.update(d_view)
-            if need_full_sha256 {
-                sha_hasher.update(d_view)
-            }
-            let cur_ck: Option<sanguine.checksum.StreamingChecksum> =
-                std.mem.replace<Option<sanguine.checksum.StreamingChecksum>>(mut ck_hasher_opt, .None)
-            if move cur_ck is .Some(ckh) {
-                ckh.update(d_view)
-                ck_hasher_opt = .Some(move ckh)
-            }
-            let off: u64 = 0u64
-            while off < d_view.len() {
-                let space: u64 = chunk_size - chunk_buf.len()
-                let take: u64 = std.num.min<u64>(space, d_view.len() - off)
-                let piece: [u8] = d_view[off..off + take]
-                chunk_buf.push_bytes(piece)
-                if !chunk_sha.is_wiped() {
-                    chunk_sha.update(piece)
-                }
-                off += take
-                if chunk_buf.len() >= chunk_size {
-                    let is_last: bool = stream_done && off >= d_view.len()
-                    let raw32: [u8; 32] = chunk_sha.finish()
-                    chunk_sha = std.crypto.Sha256.new()
-                    let c_digest: str = std.enc.hex_str(raw32)
-                    let flush_vec: Vec<u8> = std.bytes.Bytes.into_vec(
-                        std.mem.replace<std.bytes.Bytes>(mut chunk_buf, std.bytes.Bytes.with_capacity(chunk_size)),
-                    )
-                    match store_single_chunk_durable(h, meta, move flush_vec, .Some(c_digest), mut pinned_digests, is_last, mut staged_dirs, mut pending_packs) {
-                        .Ok(cref) => stored_chunks.push(move cref),
-                        .Err(e) => {
-                            stream_err = .Some(e)
-                            break
-                        },
-                    }
-                }
-            }
-            if stream_err.is_some() {
-                break
-            }
-        }
-
-        if stream_done {
-            if aws_dec_opt.is_some() && !aws_finished {
-                stream_err = .Some(.SignatureDoesNotMatch)
-            }
-            break
-        }
-    }
-
-    if stream_err is .Some(err) {
-        let _ = send_stream_cors_error(h, meta, fd, mut poller_opt, req, http.Method.Put, s3_err_response(err, rm.resource, rm.req_id), rm, false)
-        return false
-    }
-
-    if !chunk_buf.is_empty() {
-        let raw32: [u8; 32] = chunk_sha.finish()
-        let c_digest: str = std.enc.hex_str(raw32)
-        let tail_vec: Vec<u8> = std.bytes.Bytes.into_vec(
-            std.mem.replace<std.bytes.Bytes>(mut chunk_buf, std.bytes.Bytes.new()),
-        )
-        match store_single_chunk_durable(h, meta, move tail_vec, .Some(c_digest), mut pinned_digests, true, mut staged_dirs, mut pending_packs) {
-            .Ok(cref) => stored_chunks.push(move cref),
+    let final_cks: sanguine.checksum.ObjectChecksums =
+        match verify_streaming_upload_digests(req, auth, sums, body_sha256, spec.all_hdrs) {
+            .Ok(cks) => move cks,
             .Err(err) => {
-                let _ = send_stream_s3_error(fd, mut poller_opt, err, rm, false, h.shutdown)
-                return false
+                let reusable: bool = send_stream_s3_error(h, fd, mut poller_opt, err, rm, keep_alive)
+                return if reusable { .Some(move leftover) } else { .None }
             },
         }
-    }
 
-    // Drain pipelined PackStore commits and coalesce JBOD directory syncs before Raft commit.
-    if !drain_all_pending_packs(mut pending_packs) {
-        let _ = send_stream_s3_error(fd, mut poller_opt, .ServiceUnavailable, rm, false, h.shutdown)
-        return false
-    }
-    if !staged_dirs.is_empty() {
-        let sync_ok: bool = try {
-            sanguine.store.sync_blob_dirs_stable(staged_dirs)?
-            true
-        } catch {
-            err => {
-                let _ = err
-                false
-            },
-        }
-        if !sync_ok {
-            let _ = send_stream_s3_error(fd, mut poller_opt, .ServiceUnavailable, rm, false, h.shutdown)
-            return false
-        }
-    }
+    let etag: str = sums.etag.clone()
+    let cmd: sanguine.s3.Command =
+        build_streaming_upload_cmd(rm, move spec, move stored_chunks, sums.total, etag, move final_cks, wall_epoch_s())
 
-    let final_cks: sanguine.checksum.ObjectChecksums = match verify_streaming_upload_digests(
-        req,
-        auth.expected_decoded_len,
-        auth.expected_sha256,
-        total_decoded_bytes,
-        mut sha_hasher,
-        md5_hasher,
-        spec.all_hdrs,
-        aws_dec_opt,
-        move ck_hasher_opt,
-    ) {
-        .Ok(cks) => move cks,
-        .Err(err) => return send_stream_s3_error(fd, mut poller_opt, err, rm, keep_alive, h.shutdown),
-    }
-
-    let etag: str = md5_hasher.finish_etag()
-    let now_s: u64 = wall_epoch_s()
-    let cmd: sanguine.s3.Command = match spec.upload_id_opt {
-        .Some(uid) => .UploadPartChunked {
-            bucket: rm.bucket.clone(),
-            key: rm.key.clone(),
-            upload_id: uid,
-            part_number: spec.part_number,
-            chunks: move stored_chunks,
-            size: total_decoded_bytes,
-            etag: etag.clone(),
-            last_modified_s: now_s,
-            checksums: move final_cks,
-        },
-        .None => .PutObjectChunked {
-            bucket: rm.bucket.clone(),
-            key: rm.key.clone(),
-            chunks: move stored_chunks,
-            size: total_decoded_bytes,
-            etag: etag.clone(),
-            content_type: spec.content_type,
-            last_modified_s: now_s,
-            cond: spec.cond,
-            tags: move spec.tags,
-            metadata: move spec.metadata,
-            checksums: move final_cks,
-            acl: spec.acl,
-            retention: spec.retention,
-            legal_hold: spec.legal_hold,
-            is_copy: false,
-        },
-    }
-
-    let reply: sanguine.shard.CommandReply = commit_chunked_cmd_to_shard(h, meta, rm.bucket, rm.key, cmd)
+    let reply: sanguine.shard.CommandReply = 
+        commit_leased_to_shard(h, meta, rm.bucket, rm.key, mut progress.leases, move cmd)
     let resp: http.Response = build_streaming_upload_response(move reply, etag, rm)
     let final_resp: http.Response = maybe_attach_live_cors_headers(
         h,
@@ -1194,7 +873,8 @@ priv fn handle_streaming_upload(
     let done_ns: u64 = std.sys.Clock.now()
     let elapsed_ns: u64 = if done_ns >= req_start_ns { done_ns - req_start_ns } else { 0u64 }
     h.obs.observe_http("PUT", final_resp.status, elapsed_ns)
-    write_http_response_to_fd(fd, mut poller_opt, final_resp, false, keep_alive, h.shutdown) && keep_alive
+    let reusable: bool = write_http_response_to_fd(fd, mut poller_opt, final_resp, false, keep_alive, h.shutdown) && keep_alive
+    if reusable { .Some(move leftover) } else { .None }
 }
 
 // Streams bytes `[want_start..=want_end]` from an `ObjectEntry` directly to `fd`,
@@ -1220,7 +900,7 @@ priv fn stream_object_range_to_fd(
         .Blob(digest) => {
             let want_len: u64 = if want_end >= want_start { want_end - want_start + 1u64 } else { 0u64 }
             if (want_start > 0u64 || want_len < entry.size) && want_start + want_len <= entry.size {
-                let local_opt: Option<Vec<u8>> = try {
+                let local_opt: Option<sanguine.store.BlobSlice> = try {
                     .Some(pack_get_blob_range(h.pack, meta.blobs_dir, digest, want_start, want_len)?)
                 } catch {
                     err => {
@@ -1488,7 +1168,7 @@ priv fn stream_chunks_slice_to_fd(
     // chunk i+1 while streaming chunk i to `fd`, then join). Immune to inline-fork deadlocks,
     // strictly bounded to <= 2 chunk buffers, lazy per-chunk manifest clone, and exact byte count!
     let sp0: ChunkSliceSpec = specs[0u64]
-    let cur_res: Result<(Vec<u8>, u64), bool> = match fetch_single_chunk_range_bytes(
+    let cur_res: Result<(sanguine.store.BlobSlice, u64), bool> = match fetch_single_chunk_range_bytes(
         h.pack,
         meta.raft_id,
         meta.blobs_dir,
@@ -1507,7 +1187,7 @@ priv fn stream_chunks_slice_to_fd(
     let bytes_sent: u64 = 0u64
     let n_specs: u64 = specs.len()
     for i in 0u64..n_specs {
-        let (cur_bytes, cur_rc): (Vec<u8>, u64) = match move cur_res {
+        let (cur_bytes, cur_rc): (sanguine.store.BlobSlice, u64) = match move cur_res {
             .Ok(pair) => move pair,
             .Err(_) => return false,
         }
@@ -1534,9 +1214,9 @@ priv fn stream_chunks_slice_to_fd(
                     peer_pool: h.peer_pool.share(),
                 }))
             let sent_ok: bool = false
-            let next_res: Result<(Vec<u8>, u64), bool> = .Err(false)
+            let next_res: Result<(sanguine.store.BlobSlice, u64), bool> = .Err(false)
             scope {
-                let prefetch: std.tasks.Task<Result<(Vec<u8>, u64), bool>, std.tasks.NoError> = fork {
+                let prefetch: std.tasks.Task<Result<(sanguine.store.BlobSlice, u64), bool>, std.tasks.NoError> = fork {
                     let tb: std.sync.Shared<std.sync.Mutex<Option<NextChunkFetchTask>>> = task_box.share()
                     defer {
                         std.sync.Shared.release_mutex_with<Option<NextChunkFetchTask>>(move tb, { move opt =>
@@ -1547,7 +1227,7 @@ priv fn stream_chunks_slice_to_fd(
                         std.sync.Shared.with_mutex<Option<NextChunkFetchTask>, Option<NextChunkFetchTask>>(tb, { mut slot =>
                             std.mem.replace<Option<NextChunkFetchTask>>(mut slot, .None)
                         })
-                    let r: Result<(Vec<u8>, u64), bool> = match move st_opt {
+                    let r: Result<(sanguine.store.BlobSlice, u64), bool> = match move st_opt {
                         .Some(NextChunkFetchTask { pack: ph, raft_id: rid_c, blobs_dir: bdir_c, peers: peers_c, secret_key: sk_c, chunk: ch_c, lo: lo_c, want_len: wl_c, shutdown: sd, peer_pool: pp }) => {
                             defer {
                                 ph.release()
@@ -1564,7 +1244,7 @@ priv fn stream_chunks_slice_to_fd(
                     r
                 }
                 sent_ok = stream_send_all(fd, mut poller_opt, cur_bytes.view_of(), h.shutdown)
-                next_res = std.tasks.Task.join_ok<Result<(Vec<u8>, u64), bool>>(move prefetch)
+                next_res = std.tasks.Task.join_ok<Result<(sanguine.store.BlobSlice, u64), bool>>(move prefetch)
             }
             std.sync.Shared.release_mutex_with<Option<NextChunkFetchTask>>(move task_box, { move opt =>
                 if move opt is .Some(st) { release_next_chunk_fetch_task(move st) }
@@ -1884,12 +1564,15 @@ priv fn handle_streaming_get_object(
         resource: "/${s3_target.bucket}/${s3_target.key}",
         req_id,
         traceparent,
+        op: "GET",
+        start_ns: req_start_ns,
     }
 
     if !h.try_acquire_s3_slot(false) {
         let resp: http.Response = s3_err_response(.SlowDown, rm.resource, rm.req_id)
             .with_header("Retry-After", "0")
             .with_header("traceparent", rm.traceparent)
+        observe_stream_error(h, rm, resp.status)
         let _ = write_http_response_to_fd(fd, mut poller_opt, resp, false, false, h.shutdown)
         return false
     }
@@ -1919,15 +1602,15 @@ priv fn handle_streaming_get_object(
     let range_hdr: Option<str> = req.header("range")
     let checksum_mode: bool = match sanguine.checksum.parse_checksum_mode(req.header("x-amz-checksum-mode")) {
         .Ok(en) => en,
-        .Err(err) => return send_stream_s3_error(fd, mut poller_opt, err, rm, keep_alive, h.shutdown),
+        .Err(err) => return send_stream_s3_error(h, fd, mut poller_opt, err, rm, keep_alive),
     }
     let overrides: sanguine.s3.ResponseHeaderOverrides = parse_response_header_overrides(query_str)
     let part_num_opt: Option<u64> = match parse_part_number_query(query_str) {
         .Ok(p) => p,
-        .Err(err) => return send_stream_s3_error(fd, mut poller_opt, err, rm, keep_alive, h.shutdown),
+        .Err(err) => return send_stream_s3_error(h, fd, mut poller_opt, err, rm, keep_alive),
     }
     if part_num_opt.is_some() && range_hdr.is_some() {
-        return send_stream_s3_error(fd, mut poller_opt, .InvalidArgument, rm, keep_alive, h.shutdown)
+        return send_stream_s3_error(h, fd, mut poller_opt, .InvalidArgument, rm, keep_alive)
     }
 
     let (entry, bucket_versioned, local_pinned) = match resolve_streaming_get_entry(h, meta, rm, route_gid, ver_opt) {

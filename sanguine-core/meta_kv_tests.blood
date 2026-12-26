@@ -731,3 +731,356 @@ test "sanguine.meta.Engine.apply_batch coalesced commit matches S3State across C
         assert reloaded_ob.state.event_outbox[0u64].seq == ref_s3.event_outbox[0u64].seq
     }
 }
+
+priv fn listing_sample_entry(i: u64) -> sanguine.s3.ObjectEntry {
+    let digest: str = sanguine.checksum.sha256_hex(std.bytes.of_str("d$i").view_of())
+    let ec: sanguine.erasure.ShardManifest = sanguine.erasure.ShardManifest {
+        data_shards: 2u8,
+        parity_shards: 1u8,
+        shard_size: 7u64,
+        orig_size: 13u64,
+        shard_digests: [digest.clone(), digest.clone(), digest.clone()],
+    }
+    let chunks: Vec<sanguine.s3.ChunkRef> = [
+        sanguine.s3.ChunkRef { digest: digest.clone(), size: 5u64, ec: .None },
+        sanguine.s3.ChunkRef { digest: "", size: 6u64, ec: .Some(ec.clone()) },
+    ]
+    let storage: sanguine.s3.ObjectStorage = match i % 6u64 {
+        0u64 => .Inline(std.bytes.of_str("inline-$i")),
+        1u64 => .Blob(digest.clone()),
+        2u64 => .Ec(ec.clone()),
+        3u64 => .Chunked(chunks.clone()),
+        4u64 => .Multipart([
+            sanguine.s3.ObjectPartRef {
+                part_number: 1u32,
+                digest: digest.clone(),
+                size: 9u64,
+                etag: "\"p1\"",
+                ec: .Some(ec),
+                chunks: move chunks,
+                checksums: sanguine.checksum.ObjectChecksums.from_single(.Crc32c, "AAAAAA=="),
+            },
+        ]),
+        _ => .DeleteMarker,
+    }
+    sanguine.s3.ObjectEntry {
+        key: "dir/key-$i <&>",
+        version_id: "v$i",
+        storage: move storage,
+        size: 1_000u64 + i,
+        etag: "\"etag-$i\"",
+        content_type: "text/plain",
+        last_modified_s: 1_700_000_000u64 + i,
+        noncurrent_since_s: i,
+        tags: [sanguine.s3.ObjectTag { key: "team", value: "t$i" }],
+        metadata: sanguine.s3.ObjectMetadata {
+            cache_control: if i % 2u64 == 0u64 { .Some("no-cache") } else { .None },
+            user_metadata: [("x-amz-meta-a", "b$i"), ("x-amz-meta-c", "")],
+        },
+        checksums: sanguine.checksum.ObjectChecksums.from_single(.Crc32, "BBBBBB=="),
+        acl: .PublicRead,
+        legal_hold: if i % 3u64 == 0u64 { .Some(.On) } else { .None },
+    }
+}
+
+priv fn listed_version_of(e: sanguine.s3.ObjectEntry) -> ListVersionEntry {
+    ListVersionEntry {
+        version_id: e.version_id.clone(),
+        is_delete_marker: e.is_delete_marker(),
+        size: e.effective_size(),
+        etag: e.etag.clone(),
+        last_modified_s: e.last_modified_s,
+    }
+}
+
+test "listing projection reports exactly what a full decode would, for every storage layout" {
+    for first in 0u64..6u64 {
+        for depth in 1u64..5u64 {
+            let stack: Vec<sanguine.s3.ObjectEntry> = []
+            for d in 0u64..depth {
+                let e: sanguine.s3.ObjectEntry = listing_sample_entry(first + d)
+                e.key = "key-ü"
+                stack.push(move e)
+            }
+            let raw: Vec<u8> = encode_object_stack(stack, false)
+            let at: Vec<u8> = kv_key_object("bkt", stack[0u64].key)
+            let top: sanguine.s3.ObjectEntry = stack[depth - 1u64].clone()
+
+            let latest_only: ListRow = project_list_row(at.view_of(), raw.view_of(), false)?
+            assert latest_only.key == top.key
+            assert latest_only.latest == listed_version_of(top)
+            assert latest_only.older.is_empty()
+
+            let all: ListRow = project_list_row(at.view_of(), raw.view_of(), true)?
+            assert all.latest == latest_only.latest
+            assert all.older.len() == depth - 1u64
+            for i in 0u64..all.older.len() {
+                assert all.older[i] == listed_version_of(stack[depth - 2u64 - i])
+            }
+
+            // Any truncation fails closed, as the full decoder does.
+            let cut: u64 = 0u64
+            while cut < raw.len() {
+                let got: Result<ListRow, Error> = try {
+                    .Ok(project_list_row(at.view_of(), raw.view_of()[0u64..cut], false)?)
+                } catch {
+                    err => .Err(err),
+                }
+                assert got == .Err(.Corrupt)
+                cut += 7u64
+            }
+        }
+    }
+}
+
+test "a cross-shard ListV2 reply stays readable by, and from, nodes that send full object records" {
+    let entries: Vec<sanguine.s3.ObjectEntry> = []
+    let listed: Vec<sanguine.s3.ListV2Entry> = []
+    for i in 0u64..5u64 {
+        let e: sanguine.s3.ObjectEntry = listing_sample_entry(i)
+        listed.push(sanguine.s3.ListV2Entry.of(e))
+        entries.push(move e)
+    }
+    let page: sanguine.s3.ListObjectsV2Result = sanguine.s3.ListObjectsV2Result {
+        bucket: "b",
+        prefix: "",
+        delimiter: "",
+        max_keys: 5u64,
+        key_count: 5u64,
+        is_truncated: false,
+        continuation_token: "",
+        next_continuation_token: .None,
+        contents: move listed,
+        common_prefixes: ["p/"],
+    }
+    let wire: Vec<u8> = sanguine.shard.encode_shard_read_reply(.ListV2(page.clone()))
+    let back: sanguine.shard.ReadReply = sanguine.shard.decode_shard_read_reply(wire.view_of())?
+    assert back == .ListV2(page.clone())
+
+    // The page as an older node sends it: whole records where this version sends projected ones.
+    let legacy: std.bytes.Bytes = std.bytes.Bytes.new()
+    legacy.push_byte(1u8)
+    for f in ["b", "", ""] { sanguine.codec.bin_push_str(mut legacy, f) }
+    legacy.push_u64_le(5u64)
+    legacy.push_u64_le(5u64)
+    legacy.push_byte(0u8)
+    for f in ["", ""] { sanguine.codec.bin_push_str(mut legacy, f) }
+    sanguine.codec.bin_push_opt_str(mut legacy, .None)
+    legacy.push_byte(0u8)
+    legacy.push_byte(0u8)
+    sanguine.codec.bin_push_str(mut legacy, "")
+    legacy.push_u64_le(5u64)
+    for e in entries { sanguine.codec.bin_push_object_entry(mut legacy, e, false) }
+    legacy.push_u64_le(1u64)
+    sanguine.codec.bin_push_str(mut legacy, "p/")
+    let from_old: sanguine.shard.ReadReply = sanguine.shard.decode_shard_read_reply(legacy.view_of())?
+    assert from_old == .ListV2(page)
+}
+
+// Whether the full decoder and both projections agree on a record, and what they say.
+priv fn both_decoders_accept(kv_key: [u8], raw: [u8]) -> Option<bool> {
+    let full: bool = try {
+        let _ = decode_object_record(kv_key, raw)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    for all_versions in [false, true] {
+        let listed: bool = try {
+            let _ = project_list_row(kv_key, raw, all_versions)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        if listed != full { return .None }
+    }
+    .Some(full)
+}
+
+priv fn corruption_stack(first: u64, depth: u64) -> Vec<sanguine.s3.ObjectEntry> {
+    let stack: Vec<sanguine.s3.ObjectEntry> = []
+    for d in 0u64..depth {
+        let e: sanguine.s3.ObjectEntry = listing_sample_entry(first + d)
+        e.key = "photos/a.jpg"
+        stack.push(move e)
+    }
+    stack
+}
+
+test "the listing projection refuses exactly the corrupt records the full decoder refuses" {
+    let at: Vec<u8> = kv_key_object("bkt", "photos/a.jpg")
+    let refused: u64 = 0u64
+    let accepted: u64 = 0u64
+    for first in 0u64..6u64 {
+        for depth in [1u64, 3u64] {
+            let raw: Vec<u8> = encode_object_stack(corruption_stack(first, depth), false)
+            assert both_decoders_accept(at.view_of(), raw.view_of()) == .Some(true)
+            // Every byte, damaged in ways that break option tags, algorithm tags, lengths and UTF-8.
+            for pos in 0u64..raw.len() {
+                for value in [0x02u8, 0x07u8, 0xffu8, raw[pos] ^ 0x80u8] {
+                    let bad: Vec<u8> = raw.clone()
+                    bad[pos] = value
+                    match both_decoders_accept(at.view_of(), bad.view_of()) {
+                        .Some(true) => { accepted += 1u64 },
+                        .Some(false) => { refused += 1u64 },
+                        .None => {
+                            dbg((first, depth, pos, value))
+                            assert false
+                        },
+                    }
+                }
+            }
+        }
+    }
+    // Damage to a size, a timestamp or inline data is not detectable here; most of the rest is.
+    assert refused > 5_000u64
+    assert accepted > 1_000u64
+}
+
+test "named corruptions of an object record are refused by both decoders" {
+    let at: Vec<u8> = kv_key_object("bkt", "photos/a.jpg")
+    let good: Vec<u8> = encode_object_stack(corruption_stack(1u64, 1u64), false)
+
+    // Stored under another key, in another place of the bucket, or below no bucket at all.
+    for wrong in [kv_key_object("bkt", "photos/b.jpg"), kv_key_object("bkt", "photos/a.jp"), std.bytes.of_str("o/bkt")] {
+        assert both_decoders_accept(wrong.view_of(), good.view_of()) == .Some(false)
+    }
+    // An older version that names another object, below a latest one that is fine.
+    let mixed: Vec<sanguine.s3.ObjectEntry> = corruption_stack(0u64, 2u64)
+    mixed[0u64].key = "photos/z.jpg"
+    assert both_decoders_accept(at.view_of(), encode_object_stack(mixed, false).view_of()) == .Some(false)
+    // No version at all.
+    assert both_decoders_accept(at.view_of(), encode_object_stack([], false).view_of()) == .Some(false)
+
+    // Each damaged field by itself: find its bytes and break them.
+    for (field, damage) in [("text/plain", 0xffu8), ("team", 0xc0u8), ("x-amz-meta-a", 0xfeu8), ("etag-1", 0x80u8)] {
+        let bad: Vec<u8> = good.clone()
+        let needle: Vec<u8> = std.bytes.of_str(field)
+        let hit: bool = for i in 0u64..bad.len() - needle.len() {
+            if bad.view_of()[i..i + needle.len()] == needle.view_of() {
+                bad[i] = damage
+                break true
+            }
+        } else {
+            false
+        }
+        assert hit
+        assert both_decoders_accept(at.view_of(), bad.view_of()) == .Some(false)
+    }
+}
+
+// Every command that can reference a freshly written blob.
+priv fn fenced_commands() -> Vec<sanguine.s3.Command> {
+    let digest: str = sanguine.checksum.sha256_hex(b"fenced")
+    let ec: sanguine.erasure.ShardManifest = sanguine.erasure.ShardManifest {
+        data_shards: 2u8, parity_shards: 1u8, shard_size: 4u64, orig_size: 7u64,
+        shard_digests: [digest.clone(), digest.clone(), digest.clone()],
+    }
+    let chunks: Vec<sanguine.s3.ChunkRef> = [
+        sanguine.s3.ChunkRef { digest: digest.clone(), size: 5u64, ec: .None },
+        sanguine.s3.ChunkRef { digest: "", size: 7u64, ec: .Some(ec.clone()) },
+    ]
+    [
+        .PutObjectRef { bucket: "fenced", key: "a", digest: digest.clone(), size: 5u64, etag: "e", content_type: "t", is_copy: true },
+        .PutObjectEc { bucket: "fenced", key: "b", ec: ec.clone(), etag: "e", content_type: "t" },
+        .PutObjectChunked { bucket: "fenced", key: "c", chunks: chunks.clone(), size: 12u64, etag: "e", content_type: "t" },
+        .UploadPartRef { bucket: "fenced", key: "m", upload_id: "u", part_number: 1u32, digest: digest.clone(), size: 5u64, etag: "e" },
+        .UploadPartEc { bucket: "fenced", key: "m", upload_id: "u", part_number: 2u32, ec: ec.clone(), etag: "e" },
+        .UploadPartChunked { bucket: "fenced", key: "m", upload_id: "u", part_number: 3u32, chunks, size: 12u64, etag: "e" },
+    ]
+}
+
+priv fn over_the_wire(cmd: sanguine.s3.Command) -> sanguine.s3.Command fails { sanguine.codec.CommandError } {
+    sanguine.codec.decode_s3_command(sanguine.codec.encode_s3_command(cmd).view_of())?
+}
+
+test "every blob-referencing command keeps its token on the wire and is refused two fences later" {
+    let base: sanguine.s3.State = sanguine.s3.State.new()
+    assert base.apply(.CreateBucket { bucket: "fenced", owner: "o" }).is_ok()
+    assert base.apply(.CreateMultipartUpload { bucket: "fenced", key: "m", upload_id: "u", content_type: "t" }).is_ok()
+    base.gc_fence = 7u64
+    let seen: u64 = 0u64
+    for plain in fenced_commands() {
+        seen += 1u64
+        assert over_the_wire(plain)?.gc_token() == .None
+        assert over_the_wire(plain)? == plain
+        for (token, admitted) in [(5u64, false), (6u64, true), (7u64, true), (std.u64.MAX, true)] {
+            let sent: sanguine.s3.Command = plain.clone().with_gc_token(.Some(token))
+            let got: sanguine.s3.Command = over_the_wire(sent)?
+            assert got == sent
+            assert got.gc_token() == .Some(token)
+            // Nothing but the token has changed.
+            assert got.clone().with_gc_token(.None) == plain
+            let s: sanguine.s3.State = sanguine.codec.decode_s3_state_snapshot(sanguine.codec.encode_s3_state_snapshot(base).view_of())?
+            assert s.gc_fence == 7u64
+            let before: u64 = s.referenced_blob_digests().len()
+            let res: Result<sanguine.s3.ApplyResult, sanguine.s3.Error> = s.apply(move got)
+            if admitted {
+                assert res.is_ok()
+                assert s.referenced_blob_digests().len() > before
+            } else {
+                assert res == .Err(.ServiceUnavailable)
+                assert s.referenced_blob_digests().len() == before
+            }
+        }
+    }
+    assert seen == 6u64
+}
+
+test "the GC fence moves only from the expected value and its answer crosses the wire" {
+    let s: sanguine.s3.State = sanguine.s3.State.new()
+    for (expected, after) in [(GC_READ, 0u64), (0u64, 1u64), (0u64, 1u64), (5u64, 1u64), (1u64, 2u64), (GC_READ, 2u64)] {
+        let cmd: sanguine.s3.Command = over_the_wire(.AdvanceGcFence { expected })?
+        assert cmd == .AdvanceGcFence { expected }
+        assert s.apply(move cmd) == .Ok(.GcFence(after))
+        let reply: Vec<u8> = sanguine.shard.encode_shard_cmd_reply(.GcFence(after))
+        assert sanguine.shard.decode_shard_cmd_reply(reply.view_of())? == .GcFence(after)
+    }
+}
+
+priv const GC_READ: u64 = sanguine.s3.GC_FENCE_READ
+
+test "the GC fence survives cold reload, snapshot install and a shard split" {
+    let kv_box: std.sync.Shared<std.sync.Mutex<MemStore>> = std.sync.Shared.new_mutex<MemStore>(MemStore.new())
+    defer { std.sync.Shared.release_mutex<MemStore>(move kv_box) }
+    provide { MemKv(kv_box) } {
+        let eng: Engine = Engine.new()
+        assert eng.apply(.CreateBucket { bucket: "fenced", owner: "o" }, 1u64)?.is_ok()
+        for i in 0u64..3u64 {
+            assert eng.apply(.AdvanceGcFence { expected: i }, 2u64 + i)? == .Ok(.GcFence(i + 1u64))
+        }
+        // In one batch with a command that the new value already refuses, and one it does not.
+        let cmds: Vec<sanguine.s3.Command> = fenced_commands()
+        let batch: Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>> = eng.apply_batch([
+            (5u64, .AdvanceGcFence { expected: 3u64 }),
+            (6u64, cmds[0u64].clone().with_gc_token(.Some(2u64))),
+            (7u64, cmds[1u64].clone().with_gc_token(.Some(3u64))),
+        ])?
+        assert batch[0u64] == .Ok(.GcFence(4u64))
+        assert batch[1u64] == .Err(.ServiceUnavailable)
+        assert batch[2u64].is_ok()
+
+        let cold: Engine = Engine.load_catalog_from_kv()?
+        assert cold.state.gc_fence == 4u64
+        assert cold.maintenance_scan(0u64, 0u64, 0u64)?.gc_fence == 4u64
+        assert cold.apply(cmds[2u64].clone().with_gc_token(.Some(2u64)), 8u64)? == .Err(.ServiceUnavailable)
+
+        // A split hands the value to both halves, a snapshot to whoever installs it.
+        let child: Vec<u8> = cold.split_by_hash_range(0u64, std.u64.MAX / 2u64, std.u64.MAX, 9u64)?
+        assert cold.state.gc_fence == 4u64
+        assert sanguine.codec.decode_s3_state_snapshot(child.view_of())?.gc_fence == 4u64
+        for snap in [child, meta_kv_export_full_snapshot()?] {
+            Kv.clear_all()?
+            assert Engine.load_catalog_from_kv()?.state.gc_fence == 0u64
+            let applier: KvSnapshotApplier = KvSnapshotApplier.new()
+            assert meta_kv_apply_snapshot_chunk(mut applier, snap.view_of())?
+            assert Engine.load_catalog_from_kv()?.state.gc_fence == 4u64
+        }
+    }
+}

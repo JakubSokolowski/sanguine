@@ -23,6 +23,14 @@ priv fn bump_ec_reconstructed(h: RaftHandle, count: u64) {
     }
 }
 
+// Counts one Reed-Solomon stripe written.
+priv fn note_ec_encoded(h: RaftHandle) {
+    h.obs.ec_encoded.inc()
+    std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
+        bs.ec_encoded += 1u64
+    })
+}
+
 priv fn fetch_object_bytes_checked(
     h: RaftHandle,
     meta: StaticNodeMeta,
@@ -49,10 +57,13 @@ priv fn fetch_object_bytes_checked(
     }
 }
 
+// Stores one buffered payload on enough nodes and drives. Its pins and leases go to `leases`, which the
+// caller keeps until the command that references the payload has been answered.
 priv fn store_payload_durable(
     h: RaftHandle,
     meta: StaticNodeMeta,
     payload_shared: std.sync.Shared<Vec<u8>>,
+    mut leases: WriteLeases,
     precomputed_sha256: Option<str> = .None,
 ) -> Result<StoredPayload, sanguine.s3.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let peers: Vec<PeerInfo> = h.peers_snapshot()
@@ -73,16 +84,14 @@ priv fn store_payload_durable(
                 parity_shards,
                 payload_shared,
                 h.pins,
+                mut leases,
                 h.shutdown,
                 h.peer_pool,
             ) {
                 .Ok(pair) => move pair,
                 .Err(err) => return .Err(err),
             }
-            h.obs.ec_encoded.inc()
-            std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
-                bs.ec_encoded += 1u64
-            })
+            note_ec_encoded(h)
             .Ok(.Ec { manifest: move ec_manifest, etag: ec_etag })
         },
         .Replicated => {
@@ -98,10 +107,9 @@ priv fn store_payload_durable(
                         bytes.len(),
                     )
                 })
-            if !pin_write_digest(h.pins, digest, std.sys.Clock.now()) {
+            if !leases.pin_local(h.pins, [digest.clone()], std.sys.Clock.now()) {
                 return .Err(.ServiceUnavailable)
             }
-            defer { unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
             match replicate_blob_quorum_shared(
                 h.pack,
                 meta.blobs_dir,
@@ -110,6 +118,7 @@ priv fn store_payload_durable(
                 payload_shared,
                 h.shutdown,
                 h.peer_pool,
+                mut leases,
                 .Some((digest.clone(), etag, size)),
             ) {
                 .Ok(bmeta) => .Ok(.Replicated { meta: bmeta }),
@@ -666,7 +675,9 @@ priv fn handle_upload_part_copy(
             let payload_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move copied_bytes)
             defer { std.sync.Shared.release<Vec<u8>>(move payload_shared) }
             let now_s: u64 = wall_epoch_s()
-            let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared) {
+            let leases: WriteLeases = WriteLeases.new(ctx.group_id)
+            defer { leases.release(h.pins, std.sys.Clock.now()) }
+            let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared, mut leases) {
                 .Ok(sp) => move sp,
                 .Err(err) => return s3_err_response(err, ctx.resource, ctx.req_id),
             }
@@ -679,7 +690,7 @@ priv fn handle_upload_part_copy(
                 now_s,
                 move upc_part_cks,
             )
-            let (eff_gid, p_out) = h.propose_for_key(ctx.bucket, ctx.key, ctx.group_id, move cmd)
+            let (eff_gid, p_out) = propose_leased(h, meta, ctx.bucket, ctx.key, mut leases, move cmd)
             match move p_out {
                 .Applied(.Ok(.UploadPart { etag, checksums })) => {
                     let xml: str = sanguine.s3.copy_part_xml(etag, now_s, checksums)
@@ -738,7 +749,9 @@ priv fn handle_upload_part(
     let payload_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move owned_part)
     defer { std.sync.Shared.release<Vec<u8>>(move payload_shared) }
     let now_s: u64 = wall_epoch_s()
-    let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared, precomputed_sha256) {
+    let leases: WriteLeases = WriteLeases.new(ctx.group_id)
+    defer { leases.release(h.pins, std.sys.Clock.now()) }
+    let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared, mut leases, precomputed_sha256) {
         .Ok(sp) => move sp,
         .Err(err) => return s3_err_response(err, ctx.resource, ctx.req_id),
     }
@@ -751,7 +764,7 @@ priv fn handle_upload_part(
         now_s,
         move part_cks,
     )
-    let (eff_gid, p_out) = h.propose_for_key(ctx.bucket, ctx.key, ctx.group_id, move cmd)
+    let (eff_gid, p_out) = propose_leased(h, meta, ctx.bucket, ctx.key, mut leases, move cmd)
     match move p_out {
         .Applied(.Ok(.UploadPart { etag, checksums })) => {
             let resp: http.Response = http.Response.empty(200u16)
@@ -823,7 +836,18 @@ priv fn handle_copy_object_cross_shard(
                 .Some(want_algo) => src_entry.checksums.value_for(want_algo).is_none(),
                 .None => false,
             }
-            let reused_opt: Option<StoredPayload> = if !need_recompute_ck {
+            // The source may be deleted, and its blobs collected, before the copy commits in another group.
+            // Its blobs are therefore reused only once enough holders have leased them for this command.
+            let leases: WriteLeases = WriteLeases.new(dst_gid)
+            defer { leases.release(h.pins, std.sys.Clock.now()) }
+            let copies: u64 = match src_entry.storage {
+                .Blob(_) => sanguine.raft.quorum_size(h.peers_snapshot().len() + 1u64),
+                _ => 1u64,
+            }
+            let reused_opt: Option<StoredPayload> = if !need_recompute_ck
+                && (src_entry.storage is .Ec(_) || src_entry.storage is .Blob(_))
+                && leases.adopt(h, meta, pinned_digests, copies)
+            {
                 match src_entry.storage {
                     .Ec(ec_m) => .Some(.Ec { manifest: ec_m.clone(), etag: src_entry.etag.clone() }),
                     .Blob(digest) => .Some(.Replicated {
@@ -870,7 +894,7 @@ priv fn handle_copy_object_cross_shard(
                 }
                 let payload_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move copied_bytes)
                 defer { std.sync.Shared.release<Vec<u8>>(move payload_shared) }
-                let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared) {
+                let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared, mut leases) {
                     .Ok(sp) => move sp,
                     .Err(err) => return s3_err_response(err, ctx.resource, ctx.req_id),
                 }
@@ -891,7 +915,7 @@ priv fn handle_copy_object_cross_shard(
                 )
             }
 
-            let (eff_gid, p_out) = h.propose_for_key(ctx.bucket, ctx.key, dst_gid, move cmd)
+            let (eff_gid, p_out) = propose_leased(h, meta, ctx.bucket, ctx.key, mut leases, move cmd)
             match move p_out {
                 .Applied(.Ok(.Put { etag, last_modified_s, version_id, checksums })) =>
                     build_copy_object_response(etag, last_modified_s, version_id, resolved_src_vid, checksums, ctx.req_id),
@@ -1129,7 +1153,9 @@ priv fn handle_put_object(
     }
     let payload_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move owned_body)
     defer { std.sync.Shared.release<Vec<u8>>(move payload_shared) }
-    let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared, precomputed_sha256) {
+    let leases: WriteLeases = WriteLeases.new(ctx.group_id)
+    defer { leases.release(h.pins, std.sys.Clock.now()) }
+    let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared, mut leases, precomputed_sha256) {
         .Ok(sp) => move sp,
         .Err(err) => return s3_err_response(err, ctx.resource, ctx.req_id),
     }
@@ -1147,7 +1173,7 @@ priv fn handle_put_object(
         put_ret,
         put_lh,
     )
-    let (eff_gid, p_out) = h.propose_for_key(ctx.bucket, ctx.key, ctx.group_id, move cmd)
+    let (eff_gid, p_out) = propose_leased(h, meta, ctx.bucket, ctx.key, mut leases, move cmd)
     match move p_out {
         .Applied(.Ok(.Put { etag, last_modified_s, version_id, checksums })) => {
             let resp: http.Response = http.Response.empty(200u16)
@@ -1185,7 +1211,9 @@ priv fn handle_presigned_post_upload(
     let now_s: u64 = wall_epoch_s()
     let payload_shared: std.sync.Shared<Vec<u8>> = std.sync.Shared.new<Vec<u8>>(move vpost.file_bytes)
     defer { std.sync.Shared.release<Vec<u8>>(move payload_shared) }
-    let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared) {
+    let leases: WriteLeases = WriteLeases.new(ctx.group_id)
+    defer { leases.release(h.pins, std.sys.Clock.now()) }
+    let stored: StoredPayload = match store_payload_durable(h, meta, payload_shared, mut leases) {
         .Ok(sp) => move sp,
         .Err(err) => return s3_err_response(err, ctx.resource, ctx.req_id),
     }
@@ -1200,7 +1228,7 @@ priv fn handle_presigned_post_upload(
         move post_meta,
         sanguine.checksum.ObjectChecksums {},
     )
-    let (eff_gid, p_out) = h.propose_for_key(ctx.bucket, post_key, ctx.group_id, move cmd)
+    let (eff_gid, p_out) = propose_leased(h, meta, ctx.bucket, post_key, mut leases, move cmd)
     match move p_out {
         .Applied(.Ok(.Put { etag, last_modified_s, version_id, .. })) => {
             let obj_loc: str = if !ctx.orig_host.is_empty() {
@@ -1350,11 +1378,7 @@ priv fn handle_object_head(
                     },
                 }
             }
-            let resp: http.Response = if head_len > 0u64 {
-                http.Response.bytes(head_status, head_placeholder_bytes(head_len))
-            } else {
-                http.Response.empty(head_status)
-            }
+            let resp: http.Response = with_head_content_length(http.Response.empty(head_status), head_len)
             let out_resp: http.Response = resp.with_content_type(obj_meta.content_type)
                 .with_header("ETag", obj_meta.etag)
                 .with_header("Last-Modified", lm_hdr)

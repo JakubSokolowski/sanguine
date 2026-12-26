@@ -1,6 +1,8 @@
 namespace sanguine.server
 
 priv const MAX_PACK_BATCH: u64 = 64u64
+// Longest wait for writes that usually follow the previous batch; see `GroupCommitWindow`.
+priv const PACK_GROUP_COMMIT_MAX_WAIT_NS: u64 = 8_000_000u64
 priv const MAX_PACK_BATCH_BYTES: u64 = 33_554_432u64 // 32 MiB cap per batch (groups up to 8x 4 MiB streaming chunks into 1 fsync)
 priv const PACK_OP_TIMEOUT_NS: u64 = 3_000_000_000u64
 
@@ -9,8 +11,14 @@ priv const DEL_STATE_COMMITTING: u64 = 1u64
 priv const DEL_STATE_CANCELLED: u64 = 2u64
 
 priv linear enum PackWriterMsg {
-    Put { digest: str, data: Vec<u8>, reply: std.sync.Sink<bool> },
-    PutFramed { digest: str, frame: sanguine.store.EncodedPackFrame, force_overwrite: bool, reply: std.sync.Sink<bool> },
+    PutFramed {
+        digest: str,
+        frame: sanguine.store.EncodedPackFrame,
+        force_overwrite: bool,
+        reply: std.sync.Sink<bool>,
+        // Keeps the frame's memory reserved until it has been written or dropped.
+        reservation: Option<std.sync.Shared<std.sync.Mutex<ByteReservation>>>,
+    },
     Delete { digest: str, state: std.sync.Shared<std.sync.Atomic<u64>>, reply: std.sync.Sink<bool> },
     Reopen { state: std.sync.Shared<std.sync.Atomic<u64>>, reply: std.sync.Sink<bool> },
     Shutdown,
@@ -18,11 +26,8 @@ priv linear enum PackWriterMsg {
 
 priv fn release_pack_writer_msg(move msg: PackWriterMsg) {
     match move msg {
-        .Put { digest: _, data: _, reply } => {
-            let _ = reply.try_send(false)
-            std.sync.Sink.release<bool>(move reply)
-        },
-        .PutFramed { digest: _, frame: _, force_overwrite: _, reply } => {
+        .PutFramed { digest: _, frame: _, force_overwrite: _, reply, reservation } => {
+            release_opt_reservation(move reservation)
             let _ = reply.try_send(false)
             std.sync.Sink.release<bool>(move reply)
         },
@@ -65,6 +70,25 @@ pub linear struct PackHandle {
     pub tx: std.sync.Sink<PackWriterMsg>,
     pub jbod: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.Drives>>> = .None,
     pub drive_packs: Option<Vec<DrivePack>> = .None,
+    // Attached to every frame this handle queues.
+    pub reservation: Option<std.sync.Shared<std.sync.Mutex<ByteReservation>>> = .None,
+}
+
+// The same packs for a request whose frames are paid for by `r`.
+pub fn PackHandle.share_with_reservation(
+    p: PackHandle,
+    r: std.sync.Shared<std.sync.Mutex<ByteReservation>>,
+) -> PackHandle {
+    let out: PackHandle = p.share()
+    release_opt_reservation(std.mem.replace<Option<std.sync.Shared<std.sync.Mutex<ByteReservation>>>>(mut out.reservation, .Some(r.share())))
+    out
+}
+
+priv fn PackHandle.share_reservation(p: PackHandle) -> Option<std.sync.Shared<std.sync.Mutex<ByteReservation>>> {
+    match p.reservation {
+        .Some(r) => .Some(r.share()),
+        .None => .None,
+    }
 }
 
 pub fn PackHandle.share(p: PackHandle) -> PackHandle {
@@ -87,11 +111,13 @@ pub fn PackHandle.share(p: PackHandle) -> PackHandle {
         tx: p.tx.share(),
         jbod: move jbod_sh,
         drive_packs: move dp_sh,
+        reservation: p.share_reservation(),
     }
 }
 
 pub fn PackHandle.release(move p: PackHandle) needs { std.sys.Fs } {
-    let PackHandle { index, tx, jbod, drive_packs } = move p
+    let PackHandle { index, tx, jbod, drive_packs, reservation } = move p
+    release_opt_reservation(move reservation)
     std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move index, { move idx => idx.close() })
     std.sync.Sink.release<PackWriterMsg>(move tx)
     if move jbod is .Some(j) {
@@ -188,110 +214,82 @@ priv fn pack_ranked_healthy_drives_or_recover(
     out
 }
 
-priv fn jbod_put_blob_prehashed(
+// The current epoch of a healthy local drive; `.None` when it is offline or no pool is attached.
+priv fn pack_drive_epoch(pack: PackHandle, drive_idx: u64) -> Option<u64> {
+    match pack.jbod {
+        .Some(j) => std.sync.Shared.with_mutex<sanguine.store.Drives, Option<u64>>(j, { mut pool =>
+            pool.healthy_epoch(drive_idx)
+        }),
+        .None => .None,
+    }
+}
+
+// Confirms a finished write on `drive_idx`: the drive must still be healthy in the epoch seen before
+// the write began, otherwise the bytes may be on a wiped or reopened drive.
+priv fn confirm_drive_ack(pack: PackHandle, drive_idx: u64, before: Option<u64>) -> Result<Option<sanguine.store.DriveAck>, ()> {
+    if pack.jbod.is_none() {
+        return .Ok(.None)
+    }
+    match before {
+        .Some(epoch) if pack_drive_epoch(pack, drive_idx) == .Some(epoch) =>
+            .Ok(.Some(sanguine.store.DriveAck { drive_idx, epoch })),
+        _ => .Err(()),
+    }
+}
+
+// Takes `drive_idx` offline when `err` is an I/O fault of the drive. Returns whether it was.
+priv fn fence_faulty_drive(pack: PackHandle, drive_idx: u64, err: sanguine.store.Error) -> bool needs { std.sys.Clock } {
+    let .Io(ioe) = err else { return false }
+    if !sanguine.store.is_drive_fault_io(ioe) {
+        return false
+    }
+    if pack.jbod is .Some(j) {
+        let now_ns: u64 = std.sys.Clock.now()
+        let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
+            pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
+        })
+    }
+    true
+}
+
+priv fn drive_lost_error(path: str) -> sanguine.store.Error {
+    .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() })
+}
+
+// Writes a loose blob file on the best healthy drive, failing over to the next one on error.
+priv fn jbod_put_blob_tracked(
     pack: PackHandle,
     blobs_dir: str,
     digest: str,
     etag: str,
     data: [u8],
-) -> sanguine.store.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+) -> (sanguine.store.BlobMeta, Option<sanguine.store.DriveAck>) needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
     match pack.jbod {
         .Some(j) => {
             let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
-            if candidates.is_empty() {
-                fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() })
-            }
-            let last_err: Option<sanguine.store.Error> = .None
+            let last_err: sanguine.store.Error = drive_lost_error(blobs_dir)
             for (idx, bdir) in candidates {
+                let epoch: Option<u64> = pack_drive_epoch(pack, idx)
                 let res: Result<sanguine.store.BlobMeta, sanguine.store.Error> = try {
                     .Ok(sanguine.store.put_blob_prehashed_at(bdir, digest, etag, data)?)
                 } catch {
                     err => .Err(err),
                 }
                 match res {
-                    .Ok(meta) => return meta,
-                    .Err(.Io(ioe)) => {
-                        if sanguine.store.is_drive_fault_io(ioe) {
-                            let now_ns: u64 = std.sys.Clock.now()
-                            let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                pool.mark_drive_offline(idx, now_ns, "$ioe")
-                            })
+                    .Ok(meta) => {
+                        if confirm_drive_ack(pack, idx, epoch) is .Ok(ack) {
+                            return (meta, ack)
                         }
-                        last_err = .Some(.Io(ioe.clone()))
                     },
-                    .Err(other) => {
-                        last_err = .Some(other.clone())
-                    },
-                }
-            }
-            match move last_err {
-                .Some(e) => fail move e,
-                .None => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() }),
-            }
-        },
-        .None => sanguine.store.put_blob_prehashed_at(blobs_dir, digest, etag, data)?,
-    }
-}
-
-// Staged streaming chunk write: uses PackStore group-commit on single-drive when `<= PACK_MAX_BLOB_BYTES`,
-// or lock-free staged `SyncMode.Ordered` write on multi-drive JBOD, recording touched shard dirs for
-// coalesced durability sync prior to Raft commit.
-priv fn pack_put_blob_staged(
-    pack: PackHandle,
-    blobs_dir: str,
-    digest: str,
-    etag: str,
-    data: [u8],
-    mut touched_dirs: Vec<str>,
-) -> sanguine.store.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
-    if !sanguine.checksum.is_valid_digest(digest) {
-        fail .InvalidDigest
-    }
-    if data.len() <= sanguine.store.PACK_MAX_BLOB_BYTES && (!pack.is_multi_drive() || pack.drive_packs.is_some()) {
-        return pack_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?
-    }
-    match pack.jbod {
-        .Some(j) => {
-            let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
-            if candidates.is_empty() {
-                fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() })
-            }
-            let last_err: Option<sanguine.store.Error> = .None
-            for (idx, bdir) in candidates {
-                let res: Result<(sanguine.store.BlobMeta, str), sanguine.store.Error> = try {
-                    .Ok(sanguine.store.put_blob_prehashed_staged_at(bdir, digest, etag, data)?)
-                } catch {
-                    err => .Err(err),
-                }
-                match res {
-                    .Ok((meta, sdir)) => {
-                        touched_dirs.push(sdir)
-                        return meta
-                    },
-                    .Err(.Io(ioe)) => {
-                        if sanguine.store.is_drive_fault_io(ioe) {
-                            let now_ns: u64 = std.sys.Clock.now()
-                            let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                pool.mark_drive_offline(idx, now_ns, "$ioe")
-                            })
-                        }
-                        last_err = .Some(.Io(ioe.clone()))
-                    },
-                    .Err(other) => {
-                        last_err = .Some(other.clone())
+                    .Err(err) => {
+                        let _ = fence_faulty_drive(pack, idx, err)
+                        last_err = err
                     },
                 }
             }
-            match move last_err {
-                .Some(e) => fail move e,
-                .None => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() }),
-            }
+            fail move last_err
         },
-        .None => {
-            let (meta, sdir) = sanguine.store.put_blob_prehashed_staged_at(blobs_dir, digest, etag, data)?
-            touched_dirs.push(sdir)
-            meta
-        },
+        .None => (sanguine.store.put_blob_prehashed_at(blobs_dir, digest, etag, data)?, .None),
     }
 }
 
@@ -322,6 +320,7 @@ priv fn pack_writer_enqueue_msg(
     mut ops: Vec<sanguine.store.PackBatchOp>,
     mut replies: Vec<std.sync.Sink<bool>>,
     mut reopen_replies: Vec<std.sync.Sink<bool>>,
+    mut reservations: Vec<std.sync.Shared<std.sync.Mutex<ByteReservation>>>,
 ) {
     match move msg {
         .Shutdown => {
@@ -348,13 +347,9 @@ priv fn pack_writer_enqueue_msg(
                 std.sync.Sink.release<bool>(move reply)
             }
         },
-        .Put { digest, data, reply } => {
-            batch_bytes += data.len()
-            ops.push(sanguine.store.PackBatchOp { is_delete: false, digest, data })
-            replies.push_linear(move reply)
-        },
-        .PutFramed { digest, frame, force_overwrite, reply } => {
+        .PutFramed { digest, frame, force_overwrite, reply, reservation } => {
             batch_bytes += frame.frame_len()
+            if move reservation is .Some(r) { reservations.push_linear(move r) }
             ops.push(sanguine.store.PackBatchOp { is_delete: false, digest, data: [], encoded_frame: .Some(move frame), force_overwrite })
             replies.push_linear(move reply)
         },
@@ -396,6 +391,7 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
     }
 
     let running: bool = true
+    let window: sanguine.s3.GroupCommitWindow = sanguine.s3.GroupCommitWindow.new(PACK_GROUP_COMMIT_MAX_WAIT_NS)
     while running && !is_shutdown(shutdown) {
         let first_opt: Option<PackWriterMsg> = match rx.recv_timeout(20_000_000u64) {
             .Ok(m) => .Some(move m),
@@ -412,18 +408,36 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
         let ops: Vec<sanguine.store.PackBatchOp> = Vec.with_capacity<sanguine.store.PackBatchOp>(8u64)
         let replies: Vec<std.sync.Sink<bool>> = Vec.new_linear<std.sync.Sink<bool>>()
         let reopen_replies: Vec<std.sync.Sink<bool>> = Vec.new_linear<std.sync.Sink<bool>>()
+        let reservations: Vec<std.sync.Shared<std.sync.Mutex<ByteReservation>>> =
+            Vec.new_linear<std.sync.Shared<std.sync.Mutex<ByteReservation>>>()
         let batch_bytes: u64 = 0u64
 
-        pack_writer_enqueue_msg(move first_msg, mut running, mut batch_bytes, mut ops, mut replies, mut reopen_replies)
+        pack_writer_enqueue_msg(move first_msg, mut running, mut batch_bytes, mut ops, mut replies, mut reopen_replies, mut reservations)
 
+        let wait_until_ns: Option<u64> = .None
         while running && reopen_replies.is_empty() && ops.len() < MAX_PACK_BATCH && batch_bytes < MAX_PACK_BATCH_BYTES {
             match rx.try_recv() {
                 .Ok(extra) => {
-                    pack_writer_enqueue_msg(move extra, mut running, mut batch_bytes, mut ops, mut replies, mut reopen_replies)
+                    pack_writer_enqueue_msg(move extra, mut running, mut batch_bytes, mut ops, mut replies, mut reopen_replies, mut reservations)
+                    continue
                 },
-                .Err(_) => { break },
+                .Err(_) => (),
+            }
+            // The queue is empty: wait for the writes this batch can still expect, if any.
+            if ops.is_empty() || window.wait_ns(ops.len()) == 0u64 {
+                break
+            }
+            let now_ns: u64 = std.sys.Clock.now()
+            let deadline_ns: u64 = wait_until_ns ?? (now_ns + window.wait_ns(ops.len()))
+            wait_until_ns = .Some(deadline_ns)
+            if now_ns >= deadline_ns {
+                break
+            }
+            if rx.recv_timeout(deadline_ns - now_ns) is .Ok(late) {
+                pack_writer_enqueue_msg(move late, mut running, mut batch_bytes, mut ops, mut replies, mut reopen_replies, mut reservations)
             }
         }
+        let sync_start_ns: u64 = std.sys.Clock.now()
 
         if !ops.is_empty() {
             let commit_res: Result<Vec<bool>, sanguine.store.Error> = try {
@@ -444,6 +458,8 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
                     .Err(err)
                 },
             }
+
+            window.record(ops.len(), rx.len(), std.sys.Clock.now() - sync_start_ns, wait_until_ns.is_some())
 
             match move commit_res {
                 .Ok(flags) => {
@@ -468,6 +484,10 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
                 std.sync.Sink.release<bool>(move r)
             }
         }
+
+        // The frames are written or refused by now: free them, then give their memory back.
+        ops = []
+        reservations.drain_with { move r => release_reservation(move r) }
 
         if !reopen_replies.is_empty() {
             let reopen_ok: bool = writer.reopen_from_disk(index)
@@ -545,101 +565,150 @@ priv fn reopen_drive_pack(pack: PackHandle, drive_idx: u64) -> bool {
     }
 }
 
-priv linear enum AsyncPackPut {
-    AlreadyPresent,
-    Pending(std.sync.Channel<bool>),
-    Fallback(Vec<u8>),
+// Stores one sealed frame durably on a single local drive (group-committed by its `PackWriter`) and
+// returns proof of which drive holds it. The caller must already hold the write pin for `digest`.
+// A frame whose queue is full falls back to a loose file. A failed pack write is an error: the
+// drive is offline by then and the client's retry lands elsewhere. A copy that is already there counts
+// only after it was read back and verified (`settle_existing_copies`).
+pub fn pack_store_sealed(
+    pack: PackHandle,
+    blobs_dir: str,
+    digest: str,
+    move frame: sanguine.store.EncodedPackFrame,
+) -> Option<sanguine.store.DriveAck> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+    let targets: Vec<PackTarget> = pack_write_targets(pack, digest)
+    if settle_existing_copies(pack, mut targets, digest, frame.payload_len)? is .Some(ack) {
+        return ack
+    }
+    let leftover: Option<sanguine.store.EncodedPackFrame> = .Some(move frame)
+    for t in targets {
+        let .Some(fr) = std.mem.replace<Option<sanguine.store.EncodedPackFrame>>(mut leftover, .None) else { break }
+        let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+        match pack_send_frame(pack, t, digest, move fr, ch.sink()) {
+            .None => {
+                let ok: bool = pack_wait_put(move ch)
+                if !ok {
+                    fail drive_lost_error(blobs_dir)
+                }
+                match confirm_drive_ack(pack, t.drive_idx, t.epoch) {
+                    .Ok(ack) => return ack,
+                    .Err(_) => fail drive_lost_error(blobs_dir),
+                }
+            },
+            .Some(back) => {
+                std.sync.Channel.release<bool>(move ch)
+                leftover = .Some(move back)
+            },
+        }
+    }
+    let .Some(unsent) = move leftover else { fail drive_lost_error(blobs_dir) }
+    let (_, ack) = jbod_put_blob_tracked(pack, blobs_dir, digest, "", unsent.payload())?
+    ack
 }
 
-// Submits an owned chunk to the single-drive or per-drive JBOD PackStore batch writer without blocking for fsync,
-// allowing the streaming upload worker to overlap TCP recv + hashing of chunk N+1 with fsync of chunk N.
-priv fn pack_put_blob_async(
-    pack: PackHandle,
-    digest: str,
-    move owned: Vec<u8>,
-) -> AsyncPackPut {
-    if owned.len() > sanguine.store.PACK_MAX_BLOB_BYTES || !sanguine.checksum.is_valid_digest(digest) {
-        return .Fallback(move owned)
-    }
+// A healthy drive that has a `PackWriter`.
+@derive(Copy)
+priv struct PackTarget {
+    drive_idx: u64,
+    epoch: Option<u64>,
+    // The indexed copy on this drive is corrupt, so the writer must not deduplicate against it.
+    replace: bool = false,
+}
+
+// Drives that can take `digest`, in preference order.
+priv fn pack_write_targets(pack: PackHandle, digest: str) -> Vec<PackTarget> needs { std.sys.Fs } {
+    let out: Vec<PackTarget> = []
     if pack.is_multi_drive() {
-        let .Some(j) = pack.jbod else {
-            return .Fallback(move owned)
-        }
-        let .Some(dps) = pack.drive_packs else {
-            return .Fallback(move owned)
-        }
-        let candidates: Vec<(u64, str)> =
-            std.sync.Shared.with_mutex<sanguine.store.Drives, Vec<(u64, str)>>(j, { mut pool =>
-                pool.ranked_healthy_drives(digest)
-            })
-        if candidates.is_empty() {
-            return .Fallback(move owned)
-        }
-        for (didx, _) in candidates {
-            if find_drive_pack_pos(dps, didx) is .Some(pos) {
-                let already: bool = std.sync.Shared.with_mutex<sanguine.store.PackIndex, bool>(dps[pos].index, { mut idx =>
-                    idx.contains(digest)
-                })
-                if already {
-                    return .AlreadyPresent
+        if pack.jbod is .Some(j) {
+            if pack.drive_packs is .Some(dps) {
+                for (didx, _) in pack_ranked_healthy_drives_or_recover(pack, j, digest) {
+                    if find_drive_pack_pos(dps, didx).is_some() {
+                        out.push(PackTarget { drive_idx: didx, epoch: pack_drive_epoch(pack, didx) })
+                    }
                 }
             }
         }
-        let target_pos_opt: Option<u64> = .None
-        for (didx, _) in candidates {
-            if find_drive_pack_pos(dps, didx) is .Some(pos) {
-                target_pos_opt = .Some(pos)
-                break
-            }
-        }
-        let .Some(pos) = target_pos_opt else {
-            return .Fallback(move owned)
-        }
-        let frame: sanguine.store.EncodedPackFrame = sanguine.store.encode_pack_put_frame(digest, owned.view_of())
-        let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-        let sink: std.sync.Sink<bool> = ch.sink()
-        return match dps[pos].tx.try_send(.PutFramed { digest: digest.clone(), frame: move frame, force_overwrite: false, reply: move sink }) {
-            .Ok(_) => .Pending(move ch),
-            .Err(.Full { item }) => {
-                std.sync.Channel.release<bool>(move ch)
-                release_pack_writer_msg(move item)
-                .Fallback(move owned)
+    } else if is_single_drive_healthy(pack) {
+        out.push(PackTarget { drive_idx: 0u64, epoch: pack_drive_epoch(pack, 0u64) })
+    }
+    out
+}
+
+// Deduplication. An index entry is a claim about the past, not proof: the bytes may have rotted since.
+// Every copy the index knows is read back and its length and SHA-256 are checked, and only a good one
+// is returned as an ack. A corrupt copy marks its target for replacement. A drive that cannot be read
+// is taken offline and leaves `targets`; when that was the last one, the read error is the result.
+priv fn settle_existing_copies(
+    pack: PackHandle,
+    mut targets: Vec<PackTarget>,
+    digest: str,
+    want_len: u64,
+) -> Option<Option<sanguine.store.DriveAck>> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+    let usable: Vec<PackTarget> = []
+    let fault: Option<sanguine.store.Error> = .None
+    for t in targets {
+        match pack_check_indexed(pack, t.drive_idx, digest, want_len) {
+            .Verified => {
+                if confirm_drive_ack(pack, t.drive_idx, t.epoch) is .Ok(ack) {
+                    return .Some(ack)
+                }
             },
-            .Err(.Closed { item }) => {
-                std.sync.Channel.release<bool>(move ch)
-                release_pack_writer_msg(move item)
-                .Fallback(move owned)
-            },
+            .Absent => usable.push(t),
+            .Corrupt => usable.push(PackTarget { drive_idx: t.drive_idx, epoch: t.epoch, replace: true }),
+            .Unreadable(err) => { fault = .Some(err) },
         }
     }
-    if !is_single_drive_healthy(pack) {
-        return .Fallback(move owned)
+    targets = move usable
+    if targets.is_empty() {
+        if move fault is .Some(err) {
+            fail err
+        }
     }
-    let already: bool = std.sync.Shared.with_mutex<sanguine.store.PackIndex, bool>(pack.index, { mut idx =>
-        idx.contains(digest)
-    })
-    if already {
-        return .AlreadyPresent
+    .None
+}
+
+// Queues `frame` on the drive's `PackWriter`. Returns the frame when it was not accepted.
+priv fn pack_send_frame(
+    pack: PackHandle,
+    target: PackTarget,
+    digest: str,
+    move frame: sanguine.store.EncodedPackFrame,
+    move reply: std.sync.Sink<bool>,
+) -> Option<sanguine.store.EncodedPackFrame> {
+    if pack.drive_packs is .Some(dps) {
+        if find_drive_pack_pos(dps, target.drive_idx) is .Some(pos) {
+            return send_frame_to(pack, pos, digest, move frame, target.replace, move reply)
+        }
+        std.sync.Sink.release<bool>(move reply)
+        return .Some(move frame)
     }
-    let frame: sanguine.store.EncodedPackFrame = sanguine.store.encode_pack_put_frame(digest, owned.view_of())
-    let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-    let sink: std.sync.Sink<bool> = ch.sink()
-    match pack.tx.try_send(.PutFramed { digest: digest.clone(), frame: move frame, force_overwrite: false, reply: move sink }) {
-        .Ok(_) => .Pending(move ch),
-        .Err(.Full { item }) => {
-            std.sync.Channel.release<bool>(move ch)
-            release_pack_writer_msg(move item)
-            .Fallback(move owned)
+    try_queue_frame(pack.tx, .PutFramed { digest: digest.clone(), frame: move frame, force_overwrite: target.replace, reply: move reply, reservation: pack.share_reservation() })
+}
+
+priv fn try_queue_frame(tx: std.sync.Sink<PackWriterMsg>, move msg: PackWriterMsg) -> Option<sanguine.store.EncodedPackFrame> {
+    match tx.try_send(move msg) {
+        .Ok(_) => .None,
+        .Err(.Full { item }) => take_unsent_frame(move item),
+        .Err(.Closed { item }) => take_unsent_frame(move item),
+    }
+}
+
+priv fn take_unsent_frame(move msg: PackWriterMsg) -> Option<sanguine.store.EncodedPackFrame> {
+    match move msg {
+        .PutFramed { digest: _, frame, force_overwrite: _, reply, reservation } => {
+            // The caller still pays for the frame it gets back.
+            release_opt_reservation(move reservation)
+            std.sync.Sink.release<bool>(move reply)
+            .Some(move frame)
         },
-        .Err(.Closed { item }) => {
-            std.sync.Channel.release<bool>(move ch)
-            release_pack_writer_msg(move item)
-            .Fallback(move owned)
+        other => {
+            release_pack_writer_msg(move other)
+            .None
         },
     }
 }
 
-priv fn pack_wait_async_put(move ch: std.sync.Channel<bool>) -> bool {
+priv fn pack_wait_put(move ch: std.sync.Channel<bool>) -> bool {
     let ok: bool = match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
         .Ok(v) => v,
         _ => false,
@@ -655,226 +724,223 @@ priv fn pack_put_blob_prehashed(
     etag: str,
     data: [u8],
 ) -> sanguine.store.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+    let (meta, _) = pack_put_blob_tracked(pack, blobs_dir, digest, etag, data)?
+    meta
+}
+
+// Stores `data` durably on one local drive, failing over to the next healthy drive and finally to a
+// loose file, and returns proof of which drive holds it (`.None` when no drive pool is attached).
+pub fn pack_put_blob_tracked(
+    pack: PackHandle,
+    blobs_dir: str,
+    digest: str,
+    etag: str,
+    data: [u8],
+) -> (sanguine.store.BlobMeta, Option<sanguine.store.DriveAck>) needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
     if !sanguine.checksum.is_valid_digest(digest) {
         fail .InvalidDigest
     }
-    if data.len() > sanguine.store.PACK_MAX_BLOB_BYTES {
-        return jbod_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?
-    }
-    if pack.is_multi_drive() {
-        if pack.jbod is .Some(j) {
-            if pack.drive_packs is .Some(dps) {
-                let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
-                for (didx, _) in candidates {
-                    if find_drive_pack_pos(dps, didx) is .Some(pos) {
-                        let already: bool = std.sync.Shared.with_mutex<sanguine.store.PackIndex, bool>(dps[pos].index, { mut idx =>
-                            idx.contains(digest)
-                        })
-                        if already {
-                            return sanguine.store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
-                        }
-                    }
-                }
-                let frame_base: sanguine.store.EncodedPackFrame = sanguine.store.encode_pack_put_frame(digest, data)
-                for (didx, _) in candidates {
-                    if find_drive_pack_pos(dps, didx) is .Some(pos) {
-                        let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-                        let sink: std.sync.Sink<bool> = ch.sink()
-                        let frame_copy: sanguine.store.EncodedPackFrame = frame_base.clone()
-                        let sent: bool = match dps[pos].tx.try_send(.PutFramed { digest: digest.clone(), frame: move frame_copy, force_overwrite: false, reply: move sink }) {
-                            .Ok(_) => true,
-                            .Err(.Full { item }) => {
-                                release_pack_writer_msg(move item)
-                                false
-                            },
-                            .Err(.Closed { item }) => {
-                                release_pack_writer_msg(move item)
-                                false
-                            },
-                        }
-                        let ok: bool = if sent {
-                            match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
-                                .Ok(v) => v,
-                                _ => false,
-                            }
-                        } else {
-                            false
-                        }
-                        std.sync.Channel.release<bool>(move ch)
-                        if ok {
-                            return sanguine.store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
-                        }
-                    }
+    if data.len() <= sanguine.store.PACK_MAX_BLOB_BYTES {
+        let meta: sanguine.store.BlobMeta =
+            sanguine.store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
+        let targets: Vec<PackTarget> = pack_write_targets(pack, digest)
+        if settle_existing_copies(pack, mut targets, digest, data.len())? is .Some(ack) {
+            return (meta, ack)
+        }
+        let frame_opt: Option<sanguine.store.EncodedPackFrame> =
+            if targets.is_empty() { .None } else { .Some(sanguine.store.encode_pack_put_frame(digest, data)) }
+        for ti in 0u64..targets.len() {
+            let t: PackTarget = targets[ti]
+            // The last target takes the frame itself; earlier ones leave it for a failover.
+            let next: Option<sanguine.store.EncodedPackFrame> = if ti + 1u64 < targets.len() {
+                frame_opt.clone()
+            } else {
+                std.mem.replace<Option<sanguine.store.EncodedPackFrame>>(mut frame_opt, .None)
+            }
+            let .Some(fr) = move next else { break }
+            let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+            let queued: bool = pack_send_frame(pack, t, digest, move fr, ch.sink()).is_none()
+            if !queued {
+                std.sync.Channel.release<bool>(move ch)
+            } else if pack_wait_put(move ch) {
+                if confirm_drive_ack(pack, t.drive_idx, t.epoch) is .Ok(ack) {
+                    return (meta, ack)
                 }
             }
         }
-        return jbod_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?
     }
-
-    if !is_single_drive_healthy(pack) {
-        return jbod_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?
-    }
-    let already: bool = std.sync.Shared.with_mutex<sanguine.store.PackIndex, bool>(pack.index, { mut idx =>
-        idx.contains(digest)
-    })
-    if already {
-        return sanguine.store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
-    }
-
-    let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-    defer { std.sync.Channel.release<bool>(move ch) }
-    let sink: std.sync.Sink<bool> = ch.sink()
-    let frame: sanguine.store.EncodedPackFrame = sanguine.store.encode_pack_put_frame(digest, data)
-    match pack.tx.try_send(.PutFramed { digest: digest.clone(), frame: move frame, force_overwrite: false, reply: move sink }) {
-        .Ok(_) => (),
-        .Err(.Full { item }) => {
-            release_pack_writer_msg(move item)
-            return jbod_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?
-        },
-        .Err(.Closed { item }) => {
-            release_pack_writer_msg(move item)
-            return jbod_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?
-        },
-    }
-    match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
-        .Ok(true) => sanguine.store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() },
-        _ => jbod_put_blob_prehashed(pack, blobs_dir, digest, etag, data)?,
-    }
+    jbod_put_blob_tracked(pack, blobs_dir, digest, etag, data)?
 }
 
-priv fn pack_put_blob_on_drive(
+// Copies `data` and stores it on `drive_idx`; see `pack_put_framed_on_drive`.
+pub fn pack_put_blob_on_drive(
     pack: PackHandle,
     blobs_dir: str,
     drive_idx: u64,
     digest: str,
-    etag: str,
     data: [u8],
-) -> sanguine.store.BlobMeta needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+) -> sanguine.store.DriveAck needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+    let framed: std.bytes.Bytes = sanguine.store.new_pack_frame_buffer(data.len())
+    framed.push_bytes(data)
+    pack_put_framed_on_drive(pack, blobs_dir, drive_idx, digest, move framed)?
+}
+
+// Stores one EC shard on exactly `drive_idx`, never on another drive. `framed` holds
+// `PACK_FRAME_HEADER_BYTES` reserved bytes and then the shard. An already indexed copy counts only
+// after it was read back and verified; a corrupt one is overwritten. The drive must be healthy in
+// the same epoch before and after the write, and that proof is returned.
+pub fn pack_put_framed_on_drive(
+    pack: PackHandle,
+    blobs_dir: str,
+    drive_idx: u64,
+    digest: str,
+    move framed: std.bytes.Bytes,
+) -> sanguine.store.DriveAck needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
     if !sanguine.checksum.is_valid_digest(digest) {
         fail .InvalidDigest
     }
-    let .Some(j) = pack.jbod else {
-        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() })
-    }
+    let .Some(j) = pack.jbod else { fail drive_lost_error(blobs_dir) }
     let bdir_opt: Option<str> = std.sync.Shared.with_mutex<sanguine.store.Drives, Option<str>>(j, { mut pool =>
         pool.healthy_drive_blobs_dir(drive_idx)
     })
-    let .Some(bdir) = bdir_opt else {
-        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: blobs_dir.clone() })
-    }
-    if data.len() <= sanguine.store.PACK_MAX_BLOB_BYTES {
-        if pack.drive_packs is .Some(dps) {
-            if find_drive_pack_pos(dps, drive_idx) is .Some(pos) {
-                // Verify existing indexed shard bytes on disk before counting as durable:
-                // a previously corrupted packed shard MUST NOT satisfy EC write quorum.
-                let existing_h: Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> =
-                    std.sync.Shared.with_mutex<
-                        sanguine.store.PackIndex,
-                        Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
-                    >(dps[pos].index, { mut idx => idx.lookup_read_handle(digest) })
-                let had_existing: bool = existing_h.is_some()
-                let verified_existing: bool = if move existing_h is .Some((loc, fd_sh)) {
-                    try {
-                        let got: Vec<u8> = sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?
-                        got.len() == data.len()
-                    } catch {
-                        err => {
-                            let _ = err
-                            false
-                        },
-                    }
-                } else {
-                    false
-                }
-                if verified_existing {
-                    let still_healthy: bool = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                        pool.healthy_drive_blobs_dir(drive_idx).is_some()
-                    })
-                    if still_healthy {
-                        return sanguine.store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
-                    }
-                    fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
-                }
+    let epoch: Option<u64> = pack_drive_epoch(pack, drive_idx)
+    let .Some(bdir) = bdir_opt else { fail drive_lost_error(blobs_dir) }
 
-                // If `had_existing && !verified_existing`, the indexed shard is corrupt on disk:
-                // set `force_overwrite: true` so `PackWriterState.commit_batch` bypasses index
-                // deduplication and appends a fresh CRC32C-verified replacement frame.
-                let frame: sanguine.store.EncodedPackFrame = sanguine.store.encode_pack_put_frame(digest, data)
-                let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-                let sink: std.sync.Sink<bool> = ch.sink()
-                let sent: bool = match dps[pos].tx.try_send(.PutFramed {
-                    digest: digest.clone(),
-                    frame: move frame,
-                    force_overwrite: had_existing,
-                    reply: move sink,
-                }) {
-                    .Ok(_) => true,
-                    .Err(.Full { item }) => {
-                        release_pack_writer_msg(move item)
-                        false
-                    },
-                    .Err(.Closed { item }) => {
-                        release_pack_writer_msg(move item)
-                        false
-                    },
-                }
-                if sent {
-                    let ok: bool = match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
-                        .Ok(v) => v,
-                        _ => false,
-                    }
-                    std.sync.Channel.release<bool>(move ch)
-                    // Distinguish real PackWriter storage failure from queue saturation:
-                    // if the PackWriter accepted and failed the write (e.g. EIO marking the drive
-                    // offline), fail closed immediately instead of writing a loose blob to an
-                    // offline drive.
-                    if !ok {
-                        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
-                    }
-                    let still_healthy: bool = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                        pool.healthy_drive_blobs_dir(drive_idx).is_some()
-                    })
-                    if !still_healthy {
-                        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
-                    }
-                    return sanguine.store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
-                }
-                std.sync.Channel.release<bool>(move ch)
-            }
+    let data_len: u64 = framed.len() - sanguine.store.PACK_FRAME_HEADER_BYTES
+    let pos_opt: Option<u64> = match pack.drive_packs {
+        .Some(dps) if data_len <= sanguine.store.PACK_MAX_BLOB_BYTES => find_drive_pack_pos(dps, drive_idx),
+        _ => .None,
+    }
+    // Verify existing indexed shard bytes on disk before counting as durable:
+    // a previously corrupted packed shard MUST NOT satisfy EC write quorum.
+    let replace: bool = false
+    if pos_opt.is_some() {
+        match pack_check_indexed(pack, drive_idx, digest, data_len) {
+            .Verified => return require_drive_ack(pack, drive_idx, epoch, bdir)?,
+            .Unreadable(err) => fail err,
+            .Corrupt => { replace = true },
+            .Absent => (),
         }
     }
-    // Re-check drive health before loose fallback (strictly pinned to `bdir`, never another drive).
-    let still_healthy_pre: bool = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-        pool.healthy_drive_blobs_dir(drive_idx).is_some()
-    })
-    if !still_healthy_pre {
-        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
+
+    let unsent: Option<sanguine.store.EncodedPackFrame> = .Some(sanguine.store.seal_pack_put_frame(digest, move framed))
+    if pos_opt is .Some(pos) {
+        let .Some(fr) = std.mem.replace<Option<sanguine.store.EncodedPackFrame>>(mut unsent, .None) else {
+            fail drive_lost_error(bdir)
+        }
+        // A corrupt indexed shard needs `force_overwrite` so `commit_batch` bypasses index
+        // deduplication and appends a fresh CRC32C-verified replacement frame!
+        let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
+        unsent = send_frame_to(pack, pos, digest, move fr, replace, ch.sink())
+        if unsent.is_none() {
+            // Accepted. A failed write means the drive is faulty (e.g. EIO marked it offline): fail
+            // closed instead of writing a loose blob to it.
+            if !pack_wait_put(move ch) {
+                fail drive_lost_error(bdir)
+            }
+            return require_drive_ack(pack, drive_idx, epoch, bdir)?
+        }
+        std.sync.Channel.release<bool>(move ch)
     }
+
+    // The queue was full (or the shard exceeds a pack record): write a loose file, strictly pinned to
+    // `bdir`, never another drive.
+    let .Some(fr) = move unsent else { fail drive_lost_error(bdir) }
+    let _ = require_drive_ack(pack, drive_idx, epoch, bdir)?
     let res: Result<sanguine.store.BlobMeta, sanguine.store.Error> = try {
-        .Ok(sanguine.store.put_blob_prehashed_at(bdir, digest, etag, data)?)
+        .Ok(sanguine.store.put_blob_prehashed_at(bdir, digest, "", fr.payload())?)
+    } catch {
+        err => .Err(err),
+    }
+    if res is .Err(err) {
+        let _ = fence_faulty_drive(pack, drive_idx, err)
+        fail err
+    }
+    require_drive_ack(pack, drive_idx, epoch, bdir)?
+}
+
+// Proof of a completed write on `drive_idx`, or an I/O error when the drive changed state meanwhile.
+priv fn require_drive_ack(
+    pack: PackHandle,
+    drive_idx: u64,
+    before: Option<u64>,
+    path: str,
+) -> sanguine.store.DriveAck fails { sanguine.store.Error } {
+    match confirm_drive_ack(pack, drive_idx, before) {
+        .Ok(.Some(ack)) => ack,
+        _ => fail drive_lost_error(path),
+    }
+}
+
+priv enum IndexedCopy {
+    Absent,
+    // Readable, but the wrong bytes or length.
+    Corrupt,
+    Verified,
+    // The read itself failed, which says nothing about the bytes. A faulty drive is offline by now.
+    Unreadable(sanguine.store.Error),
+}
+
+// Where the packed index of local drive `drive_idx` says `digest` is, with a descriptor to read it.
+priv fn pack_read_handle(
+    pack: PackHandle,
+    drive_idx: u64,
+    digest: str,
+) -> Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> {
+    if pack.drive_packs is .Some(dps) {
+        let .Some(pos) = find_drive_pack_pos(dps, drive_idx) else { return .None }
+        return std.sync.Shared.with_mutex<
+            sanguine.store.PackIndex,
+            Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+        >(dps[pos].index, { mut idx => idx.lookup_read_handle(digest) })
+    }
+    if drive_idx != 0u64 {
+        return .None
+    }
+    std.sync.Shared.with_mutex<
+        sanguine.store.PackIndex,
+        Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+    >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
+}
+
+// Reads back the indexed copy of `digest` on `drive_idx` and checks its SHA-256 and length.
+priv fn pack_check_indexed(
+    pack: PackHandle,
+    drive_idx: u64,
+    digest: str,
+    want_len: u64,
+) -> IndexedCopy needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((loc, fd_sh)) = pack_read_handle(pack, drive_idx, digest) else { return .Absent }
+    let res: Result<u64, sanguine.store.Error> = try {
+        .Ok(sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?.len())
     } catch {
         err => .Err(err),
     }
     match res {
-        .Ok(meta) => {
-            let still_healthy_post: bool = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                pool.healthy_drive_blobs_dir(drive_idx).is_some()
-            })
-            if !still_healthy_post {
-                fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: bdir.clone() })
+        .Ok(len) => if len == want_len { .Verified } else { .Corrupt },
+        .Err(err) => {
+            if fence_faulty_drive(pack, drive_idx, err) || err is .Io(_) {
+                .Unreadable(err)
+            } else {
+                .Corrupt
             }
-            meta
         },
-        .Err(.Io(ioe)) => {
-            if sanguine.store.is_drive_fault_io(ioe) {
-                let now_ns: u64 = std.sys.Clock.now()
-                let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                    pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
-                })
-            }
-            fail .Io(ioe.clone())
-        },
-        .Err(other) => fail other.clone(),
+    }
+}
+
+// Queues `frame` on drive pack `pos`. Returns the frame when it was not accepted.
+priv fn send_frame_to(
+    pack: PackHandle,
+    pos: u64,
+    digest: str,
+    move frame: sanguine.store.EncodedPackFrame,
+    force_overwrite: bool,
+    move reply: std.sync.Sink<bool>,
+) -> Option<sanguine.store.EncodedPackFrame> {
+    let msg: PackWriterMsg = .PutFramed { digest: digest.clone(), frame: move frame, force_overwrite, reply: move reply, reservation: pack.share_reservation() }
+    match pack.drive_packs {
+        .Some(dps) => try_queue_frame(dps[pos].tx, move msg),
+        .None => take_unsent_frame(move msg),
     }
 }
 
@@ -885,7 +951,7 @@ priv fn pack_verify_blob_on_drive(
     drive_idx: u64,
     digest: str,
     expected_len: u64,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !sanguine.checksum.is_valid_digest(digest) {
         return false
     }
@@ -898,27 +964,12 @@ priv fn pack_verify_blob_on_drive(
     let .Some(bdir) = bdir_opt else {
         return false
     }
-    if pack.drive_packs is .Some(dps) {
-        if find_drive_pack_pos(dps, drive_idx) is .Some(pos) {
-            let h_opt: Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> =
-                std.sync.Shared.with_mutex<
-                    sanguine.store.PackIndex,
-                    Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
-                >(dps[pos].index, { mut p_idx => p_idx.lookup_read_handle(digest) })
-            if move h_opt is .Some((loc, fd_sh)) {
-                let ok_p: bool = try {
-                    let b: Vec<u8> = sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?
-                    b.len() == expected_len
-                } catch {
-                    err => {
-                        let _ = err
-                        false
-                    },
-                }
-                if ok_p {
-                    return true
-                }
-            }
+    if pack.drive_packs.is_some() {
+        match pack_check_indexed(pack, drive_idx, digest, expected_len) {
+            .Verified => return true,
+            .Unreadable(_) => return false,
+            .Absent => (),
+            .Corrupt => (),
         }
     }
     try {
@@ -926,7 +977,7 @@ priv fn pack_verify_blob_on_drive(
         b.len() == expected_len
     } catch {
         err => {
-            let _ = err
+            let _ = fence_faulty_drive(pack, drive_idx, err)
             false
         },
     }
@@ -945,8 +996,8 @@ priv fn pack_put_blob_verified(
     if actual != expected_digest {
         fail .DigestMismatch
     }
-    let etag: str = sanguine.checksum.etag_from_bytes(data)
-    pack_put_blob_prehashed(pack, blobs_dir, actual, etag, data)?
+    // No blob record stores an MD5 `ETag` (object metadata owns it), so none is computed here.
+    pack_put_blob_prehashed(pack, blobs_dir, actual, "", data)?
 }
 
 priv fn pack_get_blob(
@@ -1102,12 +1153,12 @@ priv fn pack_get_blob_range(
     digest: str,
     offset: u64,
     len: u64,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+) -> sanguine.store.BlobSlice needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
     if !sanguine.checksum.is_valid_digest(digest) {
         fail .InvalidDigest
     }
     if len == 0u64 {
-        return []
+        return sanguine.store.BlobSlice.whole([])
     }
     let checked_single_pack: bool = false
     if !pack.is_multi_drive() && is_single_drive_healthy(pack) {
@@ -1118,7 +1169,7 @@ priv fn pack_get_blob_range(
                 Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
             >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
         if move handle_opt is .Some((loc, fd_sh)) {
-            let p_res: Result<Vec<u8>, sanguine.store.Error> = try {
+            let p_res: Result<sanguine.store.BlobSlice, sanguine.store.Error> = try {
                 .Ok(sanguine.store.read_packed_blob_range_with_handle(digest, loc, move fd_sh, offset, len)?)
             } catch {
                 err => .Err(err),
@@ -1146,7 +1197,7 @@ priv fn pack_get_blob_range(
                         Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
                     >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
                 if move handle_opt is .Some((loc, fd_sh)) {
-                    let p_res: Result<Vec<u8>, sanguine.store.Error> = try {
+                    let p_res: Result<sanguine.store.BlobSlice, sanguine.store.Error> = try {
                         .Ok(sanguine.store.read_packed_blob_range_with_handle(digest, loc, move fd_sh, offset, len)?)
                     } catch {
                         err => .Err(err),
@@ -1179,7 +1230,7 @@ priv fn pack_get_blob_range(
                                 Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
                             >(dps[pos].index, { mut p_idx => p_idx.lookup_read_handle(digest) })
                         if move handle_opt is .Some((loc, fd_sh)) {
-                            let p_res: Result<Vec<u8>, sanguine.store.Error> = try {
+                            let p_res: Result<sanguine.store.BlobSlice, sanguine.store.Error> = try {
                                 .Ok(sanguine.store.read_packed_blob_range_with_handle(digest, loc, move fd_sh, offset, len)?)
                             } catch {
                                 err => .Err(err),
@@ -1210,8 +1261,8 @@ priv fn pack_get_blob_range(
                 if faulted_drives.contains(idx) {
                     continue
                 }
-                let res: Result<Vec<u8>, sanguine.store.Error> = try {
-                    .Ok(sanguine.store.get_blob_range_at(bdir, digest, offset, len)?)
+                let res: Result<sanguine.store.BlobSlice, sanguine.store.Error> = try {
+                    .Ok(sanguine.store.BlobSlice.whole(sanguine.store.get_blob_range_at(bdir, digest, offset, len)?))
                 } catch {
                     err => .Err(err),
                 }
@@ -1241,7 +1292,7 @@ priv fn pack_get_blob_range(
             }
             fail .BlobNotFound
         },
-        .None => sanguine.store.get_blob_range_at(blobs_dir, digest, offset, len)?,
+        .None => sanguine.store.BlobSlice.whole(sanguine.store.get_blob_range_at(blobs_dir, digest, offset, len)?),
     }
 }
 

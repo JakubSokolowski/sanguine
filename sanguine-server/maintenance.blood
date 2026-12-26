@@ -31,6 +31,8 @@ pub struct BlobPinRegistry {
     pub write_pins: Map<str, u64>,
     pub recent_writes_ns: Map<str, u64>,
     pub sweeping: Set<str>,
+    // Leases granted to writers here and on other nodes; see `sanguine-core/blob_lease.blood`.
+    pub leases: sanguine.s3.BlobLeases,
 }
 
 pub fn BlobPinRegistry.new() -> BlobPinRegistry {
@@ -39,6 +41,7 @@ pub fn BlobPinRegistry.new() -> BlobPinRegistry {
         write_pins: Map.new(),
         recent_writes_ns: Map.new(),
         sweeping: Set.new(),
+        leases: sanguine.s3.BlobLeases.new(),
     }
 }
 
@@ -107,6 +110,8 @@ priv const PIN_SHARD_COUNT: u64 = 16u64
 
 pub linear struct PinShards {
     pub shards: Vec<std.sync.Shared<std.sync.Mutex<BlobPinRegistry>>>,
+    // The GC fence each local group has applied. Leases are granted at these values.
+    priv fences: std.sync.Shared<std.sync.Mutex<Map<u64, u64>>>,
 }
 
 pub fn PinShards.new() -> PinShards {
@@ -115,7 +120,7 @@ pub fn PinShards.new() -> PinShards {
     for _ in 0u64..PIN_SHARD_COUNT {
         shards.push_linear(std.sync.Shared.new_mutex<BlobPinRegistry>(BlobPinRegistry.new()))
     }
-    PinShards { shards: move shards }
+    PinShards { shards: move shards, fences: std.sync.Shared.new_mutex<Map<u64, u64>>(Map.new()) }
 }
 
 pub fn PinShards.share(p: PinShards) -> PinShards {
@@ -124,12 +129,43 @@ pub fn PinShards.share(p: PinShards) -> PinShards {
     for i in 0u64..p.shards.len() {
         out.push_linear(p.shards[i].share())
     }
-    PinShards { shards: move out }
+    PinShards { shards: move out, fences: p.fences.share() }
 }
 
 pub fn PinShards.release(move p: PinShards) {
-    let PinShards { shards } = move p
+    let PinShards { shards, fences } = move p
     shards.drain_with { move sh => std.sync.Shared.release_mutex<BlobPinRegistry>(move sh) }
+    std.sync.Shared.release_mutex<Map<u64, u64>>(move fences)
+}
+
+// Called by a group's engine when it starts and whenever the fence it has applied moves.
+pub fn PinShards.publish_fence(p: PinShards, group_id: u64, fence: u64) {
+    std.sync.Shared.with_mutex<Map<u64, u64>, ()>(p.fences, { mut m =>
+        m.insert(group_id, std.num.max<u64>(m.lookup(group_id) ?? 0u64, fence))
+    })
+}
+
+// `.None` while the group is not running here, in which case no lease can be granted for it.
+pub fn PinShards.current_fence(p: PinShards, group_id: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex<Map<u64, u64>, Option<u64>>(p.fences, { mut m => m.lookup(group_id) })
+}
+
+pub fn PinShards.has_leases(p: PinShards) -> bool {
+    for i in 0u64..p.shards.len() {
+        if std.sync.Shared.with_mutex<BlobPinRegistry, bool>(p.shards[i], { mut reg => reg.leases.len() > 0u64 }) {
+            return true
+        }
+    }
+    false
+}
+
+// Renews the leases on blobs whose write pins the caller still holds.
+pub fn PinShards.regrant(p: PinShards, digests: Vec<str>, lease: sanguine.s3.BlobLease) {
+    for d in digests {
+        std.sync.Shared.with_mutex<BlobPinRegistry, ()>(p.shards[pin_shard_index(d)], { mut reg =>
+            reg.leases.grant(d, lease)
+        })
+    }
 }
 
 priv fn pin_shard_index(digest: str) -> u64 {
@@ -223,6 +259,7 @@ priv fn pin_write_digest(
     pins: PinShards,
     digest: str,
     now_ns: u64,
+    lease: Option<sanguine.s3.BlobLease> = .None,
 ) -> bool {
     if digest.is_empty() {
         return true
@@ -240,6 +277,7 @@ priv fn pin_write_digest(
                 let prev_ts: u64 = reg.recent_writes_ns.lookup(digest) ?? 0u64
                 let keep_ts: u64 = if prev_ts > now_ns { prev_ts } else { now_ns }
                 reg.recent_writes_ns.insert(digest.clone(), keep_ts)
+                if lease is .Some(l) { reg.leases.grant(digest, l) }
                 true
             }
         })
@@ -249,6 +287,30 @@ priv fn pin_write_digest(
         let _ = wf.wait_timeout(5_000_000u64)
     }
     false
+}
+
+// Pins every digest and appends each one to `held` as soon as its pin is taken, so the caller releases
+// exactly what it holds even when this returns `false` halfway through.
+pub fn pin_write_digests(
+    pins: PinShards,
+    digests: Vec<str>,
+    mut held: Vec<str>,
+    now_ns: u64,
+    lease: Option<sanguine.s3.BlobLease> = .None,
+) -> bool {
+    for d in digests {
+        if !pin_write_digest(pins, d, now_ns, lease) {
+            return false
+        }
+        held.push(d.clone())
+    }
+    true
+}
+
+pub fn unpin_write_digests(pins: PinShards, held: Vec<str>, now_ns: u64) {
+    for d in held {
+        unpin_write_digest(pins, d, now_ns)
+    }
 }
 
 // Refreshes `recent_writes_ns` so in-flight Raft commits stay protected across the GC grace window.
@@ -280,6 +342,7 @@ priv fn snapshot_active_pins(
     ref_snap_ns: u64,
     now_ns: u64,
     write_grace_ns: u64,
+    fences: Map<u64, u64>,
 ) -> (Set<str>, Set<str>) {
     let rset: Set<str> = Set.new()
     let wset: Set<str> = Set.new()
@@ -310,6 +373,7 @@ priv fn snapshot_active_pins(
                 for ek in expired {
                     let _ = reg.recent_writes_ns.remove(ek)
                 }
+                for d in reg.leases.settle(fences) { lw.push(d.clone()) }
                 (move lr, move lw)
             })
         for k in sr {
@@ -328,10 +392,15 @@ priv fn try_begin_sweep_digest(
     ref_snap_ns: u64,
     now_ns: u64,
     write_grace_ns: u64,
+    fences: Map<u64, u64>,
 ) -> bool {
     let si: u64 = pin_shard_index(digest)
     std.sync.Shared.with_mutex<BlobPinRegistry, bool>(pins.shards[si], { mut reg =>
         if reg.read_pins.contains(digest) || reg.write_pins.contains(digest) || reg.sweeping.contains(digest) {
+            return false
+        }
+        // A lease may have been granted or renewed since the sweep was planned.
+        if reg.leases.protects(digest, fences) {
             return false
         }
         if reg.recent_writes_ns.lookup(digest) is .Some(ts) {
@@ -394,6 +463,8 @@ priv struct CollectedMaintState {
     all_snaps_ok: bool,
     all_caught_up: bool,
     sum_applied_index: u64,
+    // Fence of the very state each group's `refs` were read from.
+    fences: Map<u64, u64>,
     refs: Vec<str>,
     ec_manifests: Vec<sanguine.erasure.ShardManifest>,
     due_notifications_by_group: Vec<(u64, Vec<sanguine.s3.NotificationEvent>)>,
@@ -409,6 +480,7 @@ priv fn collect_maintenance_snapshots(
     let all_snaps_ok: bool = true
     let all_caught_up: bool = true
     let sum_applied_index: u64 = 0u64
+    let fences: Map<u64, u64> = Map.new()
     let union_ref_set: Set<str> = Set.new()
     let refs: Vec<str> = []
     let ec_manifests: Vec<sanguine.erasure.ShardManifest> = []
@@ -449,6 +521,7 @@ priv fn collect_maintenance_snapshots(
             all_caught_up = false
         }
         sum_applied_index += msnap.applied_index
+        fences.insert(gid, msnap.gc_fence)
 
         for d in msnap.referenced_digests {
             if union_ref_set.insert(d.clone()) {
@@ -467,6 +540,7 @@ priv fn collect_maintenance_snapshots(
         all_snaps_ok,
         all_caught_up,
         sum_applied_index,
+        fences: move fences,
         refs: move refs,
         ec_manifests: move ec_manifests,
         due_notifications_by_group: move due_notifications_by_group,
@@ -741,7 +815,7 @@ priv fn push_missing_blobs_to_peers(
             }
             unpin_read_digests(h.pins, [md.clone()])
             if bytes_res is .Ok(bytes) {
-                if put_blob_to_peer(peer.host, peer.cached_ip, peer.port, cur_meta.creds.secret_key, md, bytes.view_of(), h.shutdown, h.peer_pool) {
+                if put_blob_to_peer(peer.host, peer.cached_ip, peer.port, cur_meta.creds.secret_key, md, bytes.view_of(), h.shutdown, h.peer_pool).is_some() {
                     pushed_now += 1u64
                 }
             }
@@ -755,23 +829,78 @@ priv fn push_missing_blobs_to_peers(
     }
 }
 
+// Shortest time between two moves of a group's GC fence. Writers renew their leases once per move, so
+// a commit is refused only when it takes longer than a whole period from its last renewal.
+priv const MIN_GC_FENCE_PERIOD_NS: u64 = 1_000_000_000u64
+
+// Moves the fences on while something waits for them: leases that have to run out, or unreferenced
+// blobs this node may not judge yet because it has only just started. Any node may ask; a group moves
+// once per period however many do.
+//
+// A voter that does not know the fence would not refuse late commits, so nothing moves, and nobody here
+// collects anything new, until every voter has shown that it does.
+priv fn advance_gc_fences(
+    h: RaftHandle,
+    cur_meta: NodeMeta,
+    mut gate: sanguine.s3.GcFenceGate,
+    mut peers_with_fences: Set<u64>,
+    fences: Map<u64, u64>,
+    grace_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let period_ns: u64 = std.num.max<u64>(grace_ns, MIN_GC_FENCE_PERIOD_NS)
+    let now_ns: u64 = std.sys.Clock.now()
+    let due: Vec<(u64, u64)> = []
+    for gid in fences.keys_view() {
+        if gate.needs_base(gid) {
+            due.push((gid, sanguine.s3.GC_FENCE_READ))
+        } else if gate.due_advance(gid, now_ns, period_ns) is .Some(expected) {
+            due.push((gid, expected))
+        }
+    }
+    if due.is_empty() || is_shutdown(h.shutdown) {
+        return
+    }
+    let probe: sanguine.s3.BlobLease = sanguine.s3.BlobLease { group_id: due[0u64].0, fence: 0u64 }
+    // Voters only: the address book also keeps nodes that have left the cluster for good.
+    for peer in filter_voter_peers(cur_meta.peers, h.active_voters(), cur_meta.raft_id) {
+        if renew_leases_on_peer(peer, cur_meta.creds.secret_key, probe, [], h.shutdown, h.peer_pool) is .Some(ans) {
+            if ans.fence.is_some() {
+                let _ = peers_with_fences.insert(peer.id)
+            } else {
+                let _ = peers_with_fences.remove(peer.id)
+            }
+        }
+        // An unreachable peer keeps what it was last known to be.
+        if !peers_with_fences.contains(peer.id) {
+            return
+        }
+    }
+    let meta: StaticNodeMeta = std.sync.Shared.with<StaticNodeMeta, StaticNodeMeta>(h.static_meta, { m => m.clone() })
+    for (gid, expected) in due {
+        if shard_propose_cmd(h, meta, gid, .AdvanceGcFence { expected }) is .GcFence(fence) {
+            if expected == sanguine.s3.GC_FENCE_READ { gate.set_base(gid, fence) }
+        }
+    }
+}
+
+// Collects unreferenced blobs. Returns whether some are left that only wait for a fence to move.
 priv fn run_local_blob_gc(
     h: RaftHandle,
     cur_meta: NodeMeta,
     mut gc_tracker: sanguine.s3.BlobGcTracker,
     grace_ns: u64,
     ref_snap_ns: u64,
-    all_caught_up: bool,
-    sum_applied_index: u64,
-    refs: Vec<str>,
-) needs { std.sys.Fs, std.sys.Clock } {
+    state: CollectedMaintState,
+    gate: sanguine.s3.GcFenceGate,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let refs: Vec<str> = state.refs
     let disk_blobs_res: Result<Vec<str>, sanguine.store.Error> = try {
         .Ok(pack_list_blobs(h.pack, cur_meta.blobs_dir)?)
     } catch {
         err => .Err(err),
     }
     let .Ok(disk_blobs) = move disk_blobs_res else {
-        return
+        return false
     }
     let disk_count: u64 = disk_blobs.len()
     let ref_len: u64 = refs.len()
@@ -780,17 +909,25 @@ priv fn run_local_blob_gc(
         bs.live_blob_count = ref_len
     })
 
-    if !all_caught_up || is_shutdown(h.shutdown) {
-        return
+    if !state.all_caught_up || is_shutdown(h.shutdown) {
+        return false
     }
     let live_set: Set<str> = Set.new()
     for d in refs {
         let _ = live_set.insert(d.clone())
     }
     let now_ns: u64 = std.sys.Clock.now()
-    let (read_pins, write_pins) = snapshot_active_pins(h.pins, ref_snap_ns, now_ns, grace_ns)
+    let (read_pins, write_pins) = snapshot_active_pins(h.pins, ref_snap_ns, now_ns, grace_ns, state.fences)
+    if !gate.is_open(state.fences.keys_view().to_vec()) {
+        // Blobs from before the last restart may be leased without a record. Leave them all alone.
+        return for d in disk_blobs {
+            if !live_set.contains(d) { break true }
+        } else {
+            false
+        }
+    }
     let to_sweep: Vec<str> = gc_tracker.plan_sweep(
-        sum_applied_index,
+        state.sum_applied_index,
         now_ns,
         disk_blobs,
         live_set,
@@ -804,7 +941,7 @@ priv fn run_local_blob_gc(
             break
         }
         let sweep_ts: u64 = std.sys.Clock.now()
-        if try_begin_sweep_digest(h.pins, d, ref_snap_ns, sweep_ts, grace_ns) {
+        if try_begin_sweep_digest(h.pins, d, ref_snap_ns, sweep_ts, grace_ns, state.fences) {
             let del_res: Result<bool, sanguine.store.Error> = try {
                 .Ok(pack_delete_blob(h.pack, cur_meta.blobs_dir, d)?)
             } catch {
@@ -829,6 +966,7 @@ priv fn run_local_blob_gc(
             }
         })
     }
+    h.pins.has_leases()
 }
 
 priv fn run_maintenance_loop(
@@ -844,6 +982,9 @@ priv fn run_maintenance_loop(
         max_sweep_per_cycle: 32u64,
         bugs: sanguine.s3.GcBugs.none(),
     })
+
+    let gate: sanguine.s3.GcFenceGate = sanguine.s3.GcFenceGate.new()
+    let peers_with_fences: Set<u64> = Set.new()
 
     let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
     defer { wf.close() }
@@ -914,6 +1055,11 @@ priv fn run_maintenance_loop(
         }
         repair_local_blobs_pull(h, cur_meta, rep_refs, mut pull_cursor)
         push_missing_blobs_to_peers(h, cur_meta, rep_refs, mut push_cursor)
-        run_local_blob_gc(h, cur_meta, mut gc_tracker, grace_ns, ref_snap_ns, state.all_caught_up, state.sum_applied_index, state.refs)
+        for gid in state.fences.keys_view() {
+            gate.observe(gid, state.fences.lookup(gid) ?? 0u64, std.sys.Clock.now())
+        }
+        if run_local_blob_gc(h, cur_meta, mut gc_tracker, grace_ns, ref_snap_ns, state, gate) {
+            advance_gc_fences(h, cur_meta, mut gate, mut peers_with_fences, state.fences, grace_ns)
+        }
     }
 }

@@ -53,6 +53,10 @@ pub struct Node {
     priv pending_reads: Vec<PendingRead>,
     priv lead_transferee: Option<u64>,
     priv transfer_elapsed: u64,
+    // Highest log index known durable on this node, and the last durable `HardState`.
+    // Set by `Node.on_persisted`, by recovery from disk, and by compaction to a durable snapshot.
+    priv persisted_last_index: u64,
+    priv persisted_hard_state: HardState,
 }
 
 priv fn peers_from_config(self_id: u64, cfg: ClusterConfig) -> Vec<u64> {
@@ -125,6 +129,8 @@ pub fn Node.new_with_config(config: Config, init_cfg: ClusterConfig, rand_u64: u
         pending_reads: [],
         lead_transferee: .None,
         transfer_elapsed: 0u64,
+        persisted_last_index: 0u64,
+        persisted_hard_state: HardState { current_term: 0u64, voted_for: .None },
     }
 }
 
@@ -204,6 +210,8 @@ pub fn Node.recover_with_config(
         }
     }
     node.log = move clean_log
+    node.persisted_last_index = node.last_log_index()
+    node.persisted_hard_state = hard
     if config.leader_stickiness
         && (hard.current_term > 0u64 || node.snapshot_index > 0u64 || !node.log.is_empty())
     {
@@ -295,6 +303,7 @@ pub fn Node.compact_to(
     n.snapshot_term = snap_term
     n.snapshot_data = move snapshot_data
     n.snapshot_config = snap_cfg.clone()
+    n.persisted_last_index = std.num.max<u64>(n.persisted_last_index, index)
     n.snap_send_offset = Map.new()
     n.snap_recv_index = 0u64
     n.snap_recv_term = 0u64
@@ -354,7 +363,20 @@ pub fn Node.is_transferring_leader(n: Node) -> bool {
     n.lead_transferee.is_some()
 }
 
-priv fn mark_log_dirty(mut out: StepOutput, index: u64) {
+// Highest log index this node may count as durable on its own disk.
+pub fn Node.durable_index(n: Node) -> u64 {
+    if n.node_config.report_persist {
+        std.num.min<u64>(n.persisted_last_index, n.last_log_index())
+    } else {
+        n.last_log_index()
+    }
+}
+
+// Records that log entries from `index` on changed in memory and are not durable yet.
+priv fn mark_log_dirty(mut n: Node, mut out: StepOutput, index: u64) {
+    if n.persisted_last_index >= index {
+        n.persisted_last_index = index - 1u64
+    }
     match out.persist_log_from {
         .None => { out.persist_log_from = .Some(index) },
         .Some(prev) => {
@@ -498,6 +520,8 @@ priv fn broadcast_append_entries(n: Node, mut out: StepOutput) {
     }
 }
 
+// This node's own vote of confidence in its leadership (ReadIndex, check-quorum). It says nothing
+// about log durability: `advance_leader_commit` also requires `durable_index`.
 priv fn self_acks_set(n: Node) -> Set<u64> {
     let acks: Set<u64> = Set.new()
     if n.config.contains_voter(n.node_config.id) {
@@ -528,7 +552,7 @@ priv fn check_committed_config_transitions(mut n: Node, mut out: StepOutput) {
                     data: encode_cluster_config(c_new),
                     kind: .ConfigChange,
                 })
-                mark_log_dirty(mut out, next_idx)
+                mark_log_dirty(mut n, mut out, next_idx)
                 recompute_active_config(mut n)
                 if advance_leader_commit(mut n) {
                     broadcast_append_entries(n, mut out)
@@ -575,10 +599,9 @@ priv fn become_leader(mut n: Node, mut out: StepOutput) {
         kind: .Normal,
     })
     n.leader_noop_index = noop_idx
-    mark_log_dirty(mut out, noop_idx)
+    mark_log_dirty(mut n, mut out, noop_idx)
 
-    if n.config.has_quorum(self_acks_set(n), n.node_config.bugs) {
-        n.commit_index = noop_idx
+    if advance_leader_commit(mut n) {
         check_committed_config_transitions(mut n, mut out)
     }
     if n.role == .Leader && !n.peers.is_empty() {
@@ -726,7 +749,7 @@ pub fn Node.propose_config_change(
         data: encode_cluster_config(joint_cfg),
         kind: .ConfigChange,
     })
-    mark_log_dirty(mut out, idx)
+    mark_log_dirty(mut n, mut out, idx)
     recompute_active_config(mut n)
     if advance_leader_commit(mut n) {
         check_committed_config_transitions(mut n, mut out)
@@ -739,12 +762,15 @@ pub fn Node.propose_config_change(
     .Ok((idx, out))
 }
 
+// Commits the highest current-term entry that is durable here AND acknowledged by a quorum.
+// An entry above `durable_index` never commits, even when followers alone form a quorum: with
+// `report_persist`, `AppendEntries` may be in flight before this node's own WAL write finishes.
 priv fn advance_leader_commit(mut n: Node) -> bool {
-    let last_idx: u64 = n.last_log_index()
-    if last_idx <= n.commit_index {
-        return false
+    let cand: u64 = if n.node_config.bugs.count_unpersisted_leader_ack {
+        n.last_log_index()
+    } else {
+        n.durable_index()
     }
-    let cand: u64 = last_idx
     while cand > n.commit_index {
         let term_ok: bool = n.node_config.bugs.commit_prior_term_directly || n.term_at(cand) == n.current_term
         if term_ok {
@@ -762,6 +788,50 @@ priv fn advance_leader_commit(mut n: Node) -> bool {
         cand -= 1u64
     }
     false
+}
+
+// The log position a driver is about to make durable, captured before it starts writing.
+@derive(Copy, Eq, Show)
+pub struct PersistPoint {
+    pub index: u64,
+    pub term: u64,
+    pub hard_state: HardState,
+}
+
+pub fn Node.persist_point(n: Node) -> PersistPoint {
+    let last: u64 = n.last_log_index()
+    PersistPoint { index: last, term: n.term_at(last), hard_state: n.hard_state() }
+}
+
+// Reports that everything `out` asked to persist is durable up to `done` (from `persist_point`,
+// taken before the write). Clears the persist requests in `out` and folds in the commits, messages
+// and reads that local durability unlocks. Returns `true` when that appended new entries (`C_new`
+// after a joint config commits) which the driver must persist before it acts on `out`.
+//
+// A `done` whose entry was since replaced (truncated and rewritten in another term) is ignored for
+// the log: matching terms at an index imply an identical durable prefix (Raft log matching).
+pub fn Node.on_persisted(mut n: Node, done: PersistPoint, mut out: StepOutput) -> bool {
+    out.persist_hard_state = .None
+    out.persist_log_from = .None
+    out.install_snapshot = .None
+    n.persisted_hard_state = done.hard_state
+
+    if done.index <= n.persisted_last_index
+        || done.index > n.last_log_index()
+        || n.term_at(done.index) != done.term
+    {
+        return false
+    }
+    n.persisted_last_index = done.index
+    if n.role == .Leader && advance_leader_commit(mut n) {
+        check_committed_config_transitions(mut n, mut out)
+        if n.role == .Leader && !n.peers.is_empty() {
+            broadcast_append_entries(n, mut out)
+        }
+    }
+    flush_committed(mut n, mut out)
+    flush_ready_reads(mut n, mut out.ready_reads)
+    out.persist_log_from.is_some() || out.persist_hard_state.is_some()
 }
 
 pub fn Node.propose(mut n: Node, move data: Vec<u8>) -> Result<(u64, StepOutput), NotLeaderError> {
@@ -794,10 +864,8 @@ pub fn Node.propose_batch(mut n: Node, move batch: Vec<Vec<u8>>) -> Result<(Vec<
         })
         indices.push(idx)
     }
-    mark_log_dirty(mut out, first_idx)
-    let last_idx: u64 = n.last_log_index()
-    if n.config.has_quorum(self_acks_set(n), n.node_config.bugs) {
-        n.commit_index = last_idx
+    mark_log_dirty(mut n, mut out, first_idx)
+    if advance_leader_commit(mut n) {
         check_committed_config_transitions(mut n, mut out)
     }
     if n.role == .Leader && !n.peers.is_empty() {

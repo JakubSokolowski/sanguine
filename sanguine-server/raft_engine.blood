@@ -1,6 +1,9 @@
 namespace sanguine.server
 
 priv const MAX_PROPOSE_BATCH: u64 = 64u64
+// Kept far below a tick, because the actor handles nothing else while it waits, and far below the blob
+// writer's wait: two long waits can each hold half the writers, waiting for the other half.
+priv const PROPOSE_GROUP_COMMIT_MAX_WAIT_NS: u64 = 1_000_000u64
 priv const MAX_READ_BATCH: u64 = 64u64
 // 100 ms conservative monotonic quorum lease (3x safety margin under election_timeout_min = 300 ms).
 priv const LEADER_LEASE_NS: u64 = 100_000_000u64
@@ -1168,6 +1171,7 @@ pub linear struct RaftGroupRuntime {
     dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     lease: sanguine.raft.LeaderLease,
+    propose_window: sanguine.s3.GroupCommitWindow,
     store: sanguine.store.Local,
     wal_fd: Option<std.os.Fd>,
     meta_kv: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>>>,
@@ -2539,9 +2543,31 @@ pub fn RaftGroupRuntime.handle_propose_batch(
     let batch_replies: Vec<std.sync.Sink<ProposeOutcome>> = Vec.new_linear<std.sync.Sink<ProposeOutcome>>()
     batch_cmds.push(move first_cmd)
     batch_replies.push_linear(move first_reply)
+    // A refusal needs no company, and a peer's message must not wait for one: only an idle leader waits.
+    let may_wait: bool = rt.raft.role == .Leader
+    let wait_until_ns: Option<u64> = .None
     while batch_cmds.len() < MAX_PROPOSE_BATCH {
-        match inbox.try_recv() {
-            .Ok(extra_ev) => {
+        let next: Option<RaftEvent> = match inbox.try_recv() {
+            .Ok(ev) => .Some(move ev),
+            .Err(_) => {
+                // The blob writer releases a whole batch of uploads at once, but they reach this
+                // actor one by one. Wait briefly for the rest so they share one WAL sync.
+                let now_ns: u64 = std.sys.Clock.now()
+                let budget_ns: u64 = if may_wait { rt.propose_window.wait_ns(batch_cmds.len()) } else { 0u64 }
+                let deadline_ns: u64 = wait_until_ns ?? (now_ns + budget_ns)
+                if budget_ns == 0u64 || now_ns >= deadline_ns {
+                    .None
+                } else {
+                    wait_until_ns = .Some(deadline_ns)
+                    match inbox.recv_timeout(deadline_ns - now_ns) {
+                        .Ok(ev) => .Some(move ev),
+                        .Err(_) => .None,
+                    }
+                }
+            },
+        }
+        match move next {
+            .Some(extra_ev) => {
                 match move extra_ev {
                     .Propose { cmd_bytes: cb, reply: r } => {
                         batch_cmds.push(move cb)
@@ -2549,12 +2575,15 @@ pub fn RaftGroupRuntime.handle_propose_batch(
                     },
                     other => {
                         deferred.push_linear(move other)
+                        may_wait = false
                     },
                 }
             },
-            .Err(_) => { break },
+            .None => { break },
         }
     }
+    let batch_len: u64 = batch_cmds.len()
+    let sync_start_ns: u64 = std.sys.Clock.now()
     match rt.raft.propose_batch(move batch_cmds) {
         .Ok((indices, out)) => {
             let i: u64 = 0u64
@@ -2566,7 +2595,10 @@ pub fn RaftGroupRuntime.handle_propose_batch(
                 })
                 i += 1u64
             }
-            rt.process_step_output(move out)
+            let needs_reopen: bool = rt.process_step_output(move out)
+            // The inbox also carries peer traffic, so its length says nothing about queued proposals.
+            rt.propose_window.record(batch_len, 0u64, std.sys.Clock.now() - sync_start_ns, wait_until_ns.is_some())
+            needs_reopen
         },
         .Err(.NotLeader { leader_hint }) => {
             for rep in move batch_replies {
@@ -2779,6 +2811,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         dyn_shards: move dyn_shards,
         shutdown: move shutdown,
         lease: sanguine.raft.LeaderLease.new(),
+        propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
         store: move store,
         wal_fd: .None,
         meta_kv: move meta_kv,

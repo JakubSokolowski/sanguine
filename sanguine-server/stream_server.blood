@@ -6,8 +6,11 @@ priv const STREAM_REAP_INTERVAL_NS: u64 = 250_000_000u64
 // Bounds of one worker turn on a keep-alive connection; see `serve_connection_turn`.
 priv const KEEP_ALIVE_TURN_REQUESTS: u64 = 16u64
 priv const KEEP_ALIVE_TURN_NS: u64 = 2_000_000u64
-priv const KEEP_ALIVE_LINGER_SLICES: u64 = 4u64
-priv const KEEP_ALIVE_LINGER_SLICE_NS: u64 = 125_000u64
+
+priv const TIER_DIRECT: u8 = 0u8
+priv const TIER_FORWARDED: u8 = 1u8
+priv const TIER_INTERNAL: u8 = 2u8
+priv const TIER_RAFT_RPC: u8 = 3u8
 priv const STREAM_LISTENER_TOKEN: u64 = 0u64
 priv const STREAM_WAKER_TOKEN: u64 = 1u64
 priv const STREAM_MAX_CONNS: u64 = 1024u64
@@ -515,98 +518,64 @@ priv fn keep_or_close(
     .None
 }
 
-// What a worker knows after waiting for the next request on a connection it just answered.
+// What a worker finds when it looks for the next request on a connection it just answered.
 priv linear enum NextOnConn {
     // A complete request of this worker's own tier.
     Request(StreamConnJob),
-    // Nothing (complete) arrived in time, or the request belongs to another tier.
+    // Nothing (complete) has arrived yet, or the request belongs to another tier. Whatever did arrive
+    // goes back with the connection.
     HandBack(ReturnedConn),
     Closed,
 }
 
-// Waits up to `KEEP_ALIVE_LINGER_SLICES` short slices for the next request on `conn`, giving up as
-// soon as other work is queued for this worker. `poller` watches `conn` only while this function
-// waits: the descriptor is always deregistered before anyone else may use or close it.
-priv fn await_next_request(
-    mut poller: std.sys.Poller,
-    tier: u8,
-    split_tiers: bool,
-    queue: std.sync.Shared<std.sync.Channel<StreamConnJob>>,
-    move conn: ReturnedConn,
-    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> NextOnConn needs { std.sys.Net, std.sys.Poll } {
+// Looks at `conn` once, without waiting: the reactor waits for quiet connections, workers do not.
+priv fn take_ready_request(tier: u8, split_tiers: bool, move conn: ReturnedConn) -> NextOnConn needs { std.sys.Net } {
     let ReturnedConn { fd, rx } = move conn
-    let limits: http.ConnLimits = http.ConnLimits { max_head: http.MAX_HEAD, max_body: 0u64, max_headers: 64u64 }
-    let scan: u64 = 0u64
-    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(1u64)
-    for slice in 0u64..=KEEP_ALIVE_LINGER_SLICES {
+    if rx.is_empty() {
         let got: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.recv_upto(fd, mut rx, 8192u64)?)
         } catch {
             err => .Err(err),
         }
-        match got {
-            .Ok(0u64) => {
-                std.sys.Net.close_quiet(move fd)
-                return .Closed
-            },
-            .Ok(_) => {
-                // The reactor answers malformed heads and serves `/healthz` and `/metrics`.
-                if http.next_head(rx.view_of(), mut scan, limits) is .Whole { head, end } {
-                    let from: u64 = head.target.off.to_u64()
-                    let raw_t: [u8] = rx.view_range(from, from + head.target.len.to_u64())
-                    let inline_route: bool = raw_t == b"/healthz" || raw_t == b"/metrics"
-                    if !inline_route && request_tier(split_tiers, raw_t, rx.view_range(0u64, end)) == tier {
-                        return .Request(StreamConnJob { fd: move fd, head, head_end: end, rx: move rx })
-                    }
-                }
-                break
-            },
-            .Err(err) => {
-                if err.kind != .WouldBlock {
-                    std.sys.Net.close_quiet(move fd)
-                    return .Closed
-                }
-            },
+        let gone: bool = match got {
+            .Ok(n) => n == 0u64,
+            .Err(err) => err.kind != .WouldBlock,
         }
-        let queued: u64 = std.sync.Shared.with<std.sync.Channel<StreamConnJob>, u64>(queue, { ch => ch.len() })
-        if slice == KEEP_ALIVE_LINGER_SLICES || queued > 0u64 || is_shutdown(shutdown) {
-            break
+        if gone {
+            std.sys.Net.close_quiet(move fd)
+            return .Closed
         }
-        events.clear()
-        let waited: bool = try {
-            std.sys.Poll.register_fd(
-                mut poller,
-                fd.borrow(),
-                std.sys.Token { raw: STREAM_LISTENER_TOKEN },
-                std.sys.Interest.of(std.sys.InterestFlag.Readable),
-            )?
-            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(KEEP_ALIVE_LINGER_SLICE_NS))?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-        let removed: bool = try { std.sys.Poll.deregister_fd(mut poller, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
-        if !waited || !removed {
-            break
+    }
+    let limits: http.ConnLimits = http.ConnLimits { max_head: http.MAX_HEAD, max_body: 0u64, max_headers: 64u64 }
+    let scan: u64 = 0u64
+    // The reactor answers malformed heads and serves `/healthz` and `/metrics`.
+    if http.next_head(rx.view_of(), mut scan, limits) is .Whole { head, end } {
+        let from: u64 = head.target.off.to_u64()
+        let raw_t: [u8] = rx.view_range(from, from + head.target.len.to_u64())
+        let inline_route: bool = raw_t == b"/healthz" || raw_t == b"/metrics"
+        if !inline_route && request_tier(split_tiers, raw_t, rx.view_range(0u64, end)) == tier {
+            return .Request(StreamConnJob { fd: move fd, head, head_end: end, rx: move rx })
         }
     }
     .HandBack(ReturnedConn { fd: move fd, rx: move rx })
 }
 
-// Serves `job` and then, for a bounded turn, further requests on the same connection, so a client
-// that sends its next request at once is not passed worker -> reactor -> worker every time.
-//
-// The turn ends after `KEEP_ALIVE_TURN_REQUESTS` requests or `KEEP_ALIVE_TURN_NS`, and at once when
-// other work waits in this worker's queue, so no connection can hold a worker while others starve.
-// Workers without a poller, and Raft RPC workers, serve exactly one request.
+// Whether a worker may serve one more request of the connection it already holds. Asked right before
+// each such request, so nothing that arrives while the previous one runs is overlooked.
+priv fn turn_goes_on(served: u64, now_ns: u64, turn_end_ns: u64, queued: u64, stopping: bool) -> bool {
+    served < KEEP_ALIVE_TURN_REQUESTS && now_ns < turn_end_ns && queued == 0u64 && !stopping
+}
+
+// Serves `job` and then, for a bounded turn, further requests that are already waiting on the same
+// connection, so a client that sends its next request at once is not passed worker -> reactor -> worker
+// every time. The turn ends as soon as `turn_goes_on` says so: no connection holds a worker while
+// others wait. Raft RPC workers serve exactly one request.
 priv fn serve_connection_turn(
     h: RaftHandle,
     meta: StaticNodeMeta,
     reactor: ReactorHandle,
     router: http.Router,
     move job: StreamConnJob,
-    mut poller_opt: Option<std.sys.Poller>,
     tier: u8,
     split_tiers: bool,
     queue: std.sync.Shared<std.sync.Channel<StreamConnJob>>,
@@ -621,17 +590,19 @@ priv fn serve_connection_turn(
         let .Some(conn) = process_one_stream_job(h, meta, reactor, router, move current, chunk_size, max_object_bytes) else {
             return .None
         }
-        // Bytes that already arrived are dispatched by the reactor.
-        if served == KEEP_ALIVE_TURN_REQUESTS || !conn.rx.is_empty() || std.sys.Clock.now() >= turn_end_ns {
+        if tier == TIER_RAFT_RPC {
             return .Some(move conn)
         }
-        let next: NextOnConn = if poller_opt is .Some(p) {
-            await_next_request(mut p, tier, split_tiers, queue, move conn, h.shutdown)
-        } else {
-            .HandBack(move conn)
-        }
-        match move next {
-            .Request(j) => { current = move j },
+        match take_ready_request(tier, split_tiers, move conn) {
+            .Request(next) => {
+                let queued: u64 = std.sync.Shared.with<std.sync.Channel<StreamConnJob>, u64>(queue, { ch => ch.len() })
+                if !turn_goes_on(served, std.sys.Clock.now(), turn_end_ns, queued, is_shutdown(h.shutdown)) {
+                    // The reactor dispatches it again, behind everyone who was waiting.
+                    let StreamConnJob { fd, head: _, head_end: _, rx } = move next
+                    return .Some(ReturnedConn { fd: move fd, rx: move rx })
+                }
+                current = move next
+            },
             .HandBack(c) => return .Some(move c),
             .Closed => return .None,
         }
@@ -676,9 +647,9 @@ priv fn run_stream_worker_pool(
         })
     }
     let total_workers: u64 = n_direct + n_forwarded + n_internal + n_raft_rpc
-    let split_tiers: bool = n_raft_rpc > 0u64
+    let split_tiers: bool = n_internal > 0u64
     let worker_starts: Vec<StreamWorkerStart> = Vec.new_linear<StreamWorkerStart>()
-    for (tier, count) in [(0u8, n_direct), (1u8, n_forwarded), (2u8, n_internal), (3u8, n_raft_rpc)] {
+    for (tier, count) in [(TIER_DIRECT, n_direct), (TIER_FORWARDED, n_forwarded), (TIER_INTERNAL, n_internal), (TIER_RAFT_RPC, n_raft_rpc)] {
         for _ in 0u64..count {
             worker_starts.push_linear(StreamWorkerStart {
                 handle: handle.share(),
@@ -763,17 +734,12 @@ priv fn run_stream_worker_pool(
                     }
                     let wmeta: StaticNodeMeta = std.sync.Shared.with<StaticNodeMeta, StaticNodeMeta>(wh.static_meta, { m => m.clone() })
                     let queue: std.sync.Shared<std.sync.Channel<StreamConnJob>> = match tier {
-                        3u8 => s_raft.share(),
-                        2u8 => s_int.share(),
-                        1u8 => s_fwd.share(),
+                        TIER_RAFT_RPC => s_raft.share(),
+                        TIER_INTERNAL => s_int.share(),
+                        TIER_FORWARDED => s_fwd.share(),
                         _ => s_dir.share(),
                     }
-                    let linger_poller: Option<std.sys.Poller> = .None
-                    if tier != 3u8 {
-                        linger_poller = try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
-                    }
                     defer {
-                        close_opt_poller(mut linger_poller)
                         std.sync.Shared.release_with<std.sync.Channel<StreamConnJob>>(move queue, { move ch =>
                             std.sync.Channel.close_drain<StreamConnJob>(move ch, { move j => release_stream_conn_job(move j) })
                         })
@@ -791,7 +757,7 @@ priv fn run_stream_worker_pool(
                             match move got {
                                 .Ok(job) => {
                                     if serve_connection_turn(
-                                        wh, wmeta, wr, router, move job, mut linger_poller, tier, split_tiers, queue, wcs, wmax,
+                                        wh, wmeta, wr, router, move job, tier, split_tiers, queue, wcs, wmax,
                                     ) is .Some(conn) {
                                         return_conn_to_reactor(wret, wwaker, move conn)
                                     }
@@ -888,17 +854,20 @@ priv fn raw_head_has_forwarded_header(raw_head: [u8]) -> bool {
 
 // The worker queue a request belongs to: 3 Raft RPC, 2 other internal RPC, 1 forwarded by a peer,
 // 0 everything else.
+// Which worker queue a request goes to. Raft RPCs always have workers of their own: a node full of
+// client requests that cannot answer its leader would lose its place in the cluster. Peer and forwarded
+// requests share the direct workers unless the pool is split.
 priv fn request_tier(split_tiers: bool, raw_target: [u8], raw_head: [u8]) -> u8 {
-    if !split_tiers {
-        0u8
-    } else if target_is_internal_raft(raw_target) {
-        3u8
+    if target_is_internal_raft(raw_target) {
+        TIER_RAFT_RPC
+    } else if !split_tiers {
+        TIER_DIRECT
     } else if target_starts_with_internal(raw_target) {
-        2u8
+        TIER_INTERNAL
     } else if raw_head_has_forwarded_header(raw_head) {
-        1u8
+        TIER_FORWARDED
     } else {
-        0u8
+        TIER_DIRECT
     }
 }
 
@@ -968,11 +937,11 @@ priv fn try_dispatch_ready_slot(
             let _ = try { std.sys.Poll.deregister_fd(mut poller, slot.fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
             let ReactorConnSlot { id: _, fd, rx, scan: _, deadline_ns: _ } = move slot
             let job: StreamConnJob = StreamConnJob { fd: move fd, head, head_end: end, rx: move rx }
-            let send_res = if tier == 3u8 {
+            let send_res = if tier == TIER_RAFT_RPC {
                 raft_rpc_tx.try_send(move job)
-            } else if tier == 2u8 {
+            } else if tier == TIER_INTERNAL {
                 int_tx.try_send(move job)
-            } else if tier == 1u8 {
+            } else if tier == TIER_FORWARDED {
                 fwd_tx.try_send(move job)
             } else {
                 direct_tx.try_send(move job)

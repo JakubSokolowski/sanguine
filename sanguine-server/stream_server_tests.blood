@@ -1,0 +1,141 @@
+namespace sanguine.server
+
+test "a worker's turn on one connection yields to waiting clients, its deadline, its quota and shutdown" {
+    assert turn_goes_on(1u64, 10u64, 100u64, 0u64, false)
+    assert !turn_goes_on(1u64, 10u64, 100u64, 1u64, false) // someone waits in the queue
+    assert !turn_goes_on(1u64, 100u64, 100u64, 0u64, false) // the turn is over
+    assert !turn_goes_on(1u64, 10u64, 100u64, 0u64, true) // the node is stopping
+    assert turn_goes_on(KEEP_ALIVE_TURN_REQUESTS - 1u64, 10u64, 100u64, 0u64, false)
+    assert !turn_goes_on(KEEP_ALIVE_TURN_REQUESTS, 10u64, 100u64, 0u64, false)
+}
+
+test "every node has Raft RPC workers, whatever its pool size and however it started" {
+    for multi in [false, true] {
+        for n in 1u64..64u64 {
+            let t: WorkerTiers = compute_worker_tiers(n, multi)
+            assert t.n_raft_rpc >= 1u64
+            assert t.n_direct >= 1u64
+            assert t.split_tiers == (t.n_internal > 0u64)
+            assert t.split_tiers == (t.n_fwd > 0u64)
+            // The guarantee costs at most one thread beyond the budget.
+            assert t.n_direct + t.n_fwd + t.n_internal + t.n_raft_rpc <= n + 1u64
+        }
+    }
+    assert compute_worker_tiers(28u64, true).split_tiers
+    assert !compute_worker_tiers(28u64, false).split_tiers
+
+    for split in [false, true] {
+        assert request_tier(split, b"/_internal/raft", b"") == TIER_RAFT_RPC
+        assert request_tier(split, b"/bucket/key", b"") == TIER_DIRECT
+        assert request_tier(split, b"/_internal/blob/x", b"") == (if split { TIER_INTERNAL } else { TIER_DIRECT })
+    }
+}
+
+// Sends `sent` from a client and shows what a direct worker makes of it. Returns (what it found, the
+// bytes that went back to the reactor).
+priv fn look_at_connection(sent: str, split: bool, close_client: bool) -> (str, str) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(0u16), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let client: std.os.Fd = std.sys.Net.connect(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, std.sys.Net.local_port(listener)?),
+        .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }),
+    )?
+    defer { std.sys.Net.close_quiet(move client) }
+    let server: std.os.Fd = std.sys.Net.accept(listener)?
+    let ready: bool = try {
+        std.sys.Net.set_nonblocking(server, true)?
+        if !sent.is_empty() { std.sys.Net.send(client, std.bytes.of_str(sent).view_of())? }
+        if close_client { std.sys.Net.shutdown_write(client)? }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    // Loopback delivery is not instant.
+    std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000i64 })
+    if !ready {
+        std.sys.Net.close_quiet(move server)
+        return ("setup failed", "")
+    }
+    match take_ready_request(TIER_DIRECT, split, ReturnedConn { fd: move server, rx: std.bytes.Bytes.new() }) {
+        .Request(j) => {
+            let StreamConnJob { fd, head: _, head_end: _, rx } = move j
+            std.sys.Net.close_quiet(move fd)
+            ("request", std.bytes.to_str(rx.view_of()) ?? "")
+        },
+        .HandBack(c) => {
+            let ReturnedConn { fd, rx } = move c
+            std.sys.Net.close_quiet(move fd)
+            ("hand back", std.bytes.to_str(rx.view_of()) ?? "")
+        },
+        .Closed => ("closed", ""),
+    }
+}
+
+test "a worker takes only a complete request of its own tier and never waits for one" {
+    provide { std.sys.Host } {
+        let get: str = "GET /b/k HTTP/1.1\r\nHost: h\r\n\r\n"
+        assert look_at_connection("", false, false)? == ("hand back", "")
+        assert look_at_connection("", false, true)? == ("closed", "")
+        assert look_at_connection(get, false, false)? == ("request", get.clone())
+        // Whatever arrived goes back with the connection: half a head, or somebody else's request.
+        let half: str = "GET /b/k HTTP/1.1\r\nHo"
+        assert look_at_connection(half, false, false)? == ("hand back", half.clone())
+        for path in ["/healthz", "/metrics", "/_internal/raft"] {
+            let other: str = "GET $path HTTP/1.1\r\nHost: h\r\n\r\n"
+            assert look_at_connection(other, false, false)? == ("hand back", other.clone())
+        }
+        let blob: str = "GET /_internal/blob/x HTTP/1.1\r\nHost: h\r\n\r\n"
+        assert look_at_connection(blob, true, false)? == ("hand back", blob.clone())
+        assert look_at_connection(blob, false, false)? == ("request", blob.clone())
+    }
+}
+
+// Both direct workers of the test node wait for clients that stopped in the middle of an upload. Its
+// leader's messages must still be answered.
+priv fn check_raft_rpc_beside_stuck_uploads(port: u16, host_hdr: str, now_s: u64) needs { std.sys.Net, std.sys.Clock } {
+    let first: Option<std.os.Fd> = start_stuck_upload(port, host_hdr, now_s, 1u64)
+    let second: Option<std.os.Fd> = start_stuck_upload(port, host_hdr, now_s, 2u64)
+    let stuck: bool = first.is_some() && second.is_some()
+    std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+
+    let not_an_envelope: Vec<u8> = std.bytes.of_str("no raft message")
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str("POST /_internal/raft HTTP/1.1\r\nHost: $host_hdr\r\nContent-Length: ${not_an_envelope.len()}\r\n")
+    wire.push_str(sign_internal_rpc_headers(DEFAULT_SECRET_KEY, http.Method.Post, "/_internal/raft", not_an_envelope.view_of(), ""))
+    wire.push_str("\r\n")
+    wire.push_bytes(not_an_envelope.view_of())
+    let started_ns: u64 = std.sys.Clock.now()
+    let answer: Result<str, std.sys.IoError> = try { .Ok(exchange_pipelined(port, wire.view_of(), 1u64)?) } catch { err => .Err(err) }
+    let took_ns: u64 = std.sys.Clock.now() - started_ns
+
+    if move first is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move second is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    assert stuck
+    // Authentic, but not a message: the Raft route itself has answered.
+    assert (answer.ok() ?? "").starts_with("HTTP/1.1 400")
+    assert took_ns < 1_000_000_000u64
+}
+
+priv fn start_stuck_upload(port: u16, host_hdr: str, now_s: u64, n: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let body: Vec<u8> = pattern_bytes(200_000u64)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire.push_str("PUT /e2e-bucket/stuck-$n HTTP/1.1\r\nContent-Length: ${body.len()}\r\n")
+    wire.push_str(build_signed_extra_headers(http.Method.Put, "/e2e-bucket/stuck-$n", "", host_hdr, "", body.view_of(), now_s))
+    wire.push_str("\r\n")
+    wire.push_bytes(body.view_of()[0u64..1_000u64])
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let sent: bool = if opened is .Some(fd) {
+        try { std.sys.Net.send(fd, wire.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        false
+    }
+    if sent {
+        return move opened
+    }
+    if move opened is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    .None
+}

@@ -104,6 +104,44 @@ priv fn stream_recv_some(
     }
 }
 
+// Like `stream_recv_some`, but gives up quietly at `until_ns`: `.Ok(.None)` means nothing came by then.
+priv fn stream_recv_until(
+    fd: std.os.Fd,
+    mut poller_opt: Option<std.sys.Poller>,
+    mut into: std.bytes.Bytes,
+    max_bytes: u64,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    until_ns: u64,
+) -> Result<Option<u64>, bool> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if is_shutdown(shutdown) {
+            return .Err(false)
+        }
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut into, max_bytes)?)
+        } catch {
+            err => .Err(err),
+        }
+        match got {
+            .Ok(n) => return .Ok(.Some(n)),
+            .Err(err) => {
+                if err.kind != .WouldBlock {
+                    return .Err(false)
+                }
+            },
+        }
+        if !poll_fd_ready_lazy(
+            mut poller_opt,
+            fd,
+            std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            until_ns,
+            shutdown,
+        ) {
+            return if std.sys.Clock.now() >= until_ns { .Ok(.None) } else { .Err(false) }
+        }
+    }
+}
+
 priv fn close_opt_poller(mut poller_opt: Option<std.sys.Poller>) needs { std.sys.Poll } {
     let prev: Option<std.sys.Poller> = std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None)
     if move prev is .Some(p) {
@@ -370,26 +408,6 @@ priv fn should_stream_download(
     let path_str: str = std.bytes.to_str(req.path()) ?? "/"
     let t: sanguine.s3.Target = sanguine.s3.resolve_s3_target(orig_host, path_str, meta.vhost_domains)
     !t.bucket.is_empty() && !t.key.is_empty()
-}
-
-// Commits a metadata-only `S3Command` (`PutObjectChunked` or `UploadPartChunked`) to the
-// owning shard leader — either locally or via `/_internal/shard/{gid}/cmd` without forwarding payload bytes.
-priv fn commit_chunked_cmd_to_shard(
-    h: RaftHandle,
-    meta: StaticNodeMeta,
-    bucket: str,
-    key: str,
-    cmd: sanguine.s3.Command,
-) -> sanguine.shard.CommandReply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    for _ in 0u64..4u64 {
-        let gid: u64 = h.route_key(bucket, key)
-        let rep: sanguine.shard.CommandReply = shard_propose_cmd(h, meta, gid, cmd)
-        match rep {
-            .EpochMismatch { .. } => continue,
-            _ => return rep,
-        }
-    }
-    .Unavailable
 }
 
 priv struct StreamReqMeta {
@@ -702,7 +720,8 @@ priv fn build_streaming_upload_response(
 }
 
 // Streams a multi-GB `PutObject` or `UploadPart` directly from `fd` into fixed-size content-addressed
-// chunks / EC stripes with strict O(chunk_size) RAM. Returns `true` if the connection is clean for keep-alive.
+// chunks / EC stripes with strict O(chunk_size) RAM. Returns the bytes that follow the request on the
+// connection when it can carry another one, and `.None` when it has to be closed.
 priv fn handle_streaming_upload(
     h: RaftHandle,
     meta: StaticNodeMeta,
@@ -712,7 +731,7 @@ priv fn handle_streaming_upload(
     chunk_size: u64,
     max_object_bytes: u64,
     keep_alive: bool,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+) -> Option<std.bytes.Bytes> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let poller_opt: Option<std.sys.Poller> = .None
     defer { close_opt_poller(mut poller_opt) }
 
@@ -739,20 +758,20 @@ priv fn handle_streaming_upload(
             .with_header("traceparent", rm.traceparent)
         observe_stream_error(h, rm, resp.status)
         let _ = write_http_response_to_fd(fd, mut poller_opt, resp, false, false, h.shutdown)
-        return false
+        return .None
     }
     defer { h.release_s3_slot(false) }
 
     if !req.head.chunked && req.head.content_length > max_object_bytes {
         let _ = send_stream_s3_error(h, fd, mut poller_opt, .EntityTooLarge, rm, false)
-        return false
+        return .None
     }
 
     let auth: StreamingAuthResult = match authenticate_streaming_upload_head(h, meta, req, path_str, query_str) {
         .Ok(a) => move a,
         .Err(err) => {
             let _ = send_stream_cors_error(h, meta, fd, mut poller_opt, req, http.Method.Put, s3_err_response(err, rm.resource, rm.req_id), rm, false)
-            return false
+            return .None
         },
     }
 
@@ -767,20 +786,20 @@ priv fn handle_streaming_upload(
         route_gid,
     ) is .Err(aerr) {
         let _ = send_stream_cors_error(h, meta, fd, mut poller_opt, req, http.Method.Put, s3_err_response(aerr, rm.resource, rm.req_id), rm, false)
-        return false
+        return .None
     }
 
     let spec: StreamingUploadSpec = match parse_streaming_upload_spec(h, req, rm, query_str, route_gid) {
         .Ok(sp) => move sp,
         .Err(err) => {
             let _ = send_stream_s3_error(h, fd, mut poller_opt, err, rm, false)
-            return false
+            return .None
         },
     }
 
     if req.head.expect_continue {
         if !stream_send_all(fd, mut poller_opt, b"HTTP/1.1 100 Continue\r\n\r\n", h.shutdown) {
-            return false
+            return .None
         }
     }
 
@@ -803,18 +822,20 @@ priv fn handle_streaming_upload(
         },
         std.mem.replace<Option<sanguine.auth.StreamingAwsChunkedDecoder>>(mut auth.aws_chunked, .None),
     )
-    // Holds every write pin until the metadata proposal below has been answered.
-    let progress: UploadProgress = UploadProgress.new()
-    defer { progress.release_pins(h, std.sys.Clock.now()) }
+    // Holds every pin and lease until the metadata proposal below has been answered.
+    let progress: UploadProgress = UploadProgress.new(route_gid)
+    defer { progress.leases.release(h.pins, std.sys.Clock.now()) }
     store_upload_chunks(h, meta, fd, mut poller_opt, mut body, header_space, body_prefix, mut progress)
-    let stored_chunks: Vec<sanguine.s3.ChunkRef> = match progress.confirm(h, meta) {
+    let stored_chunks: Vec<sanguine.s3.ChunkRef> = match progress.assembly.finish() {
         .Ok(cs) => move cs,
         .Err(err) => {
             let _ = send_stream_cors_error(h, meta, fd, mut poller_opt, req, http.Method.Put, s3_err_response(err, rm.resource, rm.req_id), rm, false)
-            return false
+            return .None
         },
     }
 
+    // The body has been read to its end, so what is left belongs to the next request.
+    let leftover: std.bytes.Bytes = body.leftover(body_prefix)
     let sums: UploadBodySummary = UploadBody.finish(move body)
     let body_sha256: Option<str> = if one_replicated_chunk && !stored_chunks.is_empty() {
         .Some(stored_chunks[0u64].digest.clone())
@@ -824,14 +845,18 @@ priv fn handle_streaming_upload(
     let final_cks: sanguine.checksum.ObjectChecksums =
         match verify_streaming_upload_digests(req, auth, sums, body_sha256, spec.all_hdrs) {
             .Ok(cks) => move cks,
-            .Err(err) => return send_stream_s3_error(h, fd, mut poller_opt, err, rm, keep_alive),
+            .Err(err) => {
+                let reusable: bool = send_stream_s3_error(h, fd, mut poller_opt, err, rm, keep_alive)
+                return if reusable { .Some(move leftover) } else { .None }
+            },
         }
 
     let etag: str = sums.etag.clone()
     let cmd: sanguine.s3.Command =
         build_streaming_upload_cmd(rm, move spec, move stored_chunks, sums.total, etag, move final_cks, wall_epoch_s())
 
-    let reply: sanguine.shard.CommandReply = commit_chunked_cmd_to_shard(h, meta, rm.bucket, rm.key, cmd)
+    let reply: sanguine.shard.CommandReply = 
+        commit_leased_to_shard(h, meta, rm.bucket, rm.key, mut progress.leases, move cmd)
     let resp: http.Response = build_streaming_upload_response(move reply, etag, rm)
     let final_resp: http.Response = maybe_attach_live_cors_headers(
         h,
@@ -848,7 +873,8 @@ priv fn handle_streaming_upload(
     let done_ns: u64 = std.sys.Clock.now()
     let elapsed_ns: u64 = if done_ns >= req_start_ns { done_ns - req_start_ns } else { 0u64 }
     h.obs.observe_http("PUT", final_resp.status, elapsed_ns)
-    write_http_response_to_fd(fd, mut poller_opt, final_resp, false, keep_alive, h.shutdown) && keep_alive
+    let reusable: bool = write_http_response_to_fd(fd, mut poller_opt, final_resp, false, keep_alive, h.shutdown) && keep_alive
+    if reusable { .Some(move leftover) } else { .None }
 }
 
 // Streams bytes `[want_start..=want_end]` from an `ObjectEntry` directly to `fd`,

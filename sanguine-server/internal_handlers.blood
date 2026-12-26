@@ -190,32 +190,57 @@ priv fn maybe_forward_to_leader(
     s3_err_response(.ServiceUnavailable, resource, req_id, is_head)
 }
 
-// Stores a blob or shard sent by a peer. `framed` holds `PACK_FRAME_HEADER_BYTES` reserved bytes and
-// then the body, whose SHA-256 is `body_hash`.
+// The lease a request asks for, at the fence value this node has applied. `.Err` when the group runs
+// here but has not started yet: a blob stored now would be unprotected.
+priv fn lease_for_group(h: RaftHandle, group_id: Option<u64>) -> Result<Option<sanguine.s3.BlobLease>, ()> {
+    let .Some(gid) = group_id else { return .Ok(.None) }
+    match h.pins.current_fence(gid) {
+        .Some(fence) => .Ok(.Some(sanguine.s3.BlobLease { group_id: gid, fence })),
+        .None => if h.has_group(gid) { .Err(()) } else { .Ok(.None) },
+    }
+}
+
+priv fn requested_lease_group(req: http.Request) -> Option<u64> {
+    match req.header(LEASE_GROUP_HEADER) {
+        .Some(raw) => (try std.num.parse_u64(raw.trim())).ok(),
+        .None => .None,
+    }
+}
+
+// Stores a blob or shard sent by a peer, and leases it when `lease_group` names the group its writer
+// will commit to. `framed` holds `PACK_FRAME_HEADER_BYTES` reserved bytes and then the body, whose
+// SHA-256 is `body_hash`.
 priv fn store_peer_blob(
     h: RaftHandle,
+    pack: PackHandle,
     blobs_dir: str,
     digest: str,
     body_hash: str,
     move framed: std.bytes.Bytes,
+    lease_group: Option<u64>,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
     if body_hash != digest {
         // Malformed address or bytes that do not hash to it: nothing is stored.
         return http.Response.empty(400u16)
     }
-    if !pin_write_digest(h.pins, digest, std.sys.Clock.now()) {
+    let .Ok(lease) = lease_for_group(h, lease_group) else { return http.Response.empty(503u16) }
+    if !pin_write_digest(h.pins, digest, std.sys.Clock.now(), lease) {
         return http.Response.empty(503u16)
     }
+    // The pin ends with this request. The lease stays until the writer's group has moved on.
     defer { unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
     let payload_len: u64 = framed.len() - sanguine.store.PACK_FRAME_HEADER_BYTES
     try {
         if payload_len <= sanguine.store.PACK_MAX_BLOB_BYTES {
-            let _ = pack_store_sealed(h.pack, blobs_dir, digest, sanguine.store.seal_pack_put_frame(digest, move framed))?
+            let _ = pack_store_sealed(pack, blobs_dir, digest, sanguine.store.seal_pack_put_frame(digest, move framed))?
         } else {
             let body: [u8] = framed.view_range(sanguine.store.PACK_FRAME_HEADER_BYTES, framed.len())
-            let _ = pack_put_blob_prehashed(h.pack, blobs_dir, digest, "", body)?
+            let _ = pack_put_blob_prehashed(pack, blobs_dir, digest, "", body)?
         }
-        http.Response.empty(200u16)
+        match lease {
+            .Some(l) => http.Response.text(200u16, render_lease_line(l.group_id, l.fence)),
+            .None => http.Response.empty(200u16),
+        }
     } catch {
         err => {
             let _ = err
@@ -237,6 +262,16 @@ priv fn handle_internal_blob_put(
     let poller_opt: Option<std.sys.Poller> = .None
     defer { close_opt_poller(mut poller_opt) }
     let body_len: u64 = req.head.content_length
+    let .Some(reservation) = reserve_for_peer_blob(h, body_len) else {
+        // The body is still on the wire, so the connection cannot be used again.
+        let _ = write_http_response_to_fd(fd, mut poller_opt, http.Response.empty(503u16), false, false, h.shutdown)
+        return false
+    }
+    let pack: PackHandle = h.pack.share_with_reservation(reservation)
+    defer {
+        pack.release()
+        release_reservation(move reservation)
+    }
     let framed: std.bytes.Bytes = sanguine.store.new_pack_frame_buffer(body_len)
     framed.push_bytes(prefix[0u64..std.num.min<u64>(prefix.len(), body_len)])
     let full: u64 = sanguine.store.PACK_FRAME_HEADER_BYTES + body_len
@@ -255,7 +290,7 @@ priv fn handle_internal_blob_put(
             meta.creds.secret_key,
             tok,
             false,
-            store_peer_blob(h, meta.blobs_dir, req.param(0u64) ?? "", body_hash, move framed),
+            store_peer_blob(h, pack, meta.blobs_dir, req.param(0u64) ?? "", body_hash, move framed, requested_lease_group(req)),
         ),
         .None => http.Response.empty(403u16),
     }
@@ -283,7 +318,7 @@ priv fn handle_internal_blob_route(
         let digest: str = req.param(0u64) ?? ""
         let framed: std.bytes.Bytes = sanguine.store.new_pack_frame_buffer(req.body_bytes().len())
         framed.push_bytes(req.body_bytes())
-        store_peer_blob(h, blobs_dir, digest, body_hash, move framed)
+        store_peer_blob(h, h.pack, blobs_dir, digest, body_hash, move framed, requested_lease_group(req))
     } else if rid == ROUTE_INTERNAL_BLOB_GET {
         let digest: str = req.param(0u64) ?? ""
         pin_read_digests(h.pins, [digest.clone()])
@@ -373,16 +408,26 @@ priv fn handle_internal_blob_route(
         http.Response.bytes(200u16, std.bytes.Bytes.into_vec(move out_buf))
             .with_content_type("text/plain")
     } else if rid == ROUTE_INTERNAL_BLOBS_PIN {
-        // A coordinator still streaming an upload renews the write grace of chunks it already put
-        // here. Pin first: that waits out a sweep in progress, so "present" cannot race a delete.
+        // A writer leases blobs it has put here before, or renews its leases. The pin only spans the
+        // check: it waits out a sweep in progress, so "present" cannot race a delete. From then on
+        // the lease recorded with it protects the blob, however long the writer takes to commit.
         let raw_list: str = std.bytes.to_str(req.body_bytes()) ?? ""
+        let group_id: Option<u64> = for line in raw_list.lines() {
+            if line.starts_with("group ") { break (try std.num.parse_u64(line[6u64..line.len()].trim())).ok() }
+        } else {
+            .None
+        }
+        let .Ok(lease) = lease_for_group(h, group_id) else {
+            return sign_forwarded_http_response(meta.creds.secret_key, req_tok, is_head, http.Response.empty(503u16))
+        }
         let out_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        if lease is .Some(l) { out_buf.push_str(render_lease_line(l.group_id, l.fence)) }
         for line in raw_list.lines() {
             let d: str = line.trim()
             if !sanguine.checksum.is_valid_digest(d) {
                 continue
             }
-            let pinned: bool = pin_write_digest(h.pins, d, std.sys.Clock.now())
+            let pinned: bool = pin_write_digest(h.pins, d, std.sys.Clock.now(), lease)
             if !pinned || !pack_has_blob(h.pack, blobs_dir, d) {
                 out_buf.push_str(d)
                 out_buf.push_byte('\n')

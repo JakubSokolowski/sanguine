@@ -1040,6 +1040,11 @@ priv fn send_raft_envelope_http(
     }
 }
 
+// Sends one blob to a peer. With `lease_group` the peer also leases it to a writer of that group. The
+// result is `.None` unless the peer has stored it durably; inside is the fence value of the lease, or
+// `.None` from a peer that grants no leases.
+//
+// The group travels in a header the request MAC does not cover, so the signed answer repeats it.
 priv fn put_blob_to_peer(
     host: str,
     cached_ip: Option<std.sys.Ipv4Addr>,
@@ -1049,7 +1054,8 @@ priv fn put_blob_to_peer(
     data: [u8],
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
-) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    lease_group: Option<u64> = .None,
+) -> Option<Option<u64>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let target: str = "/_internal/blob/$digest"
     // `digest` is the SHA-256 of `data`, so it doubles as the body hash the MAC covers. The receiver
     // hashes the bytes it got and rejects the write when they do not match.
@@ -1059,7 +1065,11 @@ priv fn put_blob_to_peer(
         [],
         digest,
     )
-    let hdrs: str = "Content-Type: application/octet-stream\r\nx-sanguine-internal-auth: $req_tok\r\n"
+    let lease_hdr: str = match lease_group {
+        .Some(gid) => "$LEASE_GROUP_HEADER: $gid\r\n",
+        .None => "",
+    }
+    let hdrs: str = "Content-Type: application/octet-stream\r\n${lease_hdr}x-sanguine-internal-auth: $req_tok\r\n"
     match peer_http_exchange_with_ip(
         host,
         cached_ip,
@@ -1073,27 +1083,53 @@ priv fn put_blob_to_peer(
         shutdown,
         peer_pool,
     ) {
-        .Some(resp) =>
-            verify_signed_peer_response(secret_key, req_tok, false, resp).is_some()
-                && resp.status == 200u16,
-        .None => false,
+        .Some(resp) => {
+            if resp.status != 200u16 || verify_signed_peer_response(secret_key, req_tok, false, resp).is_none() {
+                return .None
+            }
+            .Some(match lease_group {
+                .Some(gid) => parse_lease_line(std.bytes.to_str(resp.body.view_of()) ?? "", gid),
+                .None => .None,
+            })
+        },
+        .None => .None,
     }
 }
 
-// Sends `digests` (one per line) to an internal route that answers with a digest list. `.None` when
-// the peer did not give an authentic 200 answer.
-priv fn exchange_digest_list(
+priv const LEASE_GROUP_HEADER: str = "x-sanguine-lease-group"
+
+// How a node tells a writer of group `gid` about the leases it has just granted.
+priv fn render_lease_line(gid: u64, fence: u64) -> str {
+    "lease $gid $fence\n"
+}
+
+// The fence value in the `lease` line for `gid`, wherever it stands in `text`.
+priv fn parse_lease_line(text: str, gid: u64) -> Option<u64> {
+    for line in text.lines() {
+        let parts: Vec<str> = line.trim().split(" ")
+        if parts.len() == 3u64 && parts[0u64] == "lease" && parts[1u64] == "$gid" {
+            return (try std.num.parse_u64(parts[2u64])).ok()
+        }
+    }
+    .None
+}
+
+// Sends `digests` (one per line) to an internal route and returns its answer. `.None` when the peer did
+// not give an authentic 200 answer.
+priv fn exchange_digest_text(
     peer: PeerInfo,
     secret_key: str,
     target: str,
+    first_line: str,
     digests: Vec<str>,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
-) -> Option<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     if is_shutdown(shutdown) {
         return .None
     }
-    let body_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digests.len() * 65u64)
+    let body_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(first_line.len() + digests.len() * 65u64)
+    body_buf.push_str(first_line)
     for d in digests {
         body_buf.push_str(d)
         body_buf.push_byte('\n')
@@ -1122,15 +1158,18 @@ priv fn exchange_digest_list(
     if resp.status != 200u16 || verify_signed_peer_response(secret_key, req_tok, false, resp).is_none() {
         return .None
     }
+    .Some(std.bytes.to_str(resp.body.view_of()) ?? "")
+}
+
+priv fn parse_digest_lines(text: str) -> Vec<str> {
     let out: Vec<str> = []
-    let txt: str = std.bytes.to_str(resp.body.view_of()) ?? ""
-    for line in txt.lines() {
+    for line in text.lines() {
         let t: str = line.trim()
         if sanguine.checksum.is_valid_digest(t) {
             out.push(t)
         }
     }
-    .Some(move out)
+    out
 }
 
 pub fn query_peer_missing_blobs(
@@ -1143,17 +1182,28 @@ pub fn query_peer_missing_blobs(
     if digests.is_empty() {
         return []
     }
-    exchange_digest_list(peer, secret_key, "/_internal/blobs/missing", digests, shutdown, peer_pool) ?? []
+    parse_digest_lines(exchange_digest_text(peer, secret_key, "/_internal/blobs/missing", "", digests, shutdown, peer_pool) ?? "")
 }
 
-// Restarts the peer's GC write grace for `digests` and returns the ones it does not hold. `.None`
-// when the peer could not be reached: nothing is confirmed then.
-pub fn renew_blob_pins_on_peer(
+// A peer's answer to a lease request.
+pub struct LeaseAnswer {
+    pub missing: Vec<str>,  // the blobs it does not hold
+    pub fence: Option<u64>, // what it leased the others at; `.None` from a peer without leases
+}
+
+// Leases, or renews the leases on, `digests` at `peer` for a writer of group `group_id`. A peer that
+// knows no leases restarts its write grace for them instead. `.None` when the peer gave no answer:
+// nothing has changed then. With no digests this just asks whether the peer grants leases.
+pub fn renew_leases_on_peer(
     peer: PeerInfo,
     secret_key: str,
+    group_id: u64,
     digests: Vec<str>,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
-) -> Option<Vec<str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    exchange_digest_list(peer, secret_key, "/_internal/blobs/pin", digests, shutdown, peer_pool)
+) -> Option<LeaseAnswer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let .Some(text) = exchange_digest_text(peer, secret_key, "/_internal/blobs/pin", "group $group_id\n", digests, shutdown, peer_pool) else {
+        return .None
+    }
+    .Some(LeaseAnswer { missing: parse_digest_lines(text), fence: parse_lease_line(text, group_id) })
 }

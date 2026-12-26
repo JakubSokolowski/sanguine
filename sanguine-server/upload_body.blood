@@ -24,6 +24,21 @@ pub struct UploadBody {
     priv decoded: std.bytes.Bytes,
     priv decoded_pos: u64,
     priv wire: std.bytes.Bytes,
+    // The chunk being received, while `next_chunk` is between two calls.
+    priv partial: Option<std.bytes.Bytes>,
+    // Wire bytes received after the end of a chunked body: the start of the next request.
+    priv after: std.bytes.Bytes,
+    // When the client last sent something; 0 before the first read.
+    priv heard_ns: u64,
+}
+
+pub enum BodyStep {
+    // `header_space` reserved bytes followed by up to `chunk_size` payload bytes. Only the last chunk
+    // is shorter.
+    Chunk(std.bytes.Bytes),
+    End,
+    // The time given to the call is up; what has arrived so far is kept for the next one.
+    Waiting,
 }
 
 @derive(Copy)
@@ -63,7 +78,35 @@ pub fn UploadBody.new(
         decoded: std.bytes.Bytes.new(),
         decoded_pos: 0u64,
         wire: std.bytes.Bytes.new(),
+        partial: .None,
+        after: std.bytes.Bytes.new(),
+        heard_ns: 0u64,
     }
+}
+
+pub fn UploadBody.max_chunk_bytes(b: UploadBody) -> u64 {
+    b.chunk_size
+}
+
+// Whether the body needs decoding, and so two scratch buffers besides the chunk.
+pub fn UploadBody.is_framed(b: UploadBody) -> bool {
+    b.http_chunked || b.aws_dec.is_some()
+}
+
+// Payload bytes the buffer of the next chunk will have room for.
+pub fn UploadBody.next_chunk_capacity(b: UploadBody) -> u64 {
+    if b.is_framed() { b.chunk_size } else { std.num.min<u64>(b.chunk_size, b.content_rem) }
+}
+
+// Bytes that came in behind the finished body on the same connection. `prefix` is the slice that was
+// given to `next_chunk`.
+pub fn UploadBody.leftover(b: UploadBody, prefix: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(b.after.view_of())
+    if b.prefix_pos < prefix.len() {
+        out.push_bytes(prefix[b.prefix_pos..prefix.len()])
+    }
+    out
 }
 
 // Decoded payload bytes read so far.
@@ -98,7 +141,7 @@ priv fn UploadBody.absorb(mut b: UploadBody, fresh: [u8]) -> Result<(), sanguine
 }
 
 // Receives, or takes from the bytes that arrived with the request head, at most `max` wire bytes
-// into `into`. Returns 0 only when nothing more is expected.
+// into `into`. Returns 0 only when nothing more is expected, and `.None` when nothing came by `until_ns`.
 priv fn UploadBody.read_wire(
     mut b: UploadBody,
     fd: std.os.Fd,
@@ -107,10 +150,11 @@ priv fn UploadBody.read_wire(
     mut into: std.bytes.Bytes,
     max: u64,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Result<u64, sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    until_ns: u64,
+) -> Result<Option<u64>, sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let want: u64 = if b.http_chunked { max } else { std.num.min<u64>(max, b.content_rem) }
     if want == 0u64 {
-        return .Ok(0u64)
+        return .Ok(.Some(0u64))
     }
     let got: u64 = 0u64
     if b.prefix_pos < prefix.len() {
@@ -118,31 +162,44 @@ priv fn UploadBody.read_wire(
         into.push_bytes(prefix[b.prefix_pos..b.prefix_pos + got])
         b.prefix_pos += got
     } else {
-        match stream_recv_some(fd, mut poller_opt, mut into, want, shutdown) {
+        match stream_recv_until(fd, mut poller_opt, mut into, want, shutdown, until_ns) {
             // The peer closed before the announced end of the body, or the read failed.
-            .Ok(0u64) => return .Err(.InvalidRequest),
-            .Ok(n) => { got = n },
+            .Ok(.Some(0u64)) => return .Err(.InvalidRequest),
+            .Ok(.Some(n)) => { got = n },
+            .Ok(.None) => {
+                let now_ns: u64 = std.sys.Clock.now()
+                if b.heard_ns == 0u64 { b.heard_ns = now_ns }
+                if now_ns >= b.heard_ns + STREAM_IO_TIMEOUT_NS {
+                    return .Err(.InvalidRequest)
+                }
+                return .Ok(.None)
+            },
             .Err(_) => return .Err(.InvalidRequest),
         }
+        b.heard_ns = std.sys.Clock.now()
     }
     if !b.http_chunked {
         b.content_rem -= got
     }
-    .Ok(got)
+    .Ok(.Some(got))
 }
 
-// Reads one piece of the wire and leaves its decoded payload in `decoded`.
+// Reads one piece of the wire and leaves its decoded payload in `decoded`. `.Ok(false)` when nothing
+// came by `until_ns`.
 priv fn UploadBody.decode_more(
     mut b: UploadBody,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
     prefix: [u8],
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Result<(), sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    until_ns: u64,
+) -> Result<bool, sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let wire: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut b.wire, std.bytes.Bytes.new())
     wire.clear()
-    if b.read_wire(fd, mut poller_opt, prefix, mut wire, STREAM_IO_CHUNK_BYTES, shutdown) is .Err(e) {
-        return .Err(e)
+    match b.read_wire(fd, mut poller_opt, prefix, mut wire, STREAM_IO_CHUNK_BYTES, shutdown, until_ns) {
+        .Ok(.Some(_)) => (),
+        .Ok(.None) => return .Ok(false),
+        .Err(e) => return .Err(e),
     }
     b.decoded.clear()
     b.decoded_pos = 0u64
@@ -150,16 +207,16 @@ priv fn UploadBody.decode_more(
     // Undo HTTP chunked framing first, then `aws-chunked`.
     let unchunked: std.bytes.Bytes = std.bytes.Bytes.new()
     if b.http_chunked {
-        let fed: bool = try {
-            let _ = b.http_dec.feed(wire.view_of(), mut unchunked)?
-            true
+        let fed: Option<u64> = try {
+            .Some(b.http_dec.feed(wire.view_of(), mut unchunked)?)
         } catch {
-            http.BadReply { .. } => false,
+            http.BadReply { .. } => .None,
         }
-        if !fed {
-            return .Err(.InvalidRequest)
-        }
+        let .Some(used) = fed else { return .Err(.InvalidRequest) }
         b.wire_done = b.http_dec.is_done()
+        if b.wire_done && used < wire.len() {
+            b.after.push_bytes(wire.view_range(used, wire.len()))
+        }
         wire.clear()
     } else {
         b.wire_done = b.content_rem == 0u64
@@ -187,27 +244,33 @@ priv fn UploadBody.decode_more(
             b.wire = move spent
         },
     }
-    .Ok(())
+    .Ok(true)
 }
 
-// Returns the next chunk: `header_space` reserved bytes followed by up to `chunk_size` payload bytes
-// (only the last chunk is shorter), or `.None` at the end of the body.
+// Works on the next chunk until it is complete, the body ends, or `until_ns` has passed. The caller
+// has reserved memory for `next_chunk_capacity()` before it asks for a new chunk.
 pub fn UploadBody.next_chunk(
     mut b: UploadBody,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
     prefix: [u8],
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
-) -> Result<Option<std.bytes.Bytes>, sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if b.at_end() {
-        return .Ok(.None)
-    }
-    let direct: bool = !b.http_chunked && b.aws_dec.is_none()
-    let cap: u64 = if direct { std.num.min<u64>(b.chunk_size, b.content_rem) } else { b.chunk_size }
-    let out: std.bytes.Bytes = if b.header_space > 0u64 {
-        sanguine.store.new_pack_frame_buffer(cap)
-    } else {
-        std.bytes.Bytes.with_capacity(cap)
+    until_ns: u64,
+) -> Result<BodyStep, sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let direct: bool = !b.is_framed()
+    let out: std.bytes.Bytes = match std.mem.replace<Option<std.bytes.Bytes>>(mut b.partial, .None) {
+        .Some(p) => move p,
+        .None => {
+            if b.at_end() {
+                return .Ok(.End)
+            }
+            let cap: u64 = b.next_chunk_capacity()
+            if b.header_space > 0u64 {
+                sanguine.store.new_pack_frame_buffer(cap)
+            } else {
+                std.bytes.Bytes.with_capacity(cap)
+            }
+        },
     }
     let full: u64 = b.header_space + b.chunk_size
     while out.len() < full && !b.at_end() {
@@ -215,14 +278,23 @@ pub fn UploadBody.next_chunk(
         if direct {
             // Receive straight into the chunk.
             let ask: u64 = std.num.min<u64>(STREAM_IO_CHUNK_BYTES, full - start)
-            if b.read_wire(fd, mut poller_opt, prefix, mut out, ask, shutdown) is .Err(e) {
-                return .Err(e)
+            match b.read_wire(fd, mut poller_opt, prefix, mut out, ask, shutdown, until_ns) {
+                .Ok(.Some(_)) => { b.wire_done = b.content_rem == 0u64 },
+                .Ok(.None) => {
+                    b.partial = .Some(move out)
+                    return .Ok(.Waiting)
+                },
+                .Err(e) => return .Err(e),
             }
-            b.wire_done = b.content_rem == 0u64
         } else {
             if b.decoded_pos >= b.decoded.len() {
-                if b.decode_more(fd, mut poller_opt, prefix, shutdown) is .Err(e) {
-                    return .Err(e)
+                match b.decode_more(fd, mut poller_opt, prefix, shutdown, until_ns) {
+                    .Ok(true) => (),
+                    .Ok(false) => {
+                        b.partial = .Some(move out)
+                        return .Ok(.Waiting)
+                    },
+                    .Err(e) => return .Err(e),
                 }
             }
             let take: u64 = std.num.min<u64>(full - start, b.decoded.len() - b.decoded_pos)
@@ -234,11 +306,16 @@ pub fn UploadBody.next_chunk(
                 return .Err(e)
             }
         }
+        // A client that keeps trickling must not hold up the rest of the upload either.
+        if out.len() < full && !b.at_end() && std.sys.Clock.now() >= until_ns {
+            b.partial = .Some(move out)
+            return .Ok(.Waiting)
+        }
     }
     if out.len() == b.header_space {
-        return .Ok(.None)
+        return .Ok(.End)
     }
-    .Ok(.Some(move out))
+    .Ok(.Chunk(move out))
 }
 
 // Hashes and verified trailers of a body that was read to its end.

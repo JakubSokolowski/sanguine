@@ -974,3 +974,113 @@ test "named corruptions of an object record are refused by both decoders" {
         assert both_decoders_accept(at.view_of(), bad.view_of()) == .Some(false)
     }
 }
+
+// Every command that can reference a freshly written blob.
+priv fn fenced_commands() -> Vec<sanguine.s3.Command> {
+    let digest: str = sanguine.checksum.sha256_hex(b"fenced")
+    let ec: sanguine.erasure.ShardManifest = sanguine.erasure.ShardManifest {
+        data_shards: 2u8, parity_shards: 1u8, shard_size: 4u64, orig_size: 7u64,
+        shard_digests: [digest.clone(), digest.clone(), digest.clone()],
+    }
+    let chunks: Vec<sanguine.s3.ChunkRef> = [
+        sanguine.s3.ChunkRef { digest: digest.clone(), size: 5u64, ec: .None },
+        sanguine.s3.ChunkRef { digest: "", size: 7u64, ec: .Some(ec.clone()) },
+    ]
+    [
+        .PutObjectRef { bucket: "fenced", key: "a", digest: digest.clone(), size: 5u64, etag: "e", content_type: "t", is_copy: true },
+        .PutObjectEc { bucket: "fenced", key: "b", ec: ec.clone(), etag: "e", content_type: "t" },
+        .PutObjectChunked { bucket: "fenced", key: "c", chunks: chunks.clone(), size: 12u64, etag: "e", content_type: "t" },
+        .UploadPartRef { bucket: "fenced", key: "m", upload_id: "u", part_number: 1u32, digest: digest.clone(), size: 5u64, etag: "e" },
+        .UploadPartEc { bucket: "fenced", key: "m", upload_id: "u", part_number: 2u32, ec: ec.clone(), etag: "e" },
+        .UploadPartChunked { bucket: "fenced", key: "m", upload_id: "u", part_number: 3u32, chunks, size: 12u64, etag: "e" },
+    ]
+}
+
+priv fn over_the_wire(cmd: sanguine.s3.Command) -> sanguine.s3.Command fails { sanguine.codec.CommandError } {
+    sanguine.codec.decode_s3_command(sanguine.codec.encode_s3_command(cmd).view_of())?
+}
+
+test "every blob-referencing command keeps its token on the wire and is refused two fences later" {
+    let base: sanguine.s3.State = sanguine.s3.State.new()
+    assert base.apply(.CreateBucket { bucket: "fenced", owner: "o" }).is_ok()
+    assert base.apply(.CreateMultipartUpload { bucket: "fenced", key: "m", upload_id: "u", content_type: "t" }).is_ok()
+    base.gc_fence = 7u64
+    let seen: u64 = 0u64
+    for plain in fenced_commands() {
+        seen += 1u64
+        assert over_the_wire(plain)?.gc_token() == .None
+        assert over_the_wire(plain)? == plain
+        for (token, admitted) in [(5u64, false), (6u64, true), (7u64, true), (std.u64.MAX, true)] {
+            let sent: sanguine.s3.Command = plain.clone().with_gc_token(.Some(token))
+            let got: sanguine.s3.Command = over_the_wire(sent)?
+            assert got == sent
+            assert got.gc_token() == .Some(token)
+            // Nothing but the token has changed.
+            assert got.clone().with_gc_token(.None) == plain
+            let s: sanguine.s3.State = sanguine.codec.decode_s3_state_snapshot(sanguine.codec.encode_s3_state_snapshot(base).view_of())?
+            assert s.gc_fence == 7u64
+            let before: u64 = s.referenced_blob_digests().len()
+            let res: Result<sanguine.s3.ApplyResult, sanguine.s3.Error> = s.apply(move got)
+            if admitted {
+                assert res.is_ok()
+                assert s.referenced_blob_digests().len() > before
+            } else {
+                assert res == .Err(.ServiceUnavailable)
+                assert s.referenced_blob_digests().len() == before
+            }
+        }
+    }
+    assert seen == 6u64
+}
+
+test "the GC fence moves only from the expected value and its answer crosses the wire" {
+    let s: sanguine.s3.State = sanguine.s3.State.new()
+    for (expected, after) in [(GC_READ, 0u64), (0u64, 1u64), (0u64, 1u64), (5u64, 1u64), (1u64, 2u64), (GC_READ, 2u64)] {
+        let cmd: sanguine.s3.Command = over_the_wire(.AdvanceGcFence { expected })?
+        assert cmd == .AdvanceGcFence { expected }
+        assert s.apply(move cmd) == .Ok(.GcFence(after))
+        let reply: Vec<u8> = sanguine.shard.encode_shard_cmd_reply(.GcFence(after))
+        assert sanguine.shard.decode_shard_cmd_reply(reply.view_of())? == .GcFence(after)
+    }
+}
+
+priv const GC_READ: u64 = sanguine.s3.GC_FENCE_READ
+
+test "the GC fence survives cold reload, snapshot install and a shard split" {
+    let kv_box: std.sync.Shared<std.sync.Mutex<MemStore>> = std.sync.Shared.new_mutex<MemStore>(MemStore.new())
+    defer { std.sync.Shared.release_mutex<MemStore>(move kv_box) }
+    provide { MemKv(kv_box) } {
+        let eng: Engine = Engine.new()
+        assert eng.apply(.CreateBucket { bucket: "fenced", owner: "o" }, 1u64)?.is_ok()
+        for i in 0u64..3u64 {
+            assert eng.apply(.AdvanceGcFence { expected: i }, 2u64 + i)? == .Ok(.GcFence(i + 1u64))
+        }
+        // In one batch with a command that the new value already refuses, and one it does not.
+        let cmds: Vec<sanguine.s3.Command> = fenced_commands()
+        let batch: Vec<Result<sanguine.s3.ApplyResult, sanguine.s3.Error>> = eng.apply_batch([
+            (5u64, .AdvanceGcFence { expected: 3u64 }),
+            (6u64, cmds[0u64].clone().with_gc_token(.Some(2u64))),
+            (7u64, cmds[1u64].clone().with_gc_token(.Some(3u64))),
+        ])?
+        assert batch[0u64] == .Ok(.GcFence(4u64))
+        assert batch[1u64] == .Err(.ServiceUnavailable)
+        assert batch[2u64].is_ok()
+
+        let cold: Engine = Engine.load_catalog_from_kv()?
+        assert cold.state.gc_fence == 4u64
+        assert cold.maintenance_scan(0u64, 0u64, 0u64)?.gc_fence == 4u64
+        assert cold.apply(cmds[2u64].clone().with_gc_token(.Some(2u64)), 8u64)? == .Err(.ServiceUnavailable)
+
+        // A split hands the value to both halves, a snapshot to whoever installs it.
+        let child: Vec<u8> = cold.split_by_hash_range(0u64, std.u64.MAX / 2u64, std.u64.MAX, 9u64)?
+        assert cold.state.gc_fence == 4u64
+        assert sanguine.codec.decode_s3_state_snapshot(child.view_of())?.gc_fence == 4u64
+        for snap in [child, meta_kv_export_full_snapshot()?] {
+            Kv.clear_all()?
+            assert Engine.load_catalog_from_kv()?.state.gc_fence == 0u64
+            let applier: KvSnapshotApplier = KvSnapshotApplier.new()
+            assert meta_kv_apply_snapshot_chunk(mut applier, snap.view_of())?
+            assert Engine.load_catalog_from_kv()?.state.gc_fence == 4u64
+        }
+    }
+}

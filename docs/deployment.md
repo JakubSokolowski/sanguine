@@ -33,10 +33,10 @@ Sanguine supports two content-addressed blob storage modes per node (configurabl
 | `SANGUINE_EC_PARITY_SHARDS` | `1` | Reed-Solomon parity shards `m` (`k + m <= 255`) |
 | `SANGUINE_SNAPSHOT_THRESHOLD` | `4096` | Raft log entries before automatic atomic snapshot & log compaction |
 | `SANGUINE_GC_INTERVAL_MS` | `500` | Two-phase mark-and-sweep orphan blob GC cadence |
-| `SANGUINE_GC_GRACE_MS` | `3000` | Grace window before unreferenced blobs are unlinked. Must be the same on every node: an upload in progress treats it as a lease on the chunks its peers hold |
+| `SANGUINE_GC_GRACE_MS` | `3000` | Grace window before unreferenced blobs are unlinked, and the shortest time between two moves of a group's GC fence (at least 1 s). Uploads are safe at any value. Use the same one on every node: the node with the shortest window sets the pace, and an upload that stalls for longer than one move ends with `503` |
 | `SANGUINE_REPAIR_INTERVAL_MS` | `500` | Background anti-entropy pull/push + EC shard reconstruction interval |
 | `SANGUINE_UPLOAD_TTL_SECS` | `30` | TTL before abandoned multipart uploads are deterministically reaped |
-| `SANGUINE_UPLOAD_INFLIGHT_BYTES` | `201326592` | Node-wide budget for upload chunk bytes, encoded shards and pack frames held in RAM by running uploads (minimum 16 MiB); uploads wait for budget and answer `SlowDown` after 30 s |
+| `SANGUINE_UPLOAD_INFLIGHT_BYTES` | `201326592` | Node-wide budget for upload chunk bytes, encoded shards and pack frames (minimum 16 MiB). Bytes are reserved before a chunk is received and kept until its last frame is written; uploads wait for budget and answer `SlowDown` after 30 s. Chunks received from peers have a budget of their own, half as large, and are refused with `503` after 1 s. A chunk size that does not fit is reduced at start, with a log line |
 | `SANGUINE_INITIAL_VOTERS` | *(all peers)* | Comma-separated initial Raft voting node IDs (allows booting non-voting standbys) |
 | `SANGUINE_LIFECYCLE_DAY_MS` | `86400000` | Duration of one lifecycle expiration day in milliseconds (lower in tests) |
 
@@ -125,7 +125,11 @@ If the current leader is removed, it commits `C_new`, broadcasts the final commi
 - Never submit concurrent membership changes (Sanguine rejects overlapping transitions with `409 Conflict` while `is_joint == true`).
 - Always add/remove nodes so the cluster maintains odd voter counts (`3`, `5`, `7`) where possible for optimal fault tolerance.
 - Wait for background anti-entropy repair (`sanguine_ec_shards_repaired_total` / `sanguine_blobs_repaired_total`) to catch up on a newly added node before decommissioning an old node.
-- **Rolling upgrades and long uploads**: a node running this version renews the chunks of a running upload on its peers (`POST /_internal/blobs/pin`). A peer that does not know the route yet cannot confirm them, so an upload that runs longer than about two thirds of `SANGUINE_GC_GRACE_MS` ends with `503` instead of risking a chunk the peer may collect. Until every node is upgraded, raise `SANGUINE_GC_GRACE_MS` on all nodes above 1.5 times the longest upload, or retry.
+- **Write leases and rolling upgrades**: a node that stores a chunk for a peer's upload leases it (`x-sanguine-lease-group` on `PUT /_internal/blob`, `group` on `POST /_internal/blobs/pin`). The lease ends when the group's replicated GC fence has moved twice, and a commit that comes later than that is refused with `503`, so a stalled or late commit never references a collected chunk. Versions with and without leases interoperate, with these limits:
+  - *Upgrading*: no fence moves until every voter knows it, so upgraded nodes do not collect unreferenced blobs while an old voter remains. Disk usage grows by what is overwritten and deleted in that time. Nodes that still run the old version keep collecting by grace window alone. An upload with chunks on such a node must finish within about two thirds of `SANGUINE_GC_GRACE_MS` of its last contact with that node, or it ends with `503`. Raise `SANGUINE_GC_GRACE_MS` on all nodes above 1.5 times the longest upload before you start, or let clients retry, and restore it afterwards.
+  - *Downgrading*: wait until no uploads run, then replace one node at a time. An old version ignores the fence and the token at the end of a commit. As soon as one old voter answers, the remaining new nodes stop moving the fence and stop collecting, so finish the downgrade instead of leaving the cluster mixed. Old versions refuse nothing, so a commit that was already late when the first node went back can still be applied there.
+  - *A voter that is down* does not stop collection on nodes that have seen it answer since they started. A node that was itself restarted meanwhile collects nothing until that voter is back or has been removed from the cluster.
+  - *New nodes and splits*: a node reads the fence through the log after every start and collects nothing older until it has moved twice, about two grace windows. A new shard starts at its parent's fence.
 
 ---
 

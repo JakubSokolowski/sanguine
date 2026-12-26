@@ -8,6 +8,8 @@ Comprehensive, reproducible S3 benchmark suite comparing **Sanguine** (`--releas
 |---|---|
 | `scripts/bench/run_bench.py` | Main MinIO `warp` runner (Sanguine / RustFS / MinIO, 1-node / JBOD4 / 3-node, JSON/CSV/Markdown export, RSS/CPU/storage-amplification sampling, `--autoterm`, `--ratchet-pct`, `--update-baseline`) |
 | `scripts/bench/cas_bench.py` | Conditional CAS contention (`If-None-Match: *` Iceberg/Delta commits + `If-Match: <etag>` counter with linearizability oracle), coordinated-omission-free open-loop Poisson GET latency (`p50`/`p95`/`p99`/`p99.9`), and hierarchical Data Lake `ListObjectsV2` scale (`prefix` + `delimiter=/`) |
+| `scripts/bench/paired_bench.py` | Runs two Sanguine builds back to back in alternating order over all suites and records commit, power source and load with every single run |
+| `scripts/bench/render_results.py` | Generates section 8 of `docs/performance-north-star.md` from `benchmarks/post_refactor_results.json`; `--check` fails when they differ |
 | `scripts/bench/degraded_bench.py` | Live fault-injection & resilience suite: follower `SIGKILL` + degraded EC reconstruction + healing MTTR, leader `SIGKILL` failover MTTR & linearizability, live online `3 -> 4 -> 3` Raft §6 Joint Consensus membership rotation, GC churn reclamation, and 4-drive single-drive loss comparison |
 | `scripts/bench/docker-compose.bench.yml` | Standardized container benchmark topologies with pinned CPU/RAM budgets (`--profile sanguine`, `--profile rustfs`, `--profile minio`) |
 | `sanguine-core/core_bench.blood` | `blood bench` micro-benchmarks for pure `GF(2^8)` Reed-Solomon EC (`2+1`, `4+2` encode/decode), slicing-by-8 `CRC32C`/`CRC64NVME`, streaming `MD5`, and `SHA-256` |
@@ -71,10 +73,16 @@ python3 scripts/bench/cas_bench.py \
 # 6. Degraded-Cluster & Fault-Injection Resilience Suite
 python3 scripts/bench/degraded_bench.py --out /tmp/sanguine-degraded
 
-# 7. Pure Compute Kernel Micro-Benchmarks (RS EC GF(2^8), CRC32C, CRC64NVME, MD5, SHA-256)
+# 7. Two builds against each other, then the tables of docs/performance-north-star.md section 8
+python3 scripts/bench/paired_bench.py --base-bin /path/base --base-sha <40-digit commit> \
+  --new-bin ./sanguine --new-sha $(git rev-parse HEAD) --require-ac \
+  --out benchmarks/post_refactor_results.json
+python3 scripts/bench/render_results.py
+
+# 8. Pure Compute Kernel Micro-Benchmarks (RS EC GF(2^8), CRC32C, CRC64NVME, MD5, SHA-256)
 blood bench sanguine-core/core_bench.blood --samples 7 --min-ms 150
 
-# 8. Host Hardware & OS Ceiling Probe
+# 9. Host Hardware & OS Ceiling Probe
 # macOS arm64:
 clang -O3 -Wall -Wextra -march=armv8.2-a+crc+crypto scripts/bench/hw_ceiling_probe.c -o /tmp/hw_ceiling_probe -lpthread
 /tmp/hw_ceiling_probe /tmp

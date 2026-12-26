@@ -625,6 +625,7 @@ class ResourceMonitor:
         self.peak_node_mib = 0.0
         self.peak_cpu_pct = 0.0
         self._cpu_samples: list[float] = []
+        self._rss_samples: list[tuple[float, float]] = []  # (monotonic time, largest node in MiB)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -638,6 +639,7 @@ class ResourceMonitor:
                 self.peak_total_mib = tot
             if mx > self.peak_node_mib:
                 self.peak_node_mib = mx
+            self._rss_samples.append((time.monotonic(), mx))
             if cpu > self.peak_cpu_pct:
                 self.peak_cpu_pct = cpu
             if cpu > 0.0:
@@ -654,6 +656,41 @@ class ResourceMonitor:
             "avg_cpu_pct": round(avg_cpu, 1),
             "peak_cpu_pct": round(self.peak_cpu_pct, 1),
         }
+
+
+    def rss_phases(self, measured_from: float) -> dict[str, float]:
+        """Peak RSS of the largest node before `measured_from` and from then on.
+
+        `warp` uploads the objects a read workload needs first. Memory that phase used stays resident,
+        so a single peak over the whole run says little about serving the workload itself.
+        """
+        setup = [m for t, m in self._rss_samples if t < measured_from]
+        measured = [m for t, m in self._rss_samples if t >= measured_from]
+        return {
+            "setup_peak_rss_node_mib": round(max(setup), 1) if setup else 0.0,
+            "measured_peak_rss_node_mib": round(max(measured), 1) if measured else 0.0,
+            "measured_start_rss_node_mib": round(measured[0], 1) if measured else 0.0,
+        }
+
+
+def count_server_errors(hosts: list[str]) -> dict[str, int] | None:
+    """`503` and all `5xx` answers so far, summed over the nodes' own `/metrics`. `None` for other servers."""
+    total = {"http_503": 0, "http_5xx": 0}
+    for host in hosts:
+        try:
+            with urllib.request.urlopen(f"http://{host}/metrics", timeout=2.0) as resp:
+                text = resp.read().decode("utf-8", errors="replace")
+        except (OSError, ValueError):
+            return None
+        found = re.findall(r'^sanguine_http_requests_total\{[^}]*status="(\d{3})"[^}]*\} ([0-9.e+]+)', text, re.M)
+        if not found:
+            return None
+        for status, value in found:
+            if status.startswith("5"):
+                total["http_5xx"] += int(float(value))
+            if status == "503":
+                total["http_503"] += int(float(value))
+    return total
 
 
 def dir_size_bytes(paths: list[Path]) -> int:
@@ -933,6 +970,11 @@ def start_target(
         raise
 
 
+def parse_go_seconds(token: str) -> float:
+    ms = parse_duration_ms(token)
+    return (ms or 60_000.0) / 1000.0
+
+
 def run_one_benchmark(
     target: str,
     bench_name: str,
@@ -977,9 +1019,15 @@ def run_one_benchmark(
         cmd.extend(spec["args"])
 
         t0 = time.monotonic()
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        elapsed_s = round(time.monotonic() - t0, 2)
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=parse_go_seconds(duration) + 180.0
+        )
+        t_end = time.monotonic()
+        elapsed_s = round(t_end - t0, 2)
+        server_errors = count_server_errors(running.hosts)
         res_stats = mon.stop()
+        # `warp` measures last, right before it exits.
+        rss_phases = mon.rss_phases(t_end - parse_go_seconds(duration))
         disk_bytes = running.disk_bytes()
 
         raw_log = out_dir / f"{target}_{bench_name}.warp.log"
@@ -1060,6 +1108,8 @@ def run_one_benchmark(
             "errors": errors,
             "peak_rss_total_mib": res_stats["peak_rss_total_mib"],
             "peak_rss_node_mib": res_stats["peak_rss_node_mib"],
+            **rss_phases,
+            "server_errors": server_errors,
             "avg_cpu_pct": res_stats["avg_cpu_pct"],
             "peak_cpu_pct": res_stats["peak_cpu_pct"],
             "disk_mib": round(disk_bytes / (1024 * 1024), 2),

@@ -209,15 +209,7 @@ def kernels_table(d: dict[str, Any]) -> list[str]:
     if not rows:
         return []
 
-    def parse(row: dict[str, Any]) -> dict[str, float]:
-        got: dict[str, float] = {}
-        for line in row["raw"]:
-            m = re.search(r"\b(bench_\w+).*?([\d.,]+)\s*ns/iter", line)
-            if m:
-                got[m.group(1)] = float(m.group(2).replace(",", ""))
-        return got
-
-    by = {r["build"]: parse(r) for r in rows}
+    by = {r["build"]: r["ns_per_iter"] for r in rows}
     out = [f"Kernels (`blood bench`) — power: {powers(rows)}", "", "| Kernel | Base, µs | New, µs | Base / new |", "|---|---:|---:|---:|"]
     for name in sorted(set(by.get("base", {})) | set(by.get("new", {}))):
         b, n = by.get("base", {}).get(name), by.get("new", {}).get(name)
@@ -270,7 +262,9 @@ def render(d: dict[str, Any]) -> str:
         f"Host: {d['host'].get('cpu', '?')}, {d['host'].get('os', '?')}. One SSD and `lo0` are shared by all nodes and by the load generator.",
         "",
         f"Healthy workloads: {len(warp)} runs. Client errors, base / new: {errs[0]} / {errs[1]}. "
-        f"`503`s, base / new: {http_503(b)} / {http_503(n)}.",
+        f"`503`s, base / new: {http_503(b)} / {http_503(n)}. Runs without a result: "
+        + ("; ".join(f"{f['what']}, {f['build']}, round {f['round'] + 1}: {f['error'].splitlines()[0][:120]}" for f in d.get("failed", [])) or "none")
+        + ".",
         "",
         "### 8.1 Throughput and Latency",
         "",

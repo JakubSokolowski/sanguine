@@ -2,7 +2,8 @@
 """Paired benchmarks of two Sanguine builds, with the provenance of every single run.
 
 Runs base and new back to back, alternating which goes first, and appends each result to one JSON file
-as soon as it exists. Every row carries the exact commit, the power source and the load at that moment,
+as soon as it exists. A run that fails or hangs becomes a row under `failed`, and the campaign goes on.
+Every row carries the exact commit, the power source and the load at that moment,
 so rows taken under different conditions can never be mixed up later. Nothing is averaged or dropped
 here: `render_results.py` turns the file into the tables of docs/performance-north-star.md.
 
@@ -18,6 +19,7 @@ import os
 import platform
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -101,6 +103,13 @@ def warp_row(res: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def parse_kernels(text: str) -> dict[str, float]:
+    got = {m.group(1): float(m.group(2).replace(",", "")) for m in re.finditer(r"\b(bench_\w+)\s+([\d,]+)", text)}
+    if not got:
+        raise RuntimeError(f"blood bench printed no results: {text[-300:]}")
+    return got
+
+
 def pair_order(round_no: int) -> list[str]:
     return ["base", "new"] if round_no % 2 == 0 else ["new", "base"]
 
@@ -128,6 +137,13 @@ def main() -> int:
             ap.error(f"--{side}-sha must be a full 40-digit commit")
         if not bins[side].exists():
             ap.error(f"no binary at {bins[side]}")
+    if Path(args.out).exists() and json.loads(Path(args.out).read_text()).get("schema") != 3:
+        ap.error(f"{args.out} has another format; write to a new file")
+    unknown = [w for _, wls in WARP_SUITES.values() for w in wls if w not in rb.WORKLOADS]
+    if unknown:
+        ap.error(f"unknown workloads: {', '.join(unknown)}")
+    if "kernels" in args.suites and not (trees["base"] and trees["new"]):
+        ap.error("the kernels suite needs --base-tree and --new-tree")
     warp = Path(shutil.which("warp") or Path.home() / "go/bin/warp")
     only = set(args.workloads.split(",")) if args.workloads else None
     out = Results(
@@ -149,12 +165,32 @@ def main() -> int:
         print(f"[{cond['at']} {cond['power']} load {cond['load1']}] {what} round {round_no} {side}", flush=True)
         return {"build": side, "commit": shas[side], "round": round_no, **cond}
 
+    def run_limited(cmd: list[str], limit_s: float, **kw: Any) -> str:
+        """Runs `cmd`; when it takes too long, kills it together with the servers it has started."""
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, **kw)
+        try:
+            text, _ = p.communicate(timeout=limit_s)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.communicate()
+            raise RuntimeError(f"no result within {limit_s:.0f} s") from None
+        if p.returncode != 0:
+            raise RuntimeError(f"exit {p.returncode}: {text[-600:]}")
+        return text
+
     def run_script(script: str, extra: list[str], limit_s: float) -> dict[str, Any]:
         d = Path(tempfile.mkdtemp(dir=work))
-        subprocess.run([sys.executable, str(SCRIPT_DIR / script), *extra, "--base-port", str(port), "--out", str(d)],
-                       check=True, stdout=subprocess.DEVNULL, timeout=limit_s)
-        found = [p for p in d.glob("*_results.json")]
-        return json.loads(found[0].read_text())
+        run_limited([sys.executable, str(SCRIPT_DIR / script), *extra, "--base-port", str(port), "--out", str(d)], limit_s)
+        return json.loads(next(d.glob("*_results.json")).read_text())
+
+    def record(section: str, row: dict[str, Any], what: str, run: Any) -> None:
+        try:
+            row.update(run())
+        except (RuntimeError, OSError, subprocess.SubprocessError, StopIteration, KeyError, ValueError) as exc:
+            print(f"    FAILED: {exc}", flush=True)
+            out.add("failed", {**row, "what": what, "error": str(exc)[-600:]})
+            return
+        out.add(section, row)
 
     try:
         for suite in [s.strip() for s in args.suites.split(",") if s.strip()]:
@@ -167,37 +203,43 @@ def main() -> int:
                         for side in pair_order(round_no):
                             row = begin(f"{target} {wl}", side, round_no)
                             port = args.base_port + (port - args.base_port + 10) % 2000
-                            res = rb.run_one_benchmark(
-                                target, wl, warp, bins[side], Path("/nonexistent"), Path("/nonexistent"),
-                                Path(tempfile.mkdtemp(dir=work)), port, args.duration, False, None, {},
-                            )
-                            row.update({"target": target, "workload": wl, "duration": args.duration, **warp_row(res)})
-                            out.add("warp", row)
-                            print(f"    {row['obj_s']} obj/s, {row['mib_s']} MiB/s, p99 {row['p99_ms']} ms, "
-                                  f"errors {row['warp_errors']} {row['server_errors']}", flush=True)
+                            record("warp", row, f"{target} {wl}", lambda: {
+                                "target": target,
+                                "workload": wl,
+                                "duration": args.duration,
+                                **warp_row(rb.run_one_benchmark(
+                                    target, wl, warp, bins[side], Path("/nonexistent"), Path("/nonexistent"),
+                                    Path(tempfile.mkdtemp(dir=work)), port, args.duration, False, None, {},
+                                )),
+                            })
+                            print(f"    {row.get('obj_s')} obj/s, {row.get('mib_s')} MiB/s, p99 {row.get('p99_ms')} ms, "
+                                  f"errors {row.get('warp_errors')} {row.get('server_errors')}", flush=True)
                 elif suite == "cas" and round_no < 2:
                     for target in ("sanguine", "sanguine-3node"):
                         for side in pair_order(round_no):
                             row = begin(f"cas {target}", side, round_no)
                             port = args.base_port + (port - args.base_port + 10) % 2000
-                            res = run_script("cas_bench.py", ["--sanguine-bin", str(bins[side]), "--targets", target,
-                                                              "--list-keys", "2000"], 300.0)
-                            out.add("cas", {**row, "target": target, **res[target]})
+                            record("cas", row, f"cas {target}", lambda: {
+                                "target": target,
+                                **run_script("cas_bench.py", ["--sanguine-bin", str(bins[side]), "--targets", target,
+                                                              "--list-keys", "2000"], 300.0)[target],
+                            })
                 elif suite == "faults" and round_no < 2:
                     for name in FAULTS:
                         for side in pair_order(round_no):
                             row = begin(f"fault {name}", side, round_no)
                             port = args.base_port + (port - args.base_port + 10) % 2000
-                            res = run_script("degraded_bench.py", ["--sanguine-bin", str(bins[side]), "--only", name], 240.0)
-                            out.add("faults", {**row, "name": name, "result": next(iter(res.values()))})
+                            record("faults", row, f"fault {name}", lambda: {
+                                "name": name,
+                                "result": next(iter(run_script(
+                                    "degraded_bench.py", ["--sanguine-bin", str(bins[side]), "--only", name], 240.0).values())),
+                            })
                 elif suite == "kernels" and round_no < 1:
                     for side in pair_order(round_no):
-                        if not trees[side]:
-                            continue
                         row = begin("kernels", side, round_no)
-                        txt = subprocess.run(["blood", "bench", "sanguine-core/core_bench.blood", "--samples", "7", "--min-ms", "100"],
-                                             cwd=trees[side], capture_output=True, text=True, timeout=600).stdout
-                        out.add("kernels", {**row, "raw": [ln for ln in txt.splitlines() if "bench" in ln]})
+                        record("kernels", row, "kernels", lambda: {"ns_per_iter": parse_kernels(run_limited(
+                            ["blood", "bench", "sanguine-core/core_bench.blood", "--samples", "7", "--min-ms", "100"],
+                            600.0, cwd=trees[side]))})
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"saved {out.path}")

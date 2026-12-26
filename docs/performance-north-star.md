@@ -292,88 +292,210 @@ Every optimization pursuing this North Star MUST satisfy all four gates before l
 
 ---
 
-## 8. Post-Refactor Baseline and Results
+## 8. Paired Results Against `origin/main`
 
-Paired runs of `origin/main` after PR #32 (`e0875e4`; "base") against this branch ("new"), in alternating order on the §3 host. Raw data: [`benchmarks/post_refactor_results.json`](../benchmarks/post_refactor_results.json). Every healthy run had **0 errors and 0 `503`s**.
+Two builds run back to back on the §3 host, in alternating order. [`paired_bench.py`](../scripts/bench/paired_bench.py) writes every run with its commit, power source and load to [`benchmarks/post_refactor_results.json`](../benchmarks/post_refactor_results.json), and [`render_results.py`](../scripts/bench/render_results.py) generates everything between the markers below from that file. Do not edit it by hand; `render_results.py --check` fails when the two differ.
 
-**Read these numbers with care:**
-- The host ran desktop apps throughout (load 6–18), so compare the pairs, not absolute values with §4.
-- Single-node, JBOD and 3-node `put-1m` rows are the median of 2 rounds on AC power. The other 3-node rows were taken on battery in Low Power Mode: `put-4k` 2 rounds, `list-1k` 4 base / 3 new, the rest 1 round (`put-64m` at 15 s).
-- Rounds last 7 s, so the write rows include SLC-cached bursts.
-- `503`s come from the server's `/metrics`, polled every 0.5 s. The base binary does not count early errors of streaming uploads there; the new one does. The error column is `warp`'s own count and has no such gap.
-- Peak RSS covers a whole run, including the uploads that prepare read workloads.
+How to read the tables:
+- Compare the pairs, not absolute values with §4. The host is a laptop with desktop apps running, and the load of each table is stated.
+- A cell shows the median and the range over all rounds. Bold marks a gain of 10% or more, ⚠ a loss of more than 3%.
+- Runs last a few seconds, so write rows include the drive's cached bursts.
+- `503` counts come from the servers' own `/metrics`. The base build does not count early errors of streaming uploads there; the error column is `warp`'s own count and has no such gap.
+- EC amplification of small objects is above the coding overhead because metadata, WAL and pack framing weigh more against 4 KiB than against large objects.
 
-### 8.1 Effect of PR #32 Alone
+<!-- BEGIN GENERATED: scripts/bench/render_results.py -->
 
-| Kernel or workload | Before PR #32 | After | Ratio |
-|---|---:|---:|---:|
-| CRC32C, 1 MiB (`std.hash.crc32c`) | `601 µs` | `266 µs` | **2.26×** |
-| RS `4+2` encode, 1 MiB | `5.76 ms` | `5.01 ms` | 1.15× |
-| SHA-256, MD5, CRC64NVME, RS decode | — | — | 0.98–1.01× |
-| `stat-4k` / `get-4k` / `list-1k` / `put-4k` (2 rounds) | `22.0k` / `22.8k` / `241k` / `940 obj/s` | `25.0k` / `23.7k` / `263k` / `909 obj/s` | 1.13× / 1.04× / 1.09× / 0.97× |
+Base is `e0875e42697a513898efd8a0b59d30730f7af691` (`origin/main` after PR #32), new is `d094a56b6cd4678ac0357127aa77ed5061e17344`. Host: Apple M1 Pro, macOS-27.0.1-arm64-arm-64bit-Mach-O. One SSD and `lo0` are shared by all nodes and by the load generator.
 
-No kernel or workload regressed beyond noise, and none of the §4 bottlenecks moved.
+Healthy workloads: 162 runs. Client errors, base / new: 0 / 0. `503`s, base / new: 0 / 0. Runs without a result: none.
 
-### 8.2 Results
+### 8.1 Throughput and Latency
 
-| Workload | Base | New | Ratio | p50 / p99 (base → new) | Peak RSS MiB | New vs. §4 ceiling |
+**1 node, replicated** — 78 runs of 7s; power: AC, load 5.9–13.4
+
+| Workload | Unit | Base: median [min–max] | New: median [min–max] | Ratio | p50 ms | p99 ms | Errors | `503` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `stat-4k` | obj/s | `27,931` [25,569–29,027] | `28,531` [24,773–29,755] | 1.02× | 0.60 → 0.50 | 1.10 → 1.10 | 0 / 0 | 0 / 0 |
+| `get-4k` | obj/s | `27,582` [27,176–28,944] | `28,193` [27,015–28,557] | 1.02× | 0.60 → 0.50 | 1.20 → 1.10 | 0 / 0 | 0 / 0 |
+| `put-4k` | obj/s | `792` [760–825] | `1,354` [1,336–1,421] | **1.71×** | 18.7 → 10.7 | 60.2 → 23.1 | 0 / 0 | 0 / 0 |
+| `put-64k` | obj/s | `732` [698–752] | `1,345` [1,243–1,374] | **1.84×** | 20.1 → 11.4 | 65.6 → 28.9 | 0 / 0 | 0 / 0 |
+| `put-1m` | MiB/s | `308` [306–382] | `458` [429–463] | **1.49×** | 47.0 → 34.0 | 103 → 52.5 | 0 / 0 | 0 / 0 |
+| `put-16m` | MiB/s | `1,118` [898–1,166] | `1,129` [1,043–1,213] | 1.01× | 114 → 113 | 171 → 160 | 0 / 0 | 0 / 0 |
+| `put-64m` | MiB/s | `995` [989–1,021] | `1,043` [1,022–1,050] | 1.05× | 255 → 245 | 303 → 326 | 0 / 0 | 0 / 0 |
+| `get-1m` | MiB/s | `3,485` [3,440–3,520] | `3,513` [3,489–3,518] | 1.01× | 4.50 → 4.50 | 7.50 → 7.20 | 0 / 0 | 0 / 0 |
+| `get-16m` | MiB/s | `3,600` [3,559–3,611] | `3,570` [3,552–3,623] | 0.99× | 35.5 → 35.8 | 42.7 → 43.2 | 0 / 0 | 0 / 0 |
+| `range-64m` | MiB/s | `2,541` [2,525–2,579] | `2,721` [2,685–2,741] | 1.07× | 0.80 → 0.70 | 1.40 → 1.30 | 0 / 0 | 0 / 0 |
+| `list-1k` | obj/s | `419,691` [401,699–420,345] | `450,544` [446,803–451,899] | 1.07× | 2.20 → 2.00 | 4.40 → 4.10 | 0 / 0 | 0 / 0 |
+| `list-10k` | obj/s | `535,357` [531,471–536,578] | `592,795` [587,629–593,584] | **1.11×** | 18.2 → 16.4 | 31.0 → 29.2 | 0 / 0 | 0 / 0 |
+| `mixed-64k` | obj/s | `1,854` [1,795–1,912] | `2,988` [2,953–3,027] | **1.61×** | — → — | — → — | 0 / 0 | 0 / 0 |
+
+**1 node, 4 drives, EC 2+2** — 24 runs of 7s; power: AC, load 7.5–14.5
+
+| Workload | Unit | Base: median [min–max] | New: median [min–max] | Ratio | p50 ms | p99 ms | Errors | `503` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `put-1m` | MiB/s | `190` [178–197] | `203` [187–207] | 1.07× | 81.7 → 75.9 | 154 → 143 | 0 / 0 | 0 / 0 |
+| `put-64m` | MiB/s | `266` [262–279] | `553` [549–715] | **2.08×** | 960 → 462 | 1,074 → 583 | 0 / 0 | 0 / 0 |
+| `get-64m` | MiB/s | `3,266` [3,249–3,269] | `3,260` [3,256–3,271] | 1.00× | 77.7 → 77.8 | 94.8 → 90.6 | 0 / 0 | 0 / 0 |
+| `range-64m` | MiB/s | `2,433` [2,423–2,447] | `2,693` [2,692–2,695] | **1.11×** | 0.80 → 0.70 | 1.60 → 1.40 | 0 / 0 | 0 / 0 |
+
+**3 nodes, EC 2+1** — 48 runs of 7s; power: AC, load 7.4–22.5
+
+| Workload | Unit | Base: median [min–max] | New: median [min–max] | Ratio | p50 ms | p99 ms | Errors | `503` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `put-4k` | obj/s | `111` [93.8–113] | `112` [107–118] | 1.01× | 141 → 134 | 271 → 245 | 0 / 0 | 0 / 0 |
+| `put-1m` | MiB/s | `102` [96.6–105] | `109` [107–112] | 1.06× | 153 → 144 | 248 → 242 | 0 / 0 | 0 / 0 |
+| `put-64m` | MiB/s | `303` [290–311] | `791` [768–793] | **2.61×** | 822 → 321 | 940 → 444 | 0 / 0 | 0 / 0 |
+| `get-4k` | obj/s | `11,814` [11,700–11,885] | `11,848` [11,827–11,915] | 1.00× | 1.30 → 1.30 | 3.30 → 3.40 | 0 / 0 | 0 / 0 |
+| `stat-4k` | obj/s | `25,880` [25,486–25,885] | `25,419` [25,261–25,716] | 0.98× | 0.60 → 0.60 | 1.70 → 1.70 | 0 / 0 | 0 / 0 |
+| `list-1k` | obj/s | `119,317` [118,002–119,980] | `123,622` [123,137–123,703] | 1.04× | 8.20 → 7.90 | 13.2 → 13.7 | 0 / 0 | 0 / 0 |
+| `get-64m` | MiB/s | `1,887` [1,875–1,894] | `1,890` [1,860–1,899] | 1.00× | 135 → 137 | 153 → 156 | 0 / 0 | 0 / 0 |
+| `range-64m` | MiB/s | `1,224` [1,214–1,231] | `1,247` [1,210–1,249] | 1.02× | 1.60 → 1.60 | 3.00 → 3.00 | 0 / 0 | 0 / 0 |
+
+**3 nodes, replicated** — 12 runs of 7s; power: AC, load 5.4–8.3
+
+| Workload | Unit | Base: median [min–max] | New: median [min–max] | Ratio | p50 ms | p99 ms | Errors | `503` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `put-4k` | obj/s | `106` [92.3–111] | `120` [112–123] | **1.13×** | 142 → 128 | 279 → 226 | 0 / 0 | 0 / 0 |
+| `put-64m` | MiB/s | `227` [217–228] | `469` [464–483] | **2.07×** | 1,132 → 548 | 1,251 → 747 | 0 / 0 | 0 / 0 |
+
+Slower than base by more than 3%: none.
+
+### 8.2 Memory and Storage
+
+Base → new, medians, RSS of the largest node. `warp` first uploads the objects a read workload needs. That memory stays resident, so the setup peak says what uploads cost, and only the measured phase says what the workload itself adds.
+
+| Workload | Setup peak, MiB | Measured phase: start, MiB | Measured phase: peak, MiB | Storage amplification |
+|---|---:|---:|---:|---:|
+| 1 node, replicated: `stat-4k` | 15.8 → 16.4 | 15.8 → 16.4 | 15.9 → 16.5 | 1.18× → 1.18× |
+| 1 node, replicated: `get-4k` | 15.9 → 16.4 | 15.9 → 16.4 | 16.0 → 16.5 | 1.18× → 1.18× |
+| 1 node, replicated: `put-4k` | 11.0 → 11.4 | 13.3 → 14.0 | 50.0 → 69.8 | 1.30× → 1.31× |
+| 1 node, replicated: `put-64k` | 10.9 → 11.4 | 20.3 → 21.3 | 56.9 → 75.5 | 1.02× → 1.02× |
+| 1 node, replicated: `put-1m` | 10.9 → 11.3 | 66.6 → 59.5 | 112 → 113 | 1.00× → 1.00× |
+| 1 node, replicated: `put-16m` | 125 → 88.9 | 135 → 146 | 176 → 169 | 1.00× → 1.00× |
+| 1 node, replicated: `put-64m` | 78.1 → 82.6 | 96.6 → 85.4 | 129 → 104 | 1.00× → 1.00× |
+| 1 node, replicated: `get-1m` | 83.9 → 86.0 | 85.5 → 89.8 | 93.5 → 90.1 | 1.07× → 1.07× |
+| 1 node, replicated: `get-16m` | 149 → 147 | 150 → 152 | 156 → 162 | 1.00× → 1.00× |
+| 1 node, replicated: `range-64m` | 215 → 163 | 215 → 164 | 216 → 165 | 1.00× → 1.00× |
+| 1 node, replicated: `list-1k` | 19.0 → 20.1 | 20.0 → 20.7 | 21.0 → 21.8 | 1.73× → 1.72× |
+| 1 node, replicated: `list-10k` | 67.1 → 75.3 | 71.2 → 78.2 | 123 → 134 | 2.24× → 2.24× |
+| 1 node, replicated: `mixed-64k` | 22.8 → 22.4 | 24.1 → 22.7 | 31.9 → 34.0 | — |
+| 1 node, 4 drives, EC 2+2: `put-1m` | 11.6 → 12.1 | 141 → 93.1 | 221 → 133 | 2.00× → 2.00× |
+| 1 node, 4 drives, EC 2+2: `put-64m` | 142 → 165 | 142 → 173 | 156 → 204 | 2.00× → 2.00× |
+| 1 node, 4 drives, EC 2+2: `get-64m` | 148 → 182 | 151 → 187 | 157 → 192 | 2.00× → 2.00× |
+| 1 node, 4 drives, EC 2+2: `range-64m` | 249 → 197 | 202 → 193 | 206 → 196 | 2.00× → 2.00× |
+| 3 nodes, EC 2+1: `put-4k` | 15.1 → 20.4 | 19.3 → 21.2 | 28.6 → 30.2 | 2.30× → 2.31× |
+| 3 nodes, EC 2+1: `put-1m` | 56.7 → 44.3 | 66.5 → 56.6 | 90.3 → 71.2 | 1.50× → 1.50× |
+| 3 nodes, EC 2+1: `put-64m` | 78.2 → 113 | 88.8 → 125 | 111 → 144 | 1.50× → 1.50× |
+| 3 nodes, EC 2+1: `get-4k` | 26.1 → 26.7 | 26.1 → 26.9 | 26.7 → 27.4 | 2.31× → 2.32× |
+| 3 nodes, EC 2+1: `stat-4k` | 25.7 → 25.9 | 25.7 → 26.0 | 25.8 → 26.4 | 2.31× → 2.31× |
+| 3 nodes, EC 2+1: `list-1k` | 29.8 → 31.1 | 31.1 → 32.1 | 32.6 → 33.7 | 4.74× → 4.78× |
+| 3 nodes, EC 2+1: `get-64m` | 98.6 → 124 | 101 → 171 | 106 → 187 | 1.50× → 1.50× |
+| 3 nodes, EC 2+1: `range-64m` | 148 → 168 | 148 → 170 | 150 → 173 | 1.50× → 1.50× |
+| 3 nodes, replicated: `put-4k` | 20.0 → 15.1 | 20.7 → 20.8 | 26.6 → 27.9 | 3.56× → 3.57× |
+| 3 nodes, replicated: `put-64m` | 153 → 114 | 200 → 119 | 314 → 130 | 3.00× → 3.00× |
+
+Memory over a long read — 3 nodes, EC 2+1, four clients upload 64 MiB objects and then read them for 38 s. Peak MiB of the largest node per phase, every run listed; power: AC, load 6.9–10.4; failed requests: 0
+
+| Build | Round | upload | read 0-3 s | read 3-8 s | read 8-18 s | read 18-38 s |
 |---|---:|---:|---:|---:|---:|---:|
-| `stat-4k` | `22,737/s` | `43,334/s` | **1.91×** | `0.7/1.2 → 0.3/1.1 ms` | `16 → 32` ⚠ | 64% |
-| `get-4k` | `22,787/s` | `39,867/s` | **1.75×** | `0.7/1.3 → 0.3/1.4 ms` | `16 → 30` | 59% |
-| `put-4k` | `833/s` | `1,335/s` | **1.60×** | `18/45 → 11/28 ms` | `49 → 67` | 76% (2-sync) |
-| `put-64k` | `743/s` | `1,325/s` | **1.78×** | `20/57 → 12/24 ms` | `57 → 74` | 82% (2-sync) |
-| `put-1m` | `368 MiB/s` | `372` | 1.01× | `40/86 → 40/87 ms` | `119 → 107` | 47–51% |
-| `put-16m` | `1,249 MiB/s` | `1,281` | 1.03× | `101/160 → 100/169 ms` | `157 → 171` | in loaded range |
-| `put-64m` | `915 MiB/s` | `1,101` | **1.20×** | `280/302 → 233/277 ms` | `118 → 115` | in loaded range |
-| `get-1m` / `get-16m` | `3,009` / `3,092 MiB/s` | `3,066` / `3,085` | 1.02× / 1.00× | `5.2/8.2 → 5.2/9.7` \| `42/49 → 42/50 ms` | `93 → 83` \| `128 → 135` | 88% / 85% |
-| `range-64m` | `2,190 MiB/s` | `2,375` | 1.08× | `0.9/1.6 → 0.8/1.4 ms` | `197 → 178` | 72% |
-| `list-1k` / `list-10k` | `351k` / `444k obj/s` | `385k` / `498k` | 1.10× / 1.12× | `2.7/4.9 → 2.4/4.9` \| `22/38 → 20/35 ms` | `21 → 24` \| `114 → 116` | 21–33% |
-| `mixed-64k` (3 rounds) | `2,006 obj/s` | `1,902` | **0.95×** ⚠ | — | `30 → 32` | 27–38% |
-| `jbod4-ec put-1m` | `169 MiB/s` | `181` | 1.07× | `89/166 → 87/161 ms` | `213 → 149` | 46–56% |
-| `jbod4-ec put-64m` | `247 MiB/s` | `545` | **2.20×** | `1041/1118 → 476/640 ms` | `153 → 212` | in loaded range |
-| `jbod4-ec get-64m` / `range-64m` | `2,838` / `2,087 MiB/s` | `2,840` / `2,408` | 1.00× / **1.15×** | `89/104 → 90/107` \| `0.9/1.8 → 0.8/1.5 ms` | `157 → 204` ⚠ \| `262 → 224` | 82% / 73% |
-| `3N EC put-4k` | `116/s` | `137/s` | **1.18×** | `129/266 → 110/230 ms` | `29 → 30` | 49% |
-| `3N EC put-1m` | `98 MiB/s` | `104` | 1.06× | `160/540 → 152/270 ms` | `90 → 72` | 46–50% |
-| `3N EC put-64m` | `248 MiB/s` | `521` | **2.10×** | `1029/1164 → 495/820 ms` | `119 → 149` | 55–73% |
-| `3N Rep put-64m` | `203 MiB/s` | `368` | **1.81×** | `1251/1378 → 737/1026 ms` | `316 → 139` | in loaded range |
-| `3N EC get-4k` / `stat-4k` | `9.6k` / `19.8k /s` | `9.3k` / `20.9k` | 0.96× / 1.06× | `1.5/5.5 → 1.5/5.7` \| `0.7/3.0 → 0.6/3.1 ms` | `26 → 31` | 33% / 52% |
-| `3N EC list-1k` | `97.3k obj/s` | `96.1k` | 0.99× | `10/18 → 10/17 ms` | `33 → 34` | 32% |
-| `3N EC get-64m` / `range-64m` | `1,536` / `982 MiB/s` | `1,504` / `948` | 0.98× / 0.97× | `165/193 → 169/232` \| `2.0/4.1 → 2.0/5.0 ms` | `106 → 208` ⚠ \| `153 → 168` | 64–73% / 43–48% |
+| base | 1 | 91.7 | 110 | 110 | 111 | 91.1 |
+| base | 2 | 88.7 | 106 | 108 | 108 | 91.8 |
+| new | 1 | 127 | 175 | 175 | 176 | 135 |
+| new | 2 | 129 | 184 | 185 | 186 | 141 |
 
-Storage amplification did not change (`2.00×` JBOD-EC, `1.50×` 3N EC, `3.00×` 3N Rep). A lone `put-4k` client is unaffected (`101` → `100/s`). One `3N list-1k` round measured `70k` (0.73×); six others were within 95.6–106.8k.
+### 8.3 Conditional Writes, Faults and Kernels
 
-| CAS and fault injection | Base | New |
-|---|---|---|
-| CAS `If-None-Match`, 1 node (2 rounds) | `55.7` / `56.4 commits/s`, p50 `16–17 ms` | `59.1` / `68.7`, p50 `10.5 ms` |
-| CAS `If-Match`, 1 node (2 rounds) | `74.3` / `78.2 commits/s` | `70.7` / `76.1` |
-| CAS `If-None-Match` / `If-Match`, 3 nodes | `8.1` / `19.5 commits/s` | `10.4` / `19.5` |
-| Open-loop GET at 1,500 rps, 1 node, p99 / p99.9 | `2.87` / `7.37 ms` | `1.35` / `1.82 ms` |
-| Follower `SIGKILL`, degraded EC reads | `4,144 ops/s`, 0 errors, 0 lost | `4,526 ops/s`, 0 errors, 0 lost |
-| Leader `SIGKILL` | `25.4 ms`, **30 transient errors**, 0 lost, 0 stale | `28.0 ms`, **10 transient errors**, 0 lost, 0 stale |
-| Membership `3 → 4 → 3` | 0 foreground errors, 0 lost | 0 foreground errors, 0 lost |
-| GC churn, disk | `45.36 → 12.99 MiB` (−71.4%, 310 blobs) | `45.36 → 13.61 MiB` (−70.0%, 291 blobs) |
-| JBOD `2+2`, one drive lost | `5,681 ops/s`, 0 errors, 0 corrupt | `5,878 ops/s`, 0 errors, 0 corrupt |
+Conditional writes and open-loop reads — 8 runs, every run listed; power: AC, load 3.4–6.9
 
-All CAS runs were linearizable, with no lost update, duplicate winner, or `503`.
+| Nodes | Measurement | Base, by round | New, by round | Ratio of medians |
+|---|---|---:|---:|---:|
+| 1 | `If-None-Match: *`, commits/s | 54.9 / 48.3 | 60.6 / 65.7 | **1.22×** |
+| 1 | `If-None-Match: *`, p50 ms | 16.8 / 17.7 | 11.0 / 10.5 | 0.62× |
+| 1 | `If-None-Match: *`, p99 ms | 21.6 / 29.0 | 28.7 / 26.3 | 1.09× |
+| 1 | `If-Match`, commits/s | 74.5 / 72.4 | 78.3 / 69.2 | 1.00× |
+| 1 | `If-Match`, p99 ms | 25.7 / 26.6 | 18.6 / 34.3 | 1.01× |
+| 1 | Open-loop GET, p99 ms | 4.83 / 5.89 | 5.34 / 5.54 | 1.01× |
+| 1 | Open-loop GET, p99.9 ms | 12.6 / 10.8 | 11.2 / 16.8 | 1.20× |
+| 3 | `If-None-Match: *`, commits/s | 8.04 / 7.42 | 9.43 / 9.21 | **1.21×** |
+| 3 | `If-None-Match: *`, p50 ms | 76.1 / 82.9 | 63.7 / 62.7 | 0.79× |
+| 3 | `If-None-Match: *`, p99 ms | 142 / 161 | 135 / 155 | 0.96× |
+| 3 | `If-Match`, commits/s | 19.4 / 18.4 | 22.8 / 22.1 | **1.19×** |
+| 3 | `If-Match`, p99 ms | 192 / 183 | 125 / 116 | 0.64× |
+| 3 | Open-loop GET, p99 ms | 1.55 / 4.25 | 2.27 / 2.90 | 0.89× |
+| 3 | Open-loop GET, p99.9 ms | 6.42 / 9.50 | 10.6 / 14.3 | 1.57× |
 
-Kernels: encoding a `2+1` stripe for storage fell from `3.43` to `1.01 ms/MiB` (**3.4×**, mostly because it no longer computes a per-chunk MD5 that nothing used). Degraded RS decode is **1.49×** (`2+1`) and **2.14×** (`4+2`) faster.
+Runs that were not linearizable: 0. `503`s, base / new: 0 / 0. Other errors, base / new: 0 / 0.
 
-### 8.3 Roadmap Status
+Fault injection — 20 runs, every run listed; power: AC, load 5.2–12.6
+
+| Scenario | Round | Base | New |
+|---|---:|---|---|
+| Follower `SIGKILL`: degraded EC reads | 1 | 5,199 ops/s, p99 2.61 ms, 31200× `200`, 518× `503` (`503`: 518), 0 corrupt, lost data: 0 | 5,414 ops/s, p99 2.33 ms, 32492× `200` (`503`: 0), 0 corrupt, lost data: 0 |
+| Follower `SIGKILL`: degraded EC reads | 2 | 5,364 ops/s, p99 2.29 ms, 32188× `200`, 502× `503` (`503`: 502), 0 corrupt, lost data: 0 | 5,333 ops/s, p99 2.35 ms, 32005× `200`, 990× `503` (`503`: 990), 0 corrupt, lost data: 0 |
+| Leader `SIGKILL`: writes to the groups it led | 1 | first commit after 673 ms, 25× `200`, 24× `503` (`503`: 24), 0 lost, 0 stale | first commit after 759 ms, 25× `200`, 28× `503` (`503`: 28), 0 lost, 0 stale |
+| Leader `SIGKILL`: writes to the groups it led | 2 | first commit after 776 ms, 25× `200`, 28× `503` (`503`: 28), 0 lost, 0 stale | first commit after 585 ms, 25× `200`, 21× `503` (`503`: 21), 0 lost, 0 stale |
+| Membership `3 → 4 → 3` under load | 1 | 258 ops/s, 1410× `200` (`503`: 0), 0 lost | 238 ops/s, 1306× `200` (`503`: 0), 0 lost |
+| Membership `3 → 4 → 3` under load | 2 | 260 ops/s, 1422× `200` (`503`: 0), 0 lost | 241 ops/s, 1322× `200` (`503`: 0), 0 lost |
+| Churn, then GC | 1 | 45.36 → 5.98 MiB (−86.8%, 336 blobs) after 4.0 s; 9.73 MiB at 3.5 s | 45.37 → 6.0 MiB (−86.8%, 336 blobs) after 6.1 s; 52.28 MiB at 3.5 s |
+| Churn, then GC | 2 | 45.36 → 5.98 MiB (−86.8%, 336 blobs) after 4.0 s; 11.61 MiB at 3.5 s | 45.37 → 6.0 MiB (−86.8%, 336 blobs) after 6.6 s; 43.9 MiB at 3.5 s |
+| JBOD `2+2`, one drive lost: reads | 1 | 6,873 ops/s, p99 1.99 ms, 41245× `200` (`503`: 0), 0 corrupt, lost data: 0 | 6,885 ops/s, p99 2.04 ms, 41317× `200` (`503`: 0), 0 corrupt, lost data: 0 |
+| JBOD `2+2`, one drive lost: reads | 2 | 6,926 ops/s, p99 1.98 ms, 41560× `200` (`503`: 0), 0 corrupt, lost data: 0 | 6,951 ops/s, p99 2.00 ms, 41715× `200` (`503`: 0), 0 corrupt, lost data: 0 |
+
+Kernels (`blood bench`) — power: AC, load 7.9–8.2
+
+| Kernel | Base, µs | New, µs | Base / new |
+|---|---:|---:|---:|
+| `bench_crc32c_1m` | 205 | 206 | 0.99× |
+| `bench_crc64nvme_1m` | 568 | 567 | 1.00× |
+| `bench_md5_1m` | 1,601 | 1,609 | 1.00× |
+| `bench_rs_decode_degraded_2_1_1m` | 1,155 | 778 | 1.49× |
+| `bench_rs_decode_degraded_4_2_1m` | 1,734 | 814 | 2.13× |
+| `bench_rs_decode_healthy_2_1_1m` | 502 | 503 | 1.00× |
+| `bench_rs_encode_2_1_1m` | 3,138 | 2,867 | 1.09× |
+| `bench_rs_encode_2_1_64k` | 197 | 180 | 1.10× |
+| `bench_rs_encode_4_2_1m` | 3,887 | 2,895 | 1.34× |
+| `bench_rs_encode_storage_2_1_1m` | 2,689 | 2,377 | 1.13× |
+| `bench_rs_encode_stripe_2_1_1m` | — | 778 | new only |
+| `bench_sha256_1m` | 484 | 484 | 1.00× |
+
+### 8.4 Earlier Measurements
+
+Not repeated in this campaign and not comparable with the tables above.
+
+**Effect of PR #32 alone, single node** (AC power, load ~10-18, 7 s runs; every run is in the file)
+
+| Workload | Before: `d284d1f63558` | After: `d6b15e1aea6b` |
+|---|---:|---:|
+| `stat-4k` | 22,019 obj/s (2 runs) | 24,976 obj/s (2 runs) |
+| `get-4k` | 22,801 obj/s (2 runs) | 23,659 obj/s (2 runs) |
+| `list-1k` | 241,346 obj/s (2 runs) | 262,889 obj/s (2 runs) |
+| `put-4k` | 940 obj/s (2 runs) | 909 obj/s (2 runs) |
+
+<!-- END GENERATED -->
+
+### 8.5 Roadmap Status
 
 | Item | Status |
 |---|---|
 | P0.1 HEAD length, P0.2 duplicate hashing, P0.3 parallel leader WAL, P0.4 segment creation outside the lock | **Landed**, with DST for P0.3 and P0.4 |
-| P1.1 / P1.2 concurrent chunks for EC and 3N Replicated | **Landed**, with DST |
+| P1.1 / P1.2 concurrent chunks for EC and 3N Replicated | **Landed**, with DST for chunk leases, drive loss and the memory budget |
 | P1.3 balanced 3N EC shard rotation | **Open.** Placement is still fixed (`place_ec_stripe`) and the manifest codec has no version. It would not show on this host, where all nodes share `lo0`. |
-| P1.4 batch coalescing | **Landed** as `GroupCommitWindow`. Paired runs stood in for the batch histograms this item asked for; those were not added. |
-| P2 single-sync small writes | **Open.** `put-4k` is now at 76% of the 2-sync bound, so P2 is the next large step for small writes. |
+| P1.4 batch coalescing | **Landed** as `GroupCommitWindow` and `BatchScan`. Paired runs stood in for the batch histograms this item asked for; those were not added. |
+| P2 single-sync small writes | **Open**, and the next large step for small writes. |
 | P3 in-place framing and SIMD RS | **Landed**, except the V2 pack frame |
-| P4.1 single SigV4 parse, P4.2 worker keep-alive, P4.3 range copy | **Landed.** `Date` caching and `PackIndex` sharding are open. |
+| P4.1 single SigV4 parse, P4.3 range copy | **Landed.** `Date` caching and `PackIndex` sharding are open. |
+| P4.2 worker keep-alive | **Landed in a form that rarely helps**; see small reads below. |
 | P5a typed list projection | **Landed** |
 
-**Tried and dropped:** several accept reactors. With keep-alive turns, two reactors gave 1.01× at `c=64` and a worse p99 in all three rounds (median `12.6` against `7.3 ms`).
+**What the safety fixes cost and gained:**
+- *Small reads.* An earlier version of this branch let workers wait briefly on a quiet connection for its next request. That sped up `stat-4k` and `get-4k` a lot, because `warp` sends its next request at once, and it slowed down `mixed-64k`, most likely because the waiting worker was missing elsewhere. Workers now return a quiet connection immediately. `mixed-64k` gained from that, and `stat-4k` and `get-4k` are back to the level of the base and miss their §4 targets.
+- *Garbage collection* waits for two moves of the GC fence, so space comes back later than with a plain grace window. The churn rows show the early reading and the settled one.
+- *Repeated uploads* of a payload that is already stored read the existing copy back and verify it first.
 
 **Open problems:**
-- `mixed-64k` is about 5% slower. It was so without the group-commit window too; the cause is not known.
-- RSS exceeds the §4 budgets for `stat-4k` (32 against 25 MiB), `jbod4-ec get-64m` (204 against 200) and `3N get-64m` (208 against 140). The two `get-64m` peaks match those of `put-64m`, so they probably come from preparing the objects, where up to four chunks per upload are in flight within `SANGUINE_UPLOAD_INFLIGHT_BYTES`.
-- `put-1m` is unchanged at about half its service bound, and 3-node small reads did not gain from keep-alive turns.
+- `stat-4k` and `get-4k` need a way to skip the worker → reactor → worker hand-over that does not hold a worker. This is the first candidate for P4.
+- `3N EC get-64m` stays above its §4 memory budget. The long read shows that the reads cause it, not the uploads before them, and that it is bounded: usage levels off within seconds. The cause is not known.
+- The p99.9 of open-loop reads on 3 nodes was higher than the base in both rounds. The runs are too short to tell a regression from noise at that percentile.
+- `3N EC put-4k` is level with the base. The gain an earlier version of this section reported for it did not hold up in this campaign.
+
+Several accept reactors were tried in an early build and dropped. Those runs had no exact commit, so they are not reported here and the question stays open.

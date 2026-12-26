@@ -3,7 +3,7 @@
 
 Runs base and new back to back, alternating which goes first, and appends each result to one JSON file
 as soon as it exists. A run that fails or hangs becomes a row under `failed`, and the campaign goes on.
-Every row carries the exact commit, the power source and the load at that moment,
+Started again with the same file and commits, it only does the runs that are still missing. Every row carries the exact commit, the power source and the load at that moment,
 so rows taken under different conditions can never be mixed up later. Nothing is averaged or dropped
 here: `render_results.py` turns the file into the tables of docs/performance-north-star.md.
 
@@ -73,6 +73,11 @@ class Results:
         self.path = path
         self.data: dict[str, Any] = json.loads(path.read_text()) if path.exists() else {}
         self.data.update(head)
+
+    def has(self, section: str, commit: str, round_no: int, **what: str) -> bool:
+        """Whether this very run is already in the file."""
+        want = {"commit": commit, "round": round_no, **what}
+        return any(all(row.get(k) == v for k, v in want.items()) for row in self.data.get(section, []))
 
     def add(self, section: str, row: dict[str, Any]) -> None:
         self.data.setdefault(section, []).append(row)
@@ -244,6 +249,8 @@ def main() -> int:
                         if only and wl not in only:
                             continue
                         for side in pair_order(round_no):
+                            if out.has("warp", shas[side], round_no, target=target, workload=wl, duration=args.duration):
+                                continue
                             row = begin(f"{target} {wl}", side, round_no)
                             port = args.base_port + (port - args.base_port + 10) % 2000
                             record("warp", row, f"{target} {wl}", lambda: {
@@ -260,6 +267,8 @@ def main() -> int:
                 elif suite == "cas" and round_no < 2:
                     for target in ("sanguine", "sanguine-3node"):
                         for side in pair_order(round_no):
+                            if out.has("cas", shas[side], round_no, target=target):
+                                continue
                             row = begin(f"cas {target}", side, round_no)
                             port = args.base_port + (port - args.base_port + 10) % 2000
                             record("cas", row, f"cas {target}", lambda: {
@@ -270,6 +279,8 @@ def main() -> int:
                 elif suite == "faults" and round_no < 2:
                     for name in FAULTS:
                         for side in pair_order(round_no):
+                            if out.has("faults", shas[side], round_no, name=name):
+                                continue
                             row = begin(f"fault {name}", side, round_no)
                             port = args.base_port + (port - args.base_port + 10) % 2000
                             record("faults", row, f"fault {name}", lambda: {
@@ -279,11 +290,15 @@ def main() -> int:
                             })
                 elif suite == "rss" and round_no < 2:
                     for side in pair_order(round_no):
+                        if out.has("rss", shas[side], round_no):
+                            continue
                         row = begin("rss over a long read", side, round_no)
                         port = args.base_port + (port - args.base_port + 10) % 2000
                         record("rss", row, "rss", lambda: rss_over_a_long_read(bins[side], port))
                 elif suite == "kernels" and round_no < 1:
                     for side in pair_order(round_no):
+                        if out.has("kernels", shas[side], round_no):
+                            continue
                         row = begin("kernels", side, round_no)
                         record("kernels", row, "kernels", lambda: {"ns_per_iter": parse_kernels(run_limited(
                             ["blood", "bench", "sanguine-core/core_bench.blood", "--samples", "7", "--min-ms", "100"],

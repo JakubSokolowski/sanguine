@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,56 @@ def get_healthz(host: str) -> dict[str, Any]:
             return json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception:
         return {}
+
+
+_U64 = (1 << 64) - 1
+
+
+def object_key_hash(bucket: str, key: str) -> int:
+    """The placement hash of `sanguine.shard.hash_object_key`: FNV-1a, then one splitmix64 step."""
+    h = 14695981039346656037
+    for b in bucket.encode() + b"\xff" + key.encode():
+        h = ((h ^ b) * 1099511628211) & _U64
+    z = h ^ (h >> 30)
+    z = (z * 0xBF58476D1CE4E5B9) & _U64
+    z ^= z >> 27
+    z = (z * 0x94D049BB133111EB) & _U64
+    return z ^ (z >> 31)
+
+
+def get_shards(host: str) -> list[dict[str, Any]]:
+    """The Raft groups as `host` sees them: hash range and current leader of each."""
+    c = KeepAliveS3Client(host, ACCESS_KEY, SECRET_KEY, timeout=3.0)
+    try:
+        st, _, body = c.request("GET", "/_admin/cluster/shards")
+        return json.loads(body)["shards"] if st == 200 else []
+    except Exception:
+        return []
+    finally:
+        c.close()
+
+
+def wait_all_groups_led(host: str, timeout_s: float = 20.0) -> list[dict[str, Any]]:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        shards = get_shards(host)
+        if shards and all(sh.get("leader_id") for sh in shards):
+            return shards
+        time.sleep(0.1)
+    raise RuntimeError("some Raft group never elected a leader")
+
+
+def group_of(shards: list[dict[str, Any]], bucket: str, key: str) -> int:
+    h = object_key_hash(bucket, key)
+    for sh in shards:
+        if int(sh["start_hash"]) <= h <= int(sh["end_hash"]):
+            return int(sh["group_id"])
+    raise RuntimeError(f"no group owns {bucket}/{key}")
+
+
+def status_breakdown(seen: Counter[str]) -> dict[str, Any]:
+    """Every answer by HTTP status, with `503` always present; client-side failures by exception name."""
+    return {"http_503": seen.get("503", 0), "by_status": dict(sorted(seen.items()))}
 
 
 def spawn_sanguine_node(
@@ -148,6 +199,7 @@ def scenario_follower_kill_ec_degraded(sanguine_bin: Path, base_port: int) -> di
             ok = 0
             corrupt = 0
             errs = 0
+            seen: Counter[str] = Counter()
             lock = threading.Lock()
             keys = list(expected_hashes.keys())
 
@@ -156,6 +208,7 @@ def scenario_follower_kill_ec_degraded(sanguine_bin: Path, base_port: int) -> di
                 cli = KeepAliveS3Client(target_hosts[wid % len(target_hosts)], ACCESS_KEY, SECRET_KEY)
                 l_l: list[float] = []
                 l_ok = l_cor = l_err = 0
+                l_seen: Counter[str] = Counter()
                 idx = wid
                 try:
                     while time.monotonic() < deadline:
@@ -165,6 +218,7 @@ def scenario_follower_kill_ec_degraded(sanguine_bin: Path, base_port: int) -> di
                         try:
                             st, _, body = cli.get_object("deg-ec", k)
                             dt = (time.perf_counter() - t0) * 1000.0
+                            l_seen[str(st)] += 1
                             if st == 200:
                                 if hashlib.sha256(body).hexdigest() == expected_hashes[k]:
                                     l_ok += 1
@@ -173,7 +227,8 @@ def scenario_follower_kill_ec_degraded(sanguine_bin: Path, base_port: int) -> di
                                     l_cor += 1
                             else:
                                 l_err += 1
-                        except Exception:
+                        except Exception as exc:
+                            l_seen[type(exc).__name__] += 1
                             l_err += 1
                 finally:
                     cli.close()
@@ -182,6 +237,7 @@ def scenario_follower_kill_ec_degraded(sanguine_bin: Path, base_port: int) -> di
                         ok += l_ok
                         corrupt += l_cor
                         errs += l_err
+                        seen.update(l_seen)
 
             t0 = time.monotonic()
             ts = [threading.Thread(target=_w, args=(w,)) for w in range(workers)]
@@ -196,6 +252,7 @@ def scenario_follower_kill_ec_degraded(sanguine_bin: Path, base_port: int) -> di
                 "ok": ok,
                 "corrupt": corrupt,
                 "errors": errs,
+                "answers": status_breakdown(seen),
                 "latency": summarize_latencies_ms(lats),
             }
 
@@ -273,7 +330,11 @@ def scenario_follower_kill_ec_degraded(sanguine_bin: Path, base_port: int) -> di
 
 
 def scenario_leader_kill_failover(sanguine_bin: Path, base_port: int) -> dict[str, Any]:
-    """Scenario 2: SIGKILL active Raft leader during continuous linearizable writes & measure MTTR."""
+    """Scenario 2: SIGKILL a Raft leader, then write keys of the groups it led until they commit again.
+
+    A node leads some groups and follows in the others. Keys of a group it only followed in never lose
+    their leader, so timing those would measure no failover at all.
+    """
     work_dir = Path(tempfile.mkdtemp(prefix="sanguine-deg-leader-"))
     ports = [base_port, base_port + 1, base_port + 2]
     hosts = [f"127.0.0.1:{pt}" for pt in ports]
@@ -301,8 +362,9 @@ def scenario_leader_kill_failover(sanguine_bin: Path, base_port: int) -> dict[st
             f"http://{hosts[0]}/healthz",
             lambda code, body: code == 200 and re.search(r'"leader_id":[1-3]', body) is not None,
         )
-        hz = get_healthz(hosts[0])
-        leader_id = int(hz.get("leader_id", 1))
+        shards = wait_all_groups_led(hosts[0])
+        leader_id = int(shards[0]["leader_id"])
+        affected = {int(sh["group_id"]) for sh in shards if int(sh["leader_id"]) == leader_id}
         survivor_hosts = [hosts[i] for i in range(3) if (i + 1) != leader_id]
 
         c = KeepAliveS3Client(survivor_hosts[0], ACCESS_KEY, SECRET_KEY)
@@ -311,17 +373,27 @@ def scenario_leader_kill_failover(sanguine_bin: Path, base_port: int) -> dict[st
                 break
             time.sleep(0.15)
 
+        def _affected_key(prefix: str, seq: int) -> str:
+            """A key for write `seq` that lives in a group the victim leads."""
+            n = 0
+            while group_of(shards, "failover", f"{prefix}-{seq:05d}-{n}") not in affected:
+                n += 1
+            return f"{prefix}-{seq:05d}-{n}"
+
         committed: dict[str, bytes] = {}
+        pre_status: Counter[str] = Counter()
+        post_status: Counter[str] = Counter()
         pre_lats: list[float] = []
         post_lats: list[float] = []
         stale_reads = 0
 
         # Pre-failover writes
         for seq in range(25):
-            key = f"seq-{seq:05d}"
+            key = _affected_key("pre", seq)
             val = f"val-{seq}-pre".encode()
             t0 = time.perf_counter()
             st, _, _ = c.put_object("failover", key, val)
+            pre_status[str(st)] += 1
             if st == 200:
                 pre_lats.append((time.perf_counter() - t0) * 1000.0)
                 committed[key] = val
@@ -333,18 +405,18 @@ def scenario_leader_kill_failover(sanguine_bin: Path, base_port: int) -> dict[st
         procs[leader_id - 1].wait(timeout=5.0)
 
         first_post_commit_ms: float | None = None
-        failover_errors = 0
         seq = 25
         deadline = time.perf_counter() + 12.0
         while time.perf_counter() < deadline and len(post_lats) < 25:
             h = survivor_hosts[seq % len(survivor_hosts)]
             cli = KeepAliveS3Client(h, ACCESS_KEY, SECRET_KEY, timeout=3.0)
-            key = f"seq-{seq:05d}"
+            key = _affected_key("post", seq)
             val = f"val-{seq}-post".encode()
             t0 = time.perf_counter()
             try:
                 st, _, _ = cli.put_object("failover", key, val)
                 dt = (time.perf_counter() - t0) * 1000.0
+                post_status[str(st)] += 1
                 if st == 200:
                     if first_post_commit_ms is None:
                         first_post_commit_ms = round((time.perf_counter() - t_kill) * 1000.0, 1)
@@ -359,11 +431,10 @@ def scenario_leader_kill_failover(sanguine_bin: Path, base_port: int) -> dict[st
                         stale_reads += 1
                     seq += 1
                 else:
-                    failover_errors += 1
-                    time.sleep(0.05)
-            except Exception:
-                failover_errors += 1
-                time.sleep(0.05)
+                    time.sleep(0.02)
+            except Exception as exc:
+                post_status[type(exc).__name__] += 1
+                time.sleep(0.02)
             finally:
                 cli.close()
 
@@ -379,8 +450,12 @@ def scenario_leader_kill_failover(sanguine_bin: Path, base_port: int) -> dict[st
         return {
             "scenario": "sanguine_3node_leader_kill_failover",
             "killed_leader": f"sanguine-{leader_id}",
+            "groups": len(shards),
+            "groups_led_by_victim": sorted(affected),
             "failover_mttr_ms": first_post_commit_ms,
-            "transient_errors_during_election": failover_errors,
+            "transient_errors_during_election": sum(post_status.values()) - post_status["200"],
+            "pre_kill_answers": status_breakdown(pre_status),
+            "post_kill_answers": status_breakdown(post_status),
             "committed_total": len(committed),
             "lost_committed_writes": lost_writes,
             "stale_reads": stale_reads,
@@ -454,6 +529,7 @@ def scenario_online_membership_rotation(sanguine_bin: Path, base_port: int) -> d
         lats: list[float] = []
         ok_ops = 0
         err_ops = 0
+        seen: Counter[str] = Counter()
         written_keys: dict[str, bytes] = {}
         lock = threading.Lock()
 
@@ -470,6 +546,8 @@ def scenario_online_membership_rotation(sanguine_bin: Path, base_port: int) -> d
                             v = f"live-val-{wid}-{seq}".encode() * 64
                             st, _, _ = c.put_object("memb-bench", k, v)
                             dt = (time.perf_counter() - t0) * 1000.0
+                            with lock:
+                                seen[str(st)] += 1
                             if st == 200:
                                 with lock:
                                     ok_ops += 1
@@ -482,13 +560,15 @@ def scenario_online_membership_rotation(sanguine_bin: Path, base_port: int) -> d
                             st, _, _ = c.get_object("memb-bench", f"seed-{seq % 40:03d}")
                             dt = (time.perf_counter() - t0) * 1000.0
                             with lock:
+                                seen[str(st)] += 1
                                 if st == 200:
                                     ok_ops += 1
                                     lats.append(dt)
                                 else:
                                     err_ops += 1
-                    except Exception:
+                    except Exception as exc:
                         with lock:
+                            seen[type(exc).__name__] += 1
                             err_ops += 1
                     seq += 1
             finally:
@@ -544,6 +624,7 @@ def scenario_online_membership_rotation(sanguine_bin: Path, base_port: int) -> d
             "foreground_ops_s": round(ok_ops / elapsed, 2),
             "foreground_ok_ops": ok_ops,
             "foreground_errors": err_ops,
+            "foreground_answers": status_breakdown(seen),
             "foreground_latency": summarize_latencies_ms(lats),
             "committed_live_puts": len(written_keys),
             "lost_writes": lost,
@@ -591,22 +672,34 @@ def scenario_gc_churn_reclamation(sanguine_bin: Path, base_port: int) -> dict[st
 
         # Write 120 x 256 KiB objects (~30 MiB logical -> ~45 MiB EC 2+1), then overwrite 2x and delete 80%
         lats: list[float] = []
+        seen: Counter[str] = Counter()
         for round_idx in range(3):
             for i in range(40):
                 payload = os.urandom(256 * 1024)
                 t0 = time.perf_counter()
                 st, _, _ = c.put_object("gc-churn", f"churn-{i:03d}.bin", payload)
+                seen[f"PUT {st}"] += 1
                 if st == 200:
                     lats.append((time.perf_counter() - t0) * 1000.0)
         peak_disk_mib = round(dir_size_bytes(data_dirs) / (1024 * 1024), 2)
 
         for i in range(32):
-            c.delete_object("gc-churn", f"churn-{i:03d}.bin")
+            seen[f"DELETE {c.delete_object('gc-churn', f'churn-{i:03d}.bin')}"] += 1
         c.close()
 
-        # Wait for grace window + background GC sweeps
+        # Collection waits for the grace window and, with write leases, for two moves of the GC fence.
+        # Take the early reading, then follow the disk until it has been still for 4 s (30 s at most).
+        t_del = time.monotonic()
         time.sleep(3.5)
-        post_gc_disk_mib = round(dir_size_bytes(data_dirs) / (1024 * 1024), 2)
+        early_disk_mib = round(dir_size_bytes(data_dirs) / (1024 * 1024), 2)
+        post_gc_disk_mib = early_disk_mib
+        settled_s = 3.5
+        while time.monotonic() - t_del < 30.0 and time.monotonic() - t_del < settled_s + 4.0:
+            time.sleep(0.5)
+            now_mib = round(dir_size_bytes(data_dirs) / (1024 * 1024), 2)
+            if abs(now_mib - post_gc_disk_mib) > 0.05:
+                post_gc_disk_mib = now_mib
+                settled_s = round(time.monotonic() - t_del, 1)
         reclaimed_blobs = sum(
             scrape_metrics(h).get("sanguine_blob_gc_reclaimed_total", 0.0) for h in hosts
         )
@@ -619,7 +712,10 @@ def scenario_gc_churn_reclamation(sanguine_bin: Path, base_port: int) -> dict[st
         return {
             "scenario": "sanguine_3node_gc_churn_reclamation",
             "peak_disk_mib": peak_disk_mib,
+            "disk_mib_3_5s_after_deletes": early_disk_mib,
             "post_gc_disk_mib": post_gc_disk_mib,
+            "gc_settled_s_after_deletes": settled_s,
+            "answers": dict(sorted(seen.items())),
             "disk_reclaimed_pct": reclaimed_pct,
             "gc_blobs_reclaimed_total": int(reclaimed_blobs),
             "churn_put_256k_latency": summarize_latencies_ms(lats),
@@ -668,6 +764,7 @@ def scenario_jbod4_degraded_drive(
                 cli = KeepAliveS3Client(running.hosts[0], ACCESS_KEY, SECRET_KEY)
                 l_l: list[float] = []
                 l_ok = l_cor = l_err = 0
+                l_seen: Counter[str] = Counter()
                 idx = wid
                 try:
                     while time.monotonic() < deadline:
@@ -677,6 +774,7 @@ def scenario_jbod4_degraded_drive(
                         try:
                             st, _, body = cli.get_object("deg-ec", k)
                             dt = (time.perf_counter() - t0) * 1000.0
+                            l_seen[str(st)] += 1
                             if st == 200:
                                 if hashlib.sha256(body).hexdigest() == expected_hashes[k]:
                                     l_ok += 1
@@ -685,7 +783,8 @@ def scenario_jbod4_degraded_drive(
                                     l_cor += 1
                             else:
                                 l_err += 1
-                        except Exception:
+                        except Exception as exc:
+                            l_seen[type(exc).__name__] += 1
                             l_err += 1
                 finally:
                     cli.close()
@@ -694,6 +793,7 @@ def scenario_jbod4_degraded_drive(
                         ok += l_ok
                         corrupt += l_cor
                         errs += l_err
+                        seen.update(l_seen)
 
             t0 = time.monotonic()
             ts = [threading.Thread(target=_w, args=(w,)) for w in range(workers)]
@@ -708,6 +808,7 @@ def scenario_jbod4_degraded_drive(
                 "ok": ok,
                 "corrupt": corrupt,
                 "errors": errs,
+                "answers": status_breakdown(seen),
                 "latency": summarize_latencies_ms(lats),
             }
 
@@ -791,11 +892,13 @@ def main() -> int:
     default_rustfs = shutil.which("rustfs") or "/tmp/sanguine-bench-tools/rustfs"
     default_minio = shutil.which("minio") or "/opt/homebrew/bin/minio"
 
+    names = ["follower_kill", "leader_kill", "membership", "gc_churn", "jbod4_ec", "rustfs_jbod4", "minio_jbod4"]
     ap = argparse.ArgumentParser(description="Run degraded-cluster & fault-injection resilience benchmarks.")
     ap.add_argument("--sanguine-bin", default=str(root / "sanguine"))
     ap.add_argument("--rustfs-bin", default=default_rustfs)
     ap.add_argument("--minio-bin", default=default_minio)
     ap.add_argument("--base-port", type=int, default=21300)
+    ap.add_argument("--only", default=",".join(names), help=f"comma-separated subset of: {', '.join(names)}")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -805,87 +908,50 @@ def main() -> int:
     out_dir = Path(args.out).resolve() if args.out else Path(tempfile.mkdtemp(prefix="sanguine-degraded-"))
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    def _drive_loss(target: str) -> Any:
+        return lambda port: scenario_jbod4_degraded_drive(target, sanguine_bin, rustfs_bin, minio_bin, port)
+
+    # name -> (key in the results, title, scenario)
+    scenarios: dict[str, tuple[str, str, Any]] = {
+        "follower_kill": (
+            "sanguine_ec_follower_kill",
+            "3-node EC (2+1): follower SIGKILL, degraded reads, restart and heal",
+            lambda port: scenario_follower_kill_ec_degraded(sanguine_bin, port),
+        ),
+        "leader_kill": (
+            "sanguine_leader_kill",
+            "3-node EC (2+1): leader SIGKILL, writes to the groups it led",
+            lambda port: scenario_leader_kill_failover(sanguine_bin, port),
+        ),
+        "membership": (
+            "sanguine_membership_3_4_3",
+            "3-node EC (2+1): online membership rotation 3 -> 4 -> 3 under load",
+            lambda port: scenario_online_membership_rotation(sanguine_bin, port),
+        ),
+        "gc_churn": (
+            "sanguine_gc_churn",
+            "3-node EC (2+1): overwrite and delete churn, background GC",
+            lambda port: scenario_gc_churn_reclamation(sanguine_bin, port),
+        ),
+        "jbod4_ec": ("sanguine_jbod4_ec_drive_loss", "4-drive EC (2+2): one drive lost", _drive_loss("sanguine-jbod4-ec")),
+        "rustfs_jbod4": ("rustfs_jbod4_drive_loss", "RustFS 4-drive EC: one drive lost", _drive_loss("rustfs-jbod4")),
+        "minio_jbod4": ("minio_jbod4_drive_loss", "MinIO 4-drive EC: one drive lost", _drive_loss("minio-jbod4")),
+    }
+    wanted = [n.strip() for n in args.only.split(",") if n.strip()]
+    unknown = [n for n in wanted if n not in scenarios]
+    if unknown:
+        ap.error(f"unknown scenario: {', '.join(unknown)}")
+    if not rustfs_bin.exists():
+        wanted = [n for n in wanted if n != "rustfs_jbod4"]
+    if not minio_bin.exists():
+        wanted = [n for n in wanted if n != "minio_jbod4"]
+
     results: dict[str, Any] = {}
-    p = args.base_port
-
-    print("=== [1/6] Sanguine 3-Node EC (2+1): Follower SIGKILL -> Degraded Reads -> Restart & Heal ===", flush=True)
-    r1 = scenario_follower_kill_ec_degraded(sanguine_bin, p)
-    results["sanguine_ec_follower_kill"] = r1
-    p += 10
-    print(
-        f"    healthy={r1['healthy_reads']['ops_s']} ops/s (p99={r1['healthy_reads']['latency']['p99_ms']}ms, errs={r1['healthy_reads']['errors']}) -> "
-        f"degraded={r1['degraded_reads']['ops_s']} ops/s (p99={r1['degraded_reads']['latency']['p99_ms']}ms, errs={r1['degraded_reads']['errors']}, "
-        f"ratio={r1['degraded_throughput_ratio']}x), recon={r1['ec_shards_reconstructed_during_degraded']}, "
-        f"repaired={r1['ec_shards_repaired_after_restart']}, rejoin_mttr={r1['node_rejoin_mttr_ms']}ms, "
-        f"data_loss={r1['data_loss']}",
-        flush=True,
-    )
-
-    print("=== [2/6] Sanguine 3-Node EC (2+1): Leader SIGKILL -> Failover MTTR & Linearizability ===", flush=True)
-    r2 = scenario_leader_kill_failover(sanguine_bin, p)
-    results["sanguine_leader_kill"] = r2
-    p += 10
-    print(
-        f"    failover_mttr={r2['failover_mttr_ms']}ms, transient_errs={r2['transient_errors_during_election']}, "
-        f"lost_writes={r2['lost_committed_writes']}, stale_reads={r2['stale_reads']}",
-        flush=True,
-    )
-
-    print("=== [3/6] Sanguine 3-Node EC (2+1): Live Online Membership Rotation (3 -> 4 -> 3) ===", flush=True)
-    r3 = scenario_online_membership_rotation(sanguine_bin, p)
-    results["sanguine_membership_3_4_3"] = r3
-    p += 10
-    print(
-        f"    add={r3['add_status']} ({r3['add_duration_ms']}ms), rem={r3['remove_status']} ({r3['remove_duration_ms']}ms), "
-        f"fg={r3['foreground_ops_s']} ops/s (p99={r3['foreground_latency']['p99_ms']}ms, fg_errs={r3['foreground_errors']}), lost={r3['lost_writes']}",
-        flush=True,
-    )
-
-    print("=== [4/6] Sanguine 3-Node EC (2+1): Heavy Churn & Background GC Reclamation ===", flush=True)
-    r4 = scenario_gc_churn_reclamation(sanguine_bin, p)
-    results["sanguine_gc_churn"] = r4
-    p += 10
-    print(
-        f"    peak={r4['peak_disk_mib']} MiB -> post_gc={r4['post_gc_disk_mib']} MiB "
-        f"(-{r4['disk_reclaimed_pct']}%, reclaimed_blobs={r4['gc_blobs_reclaimed_total']}), "
-        f"churn_p99={r4['churn_put_256k_latency']['p99_ms']}ms",
-        flush=True,
-    )
-
-    print("=== [5/7] Sanguine 4-Drive EC (2+2): Single-Drive Loss Degraded Reads ===", flush=True)
-    r4b = scenario_jbod4_degraded_drive("sanguine-jbod4-ec", sanguine_bin, rustfs_bin, minio_bin, p)
-    results["sanguine_jbod4_ec_drive_loss"] = r4b
-    p += 10
-    print(
-        f"    healthy={r4b['healthy_reads']['ops_s']} ops/s (p99={r4b['healthy_reads']['latency']['p99_ms']}ms, errs={r4b['healthy_reads']['errors']}, corrupt={r4b['healthy_reads']['corrupt']}) -> "
-        f"degraded={r4b['degraded_reads']['ops_s']} ops/s (p99={r4b['degraded_reads']['latency']['p99_ms']}ms, errs={r4b['degraded_reads']['errors']}, corrupt={r4b['degraded_reads']['corrupt']}, "
-        f"ratio={r4b['degraded_throughput_ratio']}x), recon={r4b.get('ec_shards_reconstructed_during_degraded', 0)}, data_loss={r4b['data_loss']}",
-        flush=True,
-    )
-
-    if rustfs_bin.exists():
-        print("=== [6/7] RustFS 4-Drive EC: Single-Drive Loss Degraded Reads ===", flush=True)
-        r5 = scenario_jbod4_degraded_drive("rustfs-jbod4", sanguine_bin, rustfs_bin, minio_bin, p)
-        results["rustfs_jbod4_drive_loss"] = r5
-        p += 10
-        print(
-            f"    healthy={r5['healthy_reads']['ops_s']} ops/s (p99={r5['healthy_reads']['latency']['p99_ms']}ms, errs={r5['healthy_reads']['errors']}) -> "
-            f"degraded={r5['degraded_reads']['ops_s']} ops/s (p99={r5['degraded_reads']['latency']['p99_ms']}ms, errs={r5['degraded_reads']['errors']}, "
-            f"ratio={r5['degraded_throughput_ratio']}x), data_loss={r5['data_loss']}",
-            flush=True,
-        )
-
-    if minio_bin.exists():
-        print("=== [7/7] MinIO 4-Drive EC: Single-Drive Loss Degraded Reads ===", flush=True)
-        r6 = scenario_jbod4_degraded_drive("minio-jbod4", sanguine_bin, rustfs_bin, minio_bin, p)
-        results["minio_jbod4_drive_loss"] = r6
-        p += 10
-        print(
-            f"    healthy={r6['healthy_reads']['ops_s']} ops/s (p99={r6['healthy_reads']['latency']['p99_ms']}ms, errs={r6['healthy_reads']['errors']}) -> "
-            f"degraded={r6['degraded_reads']['ops_s']} ops/s (p99={r6['degraded_reads']['latency']['p99_ms']}ms, errs={r6['degraded_reads']['errors']}, "
-            f"ratio={r6['degraded_throughput_ratio']}x), data_loss={r6['data_loss']}",
-            flush=True,
-        )
+    for i, name in enumerate(wanted):
+        key, title, run = scenarios[name]
+        print(f"=== [{i + 1}/{len(wanted)}] {title} ===", flush=True)
+        results[key] = run(args.base_port + 10 * i)
+        print(json.dumps(results[key], indent=2), flush=True)
 
     (out_dir / "degraded_results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     print(f"\nSaved degraded resilience results to: {out_dir / 'degraded_results.json'}")

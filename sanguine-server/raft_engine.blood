@@ -5,6 +5,9 @@ priv const MAX_PROPOSE_BATCH: u64 = 64u64
 // writer's wait: two long waits can each hold half the writers, waiting for the other half.
 priv const PROPOSE_GROUP_COMMIT_MAX_WAIT_NS: u64 = 1_000_000u64
 priv const MAX_READ_BATCH: u64 = 64u64
+// Limits on collecting one proposal batch, however busy the inbox is; see `BatchScan`.
+priv const PROPOSE_COLLECT_LIMIT_NS: u64 = 2_000_000u64
+priv const PROPOSE_COLLECT_MAX_EVENTS: u64 = 512u64
 // 100 ms conservative monotonic quorum lease (3x safety margin under election_timeout_min = 300 ms).
 priv const LEADER_LEASE_NS: u64 = 100_000_000u64
 priv const LEASE_MAX_TICK_STALL_NS: u64 = 150_000_000u64
@@ -2544,62 +2547,58 @@ pub fn RaftGroupRuntime.handle_recv_envelope(
     rt.process_step_output(move out)
 }
 
-pub fn RaftGroupRuntime.handle_propose_batch(
-    mut rt: RaftGroupRuntime,
-    inbox: std.sync.Channel<RaftEvent>,
-    mut deferred: Vec<RaftEvent>,
-    move first_cmd: Vec<u8>,
-    move first_reply: std.sync.Sink<ProposeOutcome>,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let batch_cmds: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(8u64)
-    let batch_replies: Vec<std.sync.Sink<ProposeOutcome>> = Vec.new_linear<std.sync.Sink<ProposeOutcome>>()
-    batch_cmds.push(move first_cmd)
-    batch_replies.push_linear(move first_reply)
-    // A refusal needs no company, and a peer's message must not wait for one: only an idle leader waits.
-    let may_wait: bool = rt.raft.role == .Leader
-    let wait_until_ns: Option<u64> = .None
-    while batch_cmds.len() < MAX_PROPOSE_BATCH {
-        let next: Option<RaftEvent> = match inbox.try_recv() {
-            .Ok(ev) => .Some(move ev),
-            .Err(_) => {
-                // The blob writer releases a whole batch of uploads at once, but they reach this
-                // actor one by one. Wait briefly for the rest so they share one WAL sync.
-                let now_ns: u64 = std.sys.Clock.now()
-                let budget_ns: u64 = if may_wait { rt.propose_window.wait_ns(batch_cmds.len()) } else { 0u64 }
-                let deadline_ns: u64 = wait_until_ns ?? (now_ns + budget_ns)
-                if budget_ns == 0u64 || now_ns >= deadline_ns {
-                    .None
-                } else {
-                    wait_until_ns = .Some(deadline_ns)
-                    match inbox.recv_timeout(deadline_ns - now_ns) {
-                        .Ok(ev) => .Some(move ev),
-                        .Err(_) => .None,
-                    }
-                }
-            },
-        }
-        match move next {
-            .Some(extra_ev) => {
-                match move extra_ev {
-                    .Propose { cmd_bytes: cb, reply: r } => {
-                        batch_cmds.push(move cb)
-                        batch_replies.push_linear(move r)
-                    },
-                    other => {
-                        deferred.push_linear(move other)
-                        may_wait = false
-                    },
-                }
-            },
-            .None => { break },
-        }
+// Proposals waiting for one shared WAL sync.
+priv linear struct OpenBatch {
+    cmds: Vec<Vec<u8>>,
+    replies: Vec<std.sync.Sink<ProposeOutcome>>,
+    scan: sanguine.s3.BatchScan,
+}
+
+priv fn OpenBatch.new(now_ns: u64) -> OpenBatch {
+    OpenBatch {
+        cmds: Vec.with_capacity<Vec<u8>>(8u64),
+        replies: Vec.new_linear<std.sync.Sink<ProposeOutcome>>(),
+        scan: sanguine.s3.BatchScan.new(MAX_PROPOSE_BATCH, PROPOSE_COLLECT_MAX_EVENTS, now_ns, PROPOSE_COLLECT_LIMIT_NS),
     }
-    let batch_len: u64 = batch_cmds.len()
+}
+
+priv fn OpenBatch.add(mut b: OpenBatch, move cmd_bytes: Vec<u8>, move reply: std.sync.Sink<ProposeOutcome>) {
+    if !b.cmds.is_empty() { b.scan.joined() }
+    b.cmds.push(move cmd_bytes)
+    b.replies.push_linear(move reply)
+}
+
+// Answers every waiting client with `outcome` and leaves the batch empty.
+priv fn OpenBatch.refuse(mut b: OpenBatch, outcome: ProposeOutcome) {
+    b.cmds = []
+    let replies: Vec<std.sync.Sink<ProposeOutcome>> =
+        std.mem.replace<Vec<std.sync.Sink<ProposeOutcome>>>(mut b.replies, Vec.new_linear<std.sync.Sink<ProposeOutcome>>())
+    for rep in move replies {
+        let _ = rep.try_send(outcome.clone())
+        std.sync.Sink.release<ProposeOutcome>(move rep)
+    }
+}
+
+priv fn release_open_batch(move b: OpenBatch) {
+    b.refuse(.Unavailable)
+    let OpenBatch { cmds: _, replies, scan: _ } = move b
+    replies.drain_with { move r => std.sync.Sink.release<ProposeOutcome>(move r) }
+}
+
+// Appends the batch to the log and writes it with one WAL sync. Returns whether the group has to reopen.
+pub fn RaftGroupRuntime.propose_open_batch(
+    mut rt: RaftGroupRuntime,
+    mut batch: OpenBatch,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let batch_len: u64 = batch.cmds.len()
+    let waited: bool = batch.scan.has_waited()
     let sync_start_ns: u64 = std.sys.Clock.now()
-    match rt.raft.propose_batch(move batch_cmds) {
+    match rt.raft.propose_batch(std.mem.replace<Vec<Vec<u8>>>(mut batch.cmds, [])) {
         .Ok((indices, out)) => {
+            let replies: Vec<std.sync.Sink<ProposeOutcome>> =
+                std.mem.replace<Vec<std.sync.Sink<ProposeOutcome>>>(mut batch.replies, Vec.new_linear<std.sync.Sink<ProposeOutcome>>())
             let i: u64 = 0u64
-            for rep in move batch_replies {
+            for rep in move replies {
                 rt.pending_writes.push_linear(PendingWrite {
                     log_index: indices[i],
                     term: rt.raft.current_term,
@@ -2609,14 +2608,11 @@ pub fn RaftGroupRuntime.handle_propose_batch(
             }
             let needs_reopen: bool = rt.process_step_output(move out)
             // The inbox also carries peer traffic, so its length says nothing about queued proposals.
-            rt.propose_window.record(batch_len, 0u64, std.sys.Clock.now() - sync_start_ns, wait_until_ns.is_some())
+            rt.propose_window.record(batch_len, 0u64, std.sys.Clock.now() - sync_start_ns, waited)
             needs_reopen
         },
         .Err(.NotLeader { leader_hint }) => {
-            for rep in move batch_replies {
-                let _ = rep.try_send(.NotLeader { leader_hint })
-                std.sync.Sink.release<ProposeOutcome>(move rep)
-            }
+            batch.refuse(.NotLeader { leader_hint })
             false
         },
     }
@@ -2706,22 +2702,20 @@ pub fn RaftGroupRuntime.handle_read_batch(
     next_read_id += 1u64
     batch_rids.push(rid0)
     batch_reads.push_linear(PendingRead { read_id: rid0, op: move first_op, reply: move first_reply })
-    while batch_rids.len() < MAX_READ_BATCH {
-        match inbox.try_recv() {
-            .Ok(extra_ev) => {
-                match move extra_ev {
-                    .Read { op: o, reply: r } => {
-                        let rid: u64 = next_read_id
-                        next_read_id += 1u64
-                        batch_rids.push(rid)
-                        batch_reads.push_linear(PendingRead { read_id: rid, op: move o, reply: move r })
-                    },
-                    other => {
-                        deferred.push_linear(move other)
-                    },
-                }
+    // Joining a round costs nothing, so take the reads that are right behind this one, and nothing else.
+    while batch_rids.len() < MAX_READ_BATCH && deferred.is_empty() {
+        let ev: RaftEvent = match inbox.try_recv() {
+            .Ok(next) => move next,
+            .Err(_) => break,
+        }
+        match move ev {
+            .Read { op, reply } => {
+                let rid: u64 = next_read_id
+                next_read_id += 1u64
+                batch_rids.push(rid)
+                batch_reads.push_linear(PendingRead { read_id: rid, op: move op, reply: move reply })
             },
-            .Err(_) => { break },
+            other => deferred.push_linear(move other),
         }
     }
     let rr: Result<sanguine.raft.StepOutput, sanguine.raft.NotLeaderError> = rt.raft.request_read_batch(batch_rids)
@@ -2741,6 +2735,14 @@ pub fn RaftGroupRuntime.handle_read_batch(
             false
         },
     }
+}
+
+// The next queued event, waiting up to `wait_ns` for one when the inbox is empty.
+priv fn take_inbox_event(inbox: std.sync.Channel<RaftEvent>, wait_ns: u64) -> Result<RaftEvent, std.sync.RecvTimeoutError> {
+    if inbox.len() == 0u64 && wait_ns == 0u64 {
+        return .Err(.Timeout)
+    }
+    inbox.recv_timeout(std.num.max<u64>(wait_ns, 1u64))
 }
 
 priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
@@ -2861,6 +2863,9 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
     rt.sync_fast_read_until(needs_reopen)
     if !needs_reopen { rt.publish_gc_fence() }
 
+    let batch: OpenBatch = OpenBatch.new(last_tick_ns)
+    defer { release_open_batch(move batch) }
+
     let running: bool = true
     while running {
         if is_shutdown(rt.shutdown) {
@@ -2875,9 +2880,18 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         let tick_wait_ns: u64 = if elapsed_ns >= RAFT_TICK_NS { 1_000_000u64 } else { RAFT_TICK_NS - elapsed_ns }
         let wait_ns: u64 = std.num.min<u64>(tick_wait_ns, 5_000_000u64)
 
-        let next_ev_opt: Option<RaftEvent> = match pop_front_linear_event(mut deferred) {
+        // An open batch shortens the wait for the next event to what the batch may still cost.
+        let write_now: bool = false
+        let take_ns: u64 = wait_ns
+        if !batch.cmds.is_empty() {
+            match batch.scan.step(rt.propose_window, now_ns, rt.raft.role == .Leader && !needs_reopen) {
+                .Take(ns) => { take_ns = std.num.min<u64>(ns, wait_ns) },
+                .Close => { write_now = true },
+            }
+        }
+        let next_ev_opt: Option<RaftEvent> = if write_now { .None } else { match pop_front_linear_event(mut deferred) {
             .Some(ev) => .Some(move ev),
-            .None => match inbox.recv_timeout(wait_ns) {
+            .None => match take_inbox_event(inbox, take_ns) {
                 .Ok(ev) => .Some(move ev),
                 .Err(.Timeout) => .None,
                 .Err(.Closed) => {
@@ -2885,8 +2899,12 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                     .None
                 },
             },
-        }
+        } }
 
+        let had_event: bool = next_ev_opt.is_some()
+        if had_event && !batch.cmds.is_empty() && !(next_ev_opt is .Some(.Propose { .. })) {
+            batch.scan.passed_event()
+        }
         if move next_ev_opt is .Some(ev) {
             match move ev {
                 .Shutdown => { running = false },
@@ -2925,7 +2943,10 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<ProposeOutcome>(move reply)
                     } else {
-                        needs_reopen = rt.handle_propose_batch(inbox, mut deferred, move cmd_bytes, move reply)
+                        if batch.cmds.is_empty() {
+                            release_open_batch(std.mem.replace<OpenBatch>(mut batch, OpenBatch.new(std.sys.Clock.now())))
+                        }
+                        batch.add(move cmd_bytes, move reply)
                     }
                 },
                 .ProposeConfigChange { new_voters, reply } => {
@@ -2952,6 +2973,15 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                         needs_reopen = rt.handle_read_batch(inbox, mut deferred, mut next_read_id, move op, move reply)
                     }
                 },
+            }
+        }
+
+        // Write the batch once it is complete, or once nothing more came in the time it could wait.
+        if !batch.cmds.is_empty() {
+            if needs_reopen {
+                batch.refuse(.Unavailable)
+            } else if write_now || !had_event {
+                needs_reopen = rt.propose_open_batch(mut batch)
             }
         }
 

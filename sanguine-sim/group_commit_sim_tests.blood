@@ -179,3 +179,206 @@ test "group-commit window waits are bounded by the measured sync time and pause 
     for _ in 0u64..64u64 { w.record(8u64, 8u64, 90_000_000u64, false) }
     assert w.wait_ns(8u64) == 8_000_000u64
 }
+
+// ---- the Raft actor's inbox --------------------------------------------------------------------------
+//
+// One leader actor, one inbox, virtual time. Proposals from many clients arrive between a flood of peer
+// messages, the votes of an election, and a tick that is due every 50 ms. Writing a batch costs one WAL
+// sync, any other event a few microseconds. The server's rule is `BatchScan` with its own loop.
+
+priv const IN_TICK_US: u64 = 50_000u64
+priv const IN_SYNC_US: u64 = 4_000u64
+priv const IN_TAKE_US: u64 = 2u64 // taking one event off the inbox
+priv const IN_PEER_US: u64 = 5u64 // handling one peer message or vote
+priv const IN_LIMIT_US: u64 = 2_000u64
+priv const IN_MAX_EVENTS: u64 = 512u64
+priv const IN_MAX_BATCH: u64 = 64u64
+priv const IN_END_US: u64 = 1_000_000u64
+
+@derive(Copy, Eq, Show)
+priv enum InKind {
+    Propose,
+    Peer,
+    Vote,
+}
+
+@derive(Copy)
+priv struct InEvent {
+    kind: InKind,
+    at_us: u64,
+}
+
+// What the actor does with a foreign event while a batch is open.
+@derive(Copy, Eq, Show)
+priv enum InPolicy {
+    HandleAndGoOn, // the server: handle it now, keep the batch open
+    WriteFirst,    // write the batch as it is, then handle the event
+    SetAside,      // the former rule: put it aside and keep draining the inbox
+}
+
+@derive(Copy)
+priv struct InResult {
+    batches: u64 = 0u64,
+    proposals: u64 = 0u64,
+    foreign: u64 = 0u64,
+    worst_foreign_us: u64 = 0u64, // arrival to handling
+    worst_tick_late_us: u64 = 0u64,
+    most_set_aside: u64 = 0u64,
+    backlog: u64 = 0u64, // events still queued at the end
+}
+
+priv struct InSource {
+    rng: u64,
+    next_us: Vec<u64>, // per kind
+    gap_us: Vec<u64>,
+}
+
+// Appends the events that have arrived by `now`, oldest first.
+priv fn InSource.arrivals(mut src: InSource, now_us: u64, mut inbox: Vec<InEvent>) {
+    loop {
+        let first: u64 = 0u64
+        for k in 1u64..3u64 {
+            if src.next_us[k] < src.next_us[first] { first = k }
+        }
+        if src.next_us[first] > now_us {
+            return
+        }
+        let kind: InKind = if first == 0u64 { .Propose } else if first == 1u64 { .Peer } else { .Vote }
+        inbox.push(InEvent { kind, at_us: src.next_us[first] })
+        src.next_us[first] += 1u64 + sim_rng_mod(mut src.rng, src.gap_us[first] * 2u64)
+    }
+}
+
+priv fn run_inbox_model(seed: u64, peer_gap_us: u64, policy: InPolicy) -> InResult {
+    let src: InSource = InSource { rng: seed * 2u64 + 1u64, next_us: [10u64, 5u64, 40_000u64], gap_us: [200u64, peer_gap_us, 60_000u64] }
+    let window: sanguine.s3.GroupCommitWindow = sanguine.s3.GroupCommitWindow.new(GC_LOG_WAIT_NS)
+    let inbox: Vec<InEvent> = []
+    let head: u64 = 0u64
+    let aside: Vec<InEvent> = []
+    let aside_head: u64 = 0u64
+    let batch: Option<sanguine.s3.BatchScan> = .None
+    let res: InResult = InResult {}
+    let now: u64 = 0u64
+    let tick_due: u64 = IN_TICK_US
+    while now < IN_END_US {
+        src.arrivals(now, mut inbox)
+        if now >= tick_due && (policy != .SetAside || batch.is_none()) {
+            res.worst_tick_late_us = std.num.max<u64>(res.worst_tick_late_us, now - tick_due)
+            tick_due = now + IN_TICK_US
+        }
+        let write: bool = false
+        let wait_us: u64 = 10u64
+        if batch is .Some(open) {
+            let b: sanguine.s3.BatchScan = open
+            match b.step(window, now * 1_000u64, true) {
+                .Take(ns) => { wait_us = (ns + 999u64) / 1_000u64 },
+                // The former rule had no deadline of its own.
+                .Close => { write = policy != .SetAside || b.size >= IN_MAX_BATCH },
+            }
+            batch = .Some(b)
+        }
+        let ev: Option<InEvent> = .None
+        if !write {
+            if aside_head < aside.len() && (policy != .SetAside || batch.is_none()) {
+                ev = .Some(aside[aside_head])
+                aside_head += 1u64
+            } else if head < inbox.len() {
+                ev = .Some(inbox[head])
+                head += 1u64
+                now += IN_TAKE_US
+            } else if wait_us > 0u64 {
+                now += std.num.min<u64>(wait_us, 10u64)
+                continue
+            } else {
+                write = true
+            }
+        }
+        if ev is .Some(e) {
+            if e.kind == .Propose {
+                let b: sanguine.s3.BatchScan = batch
+                    ?? sanguine.s3.BatchScan.new(IN_MAX_BATCH, IN_MAX_EVENTS, now * 1_000u64, IN_LIMIT_US * 1_000u64)
+                if batch.is_some() { b.joined() }
+                batch = .Some(b)
+            } else if batch.is_some() && policy != .HandleAndGoOn {
+                aside.push(e)
+                res.most_set_aside = std.num.max<u64>(res.most_set_aside, aside.len() - aside_head)
+                write = policy == .WriteFirst
+            } else {
+                res.foreign += 1u64
+                res.worst_foreign_us = std.num.max<u64>(res.worst_foreign_us, now - e.at_us)
+                now += IN_PEER_US
+                if batch is .Some(open) {
+                    let b: sanguine.s3.BatchScan = open
+                    b.passed_event()
+                    batch = .Some(b)
+                }
+            }
+        }
+        if write && batch is .Some(b) {
+            res.batches += 1u64
+            res.proposals += b.size
+            now += IN_SYNC_US
+            window.record(b.size, 0u64, IN_SYNC_US * 1_000u64, b.has_waited())
+            batch = .None
+        }
+    }
+    res.backlog = inbox.len() - head + aside.len() - aside_head
+    res
+}
+
+test "DST: a busy inbox delays neither peer messages and votes nor ticks, and still fills batches" {
+    // From quiet followers to 25,000 peer messages per second for one group.
+    for peer_gap_us in [2_000u64, 100u64, 40u64] {
+        for seed in 1u64..20u64 {
+            let r: InResult = run_inbox_model(seed, peer_gap_us, .HandleAndGoOn)
+            assert r.most_set_aside == 0u64
+            assert r.foreign > 300u64
+            // Nothing foreign waits for more than the sync in progress and what piled up behind it.
+            assert r.worst_foreign_us <= 3u64 * IN_SYNC_US
+            assert r.worst_tick_late_us <= IN_SYNC_US + 100u64
+            assert r.proposals >= r.batches * 8u64
+            assert r.proposals > 4_000u64
+            assert r.backlog < 2_000u64
+        }
+    }
+}
+
+test "DST has teeth: setting foreign events aside lets a flood pile up behind one batch" {
+    // Events arrive about as fast as they can be taken, so the inbox never looks empty.
+    let r: InResult = run_inbox_model(3u64, 4u64, .SetAside)
+    assert r.most_set_aside > 200u64
+    assert run_inbox_model(3u64, 4u64, .HandleAndGoOn).most_set_aside == 0u64
+}
+
+test "DST has teeth: writing the batch at every foreign event syncs per proposal and falls behind" {
+    let r: InResult = run_inbox_model(3u64, 100u64, .WriteFirst)
+    let server: InResult = run_inbox_model(3u64, 100u64, .HandleAndGoOn)
+    assert r.proposals < r.batches * 3u64
+    assert r.proposals * 4u64 < server.proposals
+    assert r.backlog > server.backlog * 4u64 + 1_000u64
+    assert r.worst_foreign_us > server.worst_foreign_us * 10u64
+}
+
+test "a batch closes at its size, its deadline and its event limit, and waits only when it may" {
+    let w: sanguine.s3.GroupCommitWindow = sanguine.s3.GroupCommitWindow.new(1_000_000u64)
+    w.record(8u64, 0u64, 4_000_000u64, false)
+    let b: sanguine.s3.BatchScan = sanguine.s3.BatchScan.new(4u64, 100u64, 100u64, 2_000_000u64)
+    assert b.step(w, 100u64, false) == .Take(0u64)
+    assert b.step(w, 100u64, true) == .Take(1_000_000u64)
+    // The wait is one wait, not one per event.
+    b.joined()
+    assert b.step(w, 400_100u64, true) == .Take(600_000u64)
+    assert b.step(w, 1_500_000u64, true) == .Take(0u64)
+    assert b.has_waited()
+    // The deadline holds even while events keep coming in.
+    assert b.step(w, 2_000_100u64, true) == .Close
+    let full: sanguine.s3.BatchScan = sanguine.s3.BatchScan.new(2u64, 100u64, 0u64, 2_000_000u64)
+    full.joined()
+    assert full.step(w, 1u64, true) == .Close
+    let flooded: sanguine.s3.BatchScan = sanguine.s3.BatchScan.new(64u64, 3u64, 0u64, 2_000_000u64)
+    for _ in 0u64..3u64 {
+        assert flooded.step(w, 1u64, false) == .Take(0u64)
+        flooded.passed_event()
+    }
+    assert flooded.step(w, 1u64, true) == .Close
+}

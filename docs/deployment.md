@@ -33,7 +33,7 @@ Sanguine supports two content-addressed blob storage modes per node (configurabl
 | `SANGUINE_EC_PARITY_SHARDS` | `1` | Reed-Solomon parity shards `m` (`k + m <= 255`) |
 | `SANGUINE_SNAPSHOT_THRESHOLD` | `4096` | Raft log entries before automatic atomic snapshot & log compaction |
 | `SANGUINE_GC_INTERVAL_MS` | `500` | Two-phase mark-and-sweep orphan blob GC cadence |
-| `SANGUINE_GC_GRACE_MS` | `3000` | Grace window before unreferenced blobs are unlinked |
+| `SANGUINE_GC_GRACE_MS` | `3000` | Grace window before unreferenced blobs are unlinked. Must be the same on every node: an upload in progress treats it as a lease on the chunks its peers hold |
 | `SANGUINE_REPAIR_INTERVAL_MS` | `500` | Background anti-entropy pull/push + EC shard reconstruction interval |
 | `SANGUINE_UPLOAD_TTL_SECS` | `30` | TTL before abandoned multipart uploads are deterministically reaped |
 | `SANGUINE_UPLOAD_INFLIGHT_BYTES` | `201326592` | Node-wide budget for upload chunk bytes, encoded shards and pack frames held in RAM by running uploads (minimum 16 MiB); uploads wait for budget and answer `SlowDown` after 30 s |
@@ -125,6 +125,7 @@ If the current leader is removed, it commits `C_new`, broadcasts the final commi
 - Never submit concurrent membership changes (Sanguine rejects overlapping transitions with `409 Conflict` while `is_joint == true`).
 - Always add/remove nodes so the cluster maintains odd voter counts (`3`, `5`, `7`) where possible for optimal fault tolerance.
 - Wait for background anti-entropy repair (`sanguine_ec_shards_repaired_total` / `sanguine_blobs_repaired_total`) to catch up on a newly added node before decommissioning an old node.
+- **Rolling upgrades and long uploads**: a node running this version renews the chunks of a running upload on its peers (`POST /_internal/blobs/pin`). A peer that does not know the route yet cannot confirm them, so an upload that runs longer than about two thirds of `SANGUINE_GC_GRACE_MS` ends with `503` instead of risking a chunk the peer may collect. Until every node is upgraded, raise `SANGUINE_GC_GRACE_MS` on all nodes above 1.5 times the longest upload, or retry.
 
 ---
 

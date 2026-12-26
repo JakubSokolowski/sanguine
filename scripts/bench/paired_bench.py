@@ -8,7 +8,7 @@ so rows taken under different conditions can never be mixed up later. Nothing is
 here: `render_results.py` turns the file into the tables of docs/performance-north-star.md.
 
     python3 scripts/bench/paired_bench.py --base-bin B --base-sha SHA --new-bin N --new-sha SHA \
-        --suites single,jbod,ec3,rep3,cas,faults,kernels --rounds 3 --out benchmarks/post_refactor_results.json
+        --suites single,jbod,ec3,rep3,cas,faults,kernels,rss --rounds 3 --out benchmarks/post_refactor_results.json
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import run_bench as rb
+from s3_client import KeepAliveS3Client
 
 WARP_SUITES: dict[str, tuple[str, list[str]]] = {
     "single": (
@@ -103,6 +105,47 @@ def warp_row(res: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def rss_over_a_long_read(binary: Path, port: int) -> dict[str, Any]:
+    """Peak RSS of the largest of three EC nodes while four clients upload 64 MiB objects and then read them for 38 s."""
+    none = Path("/nonexistent")
+    running = rb.start_target("sanguine-3node", binary, none, none, port, {})
+    try:
+        pids = [p.pid for p in running.procs]
+        body = os.urandom(64 << 20)
+        peaks: dict[str, float] = {}
+        failed: list[int] = []
+
+        def client(i: int) -> KeepAliveS3Client:
+            return KeepAliveS3Client(running.hosts[i % 3], rb.ACCESS_KEY, rb.SECRET_KEY, timeout=120.0)
+
+        def put(i: int, _end: float) -> None:
+            c = client(i)
+            failed.extend(st for k in range(3) if (st := c.put_object("rss", f"o{i}-{k}", body)[0]) != 200)
+
+        def get(i: int, end: float) -> None:
+            c, k = client(i), 0
+            while time.monotonic() < end:
+                st = c.get_object("rss", f"o{(i + k) % 4}-{k % 3}")[0]
+                if st != 200:
+                    failed.append(st)
+                k += 1
+
+        client(0).create_bucket("rss")
+        for name, work, secs in (("upload", put, 0), ("read 0-3 s", get, 3), ("read 3-8 s", get, 5),
+                                 ("read 8-18 s", get, 10), ("read 18-38 s", get, 20)):
+            workers = [threading.Thread(target=work, args=(i, time.monotonic() + secs)) for i in range(4)]
+            for t in workers:
+                t.start()
+            peak = 0.0
+            while any(t.is_alive() for t in workers):
+                peak = max(peak, rb.sample_proc_resources(pids)[1])
+                time.sleep(0.1)
+            peaks[name] = round(peak, 1)
+        return {"peak_rss_node_mib": peaks, "failed_requests": len(failed)}
+    finally:
+        running.stop()
+
+
 def parse_kernels(text: str) -> dict[str, float]:
     got = {m.group(1): float(m.group(2).replace(",", "")) for m in re.finditer(r"\b(bench_\w+)\s+([\d,]+)", text)}
     if not got:
@@ -120,7 +163,7 @@ def main() -> int:
         ap.add_argument(f"--{side}-bin", required=True)
         ap.add_argument(f"--{side}-sha", required=True, help="full commit the binary was built from")
         ap.add_argument(f"--{side}-tree", default=None, help="checkout of that commit, for the kernel benches")
-    ap.add_argument("--suites", default="single,jbod,ec3,rep3,cas,faults,kernels")
+    ap.add_argument("--suites", default="single,jbod,ec3,rep3,cas,faults,kernels,rss")
     ap.add_argument("--workloads", default=None, help="limit the warp suites to these workloads")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--duration", default="7s")
@@ -234,6 +277,11 @@ def main() -> int:
                                 "result": next(iter(run_script(
                                     "degraded_bench.py", ["--sanguine-bin", str(bins[side]), "--only", name], 240.0).values())),
                             })
+                elif suite == "rss" and round_no < 2:
+                    for side in pair_order(round_no):
+                        row = begin("rss over a long read", side, round_no)
+                        port = args.base_port + (port - args.base_port + 10) % 2000
+                        record("rss", row, "rss", lambda: rss_over_a_long_read(bins[side], port))
                 elif suite == "kernels" and round_no < 1:
                     for side in pair_order(round_no):
                         row = begin("kernels", side, round_no)

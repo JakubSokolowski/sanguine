@@ -110,8 +110,26 @@ def memory_table(d: dict[str, Any]) -> list[str]:
                 for k in ("rss_setup_peak_mib", "rss_measured_start_mib", "rss_measured_peak_mib")
             ]
             amp = [med(b, "storage_amp"), med(n, "storage_amp")]
-            cells.append(f"{amp[0]:.2f}× → {amp[1]:.2f}×" if all(amp) else "—")
+            # A mixed run writes and deletes far more than the objects it prepared, so there is no payload to compare with.
+            cells.append(f"{amp[0]:.2f}× → {amp[1]:.2f}×" if all(amp) and not wl.startswith("mixed") else "—")
             out.append(f"| {TARGETS[target]}: `{wl}` | " + " | ".join(cells) + " |")
+    return out + [""]
+
+
+def rss_table(d: dict[str, Any]) -> list[str]:
+    rows = d.get("rss", [])
+    if not rows:
+        return []
+    phases = list(rows[0]["peak_rss_node_mib"])
+    out = [
+        f"Memory over a long read — 3 nodes, EC 2+1, four clients upload 64 MiB objects and then read them for 38 s. "
+        f"Peak MiB of the largest node per phase, every run listed; power: {powers(rows)}; failed requests: {sum(r['failed_requests'] for r in rows)}",
+        "",
+        "| Build | Round | " + " | ".join(phases) + " |",
+        "|---|---:|" + "---:|" * len(phases),
+    ]
+    for r in sorted(rows, key=lambda r: (r["build"], r["round"])):
+        out.append(f"| {r['build']} | {r['round'] + 1} | " + " | ".join(num(r["peak_rss_node_mib"][ph]) for ph in phases) + " |")
     return out + [""]
 
 
@@ -277,6 +295,7 @@ def render(d: dict[str, Any]) -> str:
         "so the setup peak says what uploads cost, and only the measured phase says what the workload itself adds.",
         "",
         *memory_table(d),
+        *rss_table(d),
         "### 8.3 Conditional Writes, Faults and Kernels",
         "",
         *cas_table(d),

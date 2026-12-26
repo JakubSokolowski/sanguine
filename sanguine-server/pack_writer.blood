@@ -213,6 +213,21 @@ priv fn confirm_drive_ack(pack: PackHandle, drive_idx: u64, before: Option<u64>)
     }
 }
 
+// Takes `drive_idx` offline when `err` is an I/O fault of the drive. Returns whether it was.
+priv fn fence_faulty_drive(pack: PackHandle, drive_idx: u64, err: sanguine.store.Error) -> bool needs { std.sys.Clock } {
+    let .Io(ioe) = err else { return false }
+    if !sanguine.store.is_drive_fault_io(ioe) {
+        return false
+    }
+    if pack.jbod is .Some(j) {
+        let now_ns: u64 = std.sys.Clock.now()
+        let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
+            pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
+        })
+    }
+    true
+}
+
 priv fn drive_lost_error(path: str) -> sanguine.store.Error {
     .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() })
 }
@@ -243,14 +258,7 @@ priv fn jbod_put_blob_tracked(
                         }
                     },
                     .Err(err) => {
-                        if err is .Io(ioe) {
-                            if sanguine.store.is_drive_fault_io(ioe) {
-                                let now_ns: u64 = std.sys.Clock.now()
-                                let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                    pool.mark_drive_offline(idx, now_ns, "$ioe")
-                                })
-                            }
-                        }
+                        let _ = fence_faulty_drive(pack, idx, err)
                         last_err = err
                     },
                 }
@@ -533,28 +541,29 @@ priv fn reopen_drive_pack(pack: PackHandle, drive_idx: u64) -> bool {
 // Stores one sealed frame durably on a single local drive (group-committed by its `PackWriter`) and
 // returns proof of which drive holds it. The caller must already hold the write pin for `digest`.
 // A frame whose queue is full falls back to a loose file. A failed pack write is an error: the
-// drive is offline by then and the client's retry lands elsewhere.
+// drive is offline by then and the client's retry lands elsewhere. A copy that is already there counts
+// only after it was read back and verified (`settle_existing_copies`).
 pub fn pack_store_sealed(
     pack: PackHandle,
     blobs_dir: str,
     digest: str,
     move frame: sanguine.store.EncodedPackFrame,
 ) -> Option<sanguine.store.DriveAck> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
-    let targets: Vec<(u64, Option<u64>)> = pack_write_targets(pack, digest)
-    if find_packed_ack(pack, targets, digest) is .Some(ack) {
+    let targets: Vec<PackTarget> = pack_write_targets(pack, digest)
+    if settle_existing_copies(pack, mut targets, digest, frame.payload_len)? is .Some(ack) {
         return ack
     }
     let leftover: Option<sanguine.store.EncodedPackFrame> = .Some(move frame)
-    for (didx, epoch) in targets {
+    for t in targets {
         let .Some(fr) = std.mem.replace<Option<sanguine.store.EncodedPackFrame>>(mut leftover, .None) else { break }
         let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-        match pack_send_frame(pack, didx, digest, move fr, ch.sink()) {
+        match pack_send_frame(pack, t, digest, move fr, ch.sink()) {
             .None => {
                 let ok: bool = pack_wait_put(move ch)
                 if !ok {
                     fail drive_lost_error(blobs_dir)
                 }
-                match confirm_drive_ack(pack, didx, epoch) {
+                match confirm_drive_ack(pack, t.drive_idx, t.epoch) {
                     .Ok(ack) => return ack,
                     .Err(_) => fail drive_lost_error(blobs_dir),
                 }
@@ -570,71 +579,83 @@ pub fn pack_store_sealed(
     ack
 }
 
-// Healthy drives that have a `PackWriter`, as (index, epoch) in preference order for `digest`.
-priv fn pack_write_targets(pack: PackHandle, digest: str) -> Vec<(u64, Option<u64>)> needs { std.sys.Fs } {
-    let out: Vec<(u64, Option<u64>)> = []
+// A healthy drive that has a `PackWriter`.
+@derive(Copy)
+priv struct PackTarget {
+    drive_idx: u64,
+    epoch: Option<u64>,
+    // The indexed copy on this drive is corrupt, so the writer must not deduplicate against it.
+    replace: bool = false,
+}
+
+// Drives that can take `digest`, in preference order.
+priv fn pack_write_targets(pack: PackHandle, digest: str) -> Vec<PackTarget> needs { std.sys.Fs } {
+    let out: Vec<PackTarget> = []
     if pack.is_multi_drive() {
         if pack.jbod is .Some(j) {
             if pack.drive_packs is .Some(dps) {
                 for (didx, _) in pack_ranked_healthy_drives_or_recover(pack, j, digest) {
                     if find_drive_pack_pos(dps, didx).is_some() {
-                        out.push((didx, pack_drive_epoch(pack, didx)))
+                        out.push(PackTarget { drive_idx: didx, epoch: pack_drive_epoch(pack, didx) })
                     }
                 }
             }
         }
     } else if is_single_drive_healthy(pack) {
-        out.push((0u64, pack_drive_epoch(pack, 0u64)))
+        out.push(PackTarget { drive_idx: 0u64, epoch: pack_drive_epoch(pack, 0u64) })
     }
     out
 }
 
-// Deduplication: proof from the first target whose packed index already holds `digest`.
-priv fn find_packed_ack(
+// Deduplication. An index entry is a claim about the past, not proof: the bytes may have rotted since.
+// Every copy the index knows is read back and its length and SHA-256 are checked, and only a good one
+// is returned as an ack. A corrupt copy marks its target for replacement. A drive that cannot be read
+// is taken offline and leaves `targets`; when that was the last one, the read error is the result.
+priv fn settle_existing_copies(
     pack: PackHandle,
-    targets: Vec<(u64, Option<u64>)>,
+    mut targets: Vec<PackTarget>,
     digest: str,
-) -> Option<Option<sanguine.store.DriveAck>> {
-    for (didx, epoch) in targets {
-        if pack_index_contains(pack, didx, digest) {
-            if confirm_drive_ack(pack, didx, epoch) is .Ok(ack) {
-                return .Some(ack)
-            }
+    want_len: u64,
+) -> Option<Option<sanguine.store.DriveAck>> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+    let usable: Vec<PackTarget> = []
+    let fault: Option<sanguine.store.Error> = .None
+    for t in targets {
+        match pack_check_indexed(pack, t.drive_idx, digest, want_len) {
+            .Verified => {
+                if confirm_drive_ack(pack, t.drive_idx, t.epoch) is .Ok(ack) {
+                    return .Some(ack)
+                }
+            },
+            .Absent => usable.push(t),
+            .Corrupt => usable.push(PackTarget { drive_idx: t.drive_idx, epoch: t.epoch, replace: true }),
+            .Unreadable(err) => { fault = .Some(err) },
+        }
+    }
+    targets = move usable
+    if targets.is_empty() {
+        if move fault is .Some(err) {
+            fail err
         }
     }
     .None
 }
 
-// Whether the packed index of local drive `drive_idx` holds `digest`.
-priv fn pack_index_contains(pack: PackHandle, drive_idx: u64, digest: str) -> bool {
-    if pack.drive_packs is .Some(dps) {
-        if find_drive_pack_pos(dps, drive_idx) is .Some(pos) {
-            return std.sync.Shared.with_mutex<sanguine.store.PackIndex, bool>(dps[pos].index, { mut idx =>
-                idx.contains(digest)
-            })
-        }
-        return false
-    }
-    drive_idx == 0u64
-        && std.sync.Shared.with_mutex<sanguine.store.PackIndex, bool>(pack.index, { mut idx => idx.contains(digest) })
-}
-
 // Queues `frame` on the drive's `PackWriter`. Returns the frame when it was not accepted.
 priv fn pack_send_frame(
     pack: PackHandle,
-    drive_idx: u64,
+    target: PackTarget,
     digest: str,
     move frame: sanguine.store.EncodedPackFrame,
     move reply: std.sync.Sink<bool>,
 ) -> Option<sanguine.store.EncodedPackFrame> {
     if pack.drive_packs is .Some(dps) {
-        if find_drive_pack_pos(dps, drive_idx) is .Some(pos) {
-            return send_frame_to(pack, pos, digest, move frame, false, move reply)
+        if find_drive_pack_pos(dps, target.drive_idx) is .Some(pos) {
+            return send_frame_to(pack, pos, digest, move frame, target.replace, move reply)
         }
         std.sync.Sink.release<bool>(move reply)
         return .Some(move frame)
     }
-    try_queue_frame(pack.tx, .PutFramed { digest: digest.clone(), frame: move frame, force_overwrite: false, reply: move reply })
+    try_queue_frame(pack.tx, .PutFramed { digest: digest.clone(), frame: move frame, force_overwrite: target.replace, reply: move reply })
 }
 
 priv fn try_queue_frame(tx: std.sync.Sink<PackWriterMsg>, move msg: PackWriterMsg) -> Option<sanguine.store.EncodedPackFrame> {
@@ -693,14 +714,14 @@ pub fn pack_put_blob_tracked(
     if data.len() <= sanguine.store.PACK_MAX_BLOB_BYTES {
         let meta: sanguine.store.BlobMeta =
             sanguine.store.BlobMeta { digest: digest.clone(), size: data.len(), etag: etag.clone() }
-        let targets: Vec<(u64, Option<u64>)> = pack_write_targets(pack, digest)
-        if find_packed_ack(pack, targets, digest) is .Some(ack) {
+        let targets: Vec<PackTarget> = pack_write_targets(pack, digest)
+        if settle_existing_copies(pack, mut targets, digest, data.len())? is .Some(ack) {
             return (meta, ack)
         }
         let frame_opt: Option<sanguine.store.EncodedPackFrame> =
             if targets.is_empty() { .None } else { .Some(sanguine.store.encode_pack_put_frame(digest, data)) }
         for ti in 0u64..targets.len() {
-            let (didx, epoch) = targets[ti]
+            let t: PackTarget = targets[ti]
             // The last target takes the frame itself; earlier ones leave it for a failover.
             let next: Option<sanguine.store.EncodedPackFrame> = if ti + 1u64 < targets.len() {
                 frame_opt.clone()
@@ -709,11 +730,11 @@ pub fn pack_put_blob_tracked(
             }
             let .Some(fr) = move next else { break }
             let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-            let queued: bool = pack_send_frame(pack, didx, digest, move fr, ch.sink()).is_none()
+            let queued: bool = pack_send_frame(pack, t, digest, move fr, ch.sink()).is_none()
             if !queued {
                 std.sync.Channel.release<bool>(move ch)
             } else if pack_wait_put(move ch) {
-                if confirm_drive_ack(pack, didx, epoch) is .Ok(ack) {
+                if confirm_drive_ack(pack, t.drive_idx, t.epoch) is .Ok(ack) {
                     return (meta, ack)
                 }
             }
@@ -763,12 +784,14 @@ pub fn pack_put_framed_on_drive(
     }
     // Verify existing indexed shard bytes on disk before counting as durable:
     // a previously corrupted packed shard MUST NOT satisfy EC write quorum.
-    let found: IndexedCopy = match pos_opt {
-        .Some(pos) => pack_check_indexed(pack, pos, digest, data_len),
-        .None => .Absent,
-    }
-    if found is .Verified {
-        return require_drive_ack(pack, drive_idx, epoch, bdir)?
+    let replace: bool = false
+    if pos_opt.is_some() {
+        match pack_check_indexed(pack, drive_idx, digest, data_len) {
+            .Verified => return require_drive_ack(pack, drive_idx, epoch, bdir)?,
+            .Unreadable(err) => fail err,
+            .Corrupt => { replace = true },
+            .Absent => (),
+        }
     }
 
     let unsent: Option<sanguine.store.EncodedPackFrame> = .Some(sanguine.store.seal_pack_put_frame(digest, move framed))
@@ -779,7 +802,7 @@ pub fn pack_put_framed_on_drive(
         // A corrupt indexed shard needs `force_overwrite` so `commit_batch` bypasses index
         // deduplication and appends a fresh CRC32C-verified replacement frame!
         let ch: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1u64)
-        unsent = send_frame_to(pack, pos, digest, move fr, found is .Corrupt, ch.sink())
+        unsent = send_frame_to(pack, pos, digest, move fr, replace, ch.sink())
         if unsent.is_none() {
             // Accepted. A failed write means the drive is faulty (e.g. EIO marked it offline): fail
             // closed instead of writing a loose blob to it.
@@ -801,14 +824,7 @@ pub fn pack_put_framed_on_drive(
         err => .Err(err),
     }
     if res is .Err(err) {
-        if err is .Io(ioe) {
-            if sanguine.store.is_drive_fault_io(ioe) {
-                let now_ns: u64 = std.sys.Clock.now()
-                let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                    pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
-                })
-            }
-        }
+        let _ = fence_faulty_drive(pack, drive_idx, err)
         fail err
     }
     require_drive_ack(pack, drive_idx, epoch, bdir)?
@@ -827,34 +843,59 @@ priv fn require_drive_ack(
     }
 }
 
-@derive(Copy, Eq, Show)
 priv enum IndexedCopy {
     Absent,
+    // Readable, but the wrong bytes or length.
     Corrupt,
     Verified,
+    // The read itself failed, which says nothing about the bytes. A faulty drive is offline by now.
+    Unreadable(sanguine.store.Error),
 }
 
-// Reads back an indexed copy of `digest` from drive pack `pos` and checks its SHA-256 and length.
-priv fn pack_check_indexed(pack: PackHandle, pos: u64, digest: str, want_len: u64) -> IndexedCopy needs { std.sys.Fs } {
-    let .Some(dps) = pack.drive_packs else { return .Absent }
-    let handle: Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> =
-        std.sync.Shared.with_mutex<
+// Where the packed index of local drive `drive_idx` says `digest` is, with a descriptor to read it.
+priv fn pack_read_handle(
+    pack: PackHandle,
+    drive_idx: u64,
+    digest: str,
+) -> Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> {
+    if pack.drive_packs is .Some(dps) {
+        let .Some(pos) = find_drive_pack_pos(dps, drive_idx) else { return .None }
+        return std.sync.Shared.with_mutex<
             sanguine.store.PackIndex,
             Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
         >(dps[pos].index, { mut idx => idx.lookup_read_handle(digest) })
-    match move handle {
-        .Some((loc, fd_sh)) => {
-            let good: bool = try {
-                sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?.len() == want_len
-            } catch {
-                err => {
-                    let _ = err
-                    false
-                },
+    }
+    if drive_idx != 0u64 {
+        return .None
+    }
+    std.sync.Shared.with_mutex<
+        sanguine.store.PackIndex,
+        Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+    >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
+}
+
+// Reads back the indexed copy of `digest` on `drive_idx` and checks its SHA-256 and length.
+priv fn pack_check_indexed(
+    pack: PackHandle,
+    drive_idx: u64,
+    digest: str,
+    want_len: u64,
+) -> IndexedCopy needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((loc, fd_sh)) = pack_read_handle(pack, drive_idx, digest) else { return .Absent }
+    let res: Result<u64, sanguine.store.Error> = try {
+        .Ok(sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?.len())
+    } catch {
+        err => .Err(err),
+    }
+    match res {
+        .Ok(len) => if len == want_len { .Verified } else { .Corrupt },
+        .Err(err) => {
+            if fence_faulty_drive(pack, drive_idx, err) || err is .Io(_) {
+                .Unreadable(err)
+            } else {
+                .Corrupt
             }
-            if good { .Verified } else { .Corrupt }
         },
-        .None => .Absent,
     }
 }
 
@@ -881,7 +922,7 @@ priv fn pack_verify_blob_on_drive(
     drive_idx: u64,
     digest: str,
     expected_len: u64,
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
     if !sanguine.checksum.is_valid_digest(digest) {
         return false
     }
@@ -894,27 +935,12 @@ priv fn pack_verify_blob_on_drive(
     let .Some(bdir) = bdir_opt else {
         return false
     }
-    if pack.drive_packs is .Some(dps) {
-        if find_drive_pack_pos(dps, drive_idx) is .Some(pos) {
-            let h_opt: Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> =
-                std.sync.Shared.with_mutex<
-                    sanguine.store.PackIndex,
-                    Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
-                >(dps[pos].index, { mut p_idx => p_idx.lookup_read_handle(digest) })
-            if move h_opt is .Some((loc, fd_sh)) {
-                let ok_p: bool = try {
-                    let b: Vec<u8> = sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?
-                    b.len() == expected_len
-                } catch {
-                    err => {
-                        let _ = err
-                        false
-                    },
-                }
-                if ok_p {
-                    return true
-                }
-            }
+    if pack.drive_packs.is_some() {
+        match pack_check_indexed(pack, drive_idx, digest, expected_len) {
+            .Verified => return true,
+            .Unreadable(_) => return false,
+            .Absent => (),
+            .Corrupt => (),
         }
     }
     try {
@@ -922,7 +948,7 @@ priv fn pack_verify_blob_on_drive(
         b.len() == expected_len
     } catch {
         err => {
-            let _ = err
+            let _ = fence_faulty_drive(pack, drive_idx, err)
             false
         },
     }

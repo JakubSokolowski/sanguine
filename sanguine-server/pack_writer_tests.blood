@@ -1,0 +1,301 @@
+namespace sanguine.server
+
+// Packed deduplication on real `PackWriter` threads over a simulated disk that can rot and fail.
+
+priv linear struct TestPacks {
+    pack: PackHandle,
+    starts: std.sync.Shared<std.sync.Mutex<Vec<PackWriterStart>>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    dirs: Vec<str>,
+}
+
+// One drive uses the shared index like a single-drive node; several drives get one pack each.
+priv fn open_test_packs(root: str, drives: u64) -> TestPacks needs { std.sys.Fs, std.sys.Clock } {
+    let roots: Vec<str> = []
+    let dirs: Vec<str> = []
+    for i in 0u64..drives {
+        roots.push("$root/disk$i")
+        dirs.push("$root/disk$i/blobs")
+    }
+    let pool: std.sync.Shared<std.sync.Mutex<sanguine.store.Drives>> =
+        std.sync.Shared.new_mutex<sanguine.store.Drives>(sanguine.store.Drives.open(roots, std.sys.Clock.now()))
+    let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let starts: Vec<PackWriterStart> = Vec.new_linear<PackWriterStart>()
+    let packs: Vec<DrivePack> = Vec.new_linear<DrivePack>()
+    for i in 0u64..drives {
+        let opened: Option<(sanguine.store.PackIndex, sanguine.store.PackWriterState)> = try {
+            .Some(sanguine.store.open_pack_store(dirs[i])?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        if move opened is .Some((idx, writer)) {
+            let index: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+                std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move idx)
+            let rx: std.sync.Channel<PackWriterMsg> = std.sync.Channel.new<PackWriterMsg>(16u64)
+            packs.push_linear(DrivePack { drive_idx: i, index: index.share(), tx: rx.sink() })
+            starts.push_linear(PackWriterStart {
+                writer: move writer,
+                index: move index,
+                rx: move rx,
+                shutdown: shutdown.share(),
+                jbod: .Some(pool.share()),
+                drive_idx: i,
+            })
+        }
+    }
+    let pack: PackHandle = PackHandle {
+        index: packs[0u64].index.share(),
+        tx: packs[0u64].tx.share(),
+        jbod: .Some(move pool),
+        drive_packs: .Some(move packs),
+    }
+    if drives == 1u64 {
+        let own: Option<Vec<DrivePack>> = std.mem.replace<Option<Vec<DrivePack>>>(mut pack.drive_packs, .None)
+        if move own is .Some(dps) {
+            dps.drain_with { move dp => dp.release() }
+        }
+    }
+    TestPacks {
+        pack: move pack,
+        starts: std.sync.Shared.new_mutex<Vec<PackWriterStart>>(move starts),
+        shutdown: move shutdown,
+        dirs: move dirs,
+    }
+}
+
+priv fn TestPacks.stop(t: TestPacks) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(t.shutdown, { a => a.store(true, std.sync.Ordering.Release) })
+}
+
+priv fn TestPacks.release(move t: TestPacks) needs { std.sys.Fs } {
+    let TestPacks { pack, starts, shutdown, dirs: _ } = move t
+    pack.release()
+    std.sync.Shared.release_mutex_with<Vec<PackWriterStart>>(move starts, { move v =>
+        v.drain_with { move s => release_pack_writer_start(move s) }
+    })
+    std.sync.Shared.release_atomic<bool>(move shutdown)
+}
+
+// Body of one writer thread: takes a `PackWriterStart` and runs it until `stop`.
+priv fn run_one_test_writer(starts: std.sync.Shared<std.sync.Mutex<Vec<PackWriterStart>>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let taken: Option<PackWriterStart> =
+        std.sync.Shared.with_mutex<Vec<PackWriterStart>, Option<PackWriterStart>>(starts, { mut q =>
+            try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
+        })
+    if move taken is .Some(st) {
+        run_pack_writer(move st)
+    }
+}
+
+// The write paths that deduplicate against a packed copy.
+@derive(Copy, Eq, Show)
+priv enum PutPath {
+    Sealed,       // a peer's blob, or a chunk framed in place
+    Tracked,      // a buffered body
+    OnDrive(u64), // one EC shard on a fixed drive (a loose file on a single-drive node)
+}
+
+priv fn test_put(
+    t: TestPacks,
+    path: PutPath,
+    digest: str,
+    data: Vec<u8>,
+) -> Option<sanguine.store.DriveAck> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+    match path {
+        .Sealed => pack_store_sealed(t.pack, t.dirs[0u64], digest, sanguine.store.encode_pack_put_frame(digest, data.view_of()))?,
+        .Tracked => {
+            let (_, ack) = pack_put_blob_tracked(t.pack, t.dirs[0u64], digest, "", data.view_of())?
+            ack
+        },
+        .OnDrive(d) => .Some(pack_put_blob_on_drive(t.pack, t.dirs[0u64], d, digest, data.view_of())?),
+    }
+}
+
+// Flips one payload byte of the packed copy on `drive_idx` in place, behind the store's back.
+priv fn rot_packed_copy(t: TestPacks, drive_idx: u64, digest: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at: Option<(u64, u64)> = match pack_read_handle(t.pack, drive_idx, digest) {
+        .Some((loc, fd_sh)) => {
+            std.sync.Shared.release_with<std.os.Fd>(move fd_sh, { move f => std.sys.Fs.close_quiet(move f) })
+            .Some((loc.seg_id, loc.data_offset + 7u64))
+        },
+        .None => .None,
+    }
+    assert at.is_some()
+    if at is .Some((seg, off)) {
+        let path: str = "${t.dirs[drive_idx]}/packs/pack_$seg.bin"
+        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let _ = std.sys.Fs.write_at(fd, off, [raw[off] ^ 0x40u8])?
+    }
+}
+
+priv fn test_payload(seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0u64..70_000u64 { out.push(((i * 31u64 + seed * 17u64) % 251u64).to_u8()) }
+    out
+}
+
+priv fn packed_copy_is_good(t: TestPacks, drive_idx: u64, digest: str, len: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    pack_check_indexed(t.pack, drive_idx, digest, len) is .Verified
+}
+
+// Stores a payload, rots its packed copy, stores the same payload again, and reads it back.
+priv fn check_reput_after_rot(t: TestPacks, path: PutPath, seed: u64) needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error, std.sys.IoError } {
+    let data: Vec<u8> = test_payload(seed)
+    let digest: str = sanguine.checksum.sha256_hex(data.view_of())
+    let first: Option<sanguine.store.DriveAck> = test_put(t, path, digest, data)?
+    assert first.is_some()
+    let on: u64 = if first is .Some(a) { a.drive_idx } else { 0u64 }
+    assert packed_copy_is_good(t, on, digest, data.len())
+
+    // A good copy is deduplicated, a rotted one never is.
+    assert test_put(t, path, digest, data)? == first
+    rot_packed_copy(t, on, digest)?
+    assert !packed_copy_is_good(t, on, digest, data.len())
+    assert test_put(t, path, digest, data)? == first
+    assert packed_copy_is_good(t, on, digest, data.len())
+    assert pack_get_blob(t.pack, t.dirs[on], digest)? == data
+}
+
+// Runs `check_reput_after_rot` with a writer thread per drive.
+priv fn reput_after_rot(root: str, drives: u64, path: PutPath, seed: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sanguine.store.Error, std.sys.IoError } {
+    let t: TestPacks = open_test_packs(root, drives)
+    defer { t.release() }
+    let starts: std.sync.Shared<std.sync.Mutex<Vec<PackWriterStart>>> = t.starts.share()
+    defer {
+        std.sync.Shared.release_mutex_with<Vec<PackWriterStart>>(move starts, { move v =>
+            v.drain_with { move s => release_pack_writer_start(move s) }
+        })
+    }
+    scope {
+        let writers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..drives {
+            let w: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sh: std.sync.Shared<std.sync.Mutex<Vec<PackWriterStart>>> = starts.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Vec<PackWriterStart>>(move sh, { move v =>
+                        v.drain_with { move s => release_pack_writer_start(move s) }
+                    })
+                }
+                run_one_test_writer(sh)
+            }
+            writers.push_linear(move w)
+        }
+        defer {
+            t.stop()
+            for w in move writers { std.tasks.Task.join_ok<()>(move w) }
+        }
+        check_reput_after_rot(t, path, seed)?
+    }
+}
+
+test "storing a payload again repairs a rotted packed copy instead of acknowledging it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            reput_after_rot("/one_sealed", 1u64, .Sealed, 1u64)?
+            reput_after_rot("/one_tracked", 1u64, .Tracked, 2u64)?
+            reput_after_rot("/four_sealed", 4u64, .Sealed, 3u64)?
+            reput_after_rot("/four_tracked", 4u64, .Tracked, 4u64)?
+            reput_after_rot("/four_shard", 4u64, .OnDrive(2u64), 5u64)?
+        }
+    }
+}
+
+// Stores a payload, then stores it again while the disk's `read_eio_at`-th read fails. Returns
+// (whether the second store was acknowledged, whether the drive with the first copy went offline).
+priv fn check_reput_with_read_fault(
+    t: TestPacks,
+    path: PutPath,
+    read_eio_at: u64,
+) -> (bool, bool) needs { std.sys.Fs, std.sim.Disk, std.sys.Clock } fails { sanguine.store.Error } {
+    let data: Vec<u8> = test_payload(9u64)
+    let digest: str = sanguine.checksum.sha256_hex(data.view_of())
+    let first: Option<sanguine.store.DriveAck> = test_put(t, path, digest, data)?
+    let on: u64 = if first is .Some(a) { a.drive_idx } else { 0u64 }
+
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, read_eio_at })
+    let second: Option<Option<sanguine.store.DriveAck>> = try {
+        .Some(test_put(t, path, digest, data)?)
+    } catch {
+        err => {
+            assert err is .Io(_)
+            .None
+        },
+    }
+    std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    let fenced: bool = pack_drive_epoch(t.pack, on).is_none()
+    if second is .Some(.Some(ack)) {
+        // Whatever was acknowledged is a verified copy on a healthy drive, never the unread one.
+        assert pack_drive_epoch(t.pack, ack.drive_idx) == .Some(ack.epoch)
+        assert pack_get_blob(t.pack, t.dirs[ack.drive_idx], digest)? == data
+        assert !fenced || ack.drive_idx != on
+    }
+    (second.is_some(), fenced)
+}
+
+// Runs `check_reput_with_read_fault` with a writer thread per drive.
+priv fn reput_with_read_fault(
+    drives: u64,
+    path: PutPath,
+    read_eio_at: u64,
+) -> (bool, bool) needs { std.sys.Fs, std.sim.Disk, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { sanguine.store.Error } {
+    let t: TestPacks = open_test_packs("/eio", drives)
+    defer { t.release() }
+    let starts: std.sync.Shared<std.sync.Mutex<Vec<PackWriterStart>>> = t.starts.share()
+    defer {
+        std.sync.Shared.release_mutex_with<Vec<PackWriterStart>>(move starts, { move v =>
+            v.drain_with { move s => release_pack_writer_start(move s) }
+        })
+    }
+    let result: (bool, bool) = (false, false)
+    scope {
+        let writers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..drives {
+            let w: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let sh: std.sync.Shared<std.sync.Mutex<Vec<PackWriterStart>>> = starts.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Vec<PackWriterStart>>(move sh, { move v =>
+                        v.drain_with { move s => release_pack_writer_start(move s) }
+                    })
+                }
+                run_one_test_writer(sh)
+            }
+            writers.push_linear(move w)
+        }
+        defer {
+            t.stop()
+            for w in move writers { std.tasks.Task.join_ok<()>(move w) }
+        }
+        result = check_reput_with_read_fault(t, path, read_eio_at)?
+    }
+    result
+}
+
+test "a read error while checking a packed copy takes the drive offline instead of acknowledging or rewriting it" {
+    for path in [PutPath.Sealed, PutPath.Tracked, PutPath.OnDrive(0u64)] {
+        for drives in [1u64, 4u64] {
+            // Reads count from the creation of the disk: scan until the fault lands on the check.
+            let hit: u64 = 0u64
+            for read_eio_at in 1u64..40u64 {
+                provide { std.sys.Host, std.tasks.PoolTasks } {
+                    provide { std.sim.SimDisk(), std.sys.SimFs } {
+                        let (acked, fenced) = reput_with_read_fault(drives, path, read_eio_at)?
+                        if fenced {
+                            hit += 1u64
+                            // One drive, or a shard bound to its drive: nowhere else to put it.
+                            let bound: bool = drives == 1u64 || path is .OnDrive(_)
+                            assert acked == !bound
+                        } else {
+                            assert acked
+                        }
+                    }
+                }
+            }
+            assert hit == 1u64
+        }
+    }
+}

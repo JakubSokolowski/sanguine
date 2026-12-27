@@ -441,6 +441,10 @@ export async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promi
         const status = httpStatusOf(err);
         assertAllowedHttpStatus("DeleteBucket(ephem-nonempty)", node, status, err);
         if (status === 409) {
+          savescum.always("s3_ephem_bucket_not_empty_enforced", true, {
+            node: node.nodeId,
+            bucket: b,
+          });
           savescum.reachable("s3_bucket_not_empty_409");
         }
       }

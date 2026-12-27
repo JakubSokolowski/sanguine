@@ -224,6 +224,161 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
       timeoutMs: 4000,
     });
 
+    // When >=2 shards exist, also fire an overlapping concurrent split on a different shard
+    // through another peer node (testing stale-map / concurrent split group_id collision safety).
+    const otherShards = shards.filter((s) => s.group_id !== gid);
+    const doOverlapSplit =
+      otherShards.length > 0 && shards.length + 1 < 5 && savescum.randomInt(2) === 0;
+    const overlapSplitTask = (async () => {
+      if (!doOverlapSplit) return null;
+      const otherGid = otherShards[savescum.randomInt(otherShards.length)]!.group_id as number;
+      const peerNode = pickNode(node.index);
+      const oPayload = Buffer.from(
+        JSON.stringify({ action: "split", group_id: otherGid }),
+        "utf8"
+      );
+      const oHdrs = {
+        ...buildSigV4Headers({
+          method: "POST",
+          path: "/_admin/cluster/shards",
+          hostHeader: peerNode.hostHeader,
+          body: oPayload,
+          date: new Date(),
+        }),
+        "Content-Type": "application/json",
+      };
+      const oRes = await rawHttpRequest({
+        host: peerNode.host,
+        port: peerNode.port,
+        method: "POST",
+        target: "/_admin/cluster/shards",
+        headers: oHdrs,
+        body: oPayload,
+        timeoutMs: 4000,
+      });
+      if (oRes !== null && oRes.status === 200) {
+        try {
+          const after = JSON.parse(oRes.body.toString("utf8")) as ShardsResponseJson;
+          const afterShards = Array.isArray(after.shards) ? (after.shards as ShardEntryJson[]) : [];
+          savescum.always("shard_overlap_split_coverage_valid", validateShardCoverage(afterShards), {
+            node: peerNode.nodeId,
+            otherGid,
+            afterShards,
+          });
+          savescum.reachable("shard_overlap_split_committed");
+        } catch {
+          savescum.always("shard_overlap_split_json_valid", false, { node: peerNode.nodeId });
+        }
+      }
+      return oRes;
+    })();
+
+    // Race PutBucketPolicy (explicit Deny on a dedicated bucket) against the concurrent split so
+    // any child shard spawned mid-fan-out must enforce Deny once PutBucketPolicy returns 204.
+    const polBucket = `sanguine-split-pol-${seq}`;
+    const polKey = `secret-${seq}.txt`;
+    const policyRaceTask = (async () => {
+      try {
+        const mkHdrs = buildSigV4Headers({
+          method: "PUT",
+          path: `/${polBucket}`,
+          hostHeader: node.hostHeader,
+          date: new Date(),
+        });
+        const mk = await rawHttpRequest({
+          host: node.host,
+          port: node.port,
+          method: "PUT",
+          target: `/${polBucket}`,
+          headers: mkHdrs,
+          timeoutMs: 2500,
+        });
+        if (mk === null || (mk.status !== 200 && mk.status !== 409)) return;
+        const putBody = Buffer.from(`deny-check-${seq}`, "utf8");
+        const putHdrs = buildSigV4Headers({
+          method: "PUT",
+          path: `/${polBucket}/${polKey}`,
+          hostHeader: node.hostHeader,
+          body: putBody,
+          date: new Date(),
+        });
+        const put = await rawHttpRequest({
+          host: node.host,
+          port: node.port,
+          method: "PUT",
+          target: `/${polBucket}/${polKey}`,
+          headers: putHdrs,
+          body: putBody,
+          timeoutMs: 2500,
+        });
+        if (put === null || put.status !== 200) return;
+
+        const polBody = Buffer.from(
+          JSON.stringify({
+            Version: "2012-10-17",
+            Statement: [
+              {
+                Sid: "AllowAll",
+                Effect: "Allow",
+                Principal: "*",
+                Action: "s3:GetObject",
+                Resource: `arn:aws:s3:::${polBucket}/*`,
+              },
+              {
+                Sid: "DenyKey",
+                Effect: "Deny",
+                Principal: "*",
+                Action: "s3:GetObject",
+                Resource: `arn:aws:s3:::${polBucket}/${polKey}`,
+              },
+            ],
+          }),
+          "utf8"
+        );
+        const polNode = pickNode(node.index);
+        const polHdrs = buildSigV4Headers({
+          method: "PUT",
+          path: `/${polBucket}`,
+          query: "policy=",
+          hostHeader: polNode.hostHeader,
+          body: polBody,
+          date: new Date(),
+        });
+        const putPol = await rawHttpRequest({
+          host: polNode.host,
+          port: polNode.port,
+          method: "PUT",
+          target: `/${polBucket}?policy=`,
+          headers: polHdrs,
+          body: polBody,
+          timeoutMs: 3000,
+        });
+        if (putPol !== null && putPol.status === 204) {
+          const checkNode = pickNode(polNode.index);
+          const anonGet = await rawHttpRequest({
+            host: checkNode.host,
+            port: checkNode.port,
+            method: "GET",
+            target: `/${polBucket}/${polKey}`,
+            headers: { Host: checkNode.hostHeader },
+            timeoutMs: 2500,
+          });
+          if (anonGet !== null && anonGet.status !== 503 && anonGet.status !== 500) {
+            const denied = anonGet.status === 403;
+            savescum.always("s3_split_concurrent_policy_deny_enforced", denied, {
+              node: checkNode.nodeId,
+              polBucket,
+              polKey,
+              status: anonGet.status,
+            });
+            if (denied) savescum.reachable("s3_split_concurrent_policy_deny_403");
+          }
+        }
+      } catch {
+        // Best-effort chaos race.
+      }
+    })();
+
     const mutWriterTask = (async () => {
       if (!wrotePre) return;
       for (let w = 2; w <= 4; w++) {
@@ -331,7 +486,14 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
       }
     })();
 
-    const [splitRes] = await Promise.all([splitTask, mutWriterTask, ...concReaderTasks, concListTask]);
+    const [splitRes] = await Promise.all([
+      splitTask,
+      overlapSplitTask,
+      policyRaceTask,
+      mutWriterTask,
+      ...concReaderTasks,
+      concListTask,
+    ]);
 
     // Real-time linearizability check for all concurrent reads during SplitShard.
     if (wrotePre && splitReads.length > 0) {
@@ -499,7 +661,44 @@ export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<vo
     return;
   }
 
-  // 3. Transfer leadership of a shard via TimeoutNow to another active voter.
+  // 3. Alternate between shard voter rebalance (custom_voter_groups) and TimeoutNow leader transfer.
+  const childShards = shards.filter((s) => typeof s.group_id === "number" && s.group_id > 0);
+  if (childShards.length > 0 && nodes.length >= 4 && savescum.randomInt(2) === 0) {
+    const rPick = childShards[savescum.randomInt(childShards.length)]!;
+    const rGid = rPick.group_id as number;
+    const allIds = nodes.map((n) => n.index);
+    const dropIdx = savescum.randomInt(allIds.length);
+    const targetVoters = allIds.filter((_, i) => i !== dropIdx);
+    const rebPayload = Buffer.from(
+      JSON.stringify({ action: "rebalance", group_id: rGid, voters: targetVoters }),
+      "utf8"
+    );
+    const rebHdrs = {
+      ...buildSigV4Headers({
+        method: "POST",
+        path: "/_admin/cluster/shards",
+        hostHeader: node.hostHeader,
+        body: rebPayload,
+        date: new Date(),
+      }),
+      "Content-Type": "application/json",
+    };
+    const rebRes = await rawHttpRequest({
+      host: node.host,
+      port: node.port,
+      method: "POST",
+      target: "/_admin/cluster/shards",
+      headers: rebHdrs,
+      body: rebPayload,
+      timeoutMs: 3500,
+    });
+    if (rebRes !== null && rebRes.status === 200) {
+      savescum.reachable("multi_raft_shard_rebalance_committed");
+    }
+    return;
+  }
+
+  // Transfer leadership of a shard via TimeoutNow to another active voter.
   const pick = shards[savescum.randomInt(shards.length)]!;
   const gid = pick.group_id as number;
   const curLeader = typeof pick.leader_id === "number" ? pick.leader_id : null;

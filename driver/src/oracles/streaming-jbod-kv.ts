@@ -16,7 +16,7 @@ import {
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET } from "../config";
 import { pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
-import { md5Etag, sha256Hex } from "../crypto";
+import { compositeSha256Base64, md5Etag, sha256Base64, sha256Hex } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers } from "../sigv4";
 
@@ -205,17 +205,24 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
   }
 
   // 6. Streaming chunked UploadPart + CompleteMultipartUpload (2 parts > 256 KiB each).
+  // Alternate ChecksumAlgorithm=SHA256 without per-part ChecksumSHA256 headers so non-leader
+  // followers streaming >256 KiB parts must resolve the upload's checksum algorithm cleanly.
   const mpKey = `stream-io/mpu-${streamSeq}.bin`;
   const part1 = makeDeterministicPayload(320_000, 0x1215a000 + streamSeq);
   const part2 = makeDeterministicPayload(310_000, 0x1215b000 + streamSeq);
   const combined = Buffer.concat([part1, part2]);
   const wantMpSha = sha256Hex(combined);
+  const useStreamChecksum = streamSeq % 2 === 1;
+  const p1Sha = useStreamChecksum ? sha256Base64(part1) : undefined;
+  const p2Sha = useStreamChecksum ? sha256Base64(part2) : undefined;
+  const wantCompSha = useStreamChecksum ? compositeSha256Base64([part1, part2]) : undefined;
   try {
     const init = await n2.client.send(
       new CreateMultipartUploadCommand({
         Bucket: DATA_BUCKET,
         Key: mpKey,
         ContentType: "application/octet-stream",
+        ...(useStreamChecksum ? { ChecksumAlgorithm: "SHA256" } : {}),
       }),
       { abortSignal: abortSignal(5000) }
     );
@@ -241,20 +248,31 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
         }),
         { abortSignal: abortSignal(8000) }
       );
-      await n2.client.send(
+      const compRes = await n2.client.send(
         new CompleteMultipartUploadCommand({
           Bucket: DATA_BUCKET,
           Key: mpKey,
           UploadId: uid,
+          ...(useStreamChecksum && wantCompSha ? { ChecksumSHA256: wantCompSha } : {}),
           MultipartUpload: {
             Parts: [
-              { PartNumber: 1, ETag: up1.ETag },
-              { PartNumber: 2, ETag: up2.ETag },
+              { PartNumber: 1, ETag: up1.ETag, ...(p1Sha ? { ChecksumSHA256: p1Sha } : {}) },
+              { PartNumber: 2, ETag: up2.ETag, ...(p2Sha ? { ChecksumSHA256: p2Sha } : {}) },
             ],
           },
         }),
         { abortSignal: abortSignal(8000) }
       );
+      if (useStreamChecksum && wantCompSha) {
+        const ckOk = compRes.ChecksumSHA256 === wantCompSha;
+        savescum.always("stream_chunked_mpu_checksum_exact", ckOk, {
+          node: n2.nodeId,
+          mpKey,
+          got: compRes.ChecksumSHA256 ?? null,
+          want: wantCompSha,
+        });
+        if (ckOk) savescum.reachable("streaming_chunked_mpu_checksum_ok");
+      }
       const mpGet = await n3.client.send(
         new GetObjectCommand({ Bucket: DATA_BUCKET, Key: mpKey }),
         { abortSignal: abortSignal(8000) }
@@ -270,7 +288,16 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
       if (mpOk) savescum.reachable("streaming_chunked_multipart_ok");
     }
   } catch (err) {
-    assertAllowedHttpStatus("Multipart(stream-io)", n2, httpStatusOf(err), err);
+    const st = httpStatusOf(err);
+    if (useStreamChecksum && st === 400) {
+      savescum.always("stream_chunked_mpu_checksum_no_400", false, {
+        node: n2.nodeId,
+        mpKey,
+        status: st,
+        err: String(err),
+      });
+    }
+    assertAllowedHttpStatus("Multipart(stream-io)", n2, st, err);
   }
 
   // Clean up large test objects so crash volumes stay lean across long runs.

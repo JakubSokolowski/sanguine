@@ -4,7 +4,7 @@ A distributed, drop-in S3-compatible object store written in [Blood](https://git
 
 ## Toolchain
 
-Pinned to Blood `0.0.19` (`#54f5e63e`) via `workspace.blood` and `.blood-version`.
+Pinned to Blood `0.0.25` via `workspace.blood` and `.blood-version`.
 
 ## Workspace Layout
 

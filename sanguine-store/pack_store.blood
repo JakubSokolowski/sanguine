@@ -628,6 +628,62 @@ priv fn PackWriterState.rotate_segment(
     }
 }
 
+// Reads a pack segment and, if replay reports a corrupt header or torn tail, re-reads up to 3
+// times to distinguish transient read-path bitrot from genuine persistent corruption on disk.
+// Never allows truncation or unlinking when consecutive reads disagree (intermittent bitrot).
+priv fn confirm_pack_segment_read(
+    path: str,
+    sid: u64,
+    is_active_seg: bool,
+) -> (Vec<u8>, bool, bool) needs { std.sys.Fs } fails { Error } {
+    let prev_raw: Option<Vec<u8>> = .None
+    let last_raw: Vec<u8> = []
+    let last_header_ok: bool = false
+    let last_had_torn: bool = false
+    let confirmed_identical: bool = false
+
+    for _attempt in 0u8..4u8 {
+        let raw: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            err => fail .Io(err),
+        }
+        let header_ok: bool = raw.len() >= SEGMENT_HDR_LEN
+            && validate_segment_header(raw.view_of(), MAGIC_PACK_HDR, sid)
+        let tmp_entries: Map<str, PackLoc> = Map.new()
+        let tmp_live: Map<u64, u64> = Map.new()
+        let tmp_live_bytes: Map<u64, u64> = Map.new()
+        let (had_torn, _valid_end) = replay_pack_segment(
+            raw.view_of(),
+            sid,
+            is_active_seg,
+            mut tmp_entries,
+            mut tmp_live,
+            mut tmp_live_bytes,
+        )
+        if header_ok && !had_torn {
+            return (move raw, true, false)
+        }
+        if prev_raw is .Some(prev) {
+            if prev == raw {
+                confirmed_identical = true
+            }
+        }
+        prev_raw = .Some(raw.clone())
+        last_raw = move raw
+        last_header_ok = header_ok
+        last_had_torn = had_torn
+        if confirmed_identical {
+            break
+        }
+    }
+
+    if !confirmed_identical {
+        fail .CorruptLog
+    }
+    (move last_raw, last_header_ok, last_had_torn)
+}
+
 pub fn open_pack_store(
     blobs_dir: str,
     max_segment_bytes: u64 = PACK_SEGMENT_MAX_BYTES,
@@ -668,16 +724,28 @@ pub fn open_pack_store(
     let active_seg_id: u64 = 0u64
     let active_offset: u64 = 0u64
     let surviving_segs: Vec<u64> = []
+    let quarantined_segs: Set<u64> = Set.new()
 
     let n_segs: u64 = seg_ids.len()
     for si in 0u64..n_segs {
         let sid: u64 = seg_ids[si]
         let is_active_seg: bool = (si + 1u64) == n_segs
         let path: str = pack_segment_path(packs_dir, sid)
-        let raw: Vec<u8> = try {
-            std.sys.Fs.read(path)?
-        } catch {
-            err => fail .Io(err),
+        let (raw, header_ok, _confirmed_torn) = confirm_pack_segment_read(path, sid, is_active_seg)?
+        if !header_ok && !is_active_seg {
+            // Quarantine closed segments with persistently invalid headers: never unlink them!
+            let _ = quarantined_segs.insert(sid)
+            let rfd_q: std.os.Fd = try {
+                std.sys.Fs.open(path, .Read)?
+            } catch {
+                err => fail .Io(err),
+            }
+            idx.seg_total_bytes.insert(sid, raw.len())
+            idx.add_reader(sid, move rfd_q)
+            surviving_segs.push(sid)
+            active_seg_id = sid
+            active_offset = raw.len()
+            continue
         }
         let (had_torn, valid_end) = replay_pack_segment(
             raw.view_of(),
@@ -691,6 +759,14 @@ pub fn open_pack_store(
             let (_, repaired_end): (bool, u64) =
                 repair_torn_segment(path, raw.view_of(), valid_end, MAGIC_PACK_HDR, sid)?
             valid_end = repaired_end
+        } else {
+            // Reseal every opened segment via durable temp-file + SyncMode.Stable + atomic rename
+            // (matching Local.reseal for WAL) so unsynced page-cache appends from a prior failed
+            // fsync are guaranteed durable on disk before commit_batch can dedup against them.
+            let seal_len: u64 = if is_active_seg { valid_end } else { raw.len() }
+            if seal_len >= SEGMENT_HDR_LEN && seal_len <= raw.len() {
+                write_durable_stable(path, raw.view_of()[0u64..seal_len])?
+            }
         }
         let final_seg_bytes: u64 = if is_active_seg { valid_end } else { raw.len() }
         idx.seg_total_bytes.insert(sid, final_seg_bytes)
@@ -705,9 +781,12 @@ pub fn open_pack_store(
         active_offset = valid_end
     }
 
-    // Reclaim any closed segments that have zero live entries after replay.
+    // Reclaim any closed segments that have zero live entries after replay (never quarantined ones).
     for sid in surviving_segs {
-        if sid != active_seg_id && (idx.seg_live.lookup(sid) ?? 0u64) == 0u64 {
+        if sid != active_seg_id
+            && !quarantined_segs.contains(sid)
+            && (idx.seg_live.lookup(sid) ?? 0u64) == 0u64
+        {
             idx.remove_reader(sid)
             let _ = idx.seg_total_bytes.remove(sid)
             let _ = idx.seg_live_bytes.remove(sid)
@@ -1202,5 +1281,41 @@ priv fn note_dead_if_empty(
         && !dead_segs.contains(prev_seg_id)
     {
         dead_segs.push(prev_seg_id)
+    }
+}
+
+// Verifies on-disk SHA-256 + CRC32C integrity of a packed blob. If the blob is corrupted on disk,
+// evicts the stale PackIndex entry so callers (such as clustered EC healing and read-repair)
+// immediately treat it as missing and repair it from healthy peers.
+pub fn pack_has_verified_blob(
+    idx_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+    digest: str,
+) -> bool needs { std.sys.Fs } {
+    let loc_fd_opt: Option<(PackLoc, std.sync.Shared<std.os.Fd>)> =
+        std.sync.Shared.with_mutex<PackIndex, Option<(PackLoc, std.sync.Shared<std.os.Fd>)>>(
+            idx_shared,
+            { idx => idx.lookup_read_handle(digest) },
+        )
+    let .Some((loc, fd_shared)) = move loc_fd_opt else {
+        return false
+    }
+    let read_res: Result<(), Error> = try {
+        let _ = read_packed_blob_with_handle(digest, loc, move fd_shared)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match read_res {
+        .Ok(_) => true,
+        .Err(.CorruptBlob) | .Err(.DigestMismatch) => {
+            std.sync.Shared.with_mutex<PackIndex, ()>(idx_shared, { mut idx =>
+                if idx.entries.lookup(digest) == .Some(loc) {
+                    let _ = idx.entries.remove(digest)
+                    dec_seg_live(mut idx.seg_live, mut idx.seg_live_bytes, loc)
+                }
+            })
+            false
+        },
+        .Err(_) => false,
     }
 }

@@ -5,6 +5,7 @@ pub const PACK_SEGMENT_MAX_BYTES: u64 = 268_435_456u64 // 256 MiB per pack segme
 
 priv const MAGIC_PACK_HDR: u32 = 0x53504b48u32 // "SPKH"
 priv const MAGIC_PACK_REC: u32 = 0x53504b52u32 // "SPKR"
+priv const MAGIC_PACK_SEALED: u32 = 0x53504b53u32 // "SPKS"
 priv const PACK_REC_PUT_XXH: u8 = 3u8
 priv const PACK_REC_DEL_XXH: u8 = 4u8
 priv const PACK_REC_PUT_CRC64K: u8 = 5u8
@@ -67,6 +68,8 @@ pub linear struct PackWriterState {
     pub active_offset: u64,
     pub max_segment_bytes: u64,
     active_fd: Option<std.os.Fd>,
+    sealed_up_to: u64,
+    dirty_sync_seen: bool,
 }
 
 priv fn pack_dir_path(blobs_dir: str) -> str {
@@ -75,6 +78,50 @@ priv fn pack_dir_path(blobs_dir: str) -> str {
 
 priv fn pack_segment_path(packs_dir: str, seg_id: u64) -> str {
     std.path.join(packs_dir, "pack_$seg_id.bin")
+}
+
+priv fn pack_sealed_path(packs_dir: str) -> str {
+    std.path.join(packs_dir, "pack_sealed.bin")
+}
+
+// Reads the durable high-water mark of closed pack segments known to have been cleanly synced
+// with zero failed fsyncs. Returns 0 (fail-closed: reseal all segments) if missing or corrupt.
+priv fn read_pack_sealed_up_to(packs_dir: str) -> u64 needs { std.sys.Fs } {
+    let sp: str = pack_sealed_path(packs_dir)
+    let raw_res: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read(sp)?)
+    } catch {
+        err => .Err(err),
+    }
+    let .Ok(raw) = move raw_res else {
+        return 0u64
+    }
+    if raw.len() != 20u64 {
+        return 0u64
+    }
+    if std.bytes.load_u32_le(raw.view_of(), 0u64) != MAGIC_PACK_SEALED {
+        return 0u64
+    }
+    let expected_crc: u64 = std.bytes.load_u64_le(raw.view_of(), 12u64)
+    if std.hash.xxh64(raw.view_of()[0u64..12u64], 0u64) != expected_crc {
+        return 0u64
+    }
+    std.bytes.load_u64_le(raw.view_of(), 4u64)
+}
+
+priv fn write_pack_sealed_up_to(packs_dir: str, seg_id: u64) -> bool needs { std.sys.Fs } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    buf.push_u32_le(MAGIC_PACK_SEALED)
+    buf.push_u64_le(seg_id)
+    let crc: u64 = std.hash.xxh64(buf.view_of(), 0u64)
+    buf.push_u64_le(crc)
+    let res: Result<(), Error> = try {
+        write_durable_stable(pack_sealed_path(packs_dir), buf.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    res.is_ok()
 }
 
 priv fn parse_pack_seg_id(name: str) -> Option<u64> {
@@ -356,7 +403,15 @@ pub fn PackIndex.close(move idx: PackIndex) needs { std.sys.Fs } {
 }
 
 pub fn PackWriterState.close(move w: PackWriterState) needs { std.sys.Fs } {
-    let PackWriterState { packs_dir: _, active_seg_id: _, active_offset: _, max_segment_bytes: _, active_fd } = move w
+    let PackWriterState {
+        packs_dir: _,
+        active_seg_id: _,
+        active_offset: _,
+        max_segment_bytes: _,
+        active_fd,
+        sealed_up_to: _,
+        dirty_sync_seen: _,
+    } = move w
     if move active_fd is .Some(fd) {
         std.sys.Fs.close_quiet(move fd)
     }
@@ -608,7 +663,9 @@ priv fn PackWriterState.rotate_segment(
     mut w: PackWriterState,
     idx_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
 ) needs { std.sys.Fs } fails { Error } {
-    let next_seg: u64 = w.active_seg_id + 1u64
+    let prev_seg_id: u64 = w.active_seg_id
+    let can_seal_prev: bool = !w.dirty_sync_seen && w.active_fd.is_some() && prev_seg_id > w.sealed_up_to
+    let next_seg: u64 = prev_seg_id + 1u64
     replace_opt_fd(mut w.active_fd, .None)
     let prepared: Result<PreparedPackSegment, Error> = try {
         .Ok(prepare_pack_segment(w.packs_dir, next_seg)?)
@@ -623,6 +680,9 @@ priv fn PackWriterState.rotate_segment(
             w.active_seg_id = next_seg
             w.active_offset = new_off
             replace_opt_fd(mut w.active_fd, .Some(move new_fd))
+            if can_seal_prev && write_pack_sealed_up_to(w.packs_dir, prev_seg_id) {
+                w.sealed_up_to = prev_seg_id
+            }
         },
         .Err(err) => fail err,
     }
@@ -721,6 +781,8 @@ pub fn open_pack_store(
     }
     errdefer { idx.close() }
 
+    let sealed_up_to: u64 = read_pack_sealed_up_to(packs_dir)
+    let max_clean_closed_sid: u64 = 0u64
     let active_seg_id: u64 = 0u64
     let active_offset: u64 = 0u64
     let surviving_segs: Vec<u64> = []
@@ -759,14 +821,18 @@ pub fn open_pack_store(
             let (_, repaired_end): (bool, u64) =
                 repair_torn_segment(path, raw.view_of(), valid_end, MAGIC_PACK_HDR, sid)?
             valid_end = repaired_end
-        } else {
-            // Reseal every opened segment via durable temp-file + SyncMode.Stable + atomic rename
-            // (matching Local.reseal for WAL) so unsynced page-cache appends from a prior failed
-            // fsync are guaranteed durable on disk before commit_batch can dedup against them.
+        } else if is_active_seg || sid > sealed_up_to {
+            // Reseal the active segment and any unsealed closed segments (e.g. rotated after a
+            // failed fsync) via durable temp-file + SyncMode.Stable + atomic rename so unsynced
+            // page-cache appends are guaranteed durable before commit_batch can dedup against them.
+            // Closed segments with `sid <= sealed_up_to` were already cleanly synced before rotation.
             let seal_len: u64 = if is_active_seg { valid_end } else { raw.len() }
             if seal_len >= SEGMENT_HDR_LEN && seal_len <= raw.len() {
                 write_durable_stable(path, raw.view_of()[0u64..seal_len])?
             }
+        }
+        if !is_active_seg && quarantined_segs.is_empty() && sid > max_clean_closed_sid {
+            max_clean_closed_sid = sid
         }
         let final_seg_bytes: u64 = if is_active_seg { valid_end } else { raw.len() }
         idx.seg_total_bytes.insert(sid, final_seg_bytes)
@@ -811,12 +877,20 @@ pub fn open_pack_store(
         }
     }
 
+    if quarantined_segs.is_empty() && max_clean_closed_sid > sealed_up_to {
+        if write_pack_sealed_up_to(packs_dir, max_clean_closed_sid) {
+            sealed_up_to = max_clean_closed_sid
+        }
+    }
+
     let writer: PackWriterState = PackWriterState {
         packs_dir: move packs_dir,
         active_seg_id,
         active_offset,
         max_segment_bytes: eff_max,
         active_fd: .Some(move active_fd),
+        sealed_up_to,
+        dirty_sync_seen: false,
     }
     (move idx, move writer)
 }
@@ -844,6 +918,8 @@ pub fn open_dormant_pack_store(
         active_offset: eff_max,
         max_segment_bytes: eff_max,
         active_fd: .None,
+        sealed_up_to: 0u64,
+        dirty_sync_seen: false,
     }
     (move idx, move writer)
 }
@@ -1047,6 +1123,9 @@ pub fn PackWriterState.commit_batch(
     if write_res is .Err(err) {
         // Close fd and force rotation to a fresh segment on next write so a partial write
         // cannot leave `active_offset` out of sync with EOF; fail-closed without mutating index.
+        // Mark `dirty_sync_seen` so `sealed_up_to` never advances past this failed-sync segment
+        // until reopen reseals it durably.
+        w.dirty_sync_seen = true
         replace_opt_fd(mut w.active_fd, .None)
         w.active_offset = w.max_segment_bytes
         fail err
@@ -1218,6 +1297,7 @@ pub fn PackWriterState.compact_underutilized(
                 .None => .Err(.CorruptLog),
             }
             if wr is .Err(err) {
+                w.dirty_sync_seen = true
                 replace_opt_fd(mut w.active_fd, .None)
                 w.active_offset = w.max_segment_bytes
                 fail err

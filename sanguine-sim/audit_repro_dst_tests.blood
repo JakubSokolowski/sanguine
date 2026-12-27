@@ -1206,7 +1206,8 @@ test "DST repro [Wave1-D1]: open_group_strict and open_group_live never truncate
             assert strict_res.is_err()
 
             let live_res: Result<u64, sanguine.store.Error> = try {
-                let (_, rec1) = sanguine.store.Local.open_group_live("/data_wave1_wal_len", 1u64, synced_len)?
+                let floor_chk: u64 = synced_len
+                let (_, rec1) = sanguine.store.Local.open_group_live("/data_wave1_wal_len", 1u64, mut floor_chk)?
                 .Ok(rec1.log.len())
             } catch {
                 err => .Err(err),
@@ -1290,8 +1291,72 @@ test "DST repro [Wave1-D1b]: live compaction StaleHeader and unacked torn append
         }
         assert strict_err
 
-        let (_, rec) = sanguine.store.Local.open_group_live(dir, 1u64, floor)?
+        let live_floor: u64 = floor
+        let (_, rec) = sanguine.store.Local.open_group_live(dir, 1u64, mut live_floor)?
         assert rec.log == [e1]
+    }
+}
+
+// Wave 1 (Must-Fix 2): `open_group_live` MUST carry the resealed WAL length forward in `floor`
+// even when `reseal` fails after writing/renaming or when a subsequent meta-store reopen fails,
+// so a retry facing tail bitrot against the longer resealed `wal.bin` NEVER truncates acknowledged
+// entries using the stale pre-reseal floor.
+test "DST repro [Wave1-D1c]: failed reopen retry carries resealed WAL floor forward and refuses tail bitrot" {
+    let rule: DiskFaultRule = DiskFaultRule.none()
+    rule.bitrot_suffix = "wal.bin"
+    let rule_box: std.sync.Shared<std.sync.Mutex<DiskFaultRule>> =
+        std.sync.Shared.new_mutex<DiskFaultRule>(move rule)
+    defer std.sync.Shared.release_mutex<DiskFaultRule>(move rule_box)
+
+    provide { std.sim.SimDisk() } {
+        provide { SurgicalFaultDisk(rule_box), std.sys.SimFs } {
+            let dir: str = "/data_w1_reseal_floor"
+            let (st, _) = sanguine.store.Local.open_group_strict(dir, 1u64)?
+            let log10: Vec<sanguine.raft.LogEntry> = []
+            for i in 1u64..=10u64 {
+                log10.push(make_entry(i, 1u64, "ckpt-entry-$i-payload"))
+            }
+            st.compact_log(log10)?
+            let log11: Vec<sanguine.raft.LogEntry> = log10.clone()
+            log11.push(make_entry(11u64, 1u64, "wal-entry-11-acked"))
+            st.persist_log(log11, 11u64)?
+            let short_floor: u64 = st.synced_wal_len()
+            let wal_p: str = "$dir/raft/groups/g1/wal.bin"
+            assert std.sys.Fs.read(wal_p)?.len() == short_floor
+
+            // 1. Trigger a live reopen that reseals `wal.bin` to the longer 11-entry layout,
+            //    simulating a subsequent meta-store failure (caller keeps `st` and calls `raise_synced_wal_len`).
+            let carried_floor: u64 = short_floor
+            let _ = sanguine.store.Local.open_group_live(dir, 1u64, mut carried_floor)?
+            st.raise_synced_wal_len(carried_floor)
+            let resealed_raw: Vec<u8> = std.sys.Fs.read(wal_p)?
+            assert resealed_raw.len() > short_floor
+            assert st.synced_wal_len() >= resealed_raw.len()
+
+            // 2. Arm sustained bitrot near the end of the 11th synced record (well past `short_floor`).
+            std.sync.Shared.with_mutex<DiskFaultRule, ()>(rule_box, { mut r =>
+                r.bitrot_offset = resealed_raw.len() - 4u64
+                r.remaining_flips = 100u64
+            })
+
+            // Retry with carried floor MUST fail closed (NOT truncate to 10/11 entries!).
+            let retry_floor: u64 = st.synced_wal_len()
+            let retry_res: Result<u64, sanguine.store.Error> = try {
+                let (_, rec_bad) = sanguine.store.Local.open_group_live(dir, 1u64, mut retry_floor)?
+                .Ok(rec_bad.log.len())
+            } catch {
+                err => .Err(err),
+            }
+            assert retry_res.is_err()
+
+            // 3. Heal bitrot: ALL 11 acknowledged entries MUST still be intact!
+            std.sync.Shared.with_mutex<DiskFaultRule, ()>(rule_box, { mut r =>
+                r.remaining_flips = 0u64
+            })
+            let (_, rec_ok) = sanguine.store.Local.open_group_strict(dir, 1u64)?
+            assert rec_ok.log.len() == 11u64
+            assert rec_ok.log == log11
+        }
     }
 }
 
@@ -1437,13 +1502,20 @@ test "DST repro [Wave1-D6]: corrupt admin-offline control files fail closed with
         // Background probe MUST NOT resurrect drives while `jbod_admin_offline.json` is corrupt.
         assert reopened.probe_offline_drives(false) == 0u64
 
-        // Bringing drive 0 online and persisting MUST NOT write synthetic pins for drives 1 & 2.
+        // Bringing drive 0 online and persisting MUST record drives 1 & 2 durably as unknown
+        // so background probes and restarts NEVER resurrect operator-offlined drive 1.
         assert reopened.mark_drive_healthy_if_epoch(0u64, reopened.drives[0u64].state_epoch, true)
-        reopened.persist_admin_offline_state()?
+        reopened.persist_admin_offline_state(.Some(0u64))?
+        assert reopened.probe_offline_drives(false) == 0u64
         let after_restart: sanguine.store.Drives = sanguine.store.Drives.open(
             [d0, d1, d2], 400u64, sanguine.store.DrivesBugs {}, .Some(sdir)
         )
-        assert after_restart.health().drives_healthy == 3u64
+        assert after_restart.drives[0u64].status.is_healthy()
+        assert !after_restart.drives[1u64].status.is_healthy()
+        assert after_restart.drives[1u64].admin_state_unknown && !after_restart.drives[1u64].admin_offline
+        assert !after_restart.drives[2u64].status.is_healthy()
+        assert after_restart.drives[2u64].admin_state_unknown && !after_restart.drives[2u64].admin_offline
+        assert after_restart.probe_offline_drives(false) == 0u64
 
         // Case B (Must-Fix 3): Corrupt per-drive `.sanguine_admin_offline.json` WITH `state_dir` set
         // stays fail-closed on background probe, and bringing online via admin API clears the marker.
@@ -1466,7 +1538,7 @@ test "DST repro [Wave1-D6]: corrupt admin-offline control files fail closed with
 
         // Operator brings drive 1 online + persists -> corrupt marker removed -> restart sees 2/2 healthy.
         assert reopened_b.mark_drive_healthy_if_epoch(1u64, reopened_b.drives[1u64].state_epoch, true)
-        reopened_b.persist_admin_offline_state()?
+        reopened_b.persist_admin_offline_state(.Some(1u64))?
         let reopened_b2: sanguine.store.Drives = sanguine.store.Drives.open(
             [pd0, pd1], 400u64, sanguine.store.DrivesBugs {}, .Some(sdir_b)
         )
@@ -1474,7 +1546,8 @@ test "DST repro [Wave1-D6]: corrupt admin-offline control files fail closed with
     }
 
     // Case C (Must-Fix 2): Transient drive I/O error at boot MUST self-heal via `probe_offline_drives(false)`
-    // once the I/O error clears (never permanently pinned as `admin_offline`).
+    // once the I/O error clears, and transient central-file EIO healed before an admin offline/online
+    // MUST reconcile real pins instead of overwriting them, and unrelated drive EIO MUST NOT fail offline.
     let rule_box: std.sync.Shared<std.sync.Mutex<DiskFaultRule>> =
         std.sync.Shared.new_mutex<DiskFaultRule>(DiskFaultRule.none())
     defer std.sync.Shared.release_mutex<DiskFaultRule>(move rule_box)
@@ -1482,13 +1555,14 @@ test "DST repro [Wave1-D6]: corrupt admin-offline control files fail closed with
         provide { SurgicalFaultDisk(rule_box), std.sys.SimFs } {
             let td0: str = "/jbod_w1_trans_d0"
             let td1: str = "/jbod_w1_trans_d1"
+            let td2: str = "/jbod_w1_trans_d2"
             let tstate: str = "/jbod_w1_trans_state"
             // Inject EIO on drive 1 during boot open.
             std.sync.Shared.with_mutex<DiskFaultRule, ()>(rule_box, { mut r =>
                 r.fail_path_contains = "jbod_w1_trans_d1"
             })
             let pool_t: sanguine.store.Drives = sanguine.store.Drives.open(
-                [td0, td1], 100u64, sanguine.store.DrivesBugs {}, .Some(tstate)
+                [td0.clone(), td1.clone(), td2.clone()], 100u64, sanguine.store.DrivesBugs {}, .Some(tstate.clone())
             )
             assert pool_t.drives[0u64].status.is_healthy()
             assert !pool_t.drives[1u64].status.is_healthy()
@@ -1501,6 +1575,36 @@ test "DST repro [Wave1-D6]: corrupt admin-offline control files fail closed with
             assert pool_t.probe_offline_drives(false) == 1u64
             assert pool_t.drives[1u64].status.is_healthy()
             assert !pool_t.drives[1u64].admin_state_unknown
+
+            // Transient central-file EIO variant: pin drive 1, simulate EIO on `jbod_admin_offline.json`
+            // at boot, clear EIO, then offline drive 2 BEFORE any background probe runs -> drive 1's
+            // real pin MUST be reconciled and preserved!
+            assert pool_t.mark_drive_offline(1u64, 200u64, "real_pin", true)
+            pool_t.persist_admin_offline_state()?
+            std.sync.Shared.with_mutex<DiskFaultRule, ()>(rule_box, { mut r =>
+                r.fail_path_contains = "jbod_admin_offline.json"
+            })
+            let pool_tr: sanguine.store.Drives = sanguine.store.Drives.open(
+                [td0.clone(), td1.clone(), td2.clone()], 300u64, sanguine.store.DrivesBugs {}, .Some(tstate.clone())
+            )
+            assert pool_tr.drives[1u64].admin_state_unknown
+            std.sync.Shared.with_mutex<DiskFaultRule, ()>(rule_box, { mut r =>
+                r.fail_path_contains = ""
+            })
+            assert pool_tr.mark_drive_offline(2u64, 350u64, "second_pin", true)
+            pool_tr.persist_admin_offline_state()?
+            let pool_tr2: sanguine.store.Drives = sanguine.store.Drives.open(
+                [td0.clone(), td1.clone(), td2.clone()], 400u64, sanguine.store.DrivesBugs {}, .Some(tstate.clone())
+            )
+            assert pool_tr2.drives[0u64].status.is_healthy()
+            assert !pool_tr2.drives[1u64].status.is_healthy() && pool_tr2.drives[1u64].admin_offline
+            assert !pool_tr2.drives[2u64].status.is_healthy() && pool_tr2.drives[2u64].admin_offline
+
+            // Should-Fix: EIO on healthy drive 0 MUST NOT fail persisting an offline mark on drive 1.
+            std.sync.Shared.with_mutex<DiskFaultRule, ()>(rule_box, { mut r =>
+                r.fail_path_contains = "jbod_w1_trans_d0"
+            })
+            pool_tr2.persist_admin_offline_state()?
         }
     }
 }

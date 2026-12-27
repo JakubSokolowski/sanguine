@@ -47,6 +47,12 @@ priv struct PersistedAdminOfflineEntry {
 @derive(std.Json, Eq, Show)
 priv struct PersistedAdminOfflineFile {
     pub entries: Vec<PersistedAdminOfflineEntry> = [],
+    pub unknown_entries: Vec<PersistedAdminOfflineEntry> = [],
+}
+
+priv struct LoadedAdminOfflineMaps {
+    admin: Map<str, PersistedAdminOfflineEntry>,
+    unknown: Map<str, PersistedAdminOfflineEntry>,
 }
 
 priv fn admin_offline_state_path(state_dir: str) -> str {
@@ -59,7 +65,7 @@ priv fn drive_admin_offline_marker_path(root_dir: str) -> str {
 
 priv fn load_persisted_admin_offline_map(
     state_dir: Option<str>,
-) -> Loaded<Map<str, PersistedAdminOfflineEntry>> needs { std.sys.Fs } {
+) -> Loaded<LoadedAdminOfflineMaps> needs { std.sys.Fs } {
     let .Some(sdir) = state_dir else {
         return .Absent
     }
@@ -101,13 +107,19 @@ priv fn load_persisted_admin_offline_map(
         }
         match move parsed_res {
             .Ok(f) => {
-                let out: Map<str, PersistedAdminOfflineEntry> = Map.new()
+                let admin: Map<str, PersistedAdminOfflineEntry> = Map.new()
                 for ent in f.entries {
                     let norm: str = std.path.normalize(ent.root_dir)
-                    out.insert(norm, ent.clone())
-                    out.insert(ent.root_dir.clone(), ent.clone())
+                    admin.insert(norm, ent.clone())
+                    admin.insert(ent.root_dir.clone(), ent.clone())
                 }
-                return .Present(move out)
+                let unknown: Map<str, PersistedAdminOfflineEntry> = Map.new()
+                for ent in f.unknown_entries {
+                    let norm: str = std.path.normalize(ent.root_dir)
+                    unknown.insert(norm, ent.clone())
+                    unknown.insert(ent.root_dir.clone(), ent.clone())
+                }
+                return .Present(LoadedAdminOfflineMaps { admin: move admin, unknown: move unknown })
             },
             .Err(err) => {
                 last_err = err
@@ -206,12 +218,15 @@ pub fn Drives.open(
     bugs: DrivesBugs = DrivesBugs {},
     state_dir: Option<str> = .None,
 ) -> Drives needs { std.sys.Fs } {
-    let (persisted_admin, central_admin_err): (Map<str, PersistedAdminOfflineEntry>, Option<str>) =
-        match move load_persisted_admin_offline_map(state_dir) {
-            .Present(m) => (move m, .None),
-            .Absent => (Map.new(), .None),
-            .Unreadable(err) => (Map.new(), .Some("$err")),
-        }
+    let (persisted_admin, persisted_unknown, central_admin_err): (
+        Map<str, PersistedAdminOfflineEntry>,
+        Map<str, PersistedAdminOfflineEntry>,
+        Option<str>,
+    ) = match move load_persisted_admin_offline_map(state_dir) {
+        .Present(maps) => (move maps.admin, move maps.unknown, .None),
+        .Absent => (Map.new(), Map.new(), .None),
+        .Unreadable(err) => (Map.new(), Map.new(), .Some("$err")),
+    }
     let drives: Vec<DriveInfo> = Vec.with_capacity<DriveInfo>(data_dirs.len())
     let seen_roots: Set<str> = Set.new()
     let seen_blobs: Set<str> = Set.new()
@@ -277,6 +292,10 @@ pub fn Drives.open(
             .Some(e) => .Some(e),
             .None => persisted_admin.lookup(norm_root),
         }
+        let saved_unknown: Option<PersistedAdminOfflineEntry> = match persisted_unknown.lookup(root) {
+            .Some(e) => .Some(e),
+            .None => persisted_unknown.lookup(norm_root),
+        }
         let marker_loaded: Loaded<PersistedAdminOfflineEntry> = match move saved_admin {
             .Some(e) => .Present(move e),
             .None => load_drive_admin_offline_marker(root),
@@ -308,7 +327,20 @@ pub fn Drives.open(
                 })
             },
             .Absent => {
-                if central_admin_err is .Some(cerr) {
+                if saved_unknown is .Some(unk) {
+                    // Durably recorded unknown admin state from an earlier corrupt control file:
+                    // stay offline until an operator explicitly brings this drive online or offline.
+                    total_faults += 1u64
+                    drives.push(DriveInfo {
+                        index: idx,
+                        root_dir: root,
+                        blobs_dir: bdir,
+                        status: .Offline { since_ns: unk.since_ns, reason: unk.reason },
+                        error_count: 1u64,
+                        admin_offline: false,
+                        admin_state_unknown: true,
+                    })
+                } else if central_admin_err is .Some(cerr) {
                     // Fail closed: central `jbod_admin_offline.json` is unreadable, so we
                     // cannot prove this drive was NOT operator-offlined, yet we do NOT
                     // mark `admin_offline: true` so synthetic pins are never persisted.
@@ -352,10 +384,18 @@ pub fn Drives.open(
     Drives { drives, total_faults, bugs, state_dir: state_dir.clone() }
 }
 
-// Durably persists the current set of `admin_offline` drives using atomic temp-file + `F_FULLFSYNC`/`fsync`
-// + rename + directory `fsync` so operator offline marks survive `kill` and `power_loss` restarts.
-pub fn Drives.persist_admin_offline_state(pool: Drives) needs { std.sys.Fs } fails { Error } {
+// Durably persists the current set of `admin_offline` and `admin_state_unknown` drives using
+// atomic temp-file + `F_FULLFSYNC`/`fsync` + rename + directory `fsync`. Reconciles any still-
+// unknown drives against disk first so an admin action after a transient boot read failure never
+// overwrites valid pins, and records unresolved unknown drives durably in `unknown_entries` so
+// background probes never resurrect them after another drive is brought online.
+pub fn Drives.persist_admin_offline_state(
+    mut pool: Drives,
+    clear_marker_drive: Option<u64> = .None,
+) needs { std.sys.Fs } fails { Error } {
+    pool.reconcile_unknown_admin_state()
     let entries: Vec<PersistedAdminOfflineEntry> = []
+    let unknown_entries: Vec<PersistedAdminOfflineEntry> = []
     for d in pool.drives {
         if d.admin_offline {
             let (since_ns, reason): (u64, str) = match d.status {
@@ -367,21 +407,57 @@ pub fn Drives.persist_admin_offline_state(pool: Drives) needs { std.sys.Fs } fai
                 since_ns,
                 reason,
             })
+        } else if d.admin_state_unknown {
+            let (since_ns, reason): (u64, str) = match d.status {
+                .Offline { since_ns, reason } => (since_ns, reason.clone()),
+                .Healthy => (0u64, "unreadable_admin_offline_state"),
+            }
+            unknown_entries.push(PersistedAdminOfflineEntry {
+                root_dir: d.root_dir.clone(),
+                since_ns,
+                reason,
+            })
         }
     }
     if pool.state_dir is .Some(sdir) {
         make_dir_durable(sdir)?
-        let encoded: str = std.json.encode<PersistedAdminOfflineFile>(PersistedAdminOfflineFile { entries })
+        let encoded: str = std.json.encode<PersistedAdminOfflineFile>(PersistedAdminOfflineFile {
+            entries,
+            unknown_entries,
+        })
         write_durable_stable(admin_offline_state_path(sdir), std.bytes.of_str(encoded).view_of())?
-        // Also clear any stale or corrupt per-drive `.sanguine_admin_offline.json` markers on
-        // healthy drives so bringing a drive online via the admin API clears corrupt markers too.
+        // Clean up any stale/corrupt per-drive `.sanguine_admin_offline.json` marker on healthy
+        // drives. Only propagate errors for `clear_marker_drive` (the specific drive being brought
+        // online); unrelated healthy drives are cleaned best-effort so an EIO on drive 2 cannot
+        // fail an offline request for drive 1.
         for d in pool.drives {
             if d.status.is_healthy() && !d.admin_offline && !d.admin_state_unknown {
                 let p: str = drive_admin_offline_marker_path(d.root_dir)
-                let exists: bool = try { std.sys.Fs.exists(p)? } catch { err => fail .Io(err) }
-                if exists {
-                    try { std.sys.Fs.remove(p)? } catch { err => fail .Io(err) }
-                    sync_dir(d.root_dir)?
+                let strict_clear: bool = clear_marker_drive == .Some(d.index)
+                if strict_clear {
+                    let exists: bool = try { std.sys.Fs.exists(p)? } catch { err => fail .Io(err) }
+                    if exists {
+                        try { std.sys.Fs.remove(p)? } catch { err => fail .Io(err) }
+                        sync_dir(d.root_dir)?
+                    }
+                } else {
+                    let _ = try {
+                        if std.sys.Fs.exists(p)? {
+                            std.sys.Fs.remove(p)?
+                            let _ = try {
+                                sync_dir(d.root_dir)?
+                                true
+                            } catch {
+                                err => {
+                                    let _ = err
+                                    false
+                                },
+                            }
+                        }
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
                 }
             }
         }
@@ -422,18 +498,23 @@ pub fn Drives.has_unknown_admin_state(pool: Drives) -> bool {
 // Re-reads persisted admin-offline control files for any drive currently in `admin_state_unknown`.
 // - If the control file is still unreadable, the drive remains fail-closed (`admin_state_unknown`).
 // - If the control file confirms the drive was operator-offlined, transitions to `admin_offline: true`.
-// - If the control file is readable and does NOT list the drive, clears `admin_state_unknown` so
-//   ordinary background probing can self-heal transient boot I/O errors.
+// - If the control file durably lists the drive in `unknown_entries`, it stays `admin_state_unknown`
+//   until an operator explicitly acts on it.
+// - If the control file is readable and does NOT list the drive (nor any corrupt per-drive marker),
+//   clears `admin_state_unknown` so ordinary background probing self-heals transient boot I/O errors.
 priv fn Drives.reconcile_unknown_admin_state(mut pool: Drives) needs { std.sys.Fs } {
     if !pool.has_unknown_admin_state() {
         return
     }
-    let (central_ok, persisted_admin): (bool, Map<str, PersistedAdminOfflineEntry>) =
-        match move load_persisted_admin_offline_map(pool.state_dir) {
-            .Present(m) => (true, move m),
-            .Absent => (true, Map.new()),
-            .Unreadable(_) => (false, Map.new()),
-        }
+    let (central_ok, persisted_admin, persisted_unknown): (
+        bool,
+        Map<str, PersistedAdminOfflineEntry>,
+        Map<str, PersistedAdminOfflineEntry>,
+    ) = match move load_persisted_admin_offline_map(pool.state_dir) {
+        .Present(maps) => (true, move maps.admin, move maps.unknown),
+        .Absent => (true, Map.new(), Map.new()),
+        .Unreadable(_) => (false, Map.new(), Map.new()),
+    }
     if !central_ok {
         return
     }
@@ -451,6 +532,14 @@ priv fn Drives.reconcile_unknown_admin_state(mut pool: Drives) needs { std.sys.F
             pool.drives[i].admin_offline = true
             pool.drives[i].admin_state_unknown = false
             pool.drives[i].status = .Offline { since_ns: adm.since_ns, reason: adm.reason }
+            continue
+        }
+        let saved_unk: Option<PersistedAdminOfflineEntry> = match persisted_unknown.lookup(root) {
+            .Some(e) => .Some(e),
+            .None => persisted_unknown.lookup(norm_root),
+        }
+        if saved_unk is .Some(_) {
+            // Durably recorded unknown state: stay offline until operator explicitly acts.
             continue
         }
         match load_drive_admin_offline_marker(root) {

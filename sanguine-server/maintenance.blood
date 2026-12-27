@@ -462,12 +462,48 @@ priv fn sleep_cancel_aware(
 priv struct CollectedMaintState {
     all_snaps_ok: bool,
     all_caught_up: bool,
+    ranges_cover_full_space: bool,
     sum_applied_index: u64,
     // Fence of the very state each group's `refs` were read from.
     fences: Map<u64, u64>,
     refs: Vec<str>,
     ec_manifests: Vec<sanguine.erasure.ShardManifest>,
     due_notifications_by_group: Vec<(u64, Vec<sanguine.s3.NotificationEvent>)>,
+}
+
+// Verifies that the collected shard ranges completely tile `[0, u64::MAX]` without gaps.
+// Prevents GC from ever sweeping live blobs belonging to an unopened/missing shard group.
+priv fn ranges_tile_full_hash_space(ranges: Vec<(u64, u64)>) -> bool {
+    if ranges.is_empty() {
+        return false
+    }
+    let sorted: Vec<(u64, u64)> = ranges.clone()
+    sorted.sort_by({ a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    })
+    if sorted[0u64].0 != 0u64 {
+        return false
+    }
+    let covered_end: u64 = sorted[0u64].1
+    if sorted[0u64].0 > covered_end {
+        return false
+    }
+    for i in 1u64..sorted.len() {
+        let (sh, eh): (u64, u64) = sorted[i]
+        if sh > eh {
+            return false
+        }
+        if covered_end == std.u64.MAX {
+            return true
+        }
+        if sh > covered_end + 1u64 {
+            return false
+        }
+        if eh > covered_end {
+            covered_end = eh
+        }
+    }
+    covered_end == std.u64.MAX
 }
 
 priv fn collect_maintenance_snapshots(
@@ -485,6 +521,8 @@ priv fn collect_maintenance_snapshots(
     let refs: Vec<str> = []
     let ec_manifests: Vec<sanguine.erasure.ShardManifest> = []
     let due_notifications_by_group: Vec<(u64, Vec<sanguine.s3.NotificationEvent>)> = []
+    let observed_ranges: Vec<(u64, u64)> = []
+    let all_have_ranges: bool = true
 
     for gid in gids {
         let msnap_opt: Option<MaintenanceSnapshot> =
@@ -522,6 +560,16 @@ priv fn collect_maintenance_snapshots(
         }
         sum_applied_index += msnap.applied_index
         fences.insert(gid, msnap.gc_fence)
+        match msnap.owned_range {
+            .Some(rng) => observed_ranges.push(rng),
+            .None => {
+                if gids.len() == 1u64 && gid == 0u64 {
+                    observed_ranges.push((0u64, std.u64.MAX))
+                } else {
+                    all_have_ranges = false
+                }
+            },
+        }
 
         for d in msnap.referenced_digests {
             if union_ref_set.insert(d.clone()) {
@@ -536,9 +584,14 @@ priv fn collect_maintenance_snapshots(
         }
     }
 
+    let ranges_cover_full_space: bool = all_snaps_ok
+        && all_have_ranges
+        && ranges_tile_full_hash_space(observed_ranges)
+
     CollectedMaintState {
         all_snaps_ok,
         all_caught_up,
+        ranges_cover_full_space,
         sum_applied_index,
         fences: move fences,
         refs: move refs,
@@ -648,6 +701,8 @@ priv fn heal_local_ec_shards(
     cur_meta: NodeMeta,
     ec_manifests: Vec<sanguine.erasure.ShardManifest>,
     mut ec_cursor: u64,
+    mut ec_scrub_cursor: u64,
+    scrub_now: bool,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let ec_len: u64 = ec_manifests.len()
     if ec_len == 0u64 || is_shutdown(h.shutdown) {
@@ -719,6 +774,38 @@ priv fn heal_local_ec_shards(
         }
     }
     ec_cursor = (ec_cursor + ec_budget) % ec_len
+
+    // Budgeted bit-rot scrubber: verify 1 local EC shard per scrub interval (SHA-256 + CRC32C)
+    // so silent platter bitrot in parity/data shards is detected and healed without contending
+    // with foreground GET/PUT throughput.
+    if scrub_now && !is_shutdown(h.shutdown) && my_pos < active_voters.len() {
+        let sm: sanguine.erasure.ShardManifest = ec_manifests[ec_scrub_cursor % ec_len]
+        ec_scrub_cursor = (ec_scrub_cursor + 1u64) % ec_len
+        let total_sh: u64 = sm.total_shards()
+        if total_sh > 0u64 {
+            let my_sh_idx: u64 = my_pos % total_sh
+            let my_digest: str = sm.shard_digests[my_sh_idx]
+            if !pack_has_verified_blob_on_node(h.pack, cur_meta.blobs_dir, my_digest) {
+                let t_now: u64 = std.sys.Clock.now()
+                if pin_write_digest(h.pins, my_digest, t_now) {
+                    let healed: bool = heal_ec_shard_local(
+                        h.pack,
+                        cur_meta.blobs_dir,
+                        ordered_peers,
+                        cur_meta.creds.secret_key,
+                        sm,
+                        my_sh_idx,
+                        h.shutdown,
+                        h.peer_pool,
+                    )
+                    unpin_write_digest(h.pins, my_digest, std.sys.Clock.now())
+                    if healed {
+                        ec_healed_now += 1u64
+                    }
+                }
+            }
+        }
+    }
     if ec_healed_now > 0u64 {
         h.obs.ec_shards_repaired.add(ec_healed_now)
         h.obs.blobs_repaired.add(ec_healed_now)
@@ -734,6 +821,8 @@ priv fn repair_local_blobs_pull(
     cur_meta: NodeMeta,
     rep_refs: Vec<str>,
     mut pull_cursor: u64,
+    mut rep_scrub_cursor: u64,
+    scrub_now: bool,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let rep_len: u64 = rep_refs.len()
     if rep_len == 0u64 || cur_meta.peers.is_empty() || is_shutdown(h.shutdown) {
@@ -763,6 +852,26 @@ priv fn repair_local_blobs_pull(
         }
     }
     pull_cursor = (pull_cursor + pull_budget) % rep_len
+
+    // Budgeted bit-rot scrubber for replicated blobs: verify 1 blob per scrub interval.
+    if scrub_now && !is_shutdown(h.shutdown) {
+        let s_idx: u64 = rep_scrub_cursor % rep_len
+        rep_scrub_cursor = (rep_scrub_cursor + 1u64) % rep_len
+        let digest: str = rep_refs[s_idx]
+        if !pack_has_verified_blob_on_node(h.pack, cur_meta.blobs_dir, digest) {
+            let t_now: u64 = std.sys.Clock.now()
+            if pin_write_digest(h.pins, digest, t_now) {
+                let fetch_ok: bool = match fetch_blob_with_read_repair(h.pack, cur_meta.blobs_dir, cur_meta.peers, cur_meta.creds.secret_key, digest, h.shutdown, h.peer_pool) {
+                    .Ok(_) => true,
+                    .Err(_) => false,
+                }
+                unpin_write_digest(h.pins, digest, std.sys.Clock.now())
+                if fetch_ok {
+                    repaired_now += 1u64
+                }
+            }
+        }
+    }
     if repaired_now > 0u64 {
         h.obs.blobs_repaired.add(repaired_now)
         std.sync.Shared.with_mutex<BgStats, ()>(h.bg_stats, { mut bs =>
@@ -909,7 +1018,7 @@ priv fn run_local_blob_gc(
         bs.live_blob_count = ref_len
     })
 
-    if !state.all_caught_up || is_shutdown(h.shutdown) {
+    if !state.all_caught_up || !state.ranges_cover_full_space || is_shutdown(h.shutdown) {
         return false
     }
     let live_set: Set<str> = Set.new()
@@ -996,6 +1105,8 @@ priv fn run_maintenance_loop(
     let pull_cursor: u64 = 0u64
     let push_cursor: u64 = 0u64
     let ec_cursor: u64 = 0u64
+    let ec_scrub_cursor: u64 = 0u64
+    let rep_scrub_cursor: u64 = 0u64
     let cycle: u64 = 0u64
 
     while !is_shutdown(h.shutdown) {
@@ -1045,7 +1156,7 @@ priv fn run_maintenance_loop(
                 let _ = ec_shard_set.insert(sd.clone())
             }
         }
-        heal_local_ec_shards(h, cur_meta, state.ec_manifests, mut ec_cursor)
+        heal_local_ec_shards(h, cur_meta, state.ec_manifests, mut ec_cursor, mut ec_scrub_cursor, cycle % 4u64 == 0u64)
 
         let rep_refs: Vec<str> = []
         for d in state.refs {
@@ -1053,7 +1164,7 @@ priv fn run_maintenance_loop(
                 rep_refs.push(d.clone())
             }
         }
-        repair_local_blobs_pull(h, cur_meta, rep_refs, mut pull_cursor)
+        repair_local_blobs_pull(h, cur_meta, rep_refs, mut pull_cursor, mut rep_scrub_cursor, cycle % 4u64 == 2u64)
         push_missing_blobs_to_peers(h, cur_meta, rep_refs, mut push_cursor)
         for gid in state.fences.keys_view() {
             gate.observe(gid, state.fences.lookup(gid) ?? 0u64, std.sys.Clock.now())

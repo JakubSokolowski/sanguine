@@ -615,6 +615,7 @@ pub fn Local.read_group_slot(
     let wal_exists: bool = try { std.sys.Fs.exists(wal_p)? } catch { err => fail .Io(err) }
     let wal_records: u64 = 0u64
     let wal_initialized: bool = false
+    let synced_wal_len: u64 = 0u64
     if wal_exists {
         let base_log: Vec<sanguine.raft.LogEntry> = log.clone()
         let raw_wal: Vec<u8> = try { std.sys.Fs.read(wal_p)? } catch { err => fail .Io(err) }
@@ -657,35 +658,39 @@ pub fn Local.read_group_slot(
         match status {
             .Clean => {
                 wal_initialized = raw_wal.len() >= SEGMENT_HDR_LEN
+                synced_wal_len = raw_wal.len()
             },
             .StaleHeader => {
-                if policy != .BootConfirmed || !confirmed_persistent {
+                if !confirmed_persistent {
                     fail .CorruptLog
                 }
-                let (reinit, _): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), 0u64, MAGIC_WAL_HDR, checkpoint_seq, policy)?
+                // Header magic + 64-bit CRC are valid for an older `checkpoint_seq`, and the
+                // newer CRC-verified checkpoint already contains the full log: reinit cleanly
+                // so a mid-compaction EIO/ENOSPC heals on live reopen instead of wedging.
+                synced_wal_len = reinit_stale_wal_header(wal_p, checkpoint_seq)?
                 wal_initialized = true
-                if reinit {
-                    wal_records = 0u64
-                }
+                wal_records = 0u64
             },
             .TruncatedTail => {
-                if policy != .BootConfirmed || !confirmed_persistent {
+                if !confirmed_persistent {
                     fail .CorruptLog
                 }
-                let (reinit, _): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), valid_end, MAGIC_WAL_HDR, checkpoint_seq, policy)?
+                let (reinit, new_end): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), valid_end, MAGIC_WAL_HDR, checkpoint_seq, policy)?
                 wal_initialized = true
+                synced_wal_len = new_end
                 if reinit {
                     wal_records = 0u64
                 }
             },
             .CorruptHeader => {
-                // When `policy` is `.Never` or reads disagreed, fail closed without
+                // When `policy` is not `.BootConfirmed` or reads disagreed, fail closed without
                 // mutating `wal.bin` so transient read-path bitrot heals without data loss.
                 if policy != .BootConfirmed || !confirmed_persistent {
                     fail .CorruptLog
                 }
-                let (reinit, _): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), 0u64, MAGIC_WAL_HDR, checkpoint_seq, policy)?
+                let (reinit, new_end): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), 0u64, MAGIC_WAL_HDR, checkpoint_seq, policy)?
                 wal_initialized = true
+                synced_wal_len = new_end
                 if reinit {
                     wal_records = 0u64
                 }
@@ -694,18 +699,20 @@ pub fn Local.read_group_slot(
                 if policy != .BootConfirmed || !confirmed_persistent {
                     fail .CorruptLog
                 }
-                let (reinit, _): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), valid_end, MAGIC_WAL_HDR, checkpoint_seq, policy)?
+                let (reinit, new_end): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), valid_end, MAGIC_WAL_HDR, checkpoint_seq, policy)?
                 wal_initialized = true
+                synced_wal_len = new_end
                 if reinit {
                     wal_records = 0u64
                 }
             },
             .CorruptRecordAtTail => {
-                if policy != .BootConfirmed || !confirmed_persistent {
+                if !confirmed_persistent {
                     fail .CorruptLog
                 }
-                let (reinit, _): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), valid_end, MAGIC_WAL_HDR, checkpoint_seq, policy)?
+                let (reinit, new_end): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), valid_end, MAGIC_WAL_HDR, checkpoint_seq, policy)?
                 wal_initialized = true
+                synced_wal_len = new_end
                 if reinit {
                     wal_records = 0u64
                 }
@@ -722,6 +729,7 @@ pub fn Local.read_group_slot(
         wal_records,
         wal_initialized,
         wal_dirty_after_error: false,
+        synced_wal_len,
         snapshot_index,
         snapshot: snapshot_opt.clone(),
         persisted_last_index,
@@ -765,6 +773,37 @@ priv fn Local.reseal(mut s: Local, rec: RecoveredRaftState) needs { std.sys.Fs }
     }
     write_durable_stable(wal_path(s.raft_dir), frames.view_of())?
     s.wal_records = 1u64 + rec.log.len()
+    s.synced_wal_len = frames.len()
+}
+
+// Live-server group reopen (`try_reopen`): preserves every previously fsync-acknowledged byte
+// (`KeepAtLeast(min_synced_wal_len)`), while still allowing recovery to trim a torn,
+// never-acknowledged append tail past `min_synced_wal_len` and reinit a superseded `.StaleHeader`.
+pub fn Local.open_group_live(
+    data_dir: str,
+    group_id: u64,
+    min_synced_wal_len: u64,
+) -> (Local, RecoveredRaftState) needs { std.sys.Fs } fails { Error } {
+    let policy: TruncationPolicy = if min_synced_wal_len >= SEGMENT_HDR_LEN {
+        .KeepAtLeast(min_synced_wal_len)
+    } else {
+        .Never
+    }
+    let last_err: Error = .CorruptLog
+    for slot in 0u8..3u8 {
+        let res: Result<(Local, RecoveredRaftState), Error> = try {
+            .Ok(Local.open_group_slot_with_repair(data_dir, group_id, slot, policy)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move res {
+            .Ok((st, rec)) => return (move st, move rec),
+            .Err(.CorruptHardState) => { last_err = .CorruptHardState },
+            .Err(.CorruptLog) => { last_err = .CorruptLog },
+            .Err(other) => fail other,
+        }
+    }
+    fail last_err
 }
 
 // Strict non-destructive group reopen for live running servers (`try_reopen`, dynamic child spawn):
@@ -842,6 +881,7 @@ pub fn Local.compact_log_with_snapshot(
     s.wal_records = 0u64
     s.wal_initialized = true
     s.wal_dirty_after_error = false
+    s.synced_wal_len = SEGMENT_HDR_LEN
     s.snapshot_index = new_base
     s.snapshot = snap_opt.clone()
     s.persisted_last_index = new_base + log.len()
@@ -889,6 +929,7 @@ pub fn Local.persist_log_with_fd(
         let hdr: Vec<u8> = encode_segment_header(MAGIC_WAL_HDR, s.checkpoint_seq)
         write_durable_stable(wal_p, hdr.view_of())?
         s.wal_initialized = true
+        s.synced_wal_len = SEGMENT_HDR_LEN
     }
 
     let min_idx: u64 = s.snapshot_index + 1u64
@@ -946,6 +987,7 @@ pub fn Local.persist_log_with_fd(
     }
 
     s.wal_records += added_records
+    s.synced_wal_len += frames.len()
     s.persisted_last_index = log_last_idx
 }
 

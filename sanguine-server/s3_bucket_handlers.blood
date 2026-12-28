@@ -108,6 +108,35 @@ priv fn maybe_attach_live_cors_headers(
     resp
 }
 
+priv fn sync_authoritative_bucket_config_to_data_shards(
+    h: RaftHandle,
+    meta: StaticNodeMeta,
+    bucket: str,
+    create_if_missing: bool,
+) -> Result<(), sanguine.s3.Error> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if h.shard_map().shards.len() <= 1u64 {
+        return .Ok(())
+    }
+    let cfg_rep: S3ReadOutcome = h.read_linearizable(.GetBucketConfig { bucket: bucket.clone() })
+    match move cfg_rep {
+        .BucketConfig(cfg) => {
+            let sync_cmd: sanguine.s3.Command = .RestoreBucketConfig {
+                bucket: bucket.clone(),
+                config: cfg.clone(),
+                expected_range: .Unpinned,
+                create_if_missing,
+            }
+            // When `create_if_missing` is `false` (config update), pass `allow_already_owned = false`
+            // so a `.NoSuchBucket` on a data shard re-verifies Group 0 before ever recreating.
+            sync_bucket_cmd_to_data_shards(h, meta, bucket, sync_cmd, create_if_missing)
+        },
+        // Bucket was concurrently deleted on Group 0 right after our write; do NOT resurrect it.
+        .S3Err(.NoSuchBucket) => .Ok(()),
+        .S3Err(err) => .Err(err),
+        _ => .Err(.ServiceUnavailable),
+    }
+}
+
 priv fn propose_bucket_config_and_sync(
     h: RaftHandle,
     meta: StaticNodeMeta,
@@ -124,7 +153,11 @@ priv fn propose_bucket_config_and_sync(
     let pinned_g0_cmd: sanguine.s3.Command = with_bucket_cmd_expected_range(cmd, g0_range)
     match h.propose(move pinned_g0_cmd) {
         .Applied(.Ok(_)) => {
-            if sync_bucket_cmd_to_data_shards(h, meta, ctx.bucket, cmd, false) is .Err(err) {
+            // Sync the authoritative versioned BucketConfigSnapshot (with Group 0's Raft
+            // log index as `config_revision`) with `create_if_missing = false` so concurrent
+            // updates cannot overwrite a newer policy/ACL/versioning on data shards, and a
+            // missing bucket on a data shard re-verifies Group 0 before recreating.
+            if sync_authoritative_bucket_config_to_data_shards(h, meta, ctx.bucket, false) is .Err(err) {
                 return s3_err_response(err, ctx.resource, ctx.req_id)
             }
             if no_content_ok {
@@ -460,7 +493,7 @@ priv fn handle_bucket_put(
     }
     match h.propose(cmd.clone()) {
         .Applied(.Ok(_)) => {
-            if sync_bucket_cmd_to_data_shards(h, meta, ctx.bucket, cmd, true) is .Err(err) {
+            if sync_authoritative_bucket_config_to_data_shards(h, meta, ctx.bucket, true) is .Err(err) {
                 return s3_err_response(err, ctx.resource, ctx.req_id)
             }
             http.Response.empty(200u16)
@@ -468,8 +501,9 @@ priv fn handle_bucket_put(
                 .with_header("x-amz-request-id", ctx.req_id)
         },
         .Applied(.Err(.BucketAlreadyOwnedByYou)) => {
-            // Repair any data shard that missed an earlier CreateBucket (e.g. boot election race).
-            if sync_bucket_cmd_to_data_shards(h, meta, ctx.bucket, cmd, true) is .Err(err) {
+            // Repair any data shard that missed an earlier CreateBucket (e.g. boot election race),
+            // using Group 0's authoritative versioned BucketConfigSnapshot.
+            if sync_authoritative_bucket_config_to_data_shards(h, meta, ctx.bucket, true) is .Err(err) {
                 return s3_err_response(err, ctx.resource, ctx.req_id)
             }
             s3_err_response(.BucketAlreadyOwnedByYou, ctx.resource, ctx.req_id)
@@ -516,32 +550,65 @@ priv fn restore_deleted_bucket_shards(
     }
     let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
     defer { wf.close() }
-    let all_ok: bool = true
-    let restore_cmd: sanguine.s3.Command = .RestoreBucketConfig {
-        bucket: bucket.clone(),
-        config: cfg.clone(),
-    }
-    for prev_gid in targets {
-        let restored: bool = for attempt in 0u64..15u64 {
-            if is_shutdown(h.shutdown) {
-                break false
-            }
-            match shard_propose_cmd(h, meta, prev_gid, restore_cmd) {
-                .AppliedOk => break true,
-                _ => {
-                    if attempt + 1u64 < 15u64 {
-                        let _ = wf.wait_timeout(100_000_000u64)
-                    }
-                },
-            }
-        } else {
-            false
+    let restored_set: Set<u64> = Set.new()
+    for pass in 0u64..12u64 {
+        if is_shutdown(h.shutdown) {
+            break
         }
-        if !restored {
-            all_ok = false
+        let cur_sm: sanguine.raft.ShardMap = h.shard_map()
+        let cur_ep: u64 = cur_sm.epoch
+        if cur_ep != ep_before {
+            for gid in cur_sm.group_ids() {
+                if gid != 0u64 && !targets.contains(gid) {
+                    targets.push(gid)
+                }
+            }
+        }
+        let saw_split: bool = false
+        for prev_gid in targets {
+            if restored_set.contains(prev_gid) {
+                continue
+            }
+            let pin: sanguine.s3.RangePin = find_shard_range(cur_sm, prev_gid)
+            let restore_cmd: sanguine.s3.Command = .RestoreBucketConfig {
+                bucket: bucket.clone(),
+                config: cfg.clone(),
+                expected_range: pin,
+                create_if_missing: true,
+            }
+            let restored: bool = for attempt in 0u64..15u64 {
+                if is_shutdown(h.shutdown) {
+                    break false
+                }
+                match shard_propose_cmd(h, meta, prev_gid, restore_cmd) {
+                    .AppliedOk => break true,
+                    .EpochMismatch { .. } => {
+                        saw_split = true
+                        break false
+                    },
+                    _ => {
+                        if attempt + 1u64 < 15u64 {
+                            let _ = wf.wait_timeout(100_000_000u64)
+                        }
+                    },
+                }
+            } else {
+                false
+            }
+            if restored {
+                let _ = restored_set.insert(prev_gid)
+            } else if saw_split {
+                break
+            }
+        }
+        if !saw_split && h.shard_map_epoch() == cur_ep {
+            return restored_set.len() == targets.len()
+        }
+        if h.shard_map_epoch() == cur_ep && pass + 1u64 < 12u64 {
+            let _ = wf.wait_timeout(100_000_000u64)
         }
     }
-    all_ok
+    restored_set.len() == targets.len()
 }
 
 priv fn try_bucket_delete_once(

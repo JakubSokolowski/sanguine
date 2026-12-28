@@ -1335,9 +1335,9 @@ test "DST repro [Wave1-D1c]: failed reopen retry carries resealed WAL floor forw
             assert resealed_raw.len() > short_floor
             assert st.synced_wal_len() >= resealed_raw.len()
 
-            // 2. Arm sustained bitrot near the end of the 11th synced record (well past `short_floor`).
+            // 2. Arm sustained bitrot inside the 11-entry resealed batch strictly past `short_floor`.
             std.sync.Shared.with_mutex<DiskFaultRule, ()>(rule_box, { mut r =>
-                r.bitrot_offset = resealed_raw.len() - 4u64
+                r.bitrot_offset = short_floor + 16u64
                 r.remaining_flips = 100u64
             })
 
@@ -1394,7 +1394,8 @@ test "DST repro [Wave1-D1c]: failed reopen retry carries resealed WAL floor forw
             std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
             if !ok {
                 let raw: Vec<u8> = std.sys.Fs.read(p)?
-                raw[raw.len() - 1u64] = raw[raw.len() - 1u64] ^ 0x40u8
+                let flip_off: u64 = if raw.len() > floor { floor + 16u64 } else { 4096u64 + 16u64 }
+                raw[flip_off] = raw[flip_off] ^ 0x40u8
                 std.sys.Fs.write(p, raw)?
                 let n: u64 = try {
                     let (_, r) = sanguine.store.Local.open_group_live(dir, 1u64, mut floor)?
@@ -1975,5 +1976,328 @@ test "DST repro [#4/#60-safety]: non-tail WAL corruption fails closed while reor
         assert leg_rec.log == [leg_e1, leg_e2]
         assert std.sys.Fs.read(leg_wal_p)?.len() % 4096u64 == 0u64
         assert leg_st.synced_wal_len() % 4096u64 == 0u64
+    }
+}
+
+// MF1 + SF1 + SF2 + SF3 + SF4 comprehensive DST guard:
+// - MF1: Post-reseal bit-flip in ANY entry 1..5 AND sustained read-only bitrot fail closed
+//   even under `.BootConfirmed` (`WAL_REC_SEAL_FLOOR`), never silently wiping the log; genuine
+//   torn tails past `sealed_floor` still recover 5/5.
+// - SF1: `checkpoint.{bin,bak,bak2}` carry `MAGIC_CKPT_V3` ("SCK3") before/after compaction and
+//   after legacy upgrade so old binaries fail closed on downgrade instead of wiping `wal.bin`.
+// - SF2: Bit-flip inside dead zero-fill bytes of `WAL_REC_PAD` does NOT wedge boot.
+// - SF3: Adversarial entry payload containing a valid `SREC` frame inside a power-loss reordered
+//   multi-page un-fsynced batch still classifies as a torn tail (not mid-file corruption).
+// - SF4: Covers unaligned-append compaction guard, repair re-pad, empty-WAL reseal, WAL_MAX_BYTES
+//   auto-compaction, batch index-gap & trailing-bytes rejection, `< SEGMENT_HDR_LEN` refusal, and
+//   `records += op_count` accounting.
+test "DST repro [#4/#60-hardening]: post-reseal seal floor, downgrade magic, pad resilience, SF3 and SF4 guards" {
+    // --- MF1: post-reseal bit-flip across all 5 entries + sustained read-only bitrot ---
+    let rule: DiskFaultRule = DiskFaultRule.none()
+    rule.bitrot_suffix = "wal.bin"
+    let rule_box: std.sync.Shared<std.sync.Mutex<DiskFaultRule>> =
+        std.sync.Shared.new_mutex<DiskFaultRule>(move rule)
+    defer std.sync.Shared.release_mutex<DiskFaultRule>(move rule_box)
+
+    provide { std.sim.SimDisk() } {
+        provide { SurgicalFaultDisk(rule_box), std.sys.SimFs } {
+            let dir: str = "/data_mf1_reseal"
+            let wal_p: str = "$dir/raft/wal.bin"
+            let (st, _) = sanguine.store.Local.open_group(dir, 0u64)?
+            let log5: Vec<sanguine.raft.LogEntry> = []
+            for i in 1u64..=5u64 {
+                log5.push(make_entry(i, 1u64, "mf1-committed-entry-$i-payload"))
+            }
+            st.persist_log(log5, 1u64)?
+
+            // SF1 check (pre-compaction): all 3 checkpoint mirrors exist with MAGIC_CKPT_V3 (0x53434b33).
+            for cname in ["checkpoint.bin", "checkpoint.bak", "checkpoint.bak2"] {
+                let ck: Vec<u8> = std.sys.Fs.read("$dir/raft/$cname")?
+                assert ck.len() >= 24u64
+                assert std.bytes.load_u32_le(ck.view_of(), 0u64) == 0x53434b33u32
+            }
+
+            // Reopen cleanly once so `wal.bin` is in the post-reseal state (single WAL_REC_BATCH
+            // guarded by WAL_REC_SEAL_FLOOR). Also verifies SF4 `records += op_count` accounting.
+            let (_, rec_reopen) = sanguine.store.Local.open_group(dir, 0u64)?
+            assert rec_reopen.log == log5
+            assert rec_reopen.wal_records == 6u64 // 1 truncate + 5 appends
+            let resealed_wal: Vec<u8> = std.sys.Fs.read(wal_p)?
+            assert resealed_wal.len() == 8192u64
+
+            // Flip 1 bit in each of the 5 entries inside the resealed batch -> MUST fail closed
+            // even under `Local.open_group` (`.BootConfirmed`) and leave `wal.bin` untouched!
+            for off in [4096u64 + 30u64, 4096u64 + 90u64, 4096u64 + 150u64, 4096u64 + 210u64, 4096u64 + 270u64] {
+                let bad: Vec<u8> = resealed_wal.clone()
+                bad[off] = bad[off] ^ 0x01u8
+                std.sys.Fs.write(wal_p, bad)?
+                let failed: bool = try {
+                    let _ = sanguine.store.Local.open_group(dir, 0u64)?
+                    false
+                } catch {
+                    sanguine.store.Error.CorruptLog => true,
+                    sanguine.store.Error.Io(_) => false,
+                    sanguine.store.Error.CorruptHardState => false,
+                    sanguine.store.Error.InvalidDigest => false,
+                    sanguine.store.Error.BlobNotFound => false,
+                    sanguine.store.Error.CorruptBlob => false,
+                    sanguine.store.Error.DigestMismatch => false,
+                }
+                assert failed
+                assert std.sys.Fs.read(wal_p)? == bad
+            }
+
+            // Sustained read-only bitrot across all passes of `Local.open_group` -> fails closed
+            // without rewriting `wal.bin`, then heals cleanly to 5/5!
+            std.sys.Fs.write(wal_p, resealed_wal)?
+            std.sync.Shared.with_mutex<DiskFaultRule, ()>(rule_box, { mut r =>
+                r.bitrot_offset = 4096u64 + 40u64
+                r.remaining_flips = 200u64
+            })
+            let ro_failed: bool = try {
+                let _ = sanguine.store.Local.open_group(dir, 0u64)?
+                false
+            } catch {
+                sanguine.store.Error.CorruptLog => true,
+                sanguine.store.Error.Io(_) => false,
+                sanguine.store.Error.CorruptHardState => false,
+                sanguine.store.Error.InvalidDigest => false,
+                sanguine.store.Error.BlobNotFound => false,
+                sanguine.store.Error.CorruptBlob => false,
+                sanguine.store.Error.DigestMismatch => false,
+            }
+            assert ro_failed
+            std.sync.Shared.with_mutex<DiskFaultRule, ()>(rule_box, { mut r =>
+                r.remaining_flips = 0u64
+            })
+            let (_, rec_healed) = sanguine.store.Local.open_group(dir, 0u64)?
+            assert rec_healed.log == log5
+
+            // SF2: Flipping dead zero-fill padding bytes in page 0 and page 1 does NOT wedge boot!
+            let pad_flipped: Vec<u8> = std.sys.Fs.read(wal_p)?
+            pad_flipped[2048u64] = 0x55u8 // dead padding in page 0
+            pad_flipped[pad_flipped.len() - 16u64] = 0xaau8 // dead padding in page 1
+            std.sys.Fs.write(wal_p, pad_flipped)?
+            let (_, rec_pad_ok) = sanguine.store.Local.open_group_strict(dir, 0u64)?
+            assert rec_pad_ok.log == log5
+
+            // Genuine torn tail strictly AFTER `sealed_floor` (8192) still repairs cleanly to 5/5!
+            let with_tail: std.bytes.Bytes = std.bytes.Bytes.with_capacity(resealed_wal.len() + 32u64)
+            with_tail.push_bytes(resealed_wal.view_of())
+            with_tail.push_bytes(std.bytes.of_str("SREC-torn-unacked-after-seal").view_of())
+            std.sys.Fs.write(wal_p, std.bytes.Bytes.into_vec(move with_tail))?
+            let (_, rec_tail_ok) = sanguine.store.Local.open_group(dir, 0u64)?
+            assert rec_tail_ok.log == log5
+        }
+    }
+
+    // --- SF3: Adversarial SREC frame inside entry payload of a reordered multi-page tail batch ---
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        let dir: str = "/data_sf3_payload_srec"
+        let wal_p: str = "$dir/raft/wal.bin"
+        let (st, _) = sanguine.store.Local.open_group(dir, 0u64)?
+        let base: Vec<sanguine.raft.LogEntry> = [make_entry(1u64, 1u64, "committed-base")]
+        st.persist_log(base, 1u64)?
+        let base_len: u64 = std.sys.Fs.read(wal_p)?.len()
+        assert base_len == 8192u64
+
+        // Craft a genuine valid SREC (`WAL_REC_APPEND_V2`) byte sequence and embed it inside
+        // the payload of an entry that lands in page 2 of a 2-page batch!
+        let fake_inner: Vec<u8> = sanguine.raft.encode_log_entry(make_entry(99u64, 1u64, "spoof"))
+        let spoof_frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + fake_inner.len())
+        spoof_frame.push_u32_le(0x53524543u32)
+        spoof_frame.push_byte(3u8)
+        spoof_frame.push_u32_le(fake_inner.len().to_u32())
+        spoof_frame.push_bytes(fake_inner.view_of())
+        let spoof_crc: u64 = std.hash.fnv1a(spoof_frame.view_range(4u64, spoof_frame.len()))
+        spoof_frame.push_u64_le(spoof_crc)
+        let spoof_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move spoof_frame)
+
+        let big_payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5000u64)
+        big_payload.resize(4200u64, 0x41u8)
+        big_payload.push_bytes(spoof_bytes.view_of())
+        let log_b2: Vec<sanguine.raft.LogEntry> = [
+            base[0u64].clone(),
+            sanguine.raft.LogEntry { index: 2u64, term: 1u64, kind: .Normal, data: std.bytes.Bytes.into_vec(move big_payload) },
+        ]
+        st.persist_log(log_b2, 2u64)?
+        let with_b2: Vec<u8> = std.sys.Fs.read(wal_p)?
+        assert with_b2.len() >= base_len + 8192u64
+
+        // Zero page 1 of batch 2 (`base_len..base_len+4096`), leaving page 2 (containing the valid
+        // spoofed SREC frame!) intact. Recovery MUST still classify as torn tail and recover `base`!
+        let reordered: Vec<u8> = with_b2.clone()
+        for off in base_len..base_len + 4096u64 {
+            reordered[off] = 0u8
+        }
+        std.sys.Fs.write(wal_p, reordered)?
+        let (_, rec_sf3) = sanguine.store.Local.open_group(dir, 0u64)?
+        assert rec_sf3.log == base
+    }
+
+    // --- SF4: Remaining alignment, format, and accounting guards ---
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // 1. `< SEGMENT_HDR_LEN` truncated WAL refuses recovery even under `.BootConfirmed`.
+        let d_short: str = "/data_sf4_short"
+        let (_, _) = sanguine.store.Local.open_group(d_short, 0u64)?
+        std.sys.Fs.write("$d_short/raft/wal.bin", [0x4cu8, 0x41u8, 0x57u8, 0x53u8, 0x00u8, 0x00u8])?
+        let short_err: bool = try {
+            let _ = sanguine.store.Local.open_group(d_short, 0u64)?
+            false
+        } catch {
+            sanguine.store.Error.CorruptLog => true,
+            sanguine.store.Error.Io(_) => false,
+            sanguine.store.Error.CorruptHardState => false,
+            sanguine.store.Error.InvalidDigest => false,
+            sanguine.store.Error.BlobNotFound => false,
+            sanguine.store.Error.CorruptBlob => false,
+            sanguine.store.Error.DigestMismatch => false,
+        }
+        assert short_err
+
+        // 2. Empty legacy 20-byte WAL header is upgraded to 4096B + V3 checkpoint on reseal.
+        let d_empty: str = "/data_sf4_empty_hdr"
+        let (_, _) = sanguine.store.Local.open_group(d_empty, 0u64)?
+        let leg_hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+        leg_hdr.push_u32_le(0x5357414cu32)
+        leg_hdr.push_u64_le(0u64)
+        let lhcrc: u64 = std.hash.fnv1a(leg_hdr.view_range(0u64, 12u64))
+        leg_hdr.push_u64_le(lhcrc)
+        std.sys.Fs.write("$d_empty/raft/wal.bin", std.bytes.Bytes.into_vec(move leg_hdr))?
+        let (st_empty, _) = sanguine.store.Local.open_group_strict(d_empty, 0u64)?
+        assert std.sys.Fs.read("$d_empty/raft/wal.bin")?.len() == 4096u64
+        assert st_empty.synced_wal_len() == 4096u64
+        let ck_empty: Vec<u8> = std.sys.Fs.read("$d_empty/raft/checkpoint.bin")?
+        assert std.bytes.load_u32_le(ck_empty.view_of(), 0u64) == 0x53434b33u32
+
+        // 3. Unaligned-append compaction guard (via read_group_slot bypassing reseal) + repair re-pad.
+        let d_unalign: str = "/data_sf4_unalign"
+        let (_, _) = sanguine.store.Local.open_group(d_unalign, 0u64)?
+        let e1: sanguine.raft.LogEntry = make_entry(1u64, 1u64, "unalign-1")
+        let leg_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        leg_b.push_u32_le(0x5357414cu32)
+        leg_b.push_u64_le(0u64)
+        let lcrc: u64 = std.hash.fnv1a(leg_b.view_range(0u64, 12u64))
+        leg_b.push_u64_le(lcrc)
+        let e1_enc: Vec<u8> = sanguine.raft.encode_log_entry(e1)
+        let rs: u64 = leg_b.len()
+        leg_b.push_u32_le(0x53524543u32)
+        leg_b.push_byte(3u8)
+        leg_b.push_u32_le(e1_enc.len().to_u32())
+        leg_b.push_bytes(e1_enc.view_of())
+        let rc: u64 = std.hash.fnv1a(leg_b.view_range(rs + 4u64, leg_b.len()))
+        leg_b.push_u64_le(rc)
+        let leg_raw: Vec<u8> = std.bytes.Bytes.into_vec(move leg_b)
+        // 3a: Unaligned Local opened via `read_group_slot` compacts to 4096B on next `persist_log`.
+        std.sys.Fs.write("$d_unalign/raft/wal.bin", leg_raw)?
+        let (st_raw, _) = sanguine.store.Local.read_group_slot(d_unalign, 0u64, 0u8, .Never)?
+        assert st_raw.synced_wal_len() == leg_raw.len()
+        let e2: sanguine.raft.LogEntry = make_entry(2u64, 1u64, "unalign-2")
+        st_raw.persist_log([e1.clone(), e2.clone()], 2u64)?
+        assert std.sys.Fs.read("$d_unalign/raft/wal.bin")?.len() == 4096u64 // compacted!
+        // 3b: `repair_torn_wal_tail` re-pads a repaired legacy unpadded WAL to 4096B.
+        let d_repad: str = "/data_sf4_repad"
+        let (_, _) = sanguine.store.Local.open_group(d_repad, 0u64)?
+        let leg_torn: std.bytes.Bytes = std.bytes.Bytes.with_capacity(leg_raw.len() + 12u64)
+        leg_torn.push_bytes(leg_raw.view_of())
+        leg_torn.push_bytes([0x43u8, 0x45u8, 0x52u8, 0x53u8, 0x03u8, 0x99u8])
+        std.sys.Fs.write("$d_repad/raft/wal.bin", std.bytes.Bytes.into_vec(move leg_torn))?
+        let (st_repad, rec_repad) = sanguine.store.Local.read_group_slot(d_repad, 0u64, 0u8, .BootConfirmed)?
+        assert rec_repad.log == [e1.clone()]
+        assert std.sys.Fs.read("$d_repad/raft/wal.bin")?.len() == 4096u64
+        assert st_repad.synced_wal_len() == 4096u64
+
+        // 4. `WAL_REC_BATCH` index-gap check and trailing-bytes check reject malformed batches.
+        let d_batch: str = "/data_sf4_batch_checks"
+        let (_, _) = sanguine.store.Local.open_group(d_batch, 0u64)?
+        // 4a: index gap (entry index 2 when base_index=0 and log is empty!)
+        let gap_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        gap_body.push_u32_le(1u32)
+        let gap_e: Vec<u8> = sanguine.raft.encode_log_entry(make_entry(2u64, 1u64, "gap"))
+        gap_body.push_byte(3u8)
+        gap_body.push_u32_le(gap_e.len().to_u32())
+        gap_body.push_bytes(gap_e.view_of())
+        let gap_wal: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        gap_wal.push_u32_le(0x5357414cu32)
+        gap_wal.push_u64_le(0u64)
+        let gh_crc: u64 = std.hash.fnv1a(gap_wal.view_range(0u64, 12u64))
+        gap_wal.push_u64_le(gh_crc)
+        let gb_start: u64 = gap_wal.len()
+        gap_wal.push_u32_le(0x53524543u32)
+        gap_wal.push_byte(5u8) // WAL_REC_BATCH
+        gap_wal.push_u32_le(gap_body.len().to_u32())
+        gap_wal.push_bytes(gap_body.view_of())
+        let gb_crc: u64 = std.hash.fnv1a(gap_wal.view_range(gb_start + 4u64, gap_wal.len()))
+        gap_wal.push_u64_le(gb_crc)
+        std.sys.Fs.write("$d_batch/raft/wal.bin", std.bytes.Bytes.into_vec(move gap_wal))?
+        let gap_rejected: bool = try {
+            let _ = sanguine.store.Local.open_group_strict(d_batch, 0u64)?
+            false
+        } catch {
+            sanguine.store.Error.CorruptLog => true,
+            sanguine.store.Error.Io(_) => false,
+            sanguine.store.Error.CorruptHardState => false,
+            sanguine.store.Error.InvalidDigest => false,
+            sanguine.store.Error.BlobNotFound => false,
+            sanguine.store.Error.CorruptBlob => false,
+            sanguine.store.Error.DigestMismatch => false,
+        }
+        assert gap_rejected
+
+        // 4b: trailing byte inside WAL_REC_BATCH body after op_count ops.
+        let trail_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        trail_body.push_u32_le(1u32)
+        let ok_e: Vec<u8> = sanguine.raft.encode_log_entry(make_entry(1u64, 1u64, "ok"))
+        trail_body.push_byte(3u8)
+        trail_body.push_u32_le(ok_e.len().to_u32())
+        trail_body.push_bytes(ok_e.view_of())
+        trail_body.push_byte(0xeeu8) // unexpected trailing byte!
+        let trail_wal: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        trail_wal.push_u32_le(0x5357414cu32)
+        trail_wal.push_u64_le(0u64)
+        let th_crc: u64 = std.hash.fnv1a(trail_wal.view_range(0u64, 12u64))
+        trail_wal.push_u64_le(th_crc)
+        let tb_start: u64 = trail_wal.len()
+        trail_wal.push_u32_le(0x53524543u32)
+        trail_wal.push_byte(5u8)
+        trail_wal.push_u32_le(trail_body.len().to_u32())
+        trail_wal.push_bytes(trail_body.view_of())
+        let tb_crc: u64 = std.hash.fnv1a(trail_wal.view_range(tb_start + 4u64, trail_wal.len()))
+        trail_wal.push_u64_le(tb_crc)
+        std.sys.Fs.write("$d_batch/raft/wal.bin", std.bytes.Bytes.into_vec(move trail_wal))?
+        let trail_rejected: bool = try {
+            let _ = sanguine.store.Local.open_group_strict(d_batch, 0u64)?
+            false
+        } catch {
+            sanguine.store.Error.CorruptLog => true,
+            sanguine.store.Error.Io(_) => false,
+            sanguine.store.Error.CorruptHardState => false,
+            sanguine.store.Error.InvalidDigest => false,
+            sanguine.store.Error.BlobNotFound => false,
+            sanguine.store.Error.CorruptBlob => false,
+            sanguine.store.Error.DigestMismatch => false,
+        }
+        assert trail_rejected
+
+        // 5. `WAL_MAX_BYTES` (16 MiB) triggers automatic compaction on next `persist_log`.
+        let d_max: str = "/data_sf4_wal_max"
+        let (st_max, _) = sanguine.store.Local.open_group(d_max, 0u64)?
+        let chunk4m: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_200_000u64)
+        chunk4m.resize(4_200_000u64, 0x33u8)
+        let big4m: Vec<u8> = std.bytes.Bytes.into_vec(move chunk4m)
+        let big_log: Vec<sanguine.raft.LogEntry> = []
+        for idx in 1u64..=4u64 {
+            big_log.push(sanguine.raft.LogEntry { index: idx, term: 1u64, kind: .Normal, data: big4m.clone() })
+            st_max.persist_log(big_log, idx)?
+        }
+        assert st_max.synced_wal_len() >= 16_777_216u64
+        // Next persist exceeds `WAL_MAX_BYTES` and MUST compact WAL back to 4096 bytes!
+        big_log.push(make_entry(5u64, 1u64, "triggers-max-bytes-compact"))
+        st_max.persist_log(big_log, 5u64)?
+        assert st_max.synced_wal_len() == 4096u64
+        assert std.sys.Fs.read("$d_max/raft/wal.bin")?.len() == 4096u64
+        let (_, rec_max) = sanguine.store.Local.open_group_strict(d_max, 0u64)?
+        assert rec_max.log.len() == 5u64
+        assert rec_max.checkpoint_seq == 1u64
     }
 }

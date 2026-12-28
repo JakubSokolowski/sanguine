@@ -150,6 +150,10 @@ pub fn PinShards.current_fence(p: PinShards, group_id: u64) -> Option<u64> {
     std.sync.Shared.with_mutex<Map<u64, u64>, Option<u64>>(p.fences, { mut m => m.lookup(group_id) })
 }
 
+pub fn PinShards.snapshot_fences(p: PinShards) -> Map<u64, u64> {
+    std.sync.Shared.with_mutex<Map<u64, u64>, Map<u64, u64>>(p.fences, { mut m => m.clone() })
+}
+
 pub fn PinShards.has_leases(p: PinShards) -> bool {
     for i in 0u64..p.shards.len() {
         if std.sync.Shared.with_mutex<BlobPinRegistry, bool>(p.shards[i], { mut reg => reg.leases.len() > 0u64 }) {
@@ -464,9 +468,54 @@ priv struct CollectedMaintState {
     covered: Option<sanguine.server.gc.CoveredLiveSet>,
     // Fence of the very state each group's `refs` were read from.
     fences: Map<u64, u64>,
+    // Authoritative union of committed voters across every shard group.
+    cluster_voters: Vec<u64>,
     refs: Vec<str>,
     ec_manifests: Vec<sanguine.erasure.ShardManifest>,
     due_notifications_by_group: Vec<(u64, Vec<sanguine.s3.NotificationEvent>)>,
+}
+
+priv const REMOTE_MAINT_PAGE_DIGESTS: u64 = 8192u64
+priv const REMOTE_MAINT_MAX_PAGES: u64 = 256u64
+
+// Confirms via linearizable `ReadIndex` (or active leader lease) that a local committed
+// voter's `msnap` is fresh relative to the shard's current leader AND does not regress
+// below our monotonic high-water mark or published PinShards fence.
+priv fn local_voter_snapshot_is_fresh(
+    h: RaftHandle,
+    static_meta: StaticNodeMeta,
+    gid: u64,
+    msnap: MaintenanceSnapshot,
+    floor: sanguine.server.gc.GroupFloor,
+    published_fence: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if !msnap.is_committed_voter || msnap.leader_id.is_none() {
+        return false
+    }
+    if msnap.applied_index < msnap.commit_index
+        || msnap.applied_index < floor.applied_index
+        || msnap.gc_fence < floor.gc_fence
+        || msnap.gc_fence < published_fence
+    {
+        return false
+    }
+    if msnap.role == .Leader {
+        if msnap.term == 0u64 || h.snapshot_for(gid).term != msnap.term {
+            return false
+        }
+        if h.is_fast_read_ready_for(gid) && h.snapshot_for(gid).term == msnap.term {
+            return true
+        }
+        return match h.read_linearizable_for(gid, .GetShardAppliedIndex) {
+            .ShardAppliedIndex(li) => h.snapshot_for(gid).term == msnap.term && msnap.applied_index >= li,
+            _ => false,
+        }
+    }
+    // Follower: verify linearizable applied index against the shard's leader (9-byte RPC).
+    match shard_read_op(h, static_meta, gid, .GetShardAppliedIndex) {
+        .ShardAppliedIndex(leader_aidx) => msnap.applied_index >= leader_aidx,
+        _ => false,
+    }
 }
 
 priv fn fetch_remote_maint_state(
@@ -475,77 +524,145 @@ priv fn fetch_remote_maint_state(
     gid: u64,
     mut cache: Map<u64, sanguine.shard.MaintDigestState>,
 ) -> Option<sanguine.shard.MaintDigestState> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    let (known_aidx, known_fence): (u64, u64) = match cache.get_view(gid) {
-        .Some(c) => (c.applied_index, c.gc_fence),
-        .None => (0u64, 0u64),
-    }
-    let rep: sanguine.shard.ReadReply = shard_read_op(
-        h,
-        static_meta,
-        gid,
-        .GetMaintenanceDigestState {
-            known_applied_index: known_aidx,
-            known_gc_fence: known_fence,
-        },
-    )
-    let .MaintDigest(rm) = move rep else {
-        return .None
-    }
-    if rm.leader_id == 0u64 || rm.applied_index < rm.commit_index {
-        return .None
-    }
-    if rm.unchanged {
-        if cache.get_view(gid) is .Some(prev) {
-            if prev.applied_index == rm.applied_index
-                && prev.gc_fence == rm.gc_fence
-                && prev.owned_range == rm.owned_range
-            {
-                h.pins.publish_fence(gid, rm.gc_fence)
-                return .Some(sanguine.shard.MaintDigestState {
-                    leader_id: rm.leader_id,
-                    owned_range: rm.owned_range,
-                    applied_index: rm.applied_index,
-                    commit_index: rm.commit_index,
-                    gc_fence: rm.gc_fence,
-                    unchanged: false,
-                    referenced_digests: prev.referenced_digests.clone(),
-                    ec_manifests: prev.ec_manifests.clone(),
-                })
-            }
+    for _ in 0u64..2u64 {
+        let (known_aidx, known_fence): (u64, u64) = match cache.get_view(gid) {
+            .Some(c) => (c.applied_index, c.gc_fence),
+            .None => (0u64, 0u64),
         }
-        // Cache did not match authoritative metadata; re-fetch full state unconditionally.
-        let rep2: sanguine.shard.ReadReply = shard_read_op(
+        let rep0: sanguine.shard.ReadReply = shard_read_op(
             h,
             static_meta,
             gid,
-            .GetMaintenanceDigestState { known_applied_index: 0u64, known_gc_fence: 0u64 },
+            .GetMaintenanceDigestState {
+                known_applied_index: known_aidx,
+                known_gc_fence: known_fence,
+                page_cursor: [],
+                max_digests: REMOTE_MAINT_PAGE_DIGESTS,
+                expected_applied_index: 0u64,
+            },
         )
-        let .MaintDigest(rm2) = move rep2 else {
+        let .MaintDigest(rm0) = move rep0 else {
             return .None
         }
-        if rm2.leader_id == 0u64 || rm2.applied_index < rm2.commit_index || rm2.unchanged {
+        if rm0.leader_id == 0u64 || rm0.applied_index < rm0.commit_index {
             return .None
         }
-        cache.insert(gid, rm2.clone())
-        h.pins.publish_fence(gid, rm2.gc_fence)
-        return .Some(move rm2)
+        if rm0.unchanged {
+            if cache.get_view(gid) is .Some(prev) {
+                if prev.applied_index == rm0.applied_index
+                    && prev.gc_fence == rm0.gc_fence
+                    && prev.owned_range == rm0.owned_range
+                {
+                    h.pins.publish_fence(gid, rm0.gc_fence)
+                    return .Some(sanguine.shard.MaintDigestState {
+                        leader_id: rm0.leader_id,
+                        owned_range: rm0.owned_range,
+                        applied_index: rm0.applied_index,
+                        commit_index: rm0.commit_index,
+                        gc_fence: rm0.gc_fence,
+                        unchanged: false,
+                        referenced_digests: prev.referenced_digests.clone(),
+                        ec_manifests: prev.ec_manifests.clone(),
+                        next_cursor: [],
+                        voters: rm0.voters.clone(),
+                    })
+                }
+            }
+            // Cache mismatch: drop cache and re-fetch cleanly from page 0.
+            let _ = cache.remove(gid)
+            continue
+        }
+        if rm0.next_cursor.is_empty() {
+            // Single-page shard: safe to cache in bounded memory.
+            cache.insert(gid, rm0.clone())
+            h.pins.publish_fence(gid, rm0.gc_fence)
+            return .Some(move rm0)
+        }
+        // Multi-page shard: paginate remaining pages pinned to `rm0.applied_index` for
+        // point-in-time snapshot consistency without exceeding the peer HTTP frame cap.
+        let _ = cache.remove(gid)
+        let all_digs: Vec<str> = rm0.referenced_digests.clone()
+        let all_ec: Vec<sanguine.erasure.ShardManifest> = rm0.ec_manifests.clone()
+        let cur: Vec<u8> = rm0.next_cursor.clone()
+        let drifted: bool = false
+        let pages: u64 = 0u64
+        while !cur.is_empty() && pages < REMOTE_MAINT_MAX_PAGES {
+            pages += 1u64
+            let rep_p: sanguine.shard.ReadReply = shard_read_op(
+                h,
+                static_meta,
+                gid,
+                .GetMaintenanceDigestState {
+                    known_applied_index: 0u64,
+                    known_gc_fence: 0u64,
+                    page_cursor: cur.clone(),
+                    max_digests: REMOTE_MAINT_PAGE_DIGESTS,
+                    expected_applied_index: rm0.applied_index,
+                },
+            )
+            match move rep_p {
+                .MaintDigest(rp) => {
+                    if rp.applied_index != rm0.applied_index
+                        || rp.gc_fence != rm0.gc_fence
+                        || rp.owned_range != rm0.owned_range
+                        || rp.unchanged
+                    {
+                        drifted = true
+                        break
+                    }
+                    for d in rp.referenced_digests {
+                        all_digs.push(d.clone())
+                    }
+                    for em in rp.ec_manifests {
+                        all_ec.push(em.clone())
+                    }
+                    cur = move rp.next_cursor
+                },
+                .EpochMismatch { .. } => {
+                    drifted = true
+                    break
+                },
+                _ => return .None,
+            }
+        }
+        if drifted {
+            continue
+        }
+        if !cur.is_empty() {
+            // Exceeded REMOTE_MAINT_MAX_PAGES; fail closed rather than returning a partial set.
+            return .None
+        }
+        h.pins.publish_fence(gid, rm0.gc_fence)
+        return .Some(sanguine.shard.MaintDigestState {
+            leader_id: rm0.leader_id,
+            owned_range: rm0.owned_range,
+            applied_index: rm0.applied_index,
+            commit_index: rm0.commit_index,
+            gc_fence: rm0.gc_fence,
+            unchanged: false,
+            referenced_digests: move all_digs,
+            ec_manifests: move all_ec,
+            next_cursor: [],
+            voters: move rm0.voters,
+        })
     }
-    cache.insert(gid, rm.clone())
-    h.pins.publish_fence(gid, rm.gc_fence)
-    .Some(move rm)
+    .None
 }
 
 priv fn collect_maintenance_snapshots(
     h: RaftHandle,
     gids: Vec<u64>,
     cfg: MaintenanceConfig,
-    now_mono: sanguine.s3.MonoInstant,
     wall: sanguine.s3.WallInstant,
     mut idle_uploads: sanguine.s3.IdleUploadTracker,
+    mut upload_cursors: Map<u64, Vec<u8>>,
     mut remote_maint_cache: Map<u64, sanguine.shard.MaintDigestState>,
+    mut watermark: sanguine.server.gc.Watermark,
 ) -> CollectedMaintState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let all_snaps_ok: bool = true
     let fences: Map<u64, u64> = Map.new()
+    let voter_set: Set<u64> = Set.new()
+    let cluster_voters: Vec<u64> = []
     let union_ref_set: Set<str> = Set.new()
     let refs: Vec<str> = []
     let ec_manifests: Vec<sanguine.erasure.ShardManifest> = []
@@ -554,28 +671,54 @@ priv fn collect_maintenance_snapshots(
     let wall_ms: u64 = wall.millis()
     let collect_uploads: bool = cfg.upload_ttl_secs > 0u64
     let static_meta: StaticNodeMeta = std.sync.Shared.with<StaticNodeMeta, StaticNodeMeta>(h.static_meta, { m => m.clone() })
+    let published_fences: Map<u64, u64> = h.pins.snapshot_fences()
 
     for gid in gids {
+        let u_cur: Vec<u8> = upload_cursors.lookup(gid) ?? []
         let msnap_opt: Option<MaintenanceSnapshot> =
-            h.get_maintenance_snapshot_for(gid, wall_ms, cfg.lifecycle_day_ms, collect_uploads)
+            h.get_maintenance_snapshot_for(gid, wall_ms, cfg.lifecycle_day_ms, collect_uploads, u_cur)
+        // Sample monotonic timestamp immediately after this group's snapshot returns so slow
+        // earlier groups never backdate newly created uploads in later groups.
+        let group_mono: sanguine.s3.MonoInstant = mono_now()
         let .Some(msnap) = msnap_opt else {
             idle_uploads.clear_group(gid)
+            let _ = upload_cursors.remove(gid)
             all_snaps_ok = false
             continue
         }
 
         if msnap.role == .Leader && !is_shutdown(h.shutdown) {
             if collect_uploads {
-                let due_idle: Vec<sanguine.s3.IdleUploadTarget> =
-                    idle_uploads.observe_and_plan(gid, now_mono, msnap.active_uploads)
-                if !due_idle.is_empty() {
-                    let _ = h.propose_for(gid, .AbortIdleMultipartUploads { targets: move due_idle })
+                if msnap.next_upload_cursor.is_empty() {
+                    let _ = upload_cursors.remove(gid)
+                } else {
+                    upload_cursors.insert(gid, msnap.next_upload_cursor.clone())
+                }
+                let due_idle: Vec<sanguine.s3.IdleUploadProbe> = idle_uploads.observe_and_plan(
+                    gid,
+                    group_mono,
+                    msnap.active_uploads,
+                    msnap.active_uploads_truncated,
+                )
+                for tgt in due_idle {
+                    if is_shutdown(h.shutdown) {
+                        break
+                    }
+                    let _ = h.propose_abort_if_upload_idle_for(
+                        gid,
+                        tgt.bucket,
+                        tgt.key,
+                        tgt.upload_id,
+                        tgt.fingerprint,
+                    )
                 }
             } else {
                 idle_uploads.clear_group(gid)
+                let _ = upload_cursors.remove(gid)
             }
         } else {
             idle_uploads.clear_group(gid)
+            let _ = upload_cursors.remove(gid)
         }
 
         // Leader-proposed Raft-replicated bucket lifecycle expiration sweeper (never mutates locally).
@@ -596,15 +739,24 @@ priv fn collect_maintenance_snapshots(
             }
         }
 
+        let floor: sanguine.server.gc.GroupFloor = watermark.floor_for(gid)
+        let pub_fence: u64 = published_fences.lookup(gid) ?? 0u64
+        let local_auth: sanguine.server.gc.GroupAuthority =
+            sanguine.server.gc.GroupAuthority.from_local_snapshot(msnap.is_committed_voter, msnap.leader_id)
+        let local_fresh: bool = local_auth != .Unauthoritative
+            && local_voter_snapshot_is_fresh(h, static_meta, gid, msnap, floor, pub_fence)
         if msnap.role == .Leader && !msnap.due_notifications.is_empty() && !is_shutdown(h.shutdown) {
             due_notifications_by_group.push((gid, move msnap.due_notifications))
         }
-
-        let local_auth: sanguine.server.gc.GroupAuthority =
-            sanguine.server.gc.GroupAuthority.from_local_snapshot(msnap.is_committed_voter, msnap.leader_id)
-        if local_auth != .Unauthoritative && msnap.applied_index >= msnap.commit_index {
+        if local_fresh {
             let _ = remote_maint_cache.remove(gid)
+            watermark.observe(gid, msnap.applied_index, msnap.gc_fence)
             fences.insert(gid, msnap.gc_fence)
+            for v in msnap.voters {
+                if voter_set.insert(v) {
+                    cluster_voters.push(v)
+                }
+            }
             for d in msnap.referenced_digests {
                 if union_ref_set.insert(d.clone()) {
                     refs.push(d.clone())
@@ -623,11 +775,17 @@ priv fn collect_maintenance_snapshots(
                 referenced_digests: move msnap.referenced_digests,
             })
         } else if !is_shutdown(h.shutdown) {
-            // Non-voter or lagging/leaderless local shard: fetch an authoritative ReadIndex
-            // maintenance snapshot from the shard's leader rather than deadlocking GC or
-            // feeding a frozen local non-voter replica into `CoveredLiveSet`.
+            // Non-voter, stale follower, or regressed local replica: fetch a linearizable
+            // ReadIndex snapshot from the shard's leader rather than deadlocking GC or
+            // accepting a stale local replica into `CoveredLiveSet`.
             if fetch_remote_maint_state(h, static_meta, gid, mut remote_maint_cache) is .Some(rm) {
+                watermark.observe(gid, rm.applied_index, rm.gc_fence)
                 fences.insert(gid, rm.gc_fence)
+                for v in rm.voters {
+                    if voter_set.insert(v) {
+                        cluster_voters.push(v)
+                    }
+                }
                 for d in rm.referenced_digests {
                     if union_ref_set.insert(d.clone()) {
                         refs.push(d.clone())
@@ -653,16 +811,21 @@ priv fn collect_maintenance_snapshots(
         }
     }
 
+    let final_pub_fences: Map<u64, u64> = h.pins.snapshot_fences()
     let covered: Option<sanguine.server.gc.CoveredLiveSet> = if all_snaps_ok {
-        sanguine.server.gc.CoveredLiveSet.try_build(gids, reports)
+        sanguine.server.gc.CoveredLiveSet.try_build(gids, reports, watermark, final_pub_fences)
     } else {
         .None
+    }
+    if covered is .Some(c) {
+        watermark.advance_from_covered(c)
     }
 
     CollectedMaintState {
         all_snaps_ok,
         covered: move covered,
         fences: move fences,
+        cluster_voters: move cluster_voters,
         refs: move refs,
         ec_manifests: move ec_manifests,
         due_notifications_by_group: move due_notifications_by_group,
@@ -1023,6 +1186,7 @@ priv fn advance_gc_fences(
     mut gate: sanguine.s3.GcFenceGate,
     mut peers_with_fences: Set<u64>,
     fences: Map<u64, u64>,
+    cluster_voters: Vec<u64>,
     grace_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let period_ns: u64 = std.num.max<u64>(grace_ns, MIN_GC_FENCE_PERIOD_NS)
@@ -1039,9 +1203,10 @@ priv fn advance_gc_fences(
         return
     }
     // Probe group 0 (hosted on every node) to verify fence-protocol capability across
-    // all active voters in ANY shard group (including custom-rebalanced shards).
+    // the authoritative union of committed voters from all shard groups.
     let probe: sanguine.s3.BlobLease = sanguine.s3.BlobLease { group_id: 0u64, fence: 0u64 }
-    for peer in filter_voter_peers(cur_meta.peers, h.all_known_voters(), cur_meta.raft_id) {
+    let eff_voters: Vec<u64> = if cluster_voters.is_empty() { h.active_voters() } else { cluster_voters }
+    for peer in filter_voter_peers(cur_meta.peers, eff_voters, cur_meta.raft_id) {
         if renew_leases_on_peer(peer, cur_meta.creds.secret_key, probe, [], h.shutdown, h.peer_pool) is .Some(ans) {
             if ans.fence.is_some() {
                 let _ = peers_with_fences.insert(peer.id)
@@ -1165,11 +1330,13 @@ priv fn run_maintenance_loop(
     let gate: sanguine.s3.GcFenceGate = sanguine.s3.GcFenceGate.new()
     let peers_with_fences: Set<u64> = Set.new()
     let idle_uploads: sanguine.s3.IdleUploadTracker = sanguine.s3.IdleUploadTracker.new(sanguine.s3.IdleUploadConfig {
-        ttl_ns: cfg.upload_ttl_secs * 1_000_000_000u64,
+        ttl_ns: sanguine.s3.saturating_secs_to_ns(cfg.upload_ttl_secs),
         min_idle_scans: 2u64,
         max_abort_per_cycle: 64u64,
     })
+    let upload_cursors: Map<u64, Vec<u8>> = Map.new()
     let remote_maint_cache: Map<u64, sanguine.shard.MaintDigestState> = Map.new()
+    let gc_watermark: sanguine.server.gc.Watermark = sanguine.server.gc.Watermark.new()
 
     let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
     defer { wf.close() }
@@ -1207,18 +1374,17 @@ priv fn run_maintenance_loop(
         let cur_meta: NodeMeta = h.node_meta()
 
         let wall: sanguine.s3.WallInstant = wall_now()
-        let now_mono: sanguine.s3.MonoInstant = mono_now()
-
         let gids: Vec<u64> = h.group_ids()
-        let ref_snap_ns: u64 = now_mono.nanos()
+        let ref_snap_ns: u64 = mono_now().nanos()
         let state: CollectedMaintState = collect_maintenance_snapshots(
             h,
             gids,
             cfg,
-            now_mono,
             wall,
             mut idle_uploads,
+            mut upload_cursors,
             mut remote_maint_cache,
+            mut gc_watermark,
         )
         if !state.due_notifications_by_group.is_empty() && !is_shutdown(h.shutdown) {
             deliver_due_notifications(h, state.due_notifications_by_group, wall.secs())
@@ -1249,7 +1415,7 @@ priv fn run_maintenance_loop(
             gate.observe(gid, state.fences.lookup(gid) ?? 0u64, std.sys.Clock.now())
         }
         if run_local_blob_gc(h, cur_meta, mut gc_tracker, grace_ns, ref_snap_ns, state, gate) {
-            advance_gc_fences(h, cur_meta, mut gate, mut peers_with_fences, state.fences, grace_ns)
+            advance_gc_fences(h, cur_meta, mut gate, mut peers_with_fences, state.fences, state.cluster_voters, grace_ns)
         }
     }
 }

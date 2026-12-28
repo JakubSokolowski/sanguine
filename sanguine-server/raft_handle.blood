@@ -54,11 +54,15 @@ priv enum TransferLeaderOutcome {
 
 priv struct MaintenanceSnapshot {
     pub role: sanguine.raft.Role,
+    pub term: u64 = 0u64,
     pub is_committed_voter: bool,
+    pub voters: Vec<u64>,
     pub leader_id: Option<u64>,
     pub commit_index: u64,
     pub applied_index: u64,
-    pub active_uploads: Vec<sanguine.s3.IdleUploadTarget>,
+    pub active_uploads: Vec<sanguine.s3.IdleUploadProbe>,
+    pub active_uploads_truncated: bool = false,
+    pub next_upload_cursor: Vec<u8> = [],
     pub has_due_lifecycle: bool,
     pub gc_fence: u64,
     pub owned_range: Option<(u64, u64)> = .None,
@@ -105,7 +109,13 @@ priv enum S3ReadOp {
     GetBucketNotification { bucket: str },
     GetBucketConfig { bucket: str },
     GetShardAppliedIndex,
-    GetMaintenanceDigestState { known_applied_index: u64, known_gc_fence: u64 },
+    GetMaintenanceDigestState {
+        known_applied_index: u64,
+        known_gc_fence: u64,
+        page_cursor: Vec<u8>,
+        max_digests: u64,
+        expected_applied_index: u64,
+    },
 }
 
 priv enum S3ReadOutcome {
@@ -158,10 +168,23 @@ priv linear enum RaftEvent {
     RecvEnvelope(sanguine.raft.Envelope),
     SeedSnapshot { snapshot: sanguine.raft.Snapshot, reply: std.sync.Sink<bool> },
     Propose { cmd_bytes: Vec<u8>, reply: std.sync.Sink<ProposeOutcome> },
+    ProposeAbortIfUploadIdle {
+        bucket: str,
+        key: str,
+        upload_id: str,
+        expected_fingerprint: u64,
+        reply: std.sync.Sink<ProposeOutcome>,
+    },
     ProposeConfigChange { new_voters: Vec<u64>, reply: std.sync.Sink<ConfigChangeOutcome> },
     TransferLeader { target_id: u64, reply: std.sync.Sink<TransferLeaderOutcome> },
     Read { op: S3ReadOp, reply: std.sync.Sink<S3ReadOutcome> },
-    GetMaintenanceState { now_ms: u64, lifecycle_day_ms: u64, collect_active_uploads: bool, reply: std.sync.Sink<MaintenanceSnapshot> },
+    GetMaintenanceState {
+        now_ms: u64,
+        lifecycle_day_ms: u64,
+        collect_active_uploads: bool,
+        upload_cursor: Vec<u8>,
+        reply: std.sync.Sink<MaintenanceSnapshot>,
+    },
     GetClusterInfo { reply: std.sync.Sink<ClusterInfo> },
     Shutdown,
 }
@@ -177,6 +200,10 @@ priv fn release_raft_event(move ev: RaftEvent) {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<ProposeOutcome>(move reply)
         },
+        .ProposeAbortIfUploadIdle { bucket: _, key: _, upload_id: _, expected_fingerprint: _, reply } => {
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<ProposeOutcome>(move reply)
+        },
         .ProposeConfigChange { new_voters: _, reply } => {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<ConfigChangeOutcome>(move reply)
@@ -189,7 +216,7 @@ priv fn release_raft_event(move ev: RaftEvent) {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<S3ReadOutcome>(move reply)
         },
-        .GetMaintenanceState { now_ms: _, lifecycle_day_ms: _, collect_active_uploads: _, reply } => {
+        .GetMaintenanceState { now_ms: _, lifecycle_day_ms: _, collect_active_uploads: _, upload_cursor: _, reply } => {
             std.sync.Sink.release<MaintenanceSnapshot>(move reply)
         },
         .GetClusterInfo { reply } => {
@@ -851,15 +878,40 @@ priv fn get_maint_on_sink(
     now_ms: u64,
     lifecycle_day_ms: u64,
     collect_active_uploads: bool,
+    upload_cursor: Vec<u8>,
 ) -> Option<MaintenanceSnapshot> {
     let ch: std.sync.Channel<MaintenanceSnapshot> = std.sync.Channel.new<MaintenanceSnapshot>(1u64)
     defer { std.sync.Channel.release<MaintenanceSnapshot>(move ch) }
-    if !try_send_raft_event(tx, .GetMaintenanceState { now_ms, lifecycle_day_ms, collect_active_uploads, reply: ch.sink() }) {
+    if !try_send_raft_event(tx, .GetMaintenanceState { now_ms, lifecycle_day_ms, collect_active_uploads, upload_cursor: upload_cursor.clone(), reply: ch.sink() }) {
         return .None
     }
     match ch.recv_timeout(200_000_000u64) {
         .Ok(snap) => .Some(move snap),
         .Err(_) => .None,
+    }
+}
+
+priv fn propose_abort_if_idle_on_sink(
+    tx: std.sync.Sink<RaftEvent>,
+    bucket: str,
+    key: str,
+    upload_id: str,
+    expected_fingerprint: u64,
+) -> ProposeOutcome {
+    let ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
+    defer { std.sync.Channel.release<ProposeOutcome>(move ch) }
+    if !try_send_raft_event(tx, .ProposeAbortIfUploadIdle {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        upload_id: upload_id.clone(),
+        expected_fingerprint,
+        reply: ch.sink(),
+    }) {
+        return .Unavailable
+    }
+    match ch.recv_timeout(RAFT_PROPOSE_TIMEOUT_NS) {
+        .Ok(outcome) => outcome,
+        .Err(_) => .Unavailable,
     }
 }
 
@@ -1035,37 +1087,6 @@ pub fn RaftHandle.clear_leader_hint(h: RaftHandle, group_id: u64) {
     })
 }
 
-// Union of active voters across groups where this node is a committed voter (so
-// stale non-voter configs never retain decommissioned nodes).
-pub fn RaftHandle.all_known_voters(h: RaftHandle) -> Vec<u64> {
-    let seen: Set<u64> = Set.new()
-    let out: Vec<u64> = []
-    for gid in h.group_ids() {
-        if h.get_cluster_info_for(gid) is .Some(ci) {
-            if ci.committed_config.contains_voter(ci.raft_id) {
-                for v in ci.config.all_voters() {
-                    if seen.insert(v) {
-                        out.push(v)
-                    }
-                }
-                for v in ci.committed_config.all_voters() {
-                    if seen.insert(v) {
-                        out.push(v)
-                    }
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        for v in h.active_voters() {
-            if seen.insert(v) {
-                out.push(v)
-            }
-        }
-    }
-    out
-}
-
 pub fn RaftHandle.route_key(h: RaftHandle, bucket: str, key: str) -> u64 {
     if h.shard_map_epoch() <= 1u64 {
         return std.sync.Shared.with<StaticNodeMeta, u64>(h.static_meta, { m =>
@@ -1127,12 +1148,28 @@ pub fn RaftHandle.get_maintenance_snapshot_for(
     now_ms: u64,
     lifecycle_day_ms: u64,
     collect_active_uploads: bool,
+    upload_cursor: Vec<u8> = [],
 ) -> Option<MaintenanceSnapshot> {
     if find_group(h, group_id) is .Some(g) {
         defer { g.release() }
-        return get_maint_on_sink(g.tx, now_ms, lifecycle_day_ms, collect_active_uploads)
+        return get_maint_on_sink(g.tx, now_ms, lifecycle_day_ms, collect_active_uploads, upload_cursor)
     }
     .None
+}
+
+pub fn RaftHandle.propose_abort_if_upload_idle_for(
+    h: RaftHandle,
+    group_id: u64,
+    bucket: str,
+    key: str,
+    upload_id: str,
+    expected_fingerprint: u64,
+) -> ProposeOutcome {
+    if find_group(h, group_id) is .Some(g) {
+        defer { g.release() }
+        return propose_abort_if_idle_on_sink(g.tx, bucket, key, upload_id, expected_fingerprint)
+    }
+    .Unavailable
 }
 
 pub fn RaftHandle.node_meta(h: RaftHandle) -> NodeMeta {

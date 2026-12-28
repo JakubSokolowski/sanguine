@@ -480,17 +480,19 @@ priv fn eval_read_op_primary(
                 .Err(.DeleteMarkerVersion { version_id: vid }) => .DeleteMarkerVersion { version_id: vid },
             }
         },
-        .GetMaintenanceDigestState { .. } => {
-            let mscan: sanguine.meta.MaintenanceScan = eng.maintenance_scan(0u64, 0u64, false)?
+        .GetMaintenanceDigestState { page_cursor, max_digests, .. } => {
+            let page: sanguine.meta.MaintenanceScanPage = eng.maintenance_scan_page(page_cursor.view_of(), max_digests)?
             .MaintDigest(sanguine.shard.MaintDigestState {
                 leader_id: 0u64,
                 owned_range: eng.state.owned_range,
                 applied_index: eng.state.applied_index,
                 commit_index: eng.state.applied_index,
-                gc_fence: mscan.gc_fence,
+                gc_fence: page.gc_fence,
                 unchanged: false,
-                referenced_digests: move mscan.referenced_digests,
-                ec_manifests: move mscan.ec_manifests,
+                referenced_digests: move page.referenced_digests,
+                ec_manifests: move page.ec_manifests,
+                next_cursor: move page.next_cursor,
+                voters: [],
             })
         },
     }
@@ -2218,9 +2220,13 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                     let (res, pinned, kv_err): (S3ReadOutcome, Vec<str>, bool) =
                         std.sync.Shared.with_mutex<sanguine.meta.Engine, (S3ReadOutcome, Vec<str>, bool)>(rt.meta_engine, { mut eng =>
                             let fast_unchanged_maint: Option<S3ReadOutcome> = match op {
-                                .GetMaintenanceDigestState { known_applied_index, known_gc_fence } => {
-                                    if !eng.is_poisoned()
+                                .GetMaintenanceDigestState { known_applied_index, known_gc_fence, page_cursor, max_digests: _, expected_applied_index } => {
+                                    if !page_cursor.is_empty() && expected_applied_index > 0u64 && rt.raft.applied_index != expected_applied_index {
+                                        // Snapshot drifted between paginated calls; signal caller to restart from page 0.
+                                        .Some(.EpochMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
+                                    } else if !eng.is_poisoned()
                                         && rt.meta_kv.is_some()
+                                        && page_cursor.is_empty()
                                         && known_applied_index > 0u64
                                         && rt.raft.applied_index == known_applied_index
                                         && eng.state.gc_fence == known_gc_fence
@@ -2238,6 +2244,8 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                                             unchanged: true,
                                             referenced_digests: [],
                                             ec_manifests: [],
+                                            next_cursor: [],
+                                            voters: rt.raft.committed_config.all_voters(),
                                         }))
                                     } else {
                                         .None
@@ -2281,6 +2289,8 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                                         unchanged: m.unchanged,
                                         referenced_digests: move m.referenced_digests,
                                         ec_manifests: move m.ec_manifests,
+                                        next_cursor: move m.next_cursor,
+                                        voters: rt.raft.committed_config.all_voters(),
                                     })
                                 },
                                 other => move other,
@@ -2705,12 +2715,65 @@ pub fn RaftGroupRuntime.apply_seed_snapshot(
     true
 }
 
+priv fn cmd_bytes_touches_upload(raw: [u8], bucket: str, upload_id: str) -> bool {
+    let cmd_opt: Option<sanguine.s3.Command> = (try sanguine.codec.decode_s3_command(raw)).ok()
+    match cmd_opt {
+        .Some(.UploadPart { bucket: b, upload_id: u, .. }) => b == bucket && u == upload_id,
+        .Some(.UploadPartRef { bucket: b, upload_id: u, .. }) => b == bucket && u == upload_id,
+        .Some(.UploadPartEc { bucket: b, upload_id: u, .. }) => b == bucket && u == upload_id,
+        .Some(.UploadPartChunked { bucket: b, upload_id: u, .. }) => b == bucket && u == upload_id,
+        .Some(.CompleteMultipartUpload { bucket: b, upload_id: u, .. }) => b == bucket && u == upload_id,
+        .Some(.AbortMultipartUpload { bucket: b, upload_id: u, .. }) => b == bucket && u == upload_id,
+        _ => false,
+    }
+}
+
+pub fn RaftGroupRuntime.upload_still_idle_for_abort(
+    rt: RaftGroupRuntime,
+    bucket: str,
+    upload_id: str,
+    expected_fingerprint: u64,
+    pending_batch_cmds: Vec<Vec<u8>>,
+) -> bool needs { std.sys.Fs } {
+    if rt.raft.role != .Leader {
+        return false
+    }
+    for raw in pending_batch_cmds {
+        if cmd_bytes_touches_upload(raw.view_of(), bucket, upload_id) {
+            return false
+        }
+    }
+    for e in rt.raft.log {
+        if e.index > rt.raft.applied_index && !e.data.is_empty() {
+            if cmd_bytes_touches_upload(e.data.view_of(), bucket, upload_id) {
+                return false
+            }
+        }
+    }
+    let .Some(kv_box) = rt.meta_kv else {
+        return false
+    }
+    std.sync.Shared.with_mutex<sanguine.meta.Engine, bool>(rt.meta_engine, { eng =>
+        provide { sanguine.store.MetaKvRead(kv_box) } {
+            try {
+                eng.upload_fingerprint(bucket, upload_id)? == .Some(expected_fingerprint)
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+        }
+    })
+}
+
 priv fn RaftGroupRuntime.handle_maintenance_state_request(
     mut rt: RaftGroupRuntime,
     needs_reopen: bool,
     now_ms: u64,
     lifecycle_day_ms: u64,
     collect_active_uploads: bool,
+    upload_cursor: Vec<u8>,
     move reply: std.sync.Sink<MaintenanceSnapshot>,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if needs_reopen || rt.meta_kv.is_none() {
@@ -2725,7 +2788,7 @@ priv fn RaftGroupRuntime.handle_maintenance_state_request(
             std.sync.Shared.with_mutex<sanguine.meta.Engine, Option<sanguine.meta.MaintenanceScan>>(rt.meta_engine, { mut eng =>
                 provide { sanguine.store.MetaKvRead(kv_box) } {
                     try {
-                        .Some(eng.maintenance_scan(now_ms, lifecycle_day_ms, collect_uploads_here)?)
+                        .Some(eng.maintenance_scan(now_ms, lifecycle_day_ms, collect_uploads_here, upload_cursor.view_of())?)
                     } catch {
                         err => {
                             std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore maintenance scan error (group=${rt.group_id}): $err")
@@ -2737,11 +2800,15 @@ priv fn RaftGroupRuntime.handle_maintenance_state_request(
         if move scan_opt is .Some(mscan) {
             let msnap: MaintenanceSnapshot = MaintenanceSnapshot {
                 role: rt.raft.role,
+                term: rt.raft.current_term,
                 is_committed_voter: rt.raft.committed_config.contains_voter(rt.raft.node_config.id),
+                voters: rt.raft.committed_config.all_voters(),
                 leader_id: rt.raft.leader_id,
                 commit_index: rt.raft.commit_index,
                 applied_index: rt.raft.applied_index,
                 active_uploads: move mscan.active_uploads,
+                active_uploads_truncated: mscan.active_uploads_truncated,
+                next_upload_cursor: move mscan.next_upload_cursor,
                 has_due_lifecycle: mscan.has_due_lifecycle,
                 gc_fence: mscan.gc_fence,
                 owned_range: match rt.owned_range {
@@ -3151,9 +3218,9 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                     let _ = reply.try_send(move cinfo)
                     std.sync.Sink.release<ClusterInfo>(move reply)
                 },
-                .GetMaintenanceState { now_ms, lifecycle_day_ms, collect_active_uploads, reply } => {
+                .GetMaintenanceState { now_ms, lifecycle_day_ms, collect_active_uploads, upload_cursor, reply } => {
                     needs_reopen = rt.handle_maintenance_state_request(
-                        needs_reopen, now_ms, lifecycle_day_ms, collect_active_uploads, move reply,
+                        needs_reopen, now_ms, lifecycle_day_ms, collect_active_uploads, upload_cursor, move reply,
                     )
                 },
                 .SeedSnapshot { snapshot, reply } => {
@@ -3182,6 +3249,29 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<ProposeOutcome>(move reply)
                     } else {
+                        if batch.cmds.is_empty() {
+                            release_open_batch(std.mem.replace<OpenBatch>(mut batch, OpenBatch.new(std.sys.Clock.now())))
+                        }
+                        batch.add(move cmd_bytes, move reply)
+                    }
+                },
+                .ProposeAbortIfUploadIdle { bucket, key, upload_id, expected_fingerprint, reply } => {
+                    if needs_reopen {
+                        let _ = reply.try_send(.Unavailable)
+                        std.sync.Sink.release<ProposeOutcome>(move reply)
+                    } else if rt.raft.role != .Leader {
+                        let _ = reply.try_send(.NotLeader { leader_hint: rt.raft.leader_id })
+                        std.sync.Sink.release<ProposeOutcome>(move reply)
+                    } else if !rt.upload_still_idle_for_abort(bucket, upload_id, expected_fingerprint, batch.cmds) {
+                        // Upload already completed, aborted, or received new part activity; skip safely.
+                        let _ = reply.try_send(.Applied(.Ok(.Unit)))
+                        std.sync.Sink.release<ProposeOutcome>(move reply)
+                    } else {
+                        let cmd_bytes: Vec<u8> = sanguine.codec.encode_s3_command(.AbortMultipartUpload {
+                            bucket,
+                            key,
+                            upload_id,
+                        })
                         if batch.cmds.is_empty() {
                             release_open_batch(std.mem.replace<OpenBatch>(mut batch, OpenBatch.new(std.sys.Clock.now())))
                         }

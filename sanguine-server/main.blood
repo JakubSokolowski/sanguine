@@ -956,6 +956,17 @@ priv struct BootEnvConfig {
     stream_chunk_bytes: u64,
     max_object_bytes: u64,
     upload_inflight_bytes: u64,
+    wal_inline_enabled: bool,
+}
+
+priv fn load_wal_inline_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("SANGUINE_WAL_INLINE") {
+        .Some(raw) => {
+            let v: str = std.text.ascii_lower_str(raw.trim())
+            !(v == "0" || v == "false" || v == "off" || v == "no")
+        },
+        .None => true,
+    }
 }
 
 priv fn load_boot_env_config() -> BootEnvConfig needs { std.sys.Env } {
@@ -991,6 +1002,7 @@ priv fn load_boot_env_config() -> BootEnvConfig needs { std.sys.Env } {
         stream_chunk_bytes,
         max_object_bytes,
         upload_inflight_bytes: load_upload_inflight_bytes(),
+        wal_inline_enabled: load_wal_inline_enabled(),
     }
 }
 
@@ -1218,6 +1230,7 @@ priv fn open_extra_jbod_pack_stores(
     pack_tx: std.sync.Sink<PackWriterMsg>,
     shared_jbod: std.sync.Shared<std.sync.Mutex<sanguine.store.Drives>>,
     shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    pack_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     mut extra_pack_starts: Vec<PackWriterStart>,
     mut extra_pack_txs: Vec<std.sync.Sink<PackWriterMsg>>,
 ) -> Vec<DrivePack> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SigtermGuard } {
@@ -1263,7 +1276,7 @@ priv fn open_extra_jbod_pack_stores(
                 writer: move dp_writer,
                 index: move sh_dp_idx,
                 rx: move dp_ch,
-                shutdown: shared_shutdown.share(),
+                shutdown: pack_shutdown.share(),
                 jbod: .Some(shared_jbod.share()),
                 drive_idx: didx,
             })
@@ -1572,8 +1585,6 @@ priv fn broadcast_server_shutdown(
     raft_tx: std.sync.Sink<RaftEvent>,
     shared_dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     spawn_tx: std.sync.Sink<RaftEngineStart>,
-    pack_tx: std.sync.Sink<PackWriterMsg>,
-    extra_pack_txs: Vec<std.sync.Sink<PackWriterMsg>>,
 ) {
     std.sync.Shared.with<std.sync.Atomic<bool>, ()>(shared_shutdown, { a =>
         a.store(true, std.sync.Ordering.Release)
@@ -1587,6 +1598,18 @@ priv fn broadcast_server_shutdown(
         reg.shutdown_all()
     })
     std.sync.Sink.close<RaftEngineStart>(spawn_tx)
+}
+
+// M4: Stops PackWriter threads ONLY AFTER all Raft engines and workers have exited so in-flight
+// WAL-inline commits finish materializing and stripping cleanly on SIGTERM.
+priv fn broadcast_pack_writers_shutdown(
+    pack_shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    pack_tx: std.sync.Sink<PackWriterMsg>,
+    extra_pack_txs: Vec<std.sync.Sink<PackWriterMsg>>,
+) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(pack_shutdown, { a =>
+        a.store(true, std.sync.Ordering.Release)
+    })
     match pack_tx.try_send(.Shutdown) {
         .Ok(_) => (),
         .Err(.Full { item }) => release_pack_writer_msg(move item),
@@ -1701,13 +1724,18 @@ priv fn run_server_body(
     })
     let shared_drive0_healthy: std.sync.Shared<std.sync.Atomic<bool>> =
         std.sync.Shared.new_atomic<bool>(init_drive0_healthy)
-    defer { std.sync.Shared.release_atomic<bool>(move shared_drive0_healthy) }
+    let pack_shutdown: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic<bool>(false)
+    defer {
+        std.sync.Shared.release_atomic<bool>(move shared_drive0_healthy)
+        std.sync.Shared.release_atomic<bool>(move pack_shutdown)
+    }
     let pack_start_box: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> =
         std.sync.Shared.new_mutex<Option<PackWriterStart>>(.Some(PackWriterStart {
             writer: move pack_writer_state,
             index: shared_pack_index.share(),
             rx: move pack_ch,
-            shutdown: shared_shutdown.share(),
+            shutdown: pack_shutdown.share(),
             jbod: if primary_drive_idx.is_some() { .Some(shared_jbod.share()) } else { .None },
             drive_idx: primary_drive_idx ?? 0u64,
             drive0_healthy: .Some(shared_drive0_healthy.share()),
@@ -1722,6 +1750,7 @@ priv fn run_server_body(
             pack_tx,
             shared_jbod,
             shared_shutdown,
+            pack_shutdown,
             mut extra_pack_starts,
             mut extra_pack_txs,
         ))
@@ -1829,6 +1858,7 @@ priv fn run_server_body(
             vhost_domains: vhost_domains.clone(),
             shard_map: shard_map.clone(),
             gc_grace_ns: maint_cfg.gc_grace_ms * 1_000_000u64,
+            wal_inline_enabled: boot.wal_inline_enabled,
         })
     let shared_has_peers: std.sync.Shared<std.sync.Atomic<bool>> =
         std.sync.Shared.new_atomic<bool>(!peers.is_empty())
@@ -2257,22 +2287,25 @@ priv fn run_server_body(
                 raft_tx,
                 shared_dyn_shards,
                 spawn_tx,
-                pack_tx,
-                extra_pack_txs,
             )
 
+            // M4: Drain HTTP reactor, workers, maintenance, and ALL Raft engines (including dynamic
+            // split spawner) BEFORE stopping PackWriters so in-flight WAL-inline commits finish
+            // materializing and stripping cleanly!
             std.tasks.Task.join_ok<()>(move srv_task)
+            std.tasks.Task.join_ok<()>(move worker_task)
             std.tasks.Task.join_ok<()>(move maint_task)
             for rt in move raft_tasks {
                 std.tasks.Task.join_ok<()>(move rt)
             }
             std.tasks.Task.join_ok<()>(move spawner_task)
+
+            broadcast_pack_writers_shutdown(pack_shutdown, pack_tx, extra_pack_txs)
             std.tasks.Task.join_ok<()>(move pack_task)
             for ept in move extra_pack_tasks {
                 std.tasks.Task.join_ok<()>(move ept)
             }
             std.tasks.Task.join_ok<()>(move dyn_sender_task)
-            std.tasks.Task.join_ok<()>(move worker_task)
             for st in move sender_tasks {
                 std.tasks.Task.join_ok<()>(move st)
             }

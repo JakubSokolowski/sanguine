@@ -1,13 +1,152 @@
 namespace sanguine.sim
 
 // Tier-1 Deterministic Simulation Tests for P2 single-sync WAL-journaled small-object co-commit:
-// - Crash-cut sweep on `pack_durable_idx.bin` persistence at every syscall edge
-// - Simulated power loss AFTER Raft WAL `Stable` commit & `DiskMetaStore` update (`m/aidx` advanced)
-//   BEFORE `pack_durable_applied_index` advances (dropping/tearing `.Ordered` pack writes)
-// - Recovery re-materialization of missing or corrupt pack blobs WITHOUT replaying metadata/version IDs
-// - All-segment compaction barrier across rotated closed segments + active segment before WAL truncation
-// - `verify.breaks` mutation gates proving skipping recovery or compaction barrier loses committed data
-// - Fail-closed codec validation (`<= 16 KiB`) & zero inline payload bytes stored in `DiskMetaStore`
+// Every test exercises the REAL shared production functions in `sanguine-store/wal_inline.blood`,
+// `sanguine-store/pack_store.blood`, and `sanguine-store/raft_wal.blood` under
+// `PerFileVolatileOrderedDisk` — an unbiased, filesystem-level simulator where `SyncMode.Stable`
+// persists ONLY the synced file (never silently draining `SyncMode.Ordered` dirty writes on other
+// files like `SimDisk`'s global barrier does). ZERO manual file wipes and IDENTICAL crash logic
+// across clean and mutant runs.
+
+priv struct VolatileDiskState {
+    fs: std.sim.SimFs,
+    fd_paths: Map<i32, str>,
+    stable_bytes: Map<str, Vec<u8>>,
+    dirty_ordered: Set<str>,
+}
+
+priv fn volatile_disk_read_live(mut fs: std.sim.SimFs, path: str) -> Option<Vec<u8>> {
+    try {
+        match std.sim.sim_fs_run(mut fs, .Read { path: path.clone() })? {
+            .Bytes { bytes } => .Some(move bytes),
+            _ => .None,
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv layer PerFileVolatileOrderedDisk(): std.sim.Disk {
+    let st: std.sync.Shared<std.sync.Mutex<VolatileDiskState>> =
+        std.sync.Shared.new_mutex<VolatileDiskState>(VolatileDiskState {
+            fs: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true, subsector_tear: true }),
+            fd_paths: Map.new(),
+            stable_bytes: Map.new(),
+            dirty_ordered: Set.new(),
+        })
+
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> =
+            std.sync.Shared.with_mutex<VolatileDiskState, Result<std.sim.SimOut, std.sys.IoError>>(st, { mut m =>
+                try {
+                    let out: std.sim.SimOut = std.sim.sim_fs_run(mut m.fs, op.clone())?
+                    match op {
+                        .Open { path, .. } => {
+                            if out is .Fd { raw } {
+                                m.fd_paths.insert(raw, path.clone())
+                                if !m.stable_bytes.contains(path) {
+                                    if volatile_disk_read_live(mut m.fs, path) is .Some(cur) {
+                                        m.stable_bytes.insert(path.clone(), move cur)
+                                    }
+                                }
+                            }
+                        },
+                        .Close { fd } => {
+                            let _ = m.fd_paths.remove(fd)
+                        },
+                        .Write { path, bytes } => {
+                            m.stable_bytes.insert(path.clone(), bytes.clone())
+                            let _ = m.dirty_ordered.remove(path)
+                        },
+                        .WriteFd { fd, .. } | .WriteAt { fd, .. } | .Truncate { fd, .. } => {
+                            if m.fd_paths.lookup(fd) is .Some(p) {
+                                let _ = m.dirty_ordered.insert(p)
+                            }
+                        },
+                        .Sync { fd } => {
+                            if m.fd_paths.lookup(fd) is .Some(p) {
+                                if volatile_disk_read_live(mut m.fs, p) is .Some(cur) {
+                                    m.stable_bytes.insert(p.clone(), move cur)
+                                    let _ = m.dirty_ordered.remove(p)
+                                }
+                            }
+                        },
+                        .SyncAs { fd, mode } => {
+                            if mode is .Stable {
+                                if m.fd_paths.lookup(fd) is .Some(p) {
+                                    if volatile_disk_read_live(mut m.fs, p) is .Some(cur) {
+                                        m.stable_bytes.insert(p.clone(), move cur)
+                                        let _ = m.dirty_ordered.remove(p)
+                                    }
+                                }
+                            } else {
+                                // `SyncMode.Ordered`: deliberately does NOT promote to `stable_bytes`.
+                                if m.fd_paths.lookup(fd) is .Some(p) {
+                                    let _ = m.dirty_ordered.insert(p)
+                                }
+                            }
+                        },
+                        .Rename { from, to } => {
+                            if m.stable_bytes.remove(from) is .Some(prev) {
+                                m.stable_bytes.insert(to.clone(), move prev)
+                            }
+                            if m.dirty_ordered.remove(from) {
+                                let _ = m.dirty_ordered.insert(to.clone())
+                            }
+                        },
+                        .Remove { path } => {
+                            let _ = m.stable_bytes.remove(path)
+                            let _ = m.dirty_ordered.remove(path)
+                        },
+                        _ => (),
+                    }
+                    .Ok(move out)
+                } catch {
+                    err => .Err(err),
+                }
+            })
+        match move got {
+            .Ok(v) => move v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn crash(seed: u64) {
+        std.sync.Shared.with_mutex<VolatileDiskState, ()>(st, { mut m =>
+            // Revert every file that received writes without its own `SyncMode.Stable` back to
+            // its last per-file `Stable` snapshot (or empty if never `Stable`-synced).
+            let dirty: Vec<str> = []
+            for p in m.dirty_ordered.items_view() {
+                dirty.push(p.clone())
+            }
+            for p in dirty {
+                let reverted: Vec<u8> = m.stable_bytes.lookup(p) ?? []
+                let _ = try {
+                    let _ = std.sim.sim_fs_run(mut m.fs, .Write { path: p.clone(), bytes: move reverted })?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            m.dirty_ordered = Set.new()
+            m.fd_paths = Map.new()
+            std.sim.sim_fs_crash(mut m.fs, seed)
+        })
+    }
+
+    fn crash_from(mut t: std.Tape) {
+        std.sync.Shared.with_mutex<VolatileDiskState, ()>(st, { mut m =>
+            std.sim.sim_fs_crash_from(mut m.fs, mut t)
+        })
+    }
+
+    fn faults(_f: std.sim.SimFsFaults) {
+        // `PerFileVolatileOrderedDisk` always enforces `ordered_volatile: true`.
+    }
+
+    fn faults_from(mut _t: std.Tape, _max_eio_op: u64, _max_space: u64) {
+    }
+}
 
 priv fn p2_payload(seed: u8, len: u64) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
@@ -45,90 +184,6 @@ priv fn make_wal_inline_entry(
         },
         digest,
     )
-}
-
-// Reproduces the exact P2 Rule 3 independent WAL-inline recovery pass on simulated storage.
-priv fn sim_recover_wal_inline_blobs(
-    store: sanguine.store.Local,
-    pack_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>>,
-    mut pack_writer: sanguine.store.PackWriterState,
-    recovered_log: Vec<sanguine.raft.LogEntry>,
-    kv_aidx: u64,
-    skip_applied_entries_bug: bool = false,
-) -> u64 needs { std.sys.Fs } fails { sanguine.store.Error } {
-    let pack_dur: u64 = match store.load_pack_durable_index() {
-        .Present(v) => v,
-        .Absent => 0u64,
-        .Unreadable(err) => fail err,
-    }
-    let saw_inline: bool = false
-    for entry in recovered_log {
-        if entry.index <= pack_dur {
-            continue
-        }
-        // Buggy mutant: skips entries already reflected in DiskMetaStore's `m/aidx`.
-        if skip_applied_entries_bug && entry.index <= kv_aidx {
-            continue
-        }
-        if entry.kind != .Normal || !sanguine.codec.is_wal_inline_command_bytes(entry.data.view_of()) {
-            continue
-        }
-        let cmd: sanguine.s3.Command = try {
-            sanguine.codec.decode_s3_command(entry.data.view_of())?
-        } catch {
-            sanguine.codec.CommandError.Truncated => fail .CorruptLog,
-            sanguine.codec.CommandError.InvalidTag => fail .CorruptLog,
-            sanguine.codec.CommandError.InvalidUtf8 => fail .CorruptLog,
-        }
-        if cmd is .PutObjectWalInline { digest, body, .. } {
-            if sanguine.checksum.sha256_hex(body.view_of()) != digest {
-                fail .DigestMismatch
-            }
-            // Check whether indexed copy exists and passes full SHA-256 verification.
-            let handle_opt = std.sync.Shared.with_mutex<
-                sanguine.store.PackIndex,
-                Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
-            >(pack_idx, { mut i => i.lookup_read_handle(digest) })
-            let need_write: bool = true
-            let force_ow: bool = false
-            if move handle_opt is .Some((loc, fd_sh)) {
-                let verified: bool = try {
-                    let got: Vec<u8> = sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?
-                    got.len() == body.len()
-                } catch {
-                    err => catch_store_err_false(err),
-                }
-                if verified {
-                    need_write = false
-                } else {
-                    force_ow = true
-                }
-            }
-            if need_write {
-                let flags: Vec<bool> = pack_writer.commit_batch(
-                    pack_idx,
-                    [sanguine.store.PackBatchOp {
-                        is_delete: false,
-                        digest: digest.clone(),
-                        data: body.clone(),
-                        force_overwrite: force_ow,
-                    }],
-                )?
-                if flags != [true] {
-                    fail .CorruptBlob
-                }
-            }
-            saw_inline = true
-        }
-    }
-    if saw_inline {
-        pack_writer.sync_all_ordered_segments()?
-        if kv_aidx > pack_dur {
-            store.save_pack_durable_index(kv_aidx)?
-            return kv_aidx
-        }
-    }
-    pack_dur
 }
 
 priv fn sim_read_packed_opt(
@@ -183,6 +238,7 @@ test "DST P2: sim_fs_cut_sweep proves pack_durable_idx.bin update is crash-safe 
             eio_at: 0u64,
             space: 0u64,
             drop_dirty_on_sync_eio: true,
+            ordered_volatile: true,
             subsector_tear: true,
         })
         let sweep: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
@@ -192,10 +248,13 @@ test "DST P2: sim_fs_cut_sweep proves pack_durable_idx.bin update is crash-safe 
     }
 }
 
+// Genuine per-file volatile-Ordered power-loss test exercising the REAL production
+// `sanguine.store.recover_wal_inline_blobs_direct` after Raft WAL `Stable` commit and
+// `DiskMetaStore` `m/aidx` advance, BEFORE `pack_durable_applied_index` advances.
 priv fn run_power_loss_after_kv_commit_scenario(
-    skip_applied_entries_bug: bool,
+    skip_applied_recovery_mutant: bool,
     crash_seed: u64,
-) -> bool needs { std.sys.Fs, std.sim.Disk } fails { sanguine.store.Error, sanguine.meta.Error, std.sys.IoError } {
+) -> bool needs { std.sys.Fs, std.sim.Disk } fails { sanguine.store.Error, sanguine.meta.Error } {
     let dir: str = "/data-p2-crash"
     let (store, _) = sanguine.store.Local.open(dir)?
 
@@ -213,7 +272,7 @@ priv fn run_power_loss_after_kv_commit_scenario(
     // 1. Raft WAL commits with SyncMode.Stable.
     store.persist_log(log, 1u64)?
 
-    // 2. Materialize into PackStore with SyncMode.Ordered (NOT Stable yet!)
+    // 2. Materialize into PackStore with SyncMode.Ordered (NOT Stable!).
     let (pidx, pwriter) = sanguine.store.open_pack_store(store.blobs_dir, 65_536u64)?
     let sh_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
         std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx)
@@ -258,13 +317,11 @@ priv fn run_power_loss_after_kv_commit_scenario(
         }
     }
 
-    // 4. Simulate sudden power loss that drops the unsynced Ordered pack segment bytes!
-    let seg1: str = std.path.join(std.path.join(store.blobs_dir, "packs"), "pack_1.bin")
-    std.sys.Fs.write(seg1, [0x52u8, 0x4bu8, 0x50u8])?
+    // 4. Unbiased per-file power loss — ZERO manual file wipes!
     std.sim.Disk.crash(crash_seed)
 
     // 5. Reopen Raft WAL, DiskMetaStore (m/aidx == 3!), and PackStore (.BootConfirmed),
-    //    then run the independent WAL-inline recovery pass BEFORE serving reads!
+    //    then invoke the REAL production `recover_wal_inline_blobs_direct`!
     let (store2, rec2) = sanguine.store.Local.open(dir)?
     let ds2: sanguine.store.Meta = sanguine.store.Meta.open(kv_dir)?
     let kv2_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
@@ -299,56 +356,81 @@ priv fn run_power_loss_after_kv_commit_scenario(
         pwriter2.close()
         std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx2, { move i => i.close() })
     }
-    let _ = sim_recover_wal_inline_blobs(
-        store2,
-        sh_idx2,
-        mut pwriter2,
-        rec2.log,
-        kv_aidx2,
-        skip_applied_entries_bug,
-    )?
+    if !skip_applied_recovery_mutant {
+        let dur: u64 = sanguine.store.recover_wal_inline_blobs_direct(
+            store2,
+            sh_idx2,
+            mut pwriter2,
+            rec2.log,
+            kv_aidx2,
+            false,
+        )?
+        if dur != kv_aidx2 { return false }
+    } else {
+        // Mutant: only recovers entries `> kv_aidx2` (skipping entries `<= m/aidx`).
+        let unapplied_only: Vec<sanguine.raft.LogEntry> = []
+        for e in rec2.log {
+            if e.index > kv_aidx2 {
+                unapplied_only.push(e.clone())
+            }
+        }
+        let _ = sanguine.store.recover_wal_inline_blobs_direct(
+            store2,
+            sh_idx2,
+            mut pwriter2,
+            unapplied_only,
+            kv_aidx2,
+            false,
+        )?
+    }
     let got1: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d1)
     let got2: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d2)
     got1 == .Some(b1) && got2 == .Some(b2)
 }
 
-test "DST P2: power loss after DiskMetaStore m/aidx advance recovers torn Ordered pack blobs from Raft WAL" {
-    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
-        assert run_power_loss_after_kv_commit_scenario(false, 101u64)?
-    }
-    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
-        assert run_power_loss_after_kv_commit_scenario(false, 999u64)?
+test "DST P2: per-file volatile-Ordered power loss after m/aidx advance recovers blobs via production recovery" {
+    for seed in 1u64..17u64 {
+        provide { PerFileVolatileOrderedDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+            assert run_power_loss_after_kv_commit_scenario(false, seed * 37u64)?
+        }
     }
 
-    // Mutation teeth: skipping recovery for entries `<= m/aidx` loses committed blobs!
+    // Un-rigged mutation gate: identical PerFileVolatileOrderedDisk crash;
+    // skipping entries `<= m/aidx` MUST lose committed blobs!
     let mut_skip = verify.simulate(
         "p2_skip_applied_recovery_mut",
         verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
         { mut _t, mut _rt =>
-            let ok: bool = provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
-                try {
-                    run_power_loss_after_kv_commit_scenario(true, 101u64)?
-                } catch {
-                    sanguine.store.Error.CorruptBlob => false,
-                    sanguine.store.Error.CorruptLog => false,
-                    sanguine.store.Error.BlobNotFound => false,
-                    sanguine.store.Error.DigestMismatch => false,
-                    sanguine.store.Error.InvalidDigest => false,
-                    sanguine.store.Error.CorruptHardState => false,
-                    sanguine.store.Error.Io(_) => false,
-                    sanguine.meta.Error.Corrupt => false,
-                    sanguine.meta.Error.Poisoned => false,
-                    sanguine.meta.Error.Io(_) => false,
-                    std.sys.IoError { .. } => false,
+            let all_survived: bool = true
+            for seed in 1u64..9u64 {
+                let ok: bool = provide { PerFileVolatileOrderedDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+                    try {
+                        run_power_loss_after_kv_commit_scenario(true, seed * 37u64)?
+                    } catch {
+                        sanguine.store.Error.CorruptBlob => false,
+                        sanguine.store.Error.CorruptLog => false,
+                        sanguine.store.Error.BlobNotFound => false,
+                        sanguine.store.Error.DigestMismatch => false,
+                        sanguine.store.Error.InvalidDigest => false,
+                        sanguine.store.Error.CorruptHardState => false,
+                        sanguine.store.Error.Io(_) => false,
+                        sanguine.meta.Error.Corrupt => false,
+                        sanguine.meta.Error.Poisoned => false,
+                        sanguine.meta.Error.Io(_) => false,
+                    }
+                }
+                if !ok {
+                    all_survived = false
+                    break
                 }
             }
-            if ok {
+            if all_survived {
                 verify.Check.Pass
             } else {
                 verify.Check.fail(
                     "p2_recovery_preserves_committed_blobs",
                     move verify.FailureKind.Custom("lost_committed_wal_inline_blob"),
-                    "skipping <= m/aidx lost committed WAL-inline blob",
+                    "skipping <= m/aidx lost committed WAL-inline blob under per-file volatile-Ordered power loss",
                 )
             }
         },
@@ -361,7 +443,133 @@ test "DST P2: power loss after DiskMetaStore m/aidx advance recovers torn Ordere
     verify.assert_all_break([gate])
 }
 
-test "DST P2: WAL-inline recovery heals bit-rot in existing pack blob via force_overwrite" {
+// Genuine per-file volatile-Ordered barrier + log-body strip test across rotated pack segments
+// (`pack_1.bin` closed + `pack_2.bin` active). ZERO manual file wipes!
+priv fn run_rotated_strip_barrier_scenario(
+    skip_barrier_mutant: bool,
+    crash_seed: u64,
+) -> bool needs { std.sys.Fs, std.sim.Disk } fails { sanguine.store.Error } {
+    let dir: str = "/data-p2-strip"
+    let (store, _) = sanguine.store.Local.open(dir)?
+
+    let b1: Vec<u8> = p2_payload(31u8, 2_500u64)
+    let b2: Vec<u8> = p2_payload(32u8, 2_500u64)
+    let (e1, d1) = make_wal_inline_entry(1u64, 1u64, "bkt", "rot1", b1)
+    let (e2, d2) = make_wal_inline_entry(2u64, 1u64, "bkt", "rot2", b2)
+    let log: Vec<sanguine.raft.LogEntry> = [e1, e2]
+    store.persist_log(log, 1u64)?
+
+    // Tiny 4 KiB max segment size so blob 1 lands in pack_1.bin and blob 2 rotates to pack_2.bin.
+    let (pidx, pwriter) = sanguine.store.open_pack_store(store.blobs_dir, 4_096u64)?
+    let sh_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+        std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx)
+
+    let w_ok: bool = try {
+        let f1: Vec<bool> = pwriter.commit_batch_with_sync(
+            sh_idx,
+            [sanguine.store.PackBatchOp { is_delete: false, digest: d1.clone(), data: b1.clone() }],
+            std.os.SyncMode.Ordered,
+        )?
+        let f2: Vec<bool> = pwriter.commit_batch_with_sync(
+            sh_idx,
+            [sanguine.store.PackBatchOp { is_delete: false, digest: d2.clone(), data: b2.clone() }],
+            std.os.SyncMode.Ordered,
+        )?
+        let bar_ok: bool = if !skip_barrier_mutant {
+            pwriter.sync_all_ordered_segments()?
+            store.save_pack_durable_index(2u64)?
+            true
+        } else {
+            true
+        }
+        f1 == [true] && f2 == [true] && pwriter.active_seg_id == 2u64 && bar_ok
+    } catch {
+        err => catch_store_err_false(err),
+    }
+    pwriter.close()
+    std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx, { move i => i.close() })
+    if !w_ok { return false }
+
+    // Strip inline payloads into PutObjectRef and compact WAL (no inline payloads remain in WAL!).
+    let stripped: u64 = sanguine.store.strip_applied_wal_inline_entries(mut log, 2u64)
+    if stripped != 2u64 { return false }
+    store.compact_log(log)?
+
+    // Unbiased per-file power loss — IDENTICAL for clean and mutant runs, ZERO manual file wipes!
+    std.sim.Disk.crash(crash_seed)
+
+    let (_, rec_after) = sanguine.store.Local.open(dir)?
+    // Verify stripped WAL contains zero PutObjectWalInline entries (downgrade-safe!).
+    for e in rec_after.log {
+        if sanguine.codec.is_wal_inline_command_bytes(e.data.view_of()) {
+            return false
+        }
+    }
+    let (pidx2, pwriter2) = sanguine.store.open_pack_store(store.blobs_dir, 4_096u64, .BootConfirmed)?
+    let sh_idx2: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+        std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx2)
+    defer {
+        pwriter2.close()
+        std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx2, { move i => i.close() })
+    }
+    let got1: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d1)
+    let got2: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d2)
+    got1 == .Some(b1) && got2 == .Some(b2)
+}
+
+test "DST P2: per-file volatile-Ordered power loss proves all-segment barrier preserves rotated blobs across WAL strip" {
+    for seed in 1u64..17u64 {
+        provide { PerFileVolatileOrderedDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+            assert run_rotated_strip_barrier_scenario(false, seed * 53u64)?
+        }
+    }
+
+    // Un-rigged mutation gate: identical PerFileVolatileOrderedDisk crash;
+    // skipping `sync_all_ordered_segments()` MUST lose blobs after WAL strip!
+    let mut_bar = verify.simulate(
+        "p2_skip_compaction_barrier_mut",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt =>
+            let all_survived: bool = true
+            for seed in 1u64..9u64 {
+                let ok: bool = provide { PerFileVolatileOrderedDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+                    try {
+                        run_rotated_strip_barrier_scenario(true, seed * 53u64)?
+                    } catch {
+                        sanguine.store.Error.CorruptBlob => false,
+                        sanguine.store.Error.CorruptLog => false,
+                        sanguine.store.Error.BlobNotFound => false,
+                        sanguine.store.Error.DigestMismatch => false,
+                        sanguine.store.Error.InvalidDigest => false,
+                        sanguine.store.Error.CorruptHardState => false,
+                        sanguine.store.Error.Io(_) => false,
+                    }
+                }
+                if !ok {
+                    all_survived = false
+                    break
+                }
+            }
+            if all_survived {
+                verify.Check.Pass
+            } else {
+                verify.Check.fail(
+                    "p2_barrier_preserves_rotated_blobs",
+                    move verify.FailureKind.Custom("lost_rotated_ordered_blob"),
+                    "skipping sync_all_ordered_segments before WAL strip lost rotated Ordered blob under per-file volatile-Ordered power loss",
+                )
+            }
+        },
+    )
+    let gate = verify.breaks(
+        "p2_skip_compaction_barrier",
+        mut_bar,
+        verify.BreakOptions { op: .Some("p2_barrier_preserves_rotated_blobs") },
+    )
+    verify.assert_all_break([gate])
+}
+
+test "DST P2: production recovery heals bit-rot, tolerates corrupt pack_durable_idx.bin (M1), and sync_all fails on dirty_sync_seen (L2)" {
     provide {
         std.sim.SimDisk(),
         std.sys.SimFs,
@@ -372,6 +580,15 @@ test "DST P2: WAL-inline recovery heals bit-rot in existing pack blob via force_
         let body: Vec<u8> = p2_payload(7u8, 4_096u64)
         let (e1, digest) = make_wal_inline_entry(1u64, 1u64, "bkt", "rot-key", body)
         store.persist_log([e1], 1u64)?
+        // Persist a watermark, then flip 1 byte in `pack_durable_idx.bin` (M1):
+        // lenient load MUST fall back to 0 and still recover the corrupt blob!
+        store.save_pack_durable_index(1u64)?
+        let wm_p: str = std.path.join(store.raft_dir, "pack_durable_idx.bin")
+        let wm_raw: Vec<u8> = std.sys.Fs.read(wm_p)?
+        wm_raw[wm_raw.len() - 1u64] = wm_raw[wm_raw.len() - 1u64] ^ 0x80u8
+        std.sys.Fs.write(wm_p, wm_raw)?
+        let (wm_val, was_corrupt) = sanguine.store.load_pack_durable_index_lenient(store)
+        assert wm_val == 0u64 && was_corrupt
 
         let (pidx, pwriter) = sanguine.store.open_pack_store(store.blobs_dir, 65_536u64)?
         let sh_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
@@ -402,133 +619,34 @@ test "DST P2: WAL-inline recovery heals bit-rot in existing pack blob via force_
         }
         std.sys.Fs.close(move wfd)?
         assert wr_ok
-
-        // Confirm read fails before recovery.
         assert sim_read_packed_opt(sh_idx, digest).is_none()
 
-        // Run independent WAL-inline recovery (simulating `try_reopen`): must overwrite corrupt copy!
+        // Production recovery MUST heal the corrupt blob AND rewrite a clean watermark = 1!
         let (_, rec) = sanguine.store.Local.open(dir)?
-        let dur: u64 = sim_recover_wal_inline_blobs(store, sh_idx, mut pwriter, rec.log, 1u64, false)?
+        let dur: u64 = sanguine.store.recover_wal_inline_blobs_direct(store, sh_idx, mut pwriter, rec.log, 1u64, false)?
         assert dur == 1u64
+        assert store.load_pack_durable_index() is .Present(1u64)
         assert sim_read_packed_opt(sh_idx, digest) == .Some(body)
-    }
-}
 
-priv fn run_rotated_compaction_barrier_scenario(
-    skip_barrier_bug: bool,
-    crash_seed: u64,
-) -> bool needs { std.sys.Fs, std.sim.Disk } fails { sanguine.store.Error, std.sys.IoError } {
-    let dir: str = "/data-p2-compact"
-    let (store, _) = sanguine.store.Local.open(dir)?
-
-    let b1: Vec<u8> = p2_payload(31u8, 2_500u64)
-    let b2: Vec<u8> = p2_payload(32u8, 2_500u64)
-    let (e1, d1) = make_wal_inline_entry(1u64, 1u64, "bkt", "rot1", b1)
-    let (e2, d2) = make_wal_inline_entry(2u64, 1u64, "bkt", "rot2", b2)
-    store.persist_log([e1, e2], 1u64)?
-
-    // Use a tiny 4 KiB max segment size so blob 1 lands in pack_1.bin and blob 2 rotates to pack_2.bin.
-    let (pidx, pwriter) = sanguine.store.open_pack_store(store.blobs_dir, 4_096u64)?
-    let sh_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
-        std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx)
-
-    let w_ok: bool = try {
-        let f1: Vec<bool> = pwriter.commit_batch_with_sync(
-            sh_idx,
-            [sanguine.store.PackBatchOp { is_delete: false, digest: d1.clone(), data: b1.clone() }],
-            std.os.SyncMode.Ordered,
-        )?
-        let f2: Vec<bool> = pwriter.commit_batch_with_sync(
-            sh_idx,
-            [sanguine.store.PackBatchOp { is_delete: false, digest: d2.clone(), data: b2.clone() }],
-            std.os.SyncMode.Ordered,
-        )?
-        let bar_ok: bool = if !skip_barrier_bug {
+        // L2: once `dirty_sync_seen` is set, `sync_all_ordered_segments` MUST fail closed!
+        pwriter.dirty_sync_seen = true
+        let sync_failed: bool = try {
             pwriter.sync_all_ordered_segments()?
-            store.save_pack_durable_index(2u64)?
-            true
-        } else {
-            true
+            false
+        } catch {
+            sanguine.store.Error.Io(_) => true,
+            sanguine.store.Error.CorruptBlob => false,
+            sanguine.store.Error.CorruptLog => false,
+            sanguine.store.Error.BlobNotFound => false,
+            sanguine.store.Error.DigestMismatch => false,
+            sanguine.store.Error.InvalidDigest => false,
+            sanguine.store.Error.CorruptHardState => false,
         }
-        f1 == [true] && f2 == [true] && pwriter.active_seg_id == 2u64 && bar_ok
-    } catch {
-        err => catch_store_err_false(err),
+        assert sync_failed
     }
-    pwriter.close()
-    std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx, { move i => i.close() })
-    if !w_ok { return false }
-
-    // Truncate WAL via snapshot compaction (no inline payloads remain in WAL!).
-    let snap: sanguine.raft.Snapshot = sanguine.raft.Snapshot {
-        last_included_index: 2u64,
-        last_included_term: 1u64,
-        data: [],
-        config: .None,
-    }
-    store.save_snapshot_and_compact(snap, [])?
-
-    // If barrier was skipped, simulate volatile writeback loss on unsynced closed pack_1.bin!
-    if skip_barrier_bug {
-        let seg1: str = std.path.join(std.path.join(store.blobs_dir, "packs"), "pack_1.bin")
-        std.sys.Fs.write(seg1, [])?
-    }
-    std.sim.Disk.crash(crash_seed)
-
-    let (pidx2, pwriter2) = sanguine.store.open_pack_store(store.blobs_dir, 4_096u64, .BootConfirmed)?
-    let sh_idx2: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
-        std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx2)
-    defer {
-        pwriter2.close()
-        std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx2, { move i => i.close() })
-    }
-    let got1: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d1)
-    let got2: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d2)
-    got1 == .Some(b1) && got2 == .Some(b2)
 }
 
-test "DST P2: all-segment compaction barrier preserves blobs across rotated segments after WAL truncation" {
-    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
-        assert run_rotated_compaction_barrier_scenario(false, 77u64)?
-    }
-
-    let mut_bar = verify.simulate(
-        "p2_skip_compaction_barrier_mut",
-        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
-        { mut _t, mut _rt =>
-            let ok: bool = provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
-                try {
-                    run_rotated_compaction_barrier_scenario(true, 77u64)?
-                } catch {
-                    sanguine.store.Error.CorruptBlob => false,
-                    sanguine.store.Error.CorruptLog => false,
-                    sanguine.store.Error.BlobNotFound => false,
-                    sanguine.store.Error.DigestMismatch => false,
-                    sanguine.store.Error.InvalidDigest => false,
-                    sanguine.store.Error.CorruptHardState => false,
-                    sanguine.store.Error.Io(_) => false,
-                    std.sys.IoError { .. } => false,
-                }
-            }
-            if ok {
-                verify.Check.Pass
-            } else {
-                verify.Check.fail(
-                    "p2_barrier_preserves_rotated_blobs",
-                    move verify.FailureKind.Custom("lost_rotated_ordered_blob"),
-                    "skipping all-segment sync before WAL compaction lost rotated Ordered blob",
-                )
-            }
-        },
-    )
-    let gate = verify.breaks(
-        "p2_skip_compaction_barrier",
-        mut_bar,
-        verify.BreakOptions { op: .Some("p2_barrier_preserves_rotated_blobs") },
-    )
-    verify.assert_all_break([gate])
-}
-
-test "DST P2: PutObjectWalInline codec round-trip, gc_token, and fail-closed >16KiB rejection" {
+test "DST P2: PutObjectWalInline codec round-trip, strip_to_ref S3State equivalence, and fail-closed >16KiB rejection" {
     let body: Vec<u8> = p2_payload(5u8, 16_384u64)
     let dig: str = sanguine.checksum.sha256_hex(body.view_of())
     let etag: str = sanguine.checksum.etag_from_bytes(body.view_of())
@@ -540,6 +658,7 @@ test "DST P2: PutObjectWalInline codec round-trip, gc_token, and fail-closed >16
         body: body.clone(),
         content_type: "text/plain",
         last_modified_s: 12345u64,
+        tags: [sanguine.s3.ObjectTag { key: "env", value: "prod" }],
         gc_token: .Some(99u64),
     }
     let enc: Vec<u8> = sanguine.codec.encode_s3_command(cmd)
@@ -547,6 +666,24 @@ test "DST P2: PutObjectWalInline codec round-trip, gc_token, and fail-closed >16
     let dec: sanguine.s3.Command = sanguine.codec.decode_s3_command(enc.view_of())?
     assert dec == cmd
     assert dec.gc_token() == .Some(99u64)
+
+    // Verify `strip_wal_inline_command_to_ref` produces the exact same S3State transition!
+    let .Some(ref_enc) = sanguine.store.strip_wal_inline_command_to_ref(enc.view_of()) else {
+        assert false
+        return
+    }
+    assert !sanguine.codec.is_wal_inline_command_bytes(ref_enc.view_of())
+    let ref_dec: sanguine.s3.Command = sanguine.codec.decode_s3_command(ref_enc.view_of())?
+    assert ref_dec.gc_token() == .Some(99u64)
+
+    let s1: sanguine.s3.State = sanguine.s3.State.new()
+    let s2: sanguine.s3.State = sanguine.s3.State.new()
+    let _ = s1.apply(.CreateBucket { bucket: "b", owner: "root" }, 1u64)
+    let _ = s2.apply(.CreateBucket { bucket: "b", owner: "root" }, 1u64)
+    let r1 = s1.apply(dec, 2u64)
+    let r2 = s2.apply(ref_dec, 2u64)
+    assert r1 == r2
+    assert s1.get_object("b", "k") == s2.get_object("b", "k")
 
     // Oversized (> 16 KiB) inline command MUST fail closed on decode!
     let too_big: Vec<u8> = p2_payload(6u8, 16_385u64)

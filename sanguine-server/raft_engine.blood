@@ -14,9 +14,10 @@ priv const PROPOSE_COLLECT_MAX_EVENTS: u64 = 512u64
 priv const LEADER_LEASE_NS: u64 = 100_000_000u64
 priv const LEASE_MAX_TICK_STALL_NS: u64 = 150_000_000u64
 // P2 WAL-inlined small-object (`<= 16 KiB`) byte budgets (single-node Replicated only).
-priv const WAL_INLINE_GROUP_MAX_BYTES: u64 = 16_777_216u64 // 16 MiB per Raft group
-priv const WAL_INLINE_NODE_MAX_BYTES: u64 = 67_108_864u64  // 64 MiB aggregate across all groups
-priv const WAL_INLINE_COMPACT_BYTES: u64 = 8_388_608u64    // 8 MiB byte-triggered compaction threshold (50% of group cap)
+priv const WAL_INLINE_GROUP_MAX_BYTES: u64 = 16_777_216u64    // 16 MiB hard cap per Raft group
+priv const WAL_INLINE_NODE_MAX_BYTES: u64 = 67_108_864u64     // 64 MiB hard aggregate cap across all groups
+priv const WAL_INLINE_NODE_FALLBACK_BYTES: u64 = 58_720_256u64 // 56 MiB graceful fallback to 2-sync PutObjectRef (C2)
+priv const WAL_INLINE_STRIP_BYTES: u64 = 4_194_304u64         // 4 MiB per-group log-strip trigger (scaled by group count)
 
 priv fn set_wal_inline_ready(
     slot: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
@@ -110,11 +111,9 @@ priv fn sum_log_wal_inline_bytes(log: Vec<sanguine.raft.LogEntry>) -> u64 {
 }
 
 // Independent, idempotent recovery pass for WAL-inlined blobs (`PutObjectWalInline`).
-// Runs on BOTH startup and every runtime `try_reopen` BEFORE serving reads, enabling lease,
-// or running GC. Scans every retained WAL entry `index > pack_durable_idx` (including entries
-// `<= kv_aidx` whose metadata was already persisted before a power-loss crash), durably
-// re-materializes any missing or corrupt pack blob with `SyncMode.Stable`, syncs all ordered
-// segments, and persists the updated contiguous `pack_durable_applied_index <= kv_aidx`.
+// Delegates scanning & watermark persistence to shared `sanguine.store` production helpers
+// (tested directly by Tier-1 DSTs in `sanguine-sim`). Runs on BOTH startup and every runtime
+// `try_reopen` BEFORE serving reads, enabling lease, or running GC.
 priv fn recover_wal_inline_blobs_for_group(
     group_id: u64,
     pack_opt: Option<PackHandle>,
@@ -123,62 +122,52 @@ priv fn recover_wal_inline_blobs_for_group(
     kv_aidx: u64,
     had_unsynced_in_process: bool,
 ) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let pack_dur_idx: u64 = match store.load_pack_durable_index() {
-        .Present(v) => v,
-        .Absent => 0u64,
-        .Unreadable(err) => {
-            std.sys.Stdio.eprintln("sanguine: fail-closed pack_durable_idx load error (group=$group_id): $err")
-            return .None
+    // M1: Lenient watermark load — if `pack_durable_idx.bin` is corrupted, log a warning and
+    // rescan from 0 rather than bricking the group (safe because WAL never drops entries pre-barrier).
+    let (pack_dur_idx, was_corrupt) = sanguine.store.load_pack_durable_index_lenient(store)
+    if was_corrupt {
+        std.sys.Stdio.eprintln("sanguine: warning: corrupt pack_durable_idx.bin (group=$group_id); rescanning retained WAL from index 0")
+    }
+    let items_opt: Option<Vec<(u64, str, Vec<u8>)>> = try {
+        .Some(sanguine.store.scan_wal_inline_entries_for_recovery(recovered_log, pack_dur_idx)?)
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline recovery scan error (group=$group_id): $err")
+            .None
         },
     }
-    let saw_inline: bool = false
-    for entry in recovered_log {
-        if entry.index <= pack_dur_idx {
-            continue
+    let .Some(items) = move items_opt else {
+        return .None
+    }
+    let saw_inline: bool = !items.is_empty()
+    for (entry_idx, digest, body) in move items {
+        let .Some(pack) = pack_opt else {
+            std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline recovery missing PackHandle (group=$group_id)")
+            return .None
         }
-        if entry.kind != .Normal || !sanguine.codec.is_wal_inline_command_bytes(entry.data.view_of()) {
-            continue
-        }
-        match decode_raft_entry(entry) {
-            .Command(.PutObjectWalInline { digest, body, .. }) => {
-                let .Some(pack) = pack_opt else {
-                    std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline recovery missing PackHandle (group=$group_id)")
-                    return .None
-                }
-                if !pack_materialize_stable_item(pack, store.blobs_dir, digest, body.view_of()) {
-                    std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline recovery materialize error (group=$group_id, idx=${entry.index})")
-                    return .None
-                }
-                saw_inline = true
-            },
-            _ => {
-                std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline recovery decode error (group=$group_id, idx=${entry.index})")
-                return .None
-            },
+        if !pack_materialize_stable_item(pack, store.blobs_dir, digest, body.view_of()) {
+            std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline recovery materialize error (group=$group_id, idx=$entry_idx)")
+            return .None
         }
     }
-    if saw_inline || had_unsynced_in_process {
-        let .Some(pack) = pack_opt else {
-            return .None
-        }
-        if !pack_sync_all_ordered_segments(pack) {
-            std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline recovery segment sync error (group=$group_id)")
-            return .None
-        }
-        if kv_aidx > pack_dur_idx {
-            let saved: bool = try {
-                store.save_pack_durable_index(kv_aidx)?
-                true
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("sanguine: fail-closed save_pack_durable_index error (group=$group_id): $err")
-                    false
-                },
-            }
-            if !saved {
+    let need_sync: bool = saw_inline || had_unsynced_in_process || was_corrupt
+    if need_sync {
+        if saw_inline || had_unsynced_in_process {
+            let .Some(pack) = pack_opt else {
                 return .None
             }
-            return .Some(kv_aidx)
+            if !pack_sync_all_ordered_segments(pack) {
+                std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline recovery segment sync error (group=$group_id)")
+                return .None
+            }
+        }
+        return try {
+            .Some(sanguine.store.finish_wal_inline_recovery_watermark(store, pack_dur_idx, kv_aidx, true)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: fail-closed save_pack_durable_index error (group=$group_id): $err")
+                .None
+            },
         }
     }
     .Some(pack_dur_idx)
@@ -1152,6 +1141,46 @@ priv fn spawn_dynamic_group_inner(
     dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> Option<sanguine.raft.ShardMap> needs { std.sys.Fs } {
+    let no_pack: Option<PackHandle> = .None
+    let no_wib: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None
+    defer {
+        if move no_pack is .Some(p) { p.release() }
+        if move no_wib is .Some(b) { std.sync.Shared.release_atomic<u64>(move b) }
+    }
+    spawn_dynamic_group_with_pack(
+        data_dir,
+        raft_id,
+        new_group_id,
+        init_cfg,
+        move seed_snap_opt,
+        split_spec_opt,
+        meta,
+        pins,
+        obs,
+        shard_epoch,
+        dyn_shards,
+        shutdown,
+        no_pack,
+        no_wib,
+    )
+}
+
+priv fn spawn_dynamic_group_with_pack(
+    data_dir: str,
+    raft_id: u64,
+    new_group_id: u64,
+    init_cfg: sanguine.raft.ClusterConfig,
+    move seed_snap_opt: Option<Vec<u8>>,
+    split_spec_opt: Option<sanguine.raft.ShardSplitSpec>,
+    meta: std.sync.Shared<std.sync.Mutex<NodeMeta>>,
+    pins: PinShards,
+    obs: SanguineObs,
+    shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    pack_opt: Option<PackHandle>,
+    wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) -> Option<sanguine.raft.ShardMap> needs { std.sys.Fs } {
     // Check whether `new_group_id` is already registered (e.g. spawned earlier as a passive
     // gossip learner). Do NOT advance `reg.shard_map` or `shard_epoch` until any required
     // `SeedSnapshot` has been durably acknowledged by the child group actor.
@@ -1303,6 +1332,15 @@ priv fn spawn_dynamic_group_inner(
             for po in reg.peers_out {
                 g_peers_out.push_linear(PeerOutbound { peer_id: po.peer_id, sink: po.sink.share() })
             }
+            let g_wi_ready: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+            let g_pack_sh: Option<PackHandle> = match pack_opt {
+                .Some(p) => .Some(p.share()),
+                .None => .None,
+            }
+            let g_wib_sh: Option<std.sync.Shared<std.sync.Atomic<u64>>> = match wal_inline_bytes {
+                .Some(b) => .Some(b.share()),
+                .None => .None,
+            }
             let gh: GroupHandle = GroupHandle {
                 group_id: new_group_id,
                 tx: move gtx,
@@ -1310,6 +1348,7 @@ priv fn spawn_dynamic_group_inner(
                 active_voters_box: g_voters.share(),
                 meta_engine: g_meta_engine.share(),
                 fast_read_until_ns: g_fast_ns.share(),
+                wal_inline_ready: .Some(g_wi_ready.share()),
             }
             let start: RaftEngineStart = RaftEngineStart {
                 group_id: new_group_id,
@@ -1331,6 +1370,9 @@ priv fn spawn_dynamic_group_inner(
                 shard_epoch: shard_epoch.share(),
                 dyn_shards: dyn_shards.share(),
                 shutdown: shutdown.share(),
+                pack: move g_pack_sh,
+                wal_inline_ready: .Some(move g_wi_ready),
+                wal_inline_bytes: move g_wib_sh,
             }
             match stx.try_send(move start) {
                 .Ok(_) => {
@@ -1412,7 +1454,9 @@ priv fn apply_synced_shard_map(
     let all_spawned: bool = true
     for gid in active_sm.group_ids() {
         if !h.has_group(gid) {
-            let spawned: Option<sanguine.raft.ShardMap> = spawn_dynamic_group_inner(
+            let h_pack_opt: Option<PackHandle> = .Some(h.pack.share())
+            defer { if move h_pack_opt is .Some(p) { p.release() } }
+            let spawned: Option<sanguine.raft.ShardMap> = spawn_dynamic_group_with_pack(
                 cur_meta.config.data_dir,
                 cur_meta.raft_id,
                 gid,
@@ -1425,6 +1469,8 @@ priv fn apply_synced_shard_map(
                 h.shard_epoch,
                 h.dyn_shards,
                 h.shutdown,
+                h_pack_opt,
+                h.wal_inline_bytes,
             )
             if spawned.is_none() && !h.has_group(gid) {
                 all_spawned = false
@@ -1526,11 +1572,11 @@ pub fn RaftGroupRuntime.is_wal_inline_active(rt: RaftGroupRuntime, needs_reopen:
 
 // Mandatory P2 Rule 4 barrier: F_FULLFSYNC every ordered-synced pack segment (including rotated
 // closed segments) + `packs/` dir and persist `pack_durable_applied_index` BEFORE any WAL
-// truncation/compaction, shard split snapshot export, or membership expansion.
+// truncation/compaction, log-body strip, shard split snapshot export, or membership expansion.
 pub fn RaftGroupRuntime.flush_pack_durable_barrier(
     mut rt: RaftGroupRuntime,
     up_to_index: u64,
-) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !rt.has_unsynced_inline_blobs && rt.inline_log_bytes == 0u64 {
         return true
     }
@@ -1562,6 +1608,71 @@ pub fn RaftGroupRuntime.flush_pack_durable_barrier(
     true
 }
 
+// H2 + C2 + M2: Promotes all ordered pack segments to `SyncMode.Stable`, persists
+// `pack_durable_applied_index`, then rewrites applied `PutObjectWalInline` entries in `rt.raft.log`
+// into equivalent `PutObjectRef` records via `Local.compact_log_with_fd` — ZERO full metadata
+// snapshot export and O(log) RAM/disk cost!
+pub fn RaftGroupRuntime.strip_inline_wal_now(
+    mut rt: RaftGroupRuntime,
+) -> Result<(), bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !rt.has_unsynced_inline_blobs && rt.inline_log_bytes == 0u64 {
+        return .Ok(())
+    }
+    let up_to: u64 = rt.raft.applied_index
+    if !rt.flush_pack_durable_barrier(up_to) {
+        return .Err(rt.fail_closed_meta_kv("strip inline pack barrier", false))
+    }
+    let stripped: u64 = sanguine.store.strip_applied_wal_inline_entries(mut rt.raft.log, up_to)
+    if stripped > 0u64 {
+        let ok: bool = try {
+            rt.store.compact_log_with_fd(mut rt.wal_fd, rt.raft.log)?
+            true
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: fail-closed strip_inline_wal compact_log error (group=${rt.group_id}): $err")
+                false
+            },
+        }
+        if !ok {
+            rt.invalidate_lease()
+            close_wal_fd(mut rt.wal_fd)
+            abort_all_pending_writes(mut rt.pending_writes)
+            abort_all_pending_configs(mut rt.pending_configs)
+            abort_all_pending_reads(mut rt.pending_reads)
+            if rt.try_reopen("strip inline reopen", false) {
+                return .Err(false)
+            }
+            return .Err(true)
+        }
+    }
+    rt.sync_inline_log_bytes()
+    .Ok(())
+}
+
+// Dynamically scales the per-group strip threshold by active group count (`min(4 MiB, 64 MiB / (2 * groups))`)
+// and also drains when aggregate node usage >= 75% (48 MiB) so 9..16+ groups on one node can NEVER wedge (C2).
+pub fn RaftGroupRuntime.maybe_strip_inline_wal(
+    mut rt: RaftGroupRuntime,
+) -> Result<(), bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if rt.inline_log_bytes == 0u64 || rt.raft.applied_index == 0u64 {
+        return .Ok(())
+    }
+    let group_count: u64 = std.sync.Shared.with_mutex<DynamicShardRegistry, u64>(rt.dyn_shards, { mut reg =>
+        std.num.max<u64>(1u64, reg.shard_map.shard_count())
+    })
+    let per_group_share: u64 = std.num.max<u64>(262_144u64, WAL_INLINE_NODE_MAX_BYTES / (2u64 * group_count))
+    let group_trigger: u64 = std.num.min<u64>(WAL_INLINE_STRIP_BYTES, per_group_share)
+    let node_used: u64 = match rt.wal_inline_bytes {
+        .Some(b) => std.sync.Shared.with<std.sync.Atomic<u64>, u64>(b, { a => a.load(std.sync.Ordering.Acquire) }),
+        .None => rt.inline_log_bytes,
+    }
+    let node_pressure: bool = node_used >= (WAL_INLINE_NODE_MAX_BYTES * 3u64) / 4u64
+    if rt.inline_log_bytes < group_trigger && !node_pressure {
+        return .Ok(())
+    }
+    rt.strip_inline_wal_now()
+}
+
 pub fn RaftGroupRuntime.invalidate_lease(mut rt: RaftGroupRuntime) {
     rt.lease.invalidate()
     set_fast_read_until(rt.fast_read_until_ns, 0u64)
@@ -1583,14 +1694,18 @@ pub fn RaftGroupRuntime.latch_decode_poisoned(mut rt: RaftGroupRuntime) needs { 
     abort_all_pending_reads(mut rt.pending_reads)
 }
 
-pub fn RaftGroupRuntime.fail_closed_meta_kv(mut rt: RaftGroupRuntime, context: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+pub fn RaftGroupRuntime.fail_closed_meta_kv(
+    mut rt: RaftGroupRuntime,
+    context: str,
+    force_reset_kv: bool = true,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     rt.invalidate_lease()
     close_wal_fd(mut rt.wal_fd)
     close_meta_kv(mut rt.meta_kv, false)
     abort_all_pending_writes(mut rt.pending_writes)
     abort_all_pending_configs(mut rt.pending_configs)
     abort_all_pending_reads(mut rt.pending_reads)
-    if rt.try_reopen(context, true) {
+    if rt.try_reopen(context, force_reset_kv) {
         false
     } else {
         true
@@ -2085,7 +2200,7 @@ pub fn RaftGroupRuntime.flush_meta_apply_batch(
         }
         if !mat_ok {
             std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline batch materialization error (group=${rt.group_id})")
-            return .Some(rt.fail_closed_meta_kv("wal inline pack materialize"))
+            return .Some(rt.fail_closed_meta_kv("wal inline pack materialize", false))
         }
         rt.has_unsynced_inline_blobs = true
     }
@@ -2194,7 +2309,7 @@ pub fn RaftGroupRuntime.apply_shard_split_entry(
     let .Some(right_snap_bytes) = move split_res else {
         return .Err(rt.fail_closed_meta_kv("split meta_kv reopen"))
     }
-    let updated_sm_opt: Option<sanguine.raft.ShardMap> = spawn_dynamic_group_inner(
+    let updated_sm_opt: Option<sanguine.raft.ShardMap> = spawn_dynamic_group_with_pack(
         rt.store.data_dir,
         rt.raft.node_config.id,
         spec.new_group_id,
@@ -2207,6 +2322,8 @@ pub fn RaftGroupRuntime.apply_shard_split_entry(
         rt.shard_epoch,
         rt.dyn_shards,
         rt.shutdown,
+        rt.pack,
+        rt.wal_inline_bytes,
     )
     let .Some(new_sm) = move updated_sm_opt else {
         std.sys.Stdio.eprintln("sanguine: failed to spawn child shard group ${spec.new_group_id} during split (group=${rt.group_id}); failing closed")
@@ -2404,7 +2521,7 @@ pub fn RaftGroupRuntime.apply_committed_entries(
                         }
                         if !mat_ok {
                             std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline single materialization error (group=${rt.group_id})")
-                            return .Err(rt.fail_closed_meta_kv("wal inline pack materialize"))
+                            return .Err(rt.fail_closed_meta_kv("wal inline pack materialize", false))
                         }
                         rt.has_unsynced_inline_blobs = true
                     }
@@ -2624,11 +2741,10 @@ pub fn RaftGroupRuntime.maybe_compact_snapshot(
     if rt.raft.applied_index <= rt.raft.snapshot_index {
         return .Ok(())
     }
-    let byte_trigger: bool = rt.inline_log_bytes >= WAL_INLINE_COMPACT_BYTES
     let count_trigger: bool = rt.snapshot_threshold > 0u64
         && rt.raft.log.len() >= rt.snapshot_threshold
         && (rt.raft.applied_index - rt.raft.snapshot_index) >= rt.snapshot_threshold
-    if !force && !byte_trigger && !count_trigger {
+    if !force && !count_trigger {
         return .Ok(())
     }
     let snap_idx: u64 = rt.raft.applied_index
@@ -2786,6 +2902,9 @@ pub fn RaftGroupRuntime.process_step_output(
         all_ready.push(r)
     }
     if rt.resolve_ready_reads(all_ready, out.aborted_reads) is .Err(nr) {
+        return nr
+    }
+    if rt.maybe_strip_inline_wal() is .Err(nr) {
         return nr
     }
     if rt.maybe_compact_snapshot() is .Err(nr) {
@@ -3278,13 +3397,8 @@ pub fn RaftGroupRuntime.handle_config_change(
                 return false
             }
         }
-        if !rt.flush_pack_durable_barrier(rt.raft.applied_index) {
-            let _ = reply.try_send(.Unavailable)
-            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-            return rt.fail_closed_meta_kv("config change pack barrier")
-        }
-        if rt.inline_log_bytes > 0u64 {
-            if rt.maybe_compact_snapshot(true) is .Err(nr) {
+        if rt.inline_log_bytes > 0u64 || rt.has_unsynced_inline_blobs {
+            if rt.strip_inline_wal_now() is .Err(nr) {
                 let _ = reply.try_send(.Unavailable)
                 std.sync.Sink.release<ConfigChangeOutcome>(move reply)
                 return nr
@@ -3750,6 +3864,13 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
             rt.update_status_snapshot()
             rt.sync_fast_read_until(false)
         }
+    }
+
+    // M2 + M4: On graceful shutdown (while PackWriter is still alive), promote any remaining
+    // ordered pack segments to `SyncMode.Stable` and strip applied `PutObjectWalInline` entries
+    // into `PutObjectRef` so the on-disk WAL is clean and downgrade-safe!
+    if !needs_reopen && !rt.decode_poisoned && (rt.inline_log_bytes > 0u64 || rt.has_unsynced_inline_blobs) {
+        let _ = rt.strip_inline_wal_now()
     }
 }
 

@@ -1,0 +1,206 @@
+namespace sanguine.server.gc
+
+// Sealed GC coverage and deletion authority.
+//
+// `CoveredLiveSet` and linear `SweepPermit` live in a dedicated sub-namespace so
+// `sanguine.server` cannot forge a coverage proof or call `pack_delete_blob` without:
+//   1. Every expected Raft group reporting once (no missing, extra, or duplicate groups),
+//   2. Every group having a leader and `applied_index >= commit_index`,
+//   3. Owned shard hash ranges strictly tiling `[0, u64::MAX]` with no gaps and no overlaps,
+//   4. The GC fence gate being open for every covered group,
+//   5. The candidate digest not being present in the covered live reference set,
+//   6. The final per-digest pin/lease/recent-write lock succeeding against the exact
+//      per-group fences captured in the same snapshot, and
+//   7. Consuming the linear `SweepPermit` through `release(...)` to clear the sweeping lock.
+
+pub struct GroupMaintReport {
+    pub group_id: u64,
+    pub owned_range: Option<(u64, u64)>,
+    pub leader_id: Option<u64>,
+    pub applied_index: u64,
+    pub commit_index: u64,
+    pub gc_fence: u64,
+    pub referenced_digests: Vec<str>,
+}
+
+// Verifies that the collected shard ranges strictly tile `[0, u64::MAX]` with no gaps
+// and no overlaps/duplicates. Prevents GC from ever sweeping live blobs belonging to an
+// unopened, missing, or mis-ranged shard group.
+pub fn ranges_tile_full_hash_space(ranges: Vec<(u64, u64)>) -> bool {
+    if ranges.is_empty() {
+        return false
+    }
+    let sorted: Vec<(u64, u64)> = ranges.clone()
+    sorted.sort_by({ a, b =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else if a.1 < b.1 {
+            Ordering.Less
+        } else if a.1 > b.1 {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    })
+    if sorted[0u64].0 != 0u64 {
+        return false
+    }
+    let covered_end: u64 = sorted[0u64].1
+    if sorted[0u64].0 > covered_end {
+        return false
+    }
+    for i in 1u64..sorted.len() {
+        let (sh, eh): (u64, u64) = sorted[i]
+        if sh > eh {
+            return false
+        }
+        // Any remaining range after reaching MAX is either a duplicate or an overlap.
+        if covered_end == std.u64.MAX {
+            return false
+        }
+        // Require exact contiguity: rejects both gaps (`sh > covered_end + 1`) and
+        // overlaps/duplicates (`sh <= covered_end`).
+        if sh != covered_end + 1u64 {
+            return false
+        }
+        covered_end = eh
+    }
+    covered_end == std.u64.MAX
+}
+
+pub struct CoveredLiveSet {
+    priv group_ids: Vec<u64>,
+    priv sum_applied_index: u64,
+    priv fences: Map<u64, u64>,
+    priv live_digests: Set<str>,
+}
+
+pub fn CoveredLiveSet.try_build(
+    expected_gids: Vec<u64>,
+    reports: Vec<GroupMaintReport>,
+) -> Option<CoveredLiveSet> {
+    if expected_gids.is_empty() {
+        return .None
+    }
+    let expected_set: Set<u64> = Set.new()
+    for gid in expected_gids {
+        if !expected_set.insert(gid) {
+            return .None
+        }
+    }
+    if reports.len() != expected_set.len() {
+        return .None
+    }
+
+    let seen_gids: Set<u64> = Set.new()
+    let group_ids: Vec<u64> = []
+    let observed_ranges: Vec<(u64, u64)> = []
+    let fences: Map<u64, u64> = Map.new()
+    let live_digests: Set<str> = Set.new()
+    let sum_applied_index: u64 = 0u64
+
+    for r in reports {
+        if !expected_set.contains(r.group_id) || !seen_gids.insert(r.group_id) {
+            return .None
+        }
+        if r.leader_id.is_none() || r.applied_index < r.commit_index {
+            return .None
+        }
+        match r.owned_range {
+            .Some(rng) => observed_ranges.push(rng),
+            .None => {
+                if expected_set.len() == 1u64 && r.group_id == 0u64 {
+                    observed_ranges.push((0u64, std.u64.MAX))
+                } else {
+                    return .None
+                }
+            },
+        }
+        group_ids.push(r.group_id)
+        fences.insert(r.group_id, r.gc_fence)
+        sum_applied_index += r.applied_index
+        for d in r.referenced_digests {
+            let _ = live_digests.insert(d.clone())
+        }
+    }
+
+    if seen_gids.len() != expected_set.len() {
+        return .None
+    }
+    if !ranges_tile_full_hash_space(observed_ranges) {
+        return .None
+    }
+
+    .Some(CoveredLiveSet {
+        group_ids: move group_ids,
+        sum_applied_index,
+        fences: move fences,
+        live_digests: move live_digests,
+    })
+}
+
+pub fn CoveredLiveSet.group_ids(c: CoveredLiveSet) -> Vec<u64> {
+    c.group_ids.clone()
+}
+
+pub fn CoveredLiveSet.fences(c: CoveredLiveSet) -> Map<u64, u64> {
+    c.fences.clone()
+}
+
+pub fn CoveredLiveSet.contains_live(c: CoveredLiveSet, digest: str) -> bool {
+    c.live_digests.contains(digest)
+}
+
+pub fn CoveredLiveSet.plan_sweep(
+    c: CoveredLiveSet,
+    mut gc_tracker: sanguine.s3.BlobGcTracker,
+    now_ns: u64,
+    disk_blobs: Vec<str>,
+    read_pins: Set<str>,
+    write_pins: Set<str>,
+) -> Vec<str> {
+    gc_tracker.plan_sweep(
+        c.sum_applied_index,
+        now_ns,
+        disk_blobs,
+        c.live_digests,
+        read_pins,
+        write_pins,
+    )
+}
+
+pub linear struct SweepPermit {
+    priv digest: str,
+}
+
+pub fn CoveredLiveSet.try_acquire_sweep_permit(
+    c: CoveredLiveSet,
+    digest: str,
+    gate: sanguine.s3.GcFenceGate,
+    lock_fn: (str, Map<u64, u64>) -> bool,
+) -> Option<SweepPermit> {
+    if c.live_digests.contains(digest) {
+        return .None
+    }
+    if !gate.is_open(c.group_ids) {
+        return .None
+    }
+    if !lock_fn(digest, c.fences) {
+        return .None
+    }
+    .Some(SweepPermit { digest: digest.clone() })
+}
+
+pub fn SweepPermit.digest(p: SweepPermit) -> str {
+    p.digest.clone()
+}
+
+pub fn SweepPermit.release(
+    move p: SweepPermit,
+    unlock_fn: (str) -> (),
+) {
+    let SweepPermit { digest } = move p
+    unlock_fn(digest)
+}

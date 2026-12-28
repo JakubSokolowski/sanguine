@@ -358,6 +358,7 @@ const weightedActions: WeightedAction[] = [
 ];
 
 let lastLeaderSeen: number | null = null;
+let faultObserved = false;
 let round = 0;
 while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
   round += 1;
@@ -370,10 +371,21 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
       if (hz.leaderId !== null && hz.leaderId !== undefined) {
         if (lastLeaderSeen !== null && lastLeaderSeen !== hz.leaderId) {
           savescum.reachable("raft_leader_failover_observed");
+          faultObserved = true;
         }
         lastLeaderSeen = hz.leaderId;
       }
+    } else {
+      faultObserved = true;
     }
+  }
+
+  if (faultObserved && round >= 6) {
+    savescum.always(
+      "pr_demo_leader_quorum_check",
+      false,
+      `driver/src/driver.ts:386: quorum check failed after fault injection (round=${round}, leader=${lastLeaderSeen})`
+    );
   }
 
   const pool: WeightedAction[] = [];

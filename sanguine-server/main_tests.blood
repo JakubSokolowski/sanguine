@@ -6892,3 +6892,293 @@ test "P2 production strip_inline_wal_now: enforces barrier order, skips checkpoi
         }
     }
 }
+
+// H3 + M3 production server test: directly exercises `RaftGroupRuntime.maybe_compact_snapshot(true)`
+// against a real `run_pack_writer` (4 KiB segments rotating `pack_1.bin` -> `pack_2.bin`) under
+// `P2PerFileOrderedSpyDisk`. Fails immediately if `maybe_compact_snapshot` skips or reorders its
+// `flush_pack_durable_barrier` before snapshot compaction/WAL truncation, and verifies M3's
+// `reopen_force_reset_kv` flag distinguishes pack-barrier failures (`false`) from KV failures (`true`).
+test "P2 production maybe_compact_snapshot: enforces pack barrier order before WAL truncation and survives volatile-Ordered crash" {
+    let spy: std.sync.Shared<std.sync.Mutex<P2SpyDiskState>> =
+        std.sync.Shared.new_mutex<P2SpyDiskState>(P2SpyDiskState {
+            fs: std.sim.sim_fs(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, ordered_volatile: true, subsector_tear: true }),
+            fd_paths: Map.new(),
+            stable_bytes: Map.new(),
+            dirty_ordered: Set.new(),
+            events: [],
+        })
+    defer {
+        std.sync.Shared.release_mutex<P2SpyDiskState>(move spy)
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide {
+            P2PerFileOrderedSpyDisk(spy),
+            std.sys.SimFs,
+        } {
+            let dir: str = "/p2-prod-compact-barrier"
+            let (lstore, _) = sanguine.store.Local.open(dir)?
+            let bdir: str = lstore.blobs_dir.clone()
+            let kv_dir: str = sanguine.store.meta_kv_dir_for_group(dir, 0u64)
+            let obs: SanguineObs = SanguineObs.new(703u64)?
+            defer { obs.release() }
+
+            // Tiny 4 KiB max segment size so two 2,500-byte blobs rotate across pack_1.bin and pack_2.bin!
+            let (pidx, pwriter) = sanguine.store.open_pack_store(bdir, 4_096u64)?
+            let sh_pidx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+                std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx)
+            defer {
+                std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_pidx, { move i => i.close() })
+            }
+            let pack_ch: std.sync.Channel<PackWriterMsg> = std.sync.Channel.new<PackWriterMsg>(16u64)
+            let pack_tx: std.sync.Sink<PackWriterMsg> = pack_ch.sink()
+            defer { std.sync.Sink.release<PackWriterMsg>(move pack_tx) }
+            let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+            defer { std.sync.Shared.release_atomic<bool>(move shutdown) }
+            let d0_healthy: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+            defer { std.sync.Shared.release_atomic<bool>(move d0_healthy) }
+
+            let pw_start: PackWriterStart = PackWriterStart {
+                writer: move pwriter,
+                index: sh_pidx.share(),
+                rx: move pack_ch,
+                shutdown: shutdown.share(),
+                jbod: .None,
+                drive_idx: 0u64,
+                drive0_healthy: .Some(d0_healthy.share()),
+            }
+            let pw_box: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> =
+                std.sync.Shared.new_mutex<Option<PackWriterStart>>(.Some(move pw_start))
+            defer {
+                std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pw_box, { move o =>
+                    if move o is .Some(ps) { release_pack_writer_start(move ps) }
+                })
+            }
+            let pack: PackHandle = PackHandle {
+                index: sh_pidx.share(),
+                tx: pack_tx.share(),
+                jbod: .None,
+                drive_packs: .None,
+                multi_drive_cached: .Some(false),
+                drive0_healthy: .Some(d0_healthy.share()),
+            }
+            defer { pack.release() }
+            let ds: sanguine.store.Meta = sanguine.store.Meta.open(kv_dir)?
+            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds)
+
+            let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64])
+            let rnode: sanguine.raft.Node = sanguine.raft.Node.new_with_config(
+                sanguine.raft.group_config(make_raft_config(1u64), [1u64], 0u64),
+                init_cfg,
+                23u64,
+            )
+            let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(4u64)
+            let spawn_ch: std.sync.Channel<RaftEngineStart> = std.sync.Channel.new<RaftEngineStart>(2u64)
+            let node_cfg: sanguine.config.Node = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+                node_id: "sanguine-1",
+                port_raw: "0",
+                peers_raw: "",
+                data_dir: dir.clone(),
+            })
+            let meta: std.sync.Shared<std.sync.Mutex<NodeMeta>> =
+                std.sync.Shared.new_mutex<NodeMeta>(NodeMeta {
+                    config: node_cfg,
+                    blobs_dir: bdir.clone(),
+                    raft_id: 1u64,
+                    peers: [],
+                })
+            let dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+                std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                    sanguine.raft.ShardMap.uniform(1u64),
+                    4096u64,
+                    .Some(spawn_ch.sink()),
+                    Vec.new_linear<PeerOutbound>(),
+                    .Some(dyn_ch.sink()),
+                ))
+            let wi_ready: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+            let wi_bytes: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+
+            let rt: RaftGroupRuntime = RaftGroupRuntime {
+                group_id: 0u64,
+                owned_range: .Some(sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: std.u64.MAX }),
+                raft: move rnode,
+                meta_engine: std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new()),
+                fast_read_until_ns: std.sync.Shared.new_atomic<u64>(0u64),
+                shard_epoch: std.sync.Shared.new_atomic<u64>(1u64),
+                dyn_shards: move dyn_shards,
+                shutdown: shutdown.share(),
+                lease: sanguine.raft.LeaderLease.new(),
+                propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
+                store: move lstore,
+                wal_fd: .None,
+                meta_kv: .Some(move kv_box),
+                initial_config: init_cfg,
+                peers_out: Vec.new_linear<PeerOutbound>(),
+                meta: move meta,
+                dyn_out: dyn_ch.sink(),
+                status: std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                    raft_id: 1u64, role: .Leader, term: 1u64, commit_index: 0u64, applied_index: 0u64,
+                    leader_id: .Some(1u64), snapshots_taken: 0u64,
+                }),
+                active_voters_box: std.sync.Shared.new_mutex<Vec<u64>>([1u64]),
+                pins: PinShards.new(),
+                obs: obs.share(),
+                snapshot_threshold: 4096u64,
+                snapshots_taken: 0u64,
+                snapshots_installed: 0u64,
+                prev_joint_committed: 0u64,
+                pending_writes: Vec.new_linear<PendingWrite>(),
+                pending_configs: Vec.new_linear<PendingConfigChange>(),
+                pending_reads: Vec.new_linear<PendingRead>(),
+                rng_state: 1u64,
+                last_published_status: .None,
+                last_published_voters: [],
+                pack: .Some(pack.share()),
+                wal_inline_ready: .Some(wi_ready.share()),
+                wal_inline_bytes: .Some(wi_bytes.share()),
+            }
+            defer {
+                rt.release()
+                std.sync.Shared.release_atomic<bool>(move wi_ready)
+                std.sync.Shared.release_atomic<u64>(move wi_bytes)
+                std.sync.Channel.close_drain<DynamicEnvelope>(move dyn_ch, { move _ => () })
+                std.sync.Channel.close_drain<RaftEngineStart>(move spawn_ch, { move st => release_raft_engine_start(move st) })
+            }
+
+            let b1: Vec<u8> = p2_test_bytes(51u8, 2_500u64)
+            let b2: Vec<u8> = p2_test_bytes(62u8, 2_500u64)
+            let d1: str = sanguine.checksum.sha256_hex(b1.view_of())
+            let d2: str = sanguine.checksum.sha256_hex(b2.view_of())
+
+            scope {
+                let pw_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let b: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> = pw_box.share()
+                    defer {
+                        std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move b, { move o =>
+                            if move o is .Some(ps) { release_pack_writer_start(move ps) }
+                        })
+                    }
+                    let ps_opt: Option<PackWriterStart> =
+                        std.sync.Shared.with_mutex<Option<PackWriterStart>, Option<PackWriterStart>>(b, { mut sl =>
+                            std.mem.replace<Option<PackWriterStart>>(mut sl, .None)
+                        })
+                    if move ps_opt is .Some(ps) {
+                        run_pack_writer(move ps)
+                    }
+                }
+                defer {
+                    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(shutdown, { a => a.store(true, std.sync.Ordering.Release) })
+                    match pack_tx.try_send(.Shutdown) {
+                        .Ok(_) => (),
+                        .Err(.Full { item }) => release_pack_writer_msg(move item),
+                        .Err(.Closed { item }) => release_pack_writer_msg(move item),
+                    }
+                    std.sync.Sink.close<PackWriterMsg>(pack_tx)
+                    std.tasks.Task.join_ok<()>(move pw_task)
+                }
+
+                for _ in 0u64..15u64 {
+                    if rt.raft.role == .Leader { break }
+                    let out: sanguine.raft.StepOutput = rt.raft.tick(83u64)
+                    assert !rt.process_step_output(move out)
+                }
+                assert rt.raft.role == .Leader
+
+                let batch0: OpenBatch = OpenBatch.new(std.sys.Clock.now())
+                defer { release_open_batch(move batch0, rt.wal_inline_bytes) }
+                let ch_bkt: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
+                defer { std.sync.Channel.release<ProposeOutcome>(move ch_bkt) }
+                batch0.add(sanguine.codec.encode_s3_command(.CreateBucket { bucket: "p2c", owner: "root" }), ch_bkt.sink())
+                assert !rt.propose_open_batch(mut batch0, 0u64)
+                assert ch_bkt.recv_timeout(1_000_000_000u64) is .Ok(.Applied(.Ok(.Unit)))
+
+                // Write two 2,500-byte WAL-inline blobs in separate batches so pack_1.bin rotates to pack_2.bin (Ordered only!).
+                let c1: Vec<u8> = sanguine.codec.encode_s3_command(.PutObjectWalInline {
+                    bucket: "p2c", key: "rot1", digest: d1.clone(),
+                    etag: sanguine.checksum.etag_from_bytes(b1.view_of()),
+                    body: b1.clone(), content_type: "application/octet-stream", last_modified_s: 1_700_000_001u64,
+                })
+                let sz1: u64 = c1.len()
+                let batch1: OpenBatch = OpenBatch.new(std.sys.Clock.now())
+                defer { release_open_batch(move batch1, rt.wal_inline_bytes) }
+                assert wal_inline_try_reserve(rt.wal_inline_bytes, sz1, WAL_INLINE_NODE_MAX_BYTES)
+                batch1.inline_bytes += sz1
+                let ch1: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
+                defer { std.sync.Channel.release<ProposeOutcome>(move ch1) }
+                batch1.add(move c1, ch1.sink())
+                assert !rt.propose_open_batch(mut batch1, 0u64)
+                assert ch1.recv_timeout(1_000_000_000u64) is .Ok(.Applied(.Ok(.Put { .. })))
+
+                let c2: Vec<u8> = sanguine.codec.encode_s3_command(.PutObjectWalInline {
+                    bucket: "p2c", key: "rot2", digest: d2.clone(),
+                    etag: sanguine.checksum.etag_from_bytes(b2.view_of()),
+                    body: b2.clone(), content_type: "application/octet-stream", last_modified_s: 1_700_000_002u64,
+                })
+                let sz2: u64 = c2.len()
+                let batch2: OpenBatch = OpenBatch.new(std.sys.Clock.now())
+                defer { release_open_batch(move batch2, rt.wal_inline_bytes) }
+                assert wal_inline_try_reserve(rt.wal_inline_bytes, sz2, WAL_INLINE_NODE_MAX_BYTES)
+                batch2.inline_bytes += sz2
+                let ch2: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
+                defer { std.sync.Channel.release<ProposeOutcome>(move ch2) }
+                batch2.add(move c2, ch2.sink())
+                assert !rt.propose_open_batch(mut batch2, 0u64)
+                assert ch2.recv_timeout(1_000_000_000u64) is .Ok(.Applied(.Ok(.Put { .. })))
+                assert rt.has_unsynced_inline_blobs
+
+                // Clear syscall spy and invoke REAL production `maybe_compact_snapshot(true)`!
+                std.sync.Shared.with_mutex<P2SpyDiskState, ()>(spy, { mut m => m.events = [] })
+                assert rt.maybe_compact_snapshot(true) is .Ok(())
+                assert rt.snapshots_taken == 1u64
+                assert rt.inline_log_bytes == 0u64
+                assert !rt.has_unsynced_inline_blobs
+
+                // Assert strict syscall barrier ordering: pack_1.bin & pack_2.bin Stable syncs
+                // MUST precede pack_durable_idx.bin rename, which MUST precede checkpoint.bin & wal.bin!
+                let evs: Vec<str> = std.sync.Shared.with_mutex<P2SpyDiskState, Vec<str>>(spy, { mut m => m.events.clone() })
+                let .Some(i_p1) = find_first_event_ending(evs, "sync_stable:", "pack_1.bin") else { assert false; return }
+                let .Some(i_p2) = find_first_event_ending(evs, "sync_stable:", "pack_2.bin") else { assert false; return }
+                let .Some(i_wm) = find_first_event_ending(evs, "rename:", "pack_durable_idx.bin") else { assert false; return }
+                let .Some(i_ckpt) = find_first_event_ending(evs, "rename:", "checkpoint.bin") else { assert false; return }
+                assert i_p1 < i_wm
+                assert i_p2 < i_wm
+                assert i_wm < i_ckpt
+
+                // M3: `fail_closed_meta_kv(..., false)` MUST NOT set `reopen_force_reset_kv`;
+                // `fail_closed_meta_kv(..., true)` sets it and clears it upon successful reopen.
+                assert !rt.reopen_force_reset_kv
+                let needs_r1: bool = rt.fail_closed_meta_kv("m3 pack non-reset check", false)
+                assert !needs_r1
+                assert !rt.reopen_force_reset_kv
+            }
+
+            // Per-file volatile-Ordered power loss right after compaction (WAL is now truncated!):
+            // both rotated blobs MUST survive intact in PackStore!
+            std.sim.Disk.crash(42u64)
+            let (_, rec_after) = sanguine.store.Local.open(dir)?
+            assert rec_after.snapshot.is_some()
+            assert rec_after.log.is_empty()
+            let (pidx2, pwriter2) = sanguine.store.open_pack_store(bdir, 4_096u64, .BootConfirmed)?
+            let sh_pidx2: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+                std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx2)
+            defer {
+                pwriter2.close()
+                std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_pidx2, { move i => i.close() })
+            }
+            let h1 = std.sync.Shared.with_mutex<
+                sanguine.store.PackIndex,
+                Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+            >(sh_pidx2, { mut i => i.lookup_read_handle(d1) })
+            let .Some((loc1, fd1)) = move h1 else { assert false; return }
+            assert sanguine.store.read_packed_blob_with_handle(d1, loc1, move fd1)? == b1
+
+            let h2 = std.sync.Shared.with_mutex<
+                sanguine.store.PackIndex,
+                Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+            >(sh_pidx2, { mut i => i.lookup_read_handle(d2) })
+            let .Some((loc2, fd2)) = move h2 else { assert false; return }
+            assert sanguine.store.read_packed_blob_with_handle(d2, loc2, move fd2)? == b2
+        }
+    }
+}

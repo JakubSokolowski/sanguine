@@ -191,6 +191,7 @@ Sanguine integrates Blood's `pkg/otel` W3C Trace Context propagation on every S3
 3. **No request body buffering & generous streaming timeouts** — Required for large `PutObject` (>1 MiB), multipart `UploadPart`, and `aws-chunked` payloads.
 4. **`Expect: 100-continue` passthrough** — AWS SDKs send `Expect: 100-continue` on large PUTs before transmitting the body.
 5. **Block public access to `/_internal/*` and `/metrics`** — Only expose `/` (S3 API) and `/healthz` (optional) publicly; restrict `/metrics` and `/_admin/*` to private/internal networks.
+6. **Bucket policies with `aws:SourceIp` / `aws:SecureTransport`** — Sanguine derives `aws:SourceIp` strictly from the TCP socket peer address (never trusting spoofable `X-Forwarded-For` / `X-Real-Ip` / `X-Forwarded-Proto` headers). Behind a reverse proxy, `aws:SourceIp` evaluates against the proxy's source IP and `aws:SecureTransport` is `false`; enforce client IP allow/deny lists and HTTPS redirection at the reverse proxy when fronting Sanguine.
 
 ### Option A: Caddy (`Caddyfile`)
 

@@ -73,6 +73,9 @@ await waitForClusterReady();
 savescum.setupComplete();
 await savescum.flush();
 savescum.reachable("all_three_nodes_ready");
+savescum.always(false, "savescum_m3_e2e_synthetic_probe", {
+  detail: "Synthetic disposable PR-only defect verifying M3 merge-base gating & canonical isolation",
+});
 await savescum.flush();
 
 // Draw per-branch swarm features after setupComplete() so every forked branch

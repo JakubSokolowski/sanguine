@@ -201,7 +201,7 @@ pub struct MaintenanceScan {
     pub gc_fence: u64,
     pub referenced_digests: Vec<str>,
     pub ec_manifests: Vec<sanguine.erasure.ShardManifest>,
-    pub has_stale_uploads: bool,
+    pub active_uploads: Vec<sanguine.s3.IdleUploadTarget>,
     pub has_due_lifecycle: bool,
     pub due_notifications: Vec<sanguine.s3.NotificationEvent>,
 }
@@ -930,6 +930,42 @@ priv fn engine_abort_stale_uploads(
     removed
 }
 
+priv fn engine_abort_idle_uploads(
+    mut eng: Engine,
+    targets: Vec<sanguine.s3.IdleUploadTarget>,
+    applied_index: u64,
+) -> u64 needs { Kv } fails { Error } {
+    let removed: u64 = 0u64
+    let ops: Vec<Op> = []
+    let dirty_marked: bool = false
+    for tgt in targets {
+        let ukey: Vec<u8> = kv_key_upload(tgt.bucket, tgt.upload_id)
+        let raw_opt: Option<Vec<u8>> = Kv.get(ukey.view_of())?
+        let .Some(raw) = move raw_opt else {
+            continue
+        }
+        let up: sanguine.s3.MultipartUpload = decode_multipart_upload(raw.view_of())?
+        if up.activity_seq == tgt.expected_activity_seq {
+            ops.push(.Delete { key: move ukey })
+            ops.push(.Delete { key: kv_key_upload_index(tgt.bucket, up.key, tgt.upload_id) })
+            if eng.state.buckets.remove(tgt.bucket) is .Some(b) {
+                let _ = b.uploads.remove(tgt.upload_id)
+                eng.state.buckets.insert(tgt.bucket.clone(), move b)
+            }
+            let _ = eng.up_lru.remove(tgt.bucket, tgt.upload_id)
+            removed += 1u64
+            flush_bulk_ops_if_full(mut ops, mut dirty_marked)?
+        }
+    }
+    if dirty_marked {
+        ops.push(.Delete { key: kv_key_meta_dirty() })
+    }
+    ops.push(.Put { key: kv_key_meta_applied_index(), val: encode_u64_le_val(applied_index) })
+    Kv.apply_batch(ops)?
+    eng.state.applied_index = applied_index
+    removed
+}
+
 priv fn engine_apply_lifecycle(
     mut eng: Engine,
     now_ms: u64,
@@ -1247,14 +1283,16 @@ pub fn Engine.split_by_hash_range(
     w.finish()
 }
 
+priv const MAX_IDLE_UPLOAD_PROBES_PER_SCAN: u64 = 4096u64
+
 // Streams `o/` and `u/` prefixes in bounded batches to produce the exact same
-// GC references, EC manifests, stale-upload / lifecycle flags, and due notifications
-// as `S3State`, without hydrating objects into RAM.
+// GC references, EC manifests, active upload probes, lifecycle flags, and due
+// notifications as `S3State`, without hydrating objects into RAM.
 pub fn Engine.maintenance_scan(
     eng: Engine,
-    stale_cutoff_s: u64,
     now_ms: u64,
     lifecycle_day_ms: u64,
+    collect_active_uploads: bool = false,
 ) -> MaintenanceScan needs { KvRead } fails { Error } {
     if eng.poisoned {
         fail .Poisoned
@@ -1262,7 +1300,7 @@ pub fn Engine.maintenance_scan(
     let refs: Set<str> = Set.new()
     let seen_ec: Set<str> = Set.new()
     let ec_manifests: Vec<sanguine.erasure.ShardManifest> = []
-    let has_stale: bool = false
+    let active_uploads: Vec<sanguine.s3.IdleUploadTarget> = []
     let has_due_lc: bool = false
     let eff_day_ms: u64 = if lifecycle_day_ms == 0u64 { sanguine.s3.DEFAULT_LIFECYCLE_DAY_MS } else { lifecycle_day_ms }
     let now_s: u64 = now_ms / 1000u64
@@ -1331,10 +1369,14 @@ pub fn Engine.maintenance_scan(
         let n: u64 = batch.len()
         let last_k: Vec<u8> = batch[n - 1u64].key.clone()
         for ent in move batch {
-            let (bname, _): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
+            let (bname, uid): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
             let up: sanguine.s3.MultipartUpload = decode_multipart_upload(ent.val.view_of())?
-            if stale_cutoff_s > 0u64 && up.initiated_s <= stale_cutoff_s {
-                has_stale = true
+            if collect_active_uploads && active_uploads.len() < MAX_IDLE_UPLOAD_PROBES_PER_SCAN {
+                active_uploads.push(sanguine.s3.IdleUploadTarget {
+                    bucket: bname.clone(),
+                    upload_id: uid,
+                    expected_activity_seq: up.activity_seq,
+                })
             }
             if now_ms > 0u64 && !has_due_lc {
                 if eng.state.buckets.get_view(bname) is .Some(b) {
@@ -1389,7 +1431,7 @@ pub fn Engine.maintenance_scan(
         gc_fence: eng.state.gc_fence,
         referenced_digests: move ref_vec,
         ec_manifests: move ec_manifests,
-        has_stale_uploads: has_stale,
+        active_uploads: move active_uploads,
         has_due_lifecycle: has_due_lc,
         due_notifications: move due_notifs,
     }
@@ -1489,6 +1531,14 @@ pub fn Engine.apply(
             }
             return .Ok(.Unit)
         },
+        .AbortIdleMultipartUploads { targets } => {
+            let r: Result<u64, Error> = try { .Ok(engine_abort_idle_uploads(mut eng, targets, applied_index)?) } catch { err => .Err(err) }
+            if r is .Err(err) {
+                eng.poisoned = true
+                fail err
+            }
+            return .Ok(.Unit)
+        },
         .ApplyLifecycleExpiration { now_ms, day_ms } => {
             let r: Result<sanguine.s3.LifecycleApplyResult, Error> = try { .Ok(engine_apply_lifecycle(mut eng, now_ms, day_ms, applied_index)?) } catch { err => .Err(err) }
             match move r {
@@ -1542,6 +1592,7 @@ pub fn is_batchable_s3_command(cmd: sanguine.s3.Command) -> bool {
     match cmd {
         .DeleteBucket { .. }
         | .AbortStaleMultipartUploads { .. }
+        | .AbortIdleMultipartUploads { .. }
         | .ApplyLifecycleExpiration { .. }
         | .SplitShard { .. }
         | .AckNotificationEvents { .. } => false,

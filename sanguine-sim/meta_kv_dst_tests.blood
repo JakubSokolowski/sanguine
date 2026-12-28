@@ -1859,3 +1859,196 @@ test "Wave2 MF-A DST: Group 0 log-index config_revision prevents cross-replica u
         assert ss3s_cfg.config_revision == 0u64
     }
 }
+
+test "Defect #42 DST: IdleUploadTracker monotonic clock-jump immunity, part activity reset, CAS abort, and crash-safe batching" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let dir: str = "/sim-d42-idle-mpu"
+        let ds: sanguine.store.Meta = sanguine.store.Meta.open(dir)?
+        let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+            std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds)
+        defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv_box, { move s => s.close_quiet() })
+
+        let tracker: sanguine.s3.IdleUploadTracker = sanguine.s3.IdleUploadTracker.new(sanguine.s3.IdleUploadConfig {
+            ttl_ns: 6_000_000_000u64,
+            min_idle_scans: 2u64,
+            max_abort_per_cycle: 64u64,
+        })
+
+        let eng: sanguine.meta.Engine = sanguine.meta.Engine.new(4u64, 4u64)
+        provide { sanguine.store.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+            assert eng.apply(.CreateBucket { bucket: "b-mpu", owner: "sanguine" }, 1u64)?.is_ok()
+            assert eng.apply(.CreateMultipartUpload {
+                bucket: "b-mpu",
+                key: "mpu/active.bin",
+                upload_id: "u-active",
+                content_type: "application/octet-stream",
+                initiated_s: 100u64,
+            }, 2u64)?.is_ok()
+            assert eng.apply(.CreateMultipartUpload {
+                bucket: "b-mpu",
+                key: "mpu/abandoned.bin",
+                upload_id: "u-abandoned",
+                content_type: "application/octet-stream",
+                initiated_s: 100u64,
+            }, 3u64)?.is_ok()
+
+            // Initial scan at monotonic t=1s (wall clock +100_000s cannot affect monotonic TTL).
+            let s0: sanguine.meta.MaintenanceScan = eng.maintenance_scan(100_000_000u64, 86_400_000u64, true)?
+            assert s0.active_uploads.len() == 2u64
+            let due0: Vec<sanguine.s3.IdleUploadTarget> =
+                tracker.observe_and_plan(0u64, sanguine.s3.MonoInstant.from_nanos(1_000_000_000u64), s0.active_uploads)
+            assert due0.is_empty()
+
+            // Uploading part 1 increments replicated `activity_seq` (0 -> 1) and survives cold reload + V13 snapshot.
+            let p1: Vec<u8> = std.bytes.of_str("part-1-payload")
+            let p1_dig: str = sanguine.checksum.sha256_hex(p1.view_of())
+            let p1_etag: str = sanguine.checksum.etag_from_bytes(p1.view_of())
+            assert eng.apply(.UploadPartRef {
+                bucket: "b-mpu",
+                key: "mpu/active.bin",
+                upload_id: "u-active",
+                part_number: 1u32,
+                digest: p1_dig.clone(),
+                size: p1.len(),
+                etag: p1_etag.clone(),
+                last_modified_s: 105u64,
+            }, 4u64)?.is_ok()
+
+            let cold: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv(4u64, 4u64)?
+            let s_cold: sanguine.meta.MaintenanceScan = cold.maintenance_scan(0u64, 0u64, true)?
+            let active_seq_cold: u64 = for u in s_cold.active_uploads {
+                if u.upload_id == "u-active" { break u.expected_activity_seq }
+            } else {
+                999u64
+            }
+            assert active_seq_cold == 1u64
+            let full_st: sanguine.s3.State = sanguine.meta.meta_kv_load_state()?
+            let snap_raw: Vec<u8> = sanguine.codec.encode_s3_state_snapshot(full_st)
+            let snap_dec: sanguine.s3.State = sanguine.codec.decode_s3_state_snapshot(snap_raw.view_of())?
+            assert sanguine.codec.encode_s3_state_snapshot(snap_dec) == snap_raw
+
+            // At monotonic t=5s: u-active resets timer (seq 0 -> 1); u-abandoned still < 6s.
+            let due1: Vec<sanguine.s3.IdleUploadTarget> =
+                tracker.observe_and_plan(0u64, sanguine.s3.MonoInstant.from_nanos(5_000_000_000u64), s_cold.active_uploads)
+            assert due1.is_empty()
+
+            // At monotonic t=8s: u-abandoned idle 7s (>= 6s) -> due; u-active only 3s since part 1 -> NOT due!
+            let due2: Vec<sanguine.s3.IdleUploadTarget> =
+                tracker.observe_and_plan(0u64, sanguine.s3.MonoInstant.from_nanos(8_000_000_000u64), s_cold.active_uploads)
+            assert due2.len() == 1u64
+            assert due2[0u64].upload_id == "u-abandoned"
+            assert due2[0u64].expected_activity_seq == 0u64
+
+            // Wire codec round-trip for AbortIdleMultipartUploads.
+            let abort_cmd: sanguine.s3.Command = .AbortIdleMultipartUploads { targets: due2.clone() }
+            let abort_raw: Vec<u8> = sanguine.codec.encode_s3_command(abort_cmd)
+            assert sanguine.codec.decode_s3_command(abort_raw.view_of())? == abort_cmd
+
+            // CAS guard: concurrent UploadPart(2) bumps seq 1 -> 2 before stale reaper target (seq=1) commits.
+            let p2: Vec<u8> = std.bytes.of_str("part-2-payload")
+            assert eng.apply(.UploadPart {
+                bucket: "b-mpu",
+                key: "mpu/active.bin",
+                upload_id: "u-active",
+                part_number: 2u32,
+                body: move p2,
+                last_modified_s: 108u64,
+            }, 5u64)?.is_ok()
+
+            let racing_targets: Vec<sanguine.s3.IdleUploadTarget> = [
+                sanguine.s3.IdleUploadTarget { bucket: "b-mpu", upload_id: "u-abandoned", expected_activity_seq: 0u64 },
+                sanguine.s3.IdleUploadTarget { bucket: "b-mpu", upload_id: "u-active", expected_activity_seq: 1u64 },
+            ]
+            assert eng.apply(.AbortIdleMultipartUploads { targets: move racing_targets }, 6u64)?.is_ok()
+
+            // u-abandoned is gone; u-active MUST survive!
+            let .Ok(lmu) = eng.list_multipart_uploads("b-mpu", sanguine.s3.ListMultipartUploadsOptions {})? else {
+                assert false
+                return
+            }
+            assert lmu.uploads.len() == 1u64
+            assert lmu.uploads[0u64].upload_id == "u-active"
+
+            // Leader step-down clears monotonic state so new leader observes a full TTL window.
+            tracker.clear_group(0u64)
+            let s_after: sanguine.meta.MaintenanceScan = eng.maintenance_scan(0u64, 0u64, true)?
+            assert s_after.active_uploads.len() == 1u64
+            assert s_after.active_uploads[0u64].expected_activity_seq == 2u64
+            assert tracker.observe_and_plan(0u64, sanguine.s3.MonoInstant.from_nanos(100_000_000_000u64), s_after.active_uploads).is_empty()
+            assert tracker.observe_and_plan(0u64, sanguine.s3.MonoInstant.from_nanos(105_000_000_000u64), s_after.active_uploads).is_empty()
+            let due_final: Vec<sanguine.s3.IdleUploadTarget> =
+                tracker.observe_and_plan(0u64, sanguine.s3.MonoInstant.from_nanos(106_000_000_000u64), s_after.active_uploads)
+            assert due_final.len() == 1u64
+            assert due_final[0u64].upload_id == "u-active"
+            assert due_final[0u64].expected_activity_seq == 2u64
+        }
+
+        // Crash-safe multi-batch AbortIdleMultipartUploads (>128 targets -> >256 delete ops) marks m/dirty.
+        let dir_bulk: str = "/sim-d42-idle-bulk"
+        let bulk_targets: Vec<sanguine.s3.IdleUploadTarget> = []
+        {
+            let ds2: sanguine.store.Meta = sanguine.store.Meta.open(dir_bulk)?
+            let kv2: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds2)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv2, { move s => s.close_quiet() })
+            let eng2: sanguine.meta.Engine = sanguine.meta.Engine.new(16u64, 8u64)
+            provide { sanguine.store.MetaKv(kv2), sanguine.meta.KvAsRead } {
+                assert eng2.apply(.CreateBucket { bucket: "bulk-idle", owner: "sanguine" }, 1u64)?.is_ok()
+                for i in 0u64..150u64 {
+                    assert eng2.apply(.CreateMultipartUpload {
+                        bucket: "bulk-idle",
+                        key: "k-$i",
+                        upload_id: "uid-$i",
+                        content_type: "application/octet-stream",
+                        initiated_s: 10u64,
+                    }, 2u64 + i)?.is_ok()
+                    bulk_targets.push(sanguine.s3.IdleUploadTarget {
+                        bucket: "bulk-idle",
+                        upload_id: "uid-$i",
+                        expected_activity_seq: 0u64,
+                    })
+                }
+            }
+            std.sync.Shared.with_mutex<sanguine.store.Meta, ()>(kv2, { mut s => s.flush()? })
+        }
+        {
+            let ds2: sanguine.store.Meta = sanguine.store.Meta.open(dir_bulk)?
+            let kv2: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds2)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv2, { move s => s.close_quiet() })
+            let eng2: sanguine.meta.Engine = provide { sanguine.store.MetaKv(kv2), sanguine.meta.KvAsRead } {
+                sanguine.meta.Engine.load_catalog_from_kv(16u64, 8u64)?
+            }
+            let bc: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move bc)
+            let failed: bool = provide { FailSecondBatchKv(kv2, bc) } {
+                try {
+                    let _ = eng2.apply(.AbortIdleMultipartUploads { targets: bulk_targets.clone() }, 200u64)?
+                    false
+                } catch {
+                    err => {
+                        let _ = err
+                        true
+                    },
+                }
+            }
+            assert failed
+            assert eng2.is_poisoned()
+            std.sync.Shared.with_mutex<sanguine.store.Meta, ()>(kv2, { mut s => s.flush()? })
+        }
+        {
+            let ds2: sanguine.store.Meta = sanguine.store.Meta.open(dir_bulk)?
+            let kv2: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds2)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv2, { move s => s.close_quiet() })
+            provide { sanguine.store.MetaKv(kv2), sanguine.meta.KvAsRead } {
+                assert sanguine.meta.meta_kv_is_dirty()?
+                assert sanguine.meta.meta_kv_get_applied_index()? == 151u64
+            }
+        }
+    }
+}

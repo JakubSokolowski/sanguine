@@ -266,6 +266,7 @@ priv fn eval_read_op(s3: sanguine.s3.State, op: S3ReadOp) -> S3ReadOutcome {
             }
         },
         .GetShardAppliedIndex => .ShardAppliedIndex(s3.applied_index),
+        .GetMaintenanceDigestState { .. } => .Unavailable,
     }
 }
 
@@ -354,7 +355,8 @@ priv fn eval_read_op_cached(mut eng: sanguine.meta.Engine, op: S3ReadOp) -> Opti
         .ListObjectsV2 { .. }
         | .ListObjectVersions { .. }
         | .ListMultipartUploads { .. }
-        | .IsBucketEmpty { .. } => .None,
+        | .IsBucketEmpty { .. }
+        | .GetMaintenanceDigestState { .. } => .None,
     }
 }
 
@@ -477,6 +479,19 @@ priv fn eval_read_op_primary(
                 .Err(.DeleteMarkerCurrent { version_id: vid }) => .DeleteMarkerCurrent { version_id: vid },
                 .Err(.DeleteMarkerVersion { version_id: vid }) => .DeleteMarkerVersion { version_id: vid },
             }
+        },
+        .GetMaintenanceDigestState { .. } => {
+            let mscan: sanguine.meta.MaintenanceScan = eng.maintenance_scan(0u64, 0u64, false)?
+            .MaintDigest(sanguine.shard.MaintDigestState {
+                leader_id: 0u64,
+                owned_range: eng.state.owned_range,
+                applied_index: eng.state.applied_index,
+                commit_index: eng.state.applied_index,
+                gc_fence: mscan.gc_fence,
+                unchanged: false,
+                referenced_digests: move mscan.referenced_digests,
+                ec_manifests: move mscan.ec_manifests,
+            })
         },
     }
 }
@@ -2202,7 +2217,37 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                 } else {
                     let (res, pinned, kv_err): (S3ReadOutcome, Vec<str>, bool) =
                         std.sync.Shared.with_mutex<sanguine.meta.Engine, (S3ReadOutcome, Vec<str>, bool)>(rt.meta_engine, { mut eng =>
-                            let r_opt: Option<S3ReadOutcome> = if eval_read_op_cached(mut eng, op.clone()) is .Some(cached) {
+                            let fast_unchanged_maint: Option<S3ReadOutcome> = match op {
+                                .GetMaintenanceDigestState { known_applied_index, known_gc_fence } => {
+                                    if !eng.is_poisoned()
+                                        && rt.meta_kv.is_some()
+                                        && known_applied_index > 0u64
+                                        && rt.raft.applied_index == known_applied_index
+                                        && eng.state.gc_fence == known_gc_fence
+                                    {
+                                        let eff_rng: Option<(u64, u64)> = match rt.owned_range {
+                                            .Some(r) => .Some((r.start_hash, r.end_hash)),
+                                            .None => eng.state.owned_range,
+                                        }
+                                        .Some(.MaintDigest(sanguine.shard.MaintDigestState {
+                                            leader_id: rt.raft.leader_id ?? rt.raft.node_config.id,
+                                            owned_range: eff_rng,
+                                            applied_index: rt.raft.applied_index,
+                                            commit_index: rt.raft.commit_index,
+                                            gc_fence: eng.state.gc_fence,
+                                            unchanged: true,
+                                            referenced_digests: [],
+                                            ec_manifests: [],
+                                        }))
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                _ => .None,
+                            }
+                            let r_opt: Option<S3ReadOutcome> = if move fast_unchanged_maint is .Some(u) {
+                                .Some(move u)
+                            } else if eval_read_op_cached(mut eng, op.clone()) is .Some(cached) {
                                 .Some(move cached)
                             } else if rt.meta_kv is .Some(kv_box) {
                                 provide { sanguine.store.MetaKvRead(kv_box) } {
@@ -2221,7 +2266,26 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                             let .Some(r_out) = move r_opt else {
                                 return (.Unavailable, [], true)
                             }
-                            let digs: Vec<str> = match r_out {
+                            let final_out: S3ReadOutcome = match move r_out {
+                                .MaintDigest(m) => {
+                                    let eff_rng: Option<(u64, u64)> = match rt.owned_range {
+                                        .Some(r) => .Some((r.start_hash, r.end_hash)),
+                                        .None => m.owned_range,
+                                    }
+                                    .MaintDigest(sanguine.shard.MaintDigestState {
+                                        leader_id: rt.raft.leader_id ?? rt.raft.node_config.id,
+                                        owned_range: eff_rng,
+                                        applied_index: rt.raft.applied_index,
+                                        commit_index: rt.raft.commit_index,
+                                        gc_fence: m.gc_fence,
+                                        unchanged: m.unchanged,
+                                        referenced_digests: move m.referenced_digests,
+                                        ec_manifests: move m.ec_manifests,
+                                    })
+                                },
+                                other => move other,
+                            }
+                            let digs: Vec<str> = match final_out {
                                 .ObjMeta(entry) => {
                                     let d: Vec<str> = extract_entry_digests(entry)
                                     pin_read_digests(rt.pins, d)
@@ -2234,7 +2298,7 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                                 },
                                 _ => [],
                             }
-                            (move r_out, move digs, false)
+                            (move final_out, move digs, false)
                         })
                     if kv_err {
                         read_kv_failed = true
@@ -2641,12 +2705,12 @@ pub fn RaftGroupRuntime.apply_seed_snapshot(
     true
 }
 
-pub fn RaftGroupRuntime.handle_maintenance_state_request(
+priv fn RaftGroupRuntime.handle_maintenance_state_request(
     mut rt: RaftGroupRuntime,
     needs_reopen: bool,
-    stale_cutoff_s: u64,
     now_ms: u64,
     lifecycle_day_ms: u64,
+    collect_active_uploads: bool,
     move reply: std.sync.Sink<MaintenanceSnapshot>,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if needs_reopen || rt.meta_kv.is_none() {
@@ -2655,12 +2719,13 @@ pub fn RaftGroupRuntime.handle_maintenance_state_request(
         return needs_reopen
     }
     let next_reopen: bool = needs_reopen
+    let collect_uploads_here: bool = collect_active_uploads && rt.raft.role == .Leader
     if rt.meta_kv is .Some(kv_box) {
         let scan_opt: Option<sanguine.meta.MaintenanceScan> =
             std.sync.Shared.with_mutex<sanguine.meta.Engine, Option<sanguine.meta.MaintenanceScan>>(rt.meta_engine, { mut eng =>
                 provide { sanguine.store.MetaKvRead(kv_box) } {
                     try {
-                        .Some(eng.maintenance_scan(stale_cutoff_s, now_ms, lifecycle_day_ms)?)
+                        .Some(eng.maintenance_scan(now_ms, lifecycle_day_ms, collect_uploads_here)?)
                     } catch {
                         err => {
                             std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore maintenance scan error (group=${rt.group_id}): $err")
@@ -2672,10 +2737,11 @@ pub fn RaftGroupRuntime.handle_maintenance_state_request(
         if move scan_opt is .Some(mscan) {
             let msnap: MaintenanceSnapshot = MaintenanceSnapshot {
                 role: rt.raft.role,
+                is_committed_voter: rt.raft.committed_config.contains_voter(rt.raft.node_config.id),
                 leader_id: rt.raft.leader_id,
                 commit_index: rt.raft.commit_index,
                 applied_index: rt.raft.applied_index,
-                has_stale_uploads: mscan.has_stale_uploads,
+                active_uploads: move mscan.active_uploads,
                 has_due_lifecycle: mscan.has_due_lifecycle,
                 gc_fence: mscan.gc_fence,
                 owned_range: match rt.owned_range {
@@ -3085,9 +3151,9 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                     let _ = reply.try_send(move cinfo)
                     std.sync.Sink.release<ClusterInfo>(move reply)
                 },
-                .GetMaintenanceState { stale_cutoff_s, now_ms, lifecycle_day_ms, reply } => {
+                .GetMaintenanceState { now_ms, lifecycle_day_ms, collect_active_uploads, reply } => {
                     needs_reopen = rt.handle_maintenance_state_request(
-                        needs_reopen, stale_cutoff_s, now_ms, lifecycle_day_ms, move reply,
+                        needs_reopen, now_ms, lifecycle_day_ms, collect_active_uploads, move reply,
                     )
                 },
                 .SeedSnapshot { snapshot, reply } => {

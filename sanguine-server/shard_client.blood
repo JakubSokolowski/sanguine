@@ -102,6 +102,7 @@ priv fn read_outcome_to_shard_reply(move out: S3ReadOutcome) -> sanguine.shard.R
         .Cors(rules) => .Cors(move rules),
         .ShardAppliedIndex(idx) => .ShardAppliedIndex(idx),
         .UploadChecksumAlgo(algo) => .UploadChecksumAlgo(algo),
+        .MaintDigest(m) => .MaintDigest(move m),
         .S3Err(err) => .S3Err(err),
         .NotLeader { leader_hint } => .NotLeader { leader_hint },
         .EpochMismatch { current_epoch } => .EpochMismatch { current_epoch },
@@ -121,6 +122,8 @@ priv fn shard_read_request_to_op(move req: sanguine.shard.ReadRequest) -> S3Read
         .GetBucketCors { bucket } => .GetBucketCors { bucket },
         .GetShardAppliedIndex => .GetShardAppliedIndex,
         .GetUploadChecksumAlgo { bucket, key, upload_id } => .GetUploadChecksumAlgo { bucket, key, upload_id },
+        .GetMaintenanceDigestState { known_applied_index, known_gc_fence } =>
+            .GetMaintenanceDigestState { known_applied_index, known_gc_fence },
     }
 }
 
@@ -356,6 +359,57 @@ priv fn rpc_shard_read_peer(
     }
 }
 
+// Builds a deduplicated probe order for locating a shard's leader:
+//   1. local Raft leader hint (`hint_opt`),
+//   2. cached remote leader hint (`h.cached_leader_hint(gid)`),
+//   3. remaining cluster peers (essential when this node is a non-voter in `gid`,
+//      where local `snap.leader_id` stays `.None` after restart or stale after failover).
+priv fn shard_peer_candidates(
+    h: RaftHandle,
+    gid: u64,
+    self_id: u64,
+    hint_opt: Option<u64>,
+    peers: Vec<PeerInfo>,
+) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    if hint_opt is .Some(lid) {
+        if lid != self_id && find_peer_info(peers, lid).is_some() && seen.insert(lid) {
+            out.push(lid)
+        }
+    }
+    if h.cached_leader_hint(gid) is .Some(cid) {
+        if cid != self_id && find_peer_info(peers, cid).is_some() && seen.insert(cid) {
+            out.push(cid)
+        }
+    }
+    for p in peers {
+        if p.id != self_id && seen.insert(p.id) {
+            out.push(p.id)
+        }
+    }
+    out
+}
+
+priv fn next_untried_peer(
+    preferred: Option<u64>,
+    candidates: Vec<u64>,
+    tried: Set<u64>,
+    self_id: u64,
+) -> Option<u64> {
+    if preferred is .Some(pid) {
+        if pid != self_id && !tried.contains(pid) {
+            return .Some(pid)
+        }
+    }
+    for cid in candidates {
+        if cid != self_id && !tried.contains(cid) {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
 priv fn shard_propose_cmd(
     h: RaftHandle,
     meta: StaticNodeMeta,
@@ -376,25 +430,48 @@ priv fn shard_propose_cmd(
 
     let cmd_bytes: Vec<u8> = sanguine.codec.encode_s3_command(cmd)
     let peers: Vec<PeerInfo> = h.peers_snapshot()
-    let target_id_opt: Option<u64> = hint_opt
-    for _ in 0u64..2u64 {
-        let .Some(lid) = target_id_opt else {
-            return .Unavailable
-        }
-        if lid == meta.raft_id {
+    let candidates: Vec<u64> = shard_peer_candidates(h, gid, meta.raft_id, hint_opt, peers)
+    let tried: Set<u64> = Set.new()
+    let next_hint: Option<u64> = hint_opt
+    let max_probes: u64 = candidates.len() + 2u64
+    for _ in 0u64..max_probes {
+        if next_hint == .Some(meta.raft_id) {
             let local_out2: ProposeOutcome = h.propose_for(gid, cmd.clone())
-            return propose_outcome_to_shard_reply(move local_out2)
+            let local_rep2: sanguine.shard.CommandReply = propose_outcome_to_shard_reply(move local_out2)
+            match local_rep2 {
+                .NotLeader { leader_hint } => {
+                    next_hint = leader_hint
+                    continue
+                },
+                other => return move other,
+            }
         }
-        let .Some(peer) = find_peer_info(peers, lid) else {
+        let .Some(lid) = next_untried_peer(next_hint, candidates, tried, meta.raft_id) else {
             return .Unavailable
+        }
+        let _ = tried.insert(lid)
+        next_hint = .None
+        let .Some(peer) = find_peer_info(peers, lid) else {
+            continue
         }
         let rep: sanguine.shard.CommandReply =
             rpc_shard_cmd_peer(peer, meta.creds.secret_key, gid, cmd_bytes.view_of(), h.shutdown, h.peer_pool)
         match rep {
-            .NotLeader { leader_hint: next_hint } => {
-                target_id_opt = next_hint
+            .NotLeader { leader_hint: nh } => {
+                if nh is .Some(n) {
+                    h.record_leader_hint(gid, n)
+                }
+                next_hint = nh
             },
-            other => return move other,
+            .Unavailable => {
+                if h.cached_leader_hint(gid) == .Some(lid) {
+                    h.clear_leader_hint(gid)
+                }
+            },
+            other => {
+                h.record_leader_hint(gid, lid)
+                return move other
+            },
         }
     }
     .Unavailable
@@ -419,24 +496,47 @@ priv fn shard_read_op(
 
     let req_bytes: Vec<u8> = sanguine.shard.encode_shard_read_request(req)
     let peers: Vec<PeerInfo> = h.peers_snapshot()
-    let target_id_opt: Option<u64> = hint_opt
-    for _ in 0u64..2u64 {
-        let .Some(lid) = target_id_opt else {
+    let candidates: Vec<u64> = shard_peer_candidates(h, gid, meta.raft_id, hint_opt, peers)
+    let tried: Set<u64> = Set.new()
+    let next_hint: Option<u64> = hint_opt
+    let max_probes: u64 = candidates.len() + 2u64
+    for _ in 0u64..max_probes {
+        if next_hint == .Some(meta.raft_id) {
+            let local_rep2: sanguine.shard.ReadReply = read_shard_local_unpinned(h, gid, req.clone())
+            match local_rep2 {
+                .NotLeader { leader_hint } => {
+                    next_hint = leader_hint
+                    continue
+                },
+                other => return move other,
+            }
+        }
+        let .Some(lid) = next_untried_peer(next_hint, candidates, tried, meta.raft_id) else {
             return .Unavailable
         }
-        if lid == meta.raft_id {
-            return read_shard_local_unpinned(h, gid, req.clone())
-        }
+        let _ = tried.insert(lid)
+        next_hint = .None
         let .Some(peer) = find_peer_info(peers, lid) else {
-            return .Unavailable
+            continue
         }
         let rep: sanguine.shard.ReadReply =
             rpc_shard_read_peer(peer, meta.creds.secret_key, gid, req_bytes.view_of(), h.shutdown, h.peer_pool)
         match rep {
-            .NotLeader { leader_hint: next_hint } => {
-                target_id_opt = next_hint
+            .NotLeader { leader_hint: nh } => {
+                if nh is .Some(n) {
+                    h.record_leader_hint(gid, n)
+                }
+                next_hint = nh
             },
-            other => return move other,
+            .Unavailable => {
+                if h.cached_leader_hint(gid) == .Some(lid) {
+                    h.clear_leader_hint(gid)
+                }
+            },
+            other => {
+                h.record_leader_hint(gid, lid)
+                return move other
+            },
         }
     }
     .Unavailable
@@ -463,19 +563,24 @@ priv fn shard_propose_members(
     let body_bytes: Vec<u8> = std.bytes.of_str(payload)
     let target: str = "/_internal/shard/$gid/members"
     let peers: Vec<PeerInfo> = h.peers_snapshot()
-    let target_id_opt: Option<u64> = hint_opt
-    for _ in 0u64..2u64 {
-        let .Some(lid) = target_id_opt else {
-            return false
-        }
-        if lid == meta.raft_id {
+    let candidates: Vec<u64> = shard_peer_candidates(h, gid, meta.raft_id, hint_opt, peers)
+    let tried: Set<u64> = Set.new()
+    let next_hint: Option<u64> = hint_opt
+    let max_probes: u64 = candidates.len() + 2u64
+    for _ in 0u64..max_probes {
+        if next_hint == .Some(meta.raft_id) {
             return match h.propose_config_change_for(gid, voters) {
                 .Committed(_) => true,
                 _ => false,
             }
         }
-        let .Some(peer) = find_peer_info(peers, lid) else {
+        let .Some(lid) = next_untried_peer(next_hint, candidates, tried, meta.raft_id) else {
             return false
+        }
+        let _ = tried.insert(lid)
+        next_hint = .None
+        let .Some(peer) = find_peer_info(peers, lid) else {
+            continue
         }
         let .Some(resp) = post_shard_rpc_peer(
             peer,
@@ -487,14 +592,19 @@ priv fn shard_propose_members(
             h.shutdown,
             h.peer_pool,
         ) else {
-            return false
+            if h.cached_leader_hint(gid) == .Some(lid) {
+                h.clear_leader_hint(gid)
+            }
+            continue
         }
         if resp.status == 200u16 {
+            h.record_leader_hint(gid, lid)
             return true
         }
         if resp.status == 409u16 {
             if parse_leader_hint_header(resp) is .Some(next_lid) {
-                target_id_opt = .Some(next_lid)
+                h.record_leader_hint(gid, next_lid)
+                next_hint = .Some(next_lid)
                 continue
             }
         }
@@ -523,16 +633,21 @@ priv fn shard_transfer_leader(
     let body_bytes: Vec<u8> = std.bytes.of_str(payload)
     let target: str = "/_internal/shard/$gid/transfer"
     let peers: Vec<PeerInfo> = h.peers_snapshot()
-    let target_id_opt: Option<u64> = hint_opt
-    for _ in 0u64..2u64 {
-        let .Some(lid) = target_id_opt else {
-            return .Unavailable
-        }
-        if lid == meta.raft_id {
+    let candidates: Vec<u64> = shard_peer_candidates(h, gid, meta.raft_id, hint_opt, peers)
+    let tried: Set<u64> = Set.new()
+    let next_hint: Option<u64> = hint_opt
+    let max_probes: u64 = candidates.len() + 2u64
+    for _ in 0u64..max_probes {
+        if next_hint == .Some(meta.raft_id) {
             return h.transfer_leader_for(gid, target_id)
         }
-        let .Some(peer) = find_peer_info(peers, lid) else {
+        let .Some(lid) = next_untried_peer(next_hint, candidates, tried, meta.raft_id) else {
             return .Unavailable
+        }
+        let _ = tried.insert(lid)
+        next_hint = .None
+        let .Some(peer) = find_peer_info(peers, lid) else {
+            continue
         }
         let .Some(resp) = post_shard_rpc_peer(
             peer,
@@ -544,9 +659,13 @@ priv fn shard_transfer_leader(
             h.shutdown,
             h.peer_pool,
         ) else {
-            return .Unavailable
+            if h.cached_leader_hint(gid) == .Some(lid) {
+                h.clear_leader_hint(gid)
+            }
+            continue
         }
         if resp.status == 200u16 {
+            h.record_leader_hint(gid, lid)
             return .Initiated
         }
         if resp.status == 400u16 {
@@ -554,7 +673,8 @@ priv fn shard_transfer_leader(
         }
         if resp.status == 409u16 {
             if parse_leader_hint_header(resp) is .Some(next_lid) {
-                target_id_opt = .Some(next_lid)
+                h.record_leader_hint(gid, next_lid)
+                next_hint = .Some(next_lid)
                 continue
             }
             return .JointInProgress

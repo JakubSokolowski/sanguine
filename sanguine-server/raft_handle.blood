@@ -54,10 +54,11 @@ priv enum TransferLeaderOutcome {
 
 priv struct MaintenanceSnapshot {
     pub role: sanguine.raft.Role,
+    pub is_committed_voter: bool,
     pub leader_id: Option<u64>,
     pub commit_index: u64,
     pub applied_index: u64,
-    pub has_stale_uploads: bool,
+    pub active_uploads: Vec<sanguine.s3.IdleUploadTarget>,
     pub has_due_lifecycle: bool,
     pub gc_fence: u64,
     pub owned_range: Option<(u64, u64)> = .None,
@@ -104,6 +105,7 @@ priv enum S3ReadOp {
     GetBucketNotification { bucket: str },
     GetBucketConfig { bucket: str },
     GetShardAppliedIndex,
+    GetMaintenanceDigestState { known_applied_index: u64, known_gc_fence: u64 },
 }
 
 priv enum S3ReadOutcome {
@@ -138,6 +140,7 @@ priv enum S3ReadOutcome {
     BucketNotification(Vec<sanguine.s3.NotificationRule>),
     BucketConfig(sanguine.s3.BucketConfigSnapshot),
     ShardAppliedIndex(u64),
+    MaintDigest(sanguine.shard.MaintDigestState),
     S3Err(sanguine.s3.Error),
     NotLeader { leader_hint: Option<u64> },
     EpochMismatch { current_epoch: u64 },
@@ -158,7 +161,7 @@ priv linear enum RaftEvent {
     ProposeConfigChange { new_voters: Vec<u64>, reply: std.sync.Sink<ConfigChangeOutcome> },
     TransferLeader { target_id: u64, reply: std.sync.Sink<TransferLeaderOutcome> },
     Read { op: S3ReadOp, reply: std.sync.Sink<S3ReadOutcome> },
-    GetMaintenanceState { stale_cutoff_s: u64, now_ms: u64, lifecycle_day_ms: u64, reply: std.sync.Sink<MaintenanceSnapshot> },
+    GetMaintenanceState { now_ms: u64, lifecycle_day_ms: u64, collect_active_uploads: bool, reply: std.sync.Sink<MaintenanceSnapshot> },
     GetClusterInfo { reply: std.sync.Sink<ClusterInfo> },
     Shutdown,
 }
@@ -186,7 +189,7 @@ priv fn release_raft_event(move ev: RaftEvent) {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<S3ReadOutcome>(move reply)
         },
-        .GetMaintenanceState { stale_cutoff_s: _, now_ms: _, lifecycle_day_ms: _, reply } => {
+        .GetMaintenanceState { now_ms: _, lifecycle_day_ms: _, collect_active_uploads: _, reply } => {
             std.sync.Sink.release<MaintenanceSnapshot>(move reply)
         },
         .GetClusterInfo { reply } => {
@@ -258,6 +261,7 @@ pub linear struct DynamicShardRegistry {
     pub shard_map: sanguine.raft.ShardMap,
     pub default_groups: u64,
     pub custom_voter_groups: Set<u64>,
+    pub leader_hints: Map<u64, u64>,
     pub groups: Vec<GroupHandle>,
     pub spawn_tx: Option<std.sync.Sink<RaftEngineStart>>,
     pub snapshot_threshold: u64,
@@ -278,6 +282,7 @@ pub fn DynamicShardRegistry.new(
         shard_map: shard_map.clone(),
         default_groups: eff_default,
         custom_voter_groups: Set.new(),
+        leader_hints: Map.new(),
         groups: Vec.new_linear<GroupHandle>(),
         spawn_tx: move spawn_tx,
         snapshot_threshold,
@@ -343,6 +348,7 @@ pub fn DynamicShardRegistry.release(move reg: DynamicShardRegistry) {
         shard_map: _,
         default_groups: _,
         custom_voter_groups: _,
+        leader_hints: _,
         groups,
         spawn_tx,
         snapshot_threshold: _,
@@ -803,6 +809,7 @@ priv fn read_op_in_hash_range(op: S3ReadOp, start_hash: u64, end_hash: u64) -> b
         .GetBucketNotification { .. } => true,
         .GetBucketConfig { .. } => true,
         .GetShardAppliedIndex => true,
+        .GetMaintenanceDigestState { .. } => true,
         .GetObjectRetention { bucket, key, .. } =>
             sanguine.shard.hash_in_range(sanguine.shard.hash_object_key(bucket, key), start_hash, end_hash),
         .GetObjectLegalHold { bucket, key, .. } =>
@@ -841,13 +848,13 @@ priv fn load_shard_epoch(atom: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
 
 priv fn get_maint_on_sink(
     tx: std.sync.Sink<RaftEvent>,
-    stale_cutoff_s: u64,
     now_ms: u64,
     lifecycle_day_ms: u64,
+    collect_active_uploads: bool,
 ) -> Option<MaintenanceSnapshot> {
     let ch: std.sync.Channel<MaintenanceSnapshot> = std.sync.Channel.new<MaintenanceSnapshot>(1u64)
     defer { std.sync.Channel.release<MaintenanceSnapshot>(move ch) }
-    if !try_send_raft_event(tx, .GetMaintenanceState { stale_cutoff_s, now_ms, lifecycle_day_ms, reply: ch.sink() }) {
+    if !try_send_raft_event(tx, .GetMaintenanceState { now_ms, lifecycle_day_ms, collect_active_uploads, reply: ch.sink() }) {
         return .None
     }
     match ch.recv_timeout(200_000_000u64) {
@@ -888,6 +895,7 @@ priv fn read_linearizable_on_group(
         .ListObjectVersions { .. } => true,
         .ListMultipartUploads { .. } => true,
         .IsBucketEmpty { .. } => true,
+        .GetMaintenanceDigestState { .. } => true,
         _ => false,
     }
     if !is_kv_scan_op && is_fast_read_atomic_ready(g.fast_read_until_ns) {
@@ -1006,6 +1014,58 @@ pub fn RaftHandle.custom_voter_groups(h: RaftHandle) -> Set<u64> {
     })
 }
 
+pub fn RaftHandle.cached_leader_hint(h: RaftHandle, group_id: u64) -> Option<u64> {
+    std.sync.Shared.with_mutex<DynamicShardRegistry, Option<u64>>(h.dyn_shards, { mut reg =>
+        reg.leader_hints.lookup(group_id)
+    })
+}
+
+pub fn RaftHandle.record_leader_hint(h: RaftHandle, group_id: u64, leader_id: u64) {
+    if leader_id == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(h.dyn_shards, { mut reg =>
+        reg.leader_hints.insert(group_id, leader_id)
+    })
+}
+
+pub fn RaftHandle.clear_leader_hint(h: RaftHandle, group_id: u64) {
+    std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(h.dyn_shards, { mut reg =>
+        let _ = reg.leader_hints.remove(group_id)
+    })
+}
+
+// Union of active voters across groups where this node is a committed voter (so
+// stale non-voter configs never retain decommissioned nodes).
+pub fn RaftHandle.all_known_voters(h: RaftHandle) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let out: Vec<u64> = []
+    for gid in h.group_ids() {
+        if h.get_cluster_info_for(gid) is .Some(ci) {
+            if ci.committed_config.contains_voter(ci.raft_id) {
+                for v in ci.config.all_voters() {
+                    if seen.insert(v) {
+                        out.push(v)
+                    }
+                }
+                for v in ci.committed_config.all_voters() {
+                    if seen.insert(v) {
+                        out.push(v)
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        for v in h.active_voters() {
+            if seen.insert(v) {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
 pub fn RaftHandle.route_key(h: RaftHandle, bucket: str, key: str) -> u64 {
     if h.shard_map_epoch() <= 1u64 {
         return std.sync.Shared.with<StaticNodeMeta, u64>(h.static_meta, { m =>
@@ -1064,13 +1124,13 @@ pub fn RaftHandle.transfer_leader_for(
 pub fn RaftHandle.get_maintenance_snapshot_for(
     h: RaftHandle,
     group_id: u64,
-    stale_cutoff_s: u64,
     now_ms: u64,
     lifecycle_day_ms: u64,
+    collect_active_uploads: bool,
 ) -> Option<MaintenanceSnapshot> {
     if find_group(h, group_id) is .Some(g) {
         defer { g.release() }
-        return get_maint_on_sink(g.tx, stale_cutoff_s, now_ms, lifecycle_day_ms)
+        return get_maint_on_sink(g.tx, now_ms, lifecycle_day_ms, collect_active_uploads)
     }
     .None
 }

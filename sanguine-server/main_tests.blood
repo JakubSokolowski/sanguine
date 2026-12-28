@@ -4382,3 +4382,340 @@ priv fn make_w3_signed_internal_post(secret: str, path_s: str, body_s: str) -> h
     let hd: http.RequestHead = http.parse_head(rx.view_of(), boff.to_u64())?
     http.Request { head: hd, body_span: std.bytes.Span { off: boff, len: body_v.len().to_u32() }, rx: move rx }
 }
+
+priv fn serve_mock_shard_rpc_once(
+    lfd: std.os.Fd,
+    secret: str,
+    reply_bytes: [u8],
+) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let acc_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.accept(lfd)?) } catch { e => .Err(e) }
+    let .Ok(sfd) = move acc_res else {
+        return .None
+    }
+    defer { std.sys.Net.close_quiet(move sfd) }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = try { std.sys.Net.recv_upto(sfd, mut rx, 16384u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    let parsed: Option<http.Request> = try {
+        let raw_s: str = std.bytes.to_str(rx.view_of()) ?? ""
+        let hdr_end: u64 = (try raw_s.find("\r\n\r\n")).ok() ?? rx.len()
+        let boff_u64: u64 = if hdr_end + 4u64 <= rx.len() { hdr_end + 4u64 } else { rx.len() }
+        let hd: http.RequestHead = http.parse_head(rx.view_of(), boff_u64)?
+        let boff: u32 = boff_u64.to_u32()
+        let blen: u32 = (rx.len() - boff_u64).to_u32()
+        .Some(http.Request { head: hd, body_span: std.bytes.Span { off: boff, len: blen }, rx: move rx })
+    } catch {
+        http.Rejected { .. } => .None,
+    }
+    let .Some(in_req) = move parsed else {
+        return .None
+    }
+    let req_body: Vec<u8> = in_req.body_bytes().to_vec()
+    let tok: str = in_req.header("x-sanguine-shard-auth") ?? ""
+    let resp_mac: str = sanguine.auth.compute_forward_response_mac(
+        secret,
+        tok,
+        200u16,
+        [("content-type", "application/octet-stream")],
+        reply_bytes,
+    )
+    let wire: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64 + reply_bytes.len())
+    wire.push_str("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nx-sanguine-resp-auth: $resp_mac\r\nContent-Length: ${reply_bytes.len()}\r\nConnection: close\r\n\r\n")
+    wire.push_bytes(reply_bytes)
+    let _ = try { std.sys.Net.send(sfd, wire.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    .Some(move req_body)
+}
+
+test "Defect #94: non-voter shard leader discovery, remote linearizable maint snapshot caching, pin fence sync, and AdvanceGcFence routing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-d94-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let secret: str = "d94-secret-key"
+        let live_dig: str = sanguine.checksum.sha256_hex(b"group2-live-blob")
+        let mid: u64 = std.u64.MAX / 2u64
+
+        let lfd2: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions { reuse_addr: true })?
+        let lfd2_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> = std.sync.Shared.new_mutex<Option<std.os.Fd>>(.Some(move lfd2))
+        defer {
+            std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move lfd2_box, { move o =>
+                if move o is .Some(f) { std.sys.Net.close_quiet(move f) }
+            })
+        }
+        let lfd3: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions { reuse_addr: true })?
+        let lfd3_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> = std.sync.Shared.new_mutex<Option<std.os.Fd>>(.Some(move lfd3))
+        defer {
+            std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move lfd3_box, { move o =>
+                if move o is .Some(f) { std.sys.Net.close_quiet(move f) }
+            })
+        }
+        let p2_port: u16 = std.sync.Shared.with_mutex<Option<std.os.Fd>, u16>(lfd2_box, { opt =>
+            if opt is .Some(f) { (try std.sys.Net.local_port(f)).ok() ?? 0u16 } else { 0u16 }
+        })
+        let p3_port: u16 = std.sync.Shared.with_mutex<Option<std.os.Fd>, u16>(lfd3_box, { opt =>
+            if opt is .Some(f) { (try std.sys.Net.local_port(f)).ok() ?? 0u16 } else { 0u16 }
+        })
+        assert p2_port > 0u16 && p3_port > 0u16
+
+        let bdir: str = std.path.join(tmp.path(), "blobs")
+        let obs: SanguineObs = SanguineObs.new(1u64)?
+        defer { obs.release() }
+        let (pidx, pwriter): (sanguine.store.PackIndex, sanguine.store.PackWriterState) = sanguine.store.open_pack_store(bdir)?
+        let pack_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx)
+        let pack_ch: std.sync.Channel<PackWriterMsg> = std.sync.Channel.new<PackWriterMsg>(4u64)
+        let pack_tx: std.sync.Sink<PackWriterMsg> = pack_ch.sink()
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let pins: PinShards = PinShards.new()
+        let peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>> = std.sync.Shared.new_mutex<PeerConnPool>(PeerConnPool.new())
+        let bg_stats: std.sync.Shared<std.sync.Mutex<BgStats>> = std.sync.Shared.new_mutex<BgStats>(BgStats {})
+        let req_seq: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(2u64)
+        let has_peers: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        let sigv4_cache: std.sync.Shared<std.sync.Mutex<Option<sanguine.auth.SigV4CachedKey>>> =
+            std.sync.Shared.new_mutex<Option<sanguine.auth.SigV4CachedKey>>(.None)
+        let direct_inf: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let total_inf: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let fwd_inf: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap.try_new(2u64, [
+            sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: mid },
+            sanguine.raft.ShardRange { group_id: 2u64, start_hash: mid + 1u64, end_hash: std.u64.MAX },
+        ]) ?? sanguine.raft.ShardMap.single()
+
+        let g0_ch: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(4u64)
+        let g0_handle: GroupHandle = GroupHandle {
+            group_id: 0u64,
+            tx: g0_ch.sink(),
+            status: std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                raft_id: 1u64,
+                role: .Leader,
+                term: 2u64,
+                commit_index: 10u64,
+                applied_index: 10u64,
+                leader_id: .Some(1u64),
+                snapshot_index: 0u64,
+                snapshot_term: 0u64,
+                snapshots_taken: 0u64,
+                snapshots_installed: 0u64,
+                log_len: 10u64,
+                voter_count: 3u64,
+                is_joint: false,
+                joint_configs_committed: 0u64,
+            }),
+            active_voters_box: std.sync.Shared.new_mutex<Vec<u64>>([1u64, 2u64, 3u64]),
+            meta_engine: std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new(4u64, 4u64)),
+            fast_read_until_ns: std.sync.Shared.new_atomic<u64>(0u64),
+        }
+        let g2_ch: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(4u64)
+        let g2_handle: GroupHandle = GroupHandle {
+            group_id: 2u64,
+            tx: g2_ch.sink(),
+            status: std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                raft_id: 1u64,
+                role: .Follower,
+                term: 1u64,
+                commit_index: 5u64,
+                applied_index: 5u64,
+                leader_id: .None,
+                snapshot_index: 5u64,
+                snapshot_term: 1u64,
+                snapshots_taken: 0u64,
+                snapshots_installed: 0u64,
+                log_len: 0u64,
+                voter_count: 3u64,
+                is_joint: false,
+                joint_configs_committed: 0u64,
+            }),
+            active_voters_box: std.sync.Shared.new_mutex<Vec<u64>>([1u64, 2u64, 3u64]),
+            meta_engine: std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new(4u64, 4u64)),
+            fast_read_until_ns: std.sync.Shared.new_atomic<u64>(0u64),
+        }
+        let dyn_reg: DynamicShardRegistry = DynamicShardRegistry.new(sm, 4096u64, .None, Vec.new_linear<PeerOutbound>(), .None, 2u64)
+        dyn_reg.groups.push_linear(move g2_handle)
+        let dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(move dyn_reg)
+
+        let peers: Vec<PeerInfo> = [
+            PeerInfo { id: 2u64, base_url: "http://127.0.0.1:$p2_port", host: "127.0.0.1", port: p2_port, cached_ip: .Some(std.sys.Ipv4Addr.LOCALHOST) },
+            PeerInfo { id: 3u64, base_url: "http://127.0.0.1:$p3_port", host: "127.0.0.1", port: p3_port, cached_ip: .Some(std.sys.Ipv4Addr.LOCALHOST) },
+        ]
+        let creds: sanguine.auth.SigV4Credentials = sanguine.auth.SigV4Credentials { access_key: "ak", secret_key: secret.clone() }
+        let nmeta: NodeMeta = NodeMeta {
+            raft_id: 1u64,
+            config: sanguine.config.Node { node_id: "node-1", port: 0u16, peers: [], data_dir: tmp.path() },
+            blobs_dir: bdir.clone(),
+            peers: peers.clone(),
+            creds: creds.clone(),
+        }
+        let smeta: StaticNodeMeta = StaticNodeMeta {
+            raft_id: 1u64,
+            node_id: "node-1",
+            blobs_dir: bdir.clone(),
+            creds: creds.clone(),
+            shard_map: sm.clone(),
+            gc_grace_ns: 1_000_000_000u64,
+        }
+        let h: RaftHandle = RaftHandle {
+            meta: std.sync.Shared.new_mutex<NodeMeta>(move nmeta),
+            static_meta: std.sync.Shared.new<StaticNodeMeta>(smeta.clone()),
+            has_peers: move has_peers,
+            sigv4_key_cache: move sigv4_cache,
+            group0: move g0_handle,
+            bg_stats: move bg_stats,
+            pins: move pins,
+            obs: obs.share(),
+            req_seq: move req_seq,
+            shutdown: move shutdown,
+            shard_epoch: move shard_epoch,
+            dyn_shards: move dyn_shards,
+            direct_s3_inflight: move direct_inf,
+            max_direct_s3: 4u64,
+            total_s3_inflight: move total_inf,
+            max_total_s3: 4u64,
+            forward_inflight: move fwd_inf,
+            max_forwards: 2u64,
+            pack: PackHandle { index: move pack_idx, tx: move pack_tx },
+            peer_pool: move peer_pool,
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+        }
+        defer {
+            h.release()
+            pwriter.close()
+            std.sync.Channel.close_drain<PackWriterMsg>(move pack_ch, { move m => release_pack_writer_msg(move m) })
+            std.sync.Channel.close_drain<RaftEvent>(move g0_ch, { move ev => release_raft_event(move ev) })
+            std.sync.Channel.close_drain<RaftEvent>(move g2_ch, { move ev => release_raft_event(move ev) })
+        }
+
+        let got_second_req: std.sync.Shared<std.sync.Mutex<Option<sanguine.shard.ReadRequest>>> =
+            std.sync.Shared.new_mutex<Option<sanguine.shard.ReadRequest>>(.None)
+        defer { std.sync.Shared.release_mutex<Option<sanguine.shard.ReadRequest>>(move got_second_req) }
+
+        let cache: Map<u64, sanguine.shard.MaintDigestState> = Map.new()
+        scope {
+            let t2: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let lb: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> = lfd2_box.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move lb, { move o =>
+                        if move o is .Some(f) { std.sys.Net.close_quiet(move f) }
+                    })
+                }
+                let lopt: Option<std.os.Fd> = std.sync.Shared.with_mutex<Option<std.os.Fd>, Option<std.os.Fd>>(lb, { mut o =>
+                    std.mem.replace<Option<std.os.Fd>>(mut o, .None)
+                })
+                if move lopt is .Some(lf) {
+                    defer { std.sys.Net.close_quiet(move lf) }
+                    let redir: Vec<u8> = sanguine.shard.encode_shard_read_reply(.NotLeader { leader_hint: .Some(3u64) })
+                    let _ = serve_mock_shard_rpc_once(lf, secret, redir.view_of())
+                }
+            }
+            let t3: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let lb: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> = lfd3_box.share()
+                let cap2: std.sync.Shared<std.sync.Mutex<Option<sanguine.shard.ReadRequest>>> = got_second_req.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move lb, { move o =>
+                        if move o is .Some(f) { std.sys.Net.close_quiet(move f) }
+                    })
+                    std.sync.Shared.release_mutex<Option<sanguine.shard.ReadRequest>>(move cap2)
+                }
+                let lopt: Option<std.os.Fd> = std.sync.Shared.with_mutex<Option<std.os.Fd>, Option<std.os.Fd>>(lb, { mut o =>
+                    std.mem.replace<Option<std.os.Fd>>(mut o, .None)
+                })
+                if move lopt is .Some(lf) {
+                    defer { std.sys.Net.close_quiet(move lf) }
+                    let full_rep: Vec<u8> = sanguine.shard.encode_shard_read_reply(.MaintDigest(sanguine.shard.MaintDigestState {
+                        leader_id: 3u64,
+                        owned_range: .Some((mid + 1u64, std.u64.MAX)),
+                        applied_index: 381u64,
+                        commit_index: 381u64,
+                        gc_fence: 16u64,
+                        unchanged: false,
+                        referenced_digests: [live_dig.clone()],
+                        ec_manifests: [],
+                    }))
+                    let _ = serve_mock_shard_rpc_once(lf, secret, full_rep.view_of())
+
+                    let unch_rep: Vec<u8> = sanguine.shard.encode_shard_read_reply(.MaintDigest(sanguine.shard.MaintDigestState {
+                        leader_id: 3u64,
+                        owned_range: .Some((mid + 1u64, std.u64.MAX)),
+                        applied_index: 381u64,
+                        commit_index: 381u64,
+                        gc_fence: 16u64,
+                        unchanged: true,
+                        referenced_digests: [],
+                        ec_manifests: [],
+                    }))
+                    if serve_mock_shard_rpc_once(lf, secret, unch_rep.view_of()) is .Some(raw2) {
+                        if (try sanguine.shard.decode_shard_read_request(raw2.view_of())).ok() is .Some(dr) {
+                            std.sync.Shared.with_mutex<Option<sanguine.shard.ReadRequest>, ()>(cap2, { mut sl => sl = .Some(move dr) })
+                        }
+                    }
+
+                    let fence_rep: Vec<u8> = sanguine.shard.encode_shard_cmd_reply(.GcFence(17u64))
+                    let _ = serve_mock_shard_rpc_once(lf, secret, fence_rep.view_of())
+                }
+            }
+
+            let .Some(rm1) = fetch_remote_maint_state(h, smeta, 2u64, mut cache) else {
+                assert false
+                return
+            }
+            assert rm1.leader_id == 3u64
+            assert rm1.applied_index == 381u64
+            assert rm1.gc_fence == 16u64
+            assert rm1.referenced_digests == [live_dig.clone()]
+            assert h.cached_leader_hint(2u64) == .Some(3u64)
+            assert h.pins.current_fence(2u64) == .Some(16u64)
+
+            let .Some(rm2) = fetch_remote_maint_state(h, smeta, 2u64, mut cache) else {
+                assert false
+                return
+            }
+            assert rm2.referenced_digests == [live_dig.clone()]
+            assert !rm2.unchanged
+
+            let cmd_rep: sanguine.shard.CommandReply =
+                shard_propose_cmd(h, smeta, 2u64, .AdvanceGcFence { expected: 16u64 })
+            assert cmd_rep == .GcFence(17u64)
+
+            std.tasks.Task.join_ok<()>(move t2)
+            std.tasks.Task.join_ok<()>(move t3)
+        }
+
+        let seen_req2: Option<sanguine.shard.ReadRequest> =
+            std.sync.Shared.with_mutex<Option<sanguine.shard.ReadRequest>, Option<sanguine.shard.ReadRequest>>(got_second_req, { sl => sl.clone() })
+        assert seen_req2 == .Some(.GetMaintenanceDigestState { known_applied_index: 381u64, known_gc_fence: 16u64 })
+
+        let r0: sanguine.server.gc.GroupMaintReport = sanguine.server.gc.GroupMaintReport {
+            group_id: 0u64,
+            owned_range: .Some((0u64, mid)),
+            authority: sanguine.server.gc.GroupAuthority.from_local_snapshot(true, .Some(1u64)),
+            applied_index: 10u64,
+            commit_index: 10u64,
+            gc_fence: 5u64,
+            referenced_digests: [],
+        }
+        let r2_remote: sanguine.server.gc.GroupMaintReport = sanguine.server.gc.GroupMaintReport {
+            group_id: 2u64,
+            owned_range: .Some((mid + 1u64, std.u64.MAX)),
+            authority: .RemoteLinearizable { leader_id: 3u64 },
+            applied_index: 381u64,
+            commit_index: 381u64,
+            gc_fence: 16u64,
+            referenced_digests: [live_dig.clone()],
+        }
+        let .Some(cov) = sanguine.server.gc.CoveredLiveSet.try_build([0u64, 2u64], [r0.clone(), r2_remote]) else {
+            assert false
+            return
+        }
+        assert cov.contains_live(live_dig)
+        let r2_stale_local: sanguine.server.gc.GroupMaintReport = sanguine.server.gc.GroupMaintReport {
+            group_id: 2u64,
+            owned_range: .Some((mid + 1u64, std.u64.MAX)),
+            authority: sanguine.server.gc.GroupAuthority.from_local_snapshot(false, .Some(3u64)),
+            applied_index: 5u64,
+            commit_index: 5u64,
+            gc_fence: 1u64,
+            referenced_digests: [],
+        }
+        assert sanguine.server.gc.CoveredLiveSet.try_build([0u64, 2u64], [r0, r2_stale_local]).is_none()
+    }
+}

@@ -613,6 +613,12 @@ priv fn gossip_shard_map_to_peers(
     }
 }
 
+@derive(Copy)
+priv enum ShardSyncErr {
+    EpochMismatch,
+    S3(sanguine.s3.Error),
+}
+
 priv fn sync_bucket_cmd_to_one_shard(
     h: RaftHandle,
     meta: StaticNodeMeta,
@@ -621,18 +627,18 @@ priv fn sync_bucket_cmd_to_one_shard(
     cmd: sanguine.s3.Command,
     allow_already_owned: bool,
     wf: std.sync.WaitFlag,
-) -> Result<(), sanguine.s3.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+) -> Result<(), ShardSyncErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     for attempt in 0u64..15u64 {
         if is_shutdown(h.shutdown) {
-            return .Err(.ServiceUnavailable)
+            return .Err(.S3(.ServiceUnavailable))
         }
         let rep: sanguine.shard.CommandReply = shard_propose_cmd(h, meta, gid, cmd)
         match rep {
             .AppliedOk => return .Ok(()),
             .S3Err(.BucketAlreadyOwnedByYou) if allow_already_owned => return .Ok(()),
             .S3Err(.NoSuchBucket) if !allow_already_owned => {
-                // Fetch authoritative full config from Group 0 so we never recreate a bare
-                // unversioned bucket on a data shard that missed creation or rolled back.
+                // Re-check Group 0 linearly before recreating: if the bucket was concurrently
+                // deleted on Group 0, propagate `.NoSuchBucket` instead of resurrecting it.
                 let cfg_rep: S3ReadOutcome = h.read_linearizable(
                     .GetBucketConfig { bucket: bucket.clone() },
                 )
@@ -644,48 +650,32 @@ priv fn sync_bucket_cmd_to_one_shard(
                             .Some(sr) => .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash },
                             .None => .Unpinned,
                         },
+                        create_if_missing: true,
                     },
-                    .S3Err(.NoSuchBucket) => return .Err(.NoSuchBucket),
+                    .S3Err(.NoSuchBucket) => return .Err(.S3(.NoSuchBucket)),
                     _ => {
                         if attempt + 1u64 < 15u64 {
                             let _ = wf.wait_timeout(100_000_000u64)
                             continue
                         }
-                        return .Err(.ServiceUnavailable)
+                        return .Err(.S3(.ServiceUnavailable))
                     },
                 }
-                let mk: sanguine.shard.CommandReply = shard_propose_cmd(
-                    h,
-                    meta,
-                    gid,
-                    restore_cmd,
-                )
-                let mk_ok: bool = match mk {
-                    .AppliedOk => true,
-                    .S3Err(.BucketAlreadyOwnedByYou) => true,
-                    _ => false,
-                }
-                if !mk_ok {
-                    if attempt + 1u64 < 15u64 {
-                        let _ = wf.wait_timeout(100_000_000u64)
-                        continue
-                    }
-                    return .Err(.ServiceUnavailable)
-                }
-                match shard_propose_cmd(h, meta, gid, cmd) {
-                    .AppliedOk => return .Ok(()),
-                    .S3Err(err) => return .Err(err),
+                match shard_propose_cmd(h, meta, gid, restore_cmd) {
+                    .AppliedOk | .S3Err(.BucketAlreadyOwnedByYou) => return .Ok(()),
+                    .EpochMismatch { .. } => return .Err(.EpochMismatch),
+                    .S3Err(err) => return .Err(.S3(err)),
                     _ => {
                         if attempt + 1u64 < 15u64 {
                             let _ = wf.wait_timeout(100_000_000u64)
                             continue
                         }
-                        return .Err(.ServiceUnavailable)
+                        return .Err(.S3(.ServiceUnavailable))
                     },
                 }
             },
-            .S3Err(err) => return .Err(err),
-            .EpochMismatch { .. } => return .Err(.ServiceUnavailable),
+            .S3Err(err) => return .Err(.S3(err)),
+            .EpochMismatch { .. } => return .Err(.EpochMismatch),
             _ => {
                 // Shard may still be finishing its initial election right after boot.
                 if attempt + 1u64 < 15u64 {
@@ -694,7 +684,7 @@ priv fn sync_bucket_cmd_to_one_shard(
             },
         }
     }
-    .Err(.ServiceUnavailable)
+    .Err(.S3(.ServiceUnavailable))
 }
 
 priv fn with_bucket_cmd_expected_range(
@@ -715,7 +705,12 @@ priv fn with_bucket_cmd_expected_range(
         .PutBucketNotification { bucket, rules, .. } => .PutBucketNotification { bucket: bucket.clone(), rules: rules.clone(), expected_range: er },
         .PutBucketCors { bucket, rules, .. } => .PutBucketCors { bucket: bucket.clone(), rules: rules.clone(), expected_range: er },
         .DeleteBucketCors { bucket, .. } => .DeleteBucketCors { bucket: bucket.clone(), expected_range: er },
-        .RestoreBucketConfig { bucket, config, .. } => .RestoreBucketConfig { bucket: bucket.clone(), config: config.clone(), expected_range: er },
+        .RestoreBucketConfig { bucket, config, create_if_missing, .. } => .RestoreBucketConfig {
+            bucket: bucket.clone(),
+            config: config.clone(),
+            expected_range: er,
+            create_if_missing,
+        },
         other => other.clone(),
     }
 }
@@ -730,7 +725,10 @@ priv fn sync_bucket_cmd_to_data_shards(
     let synced: Set<u64> = Set.new()
     let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
     defer { wf.close() }
-    for _ in 0u64..4u64 {
+    for pass in 0u64..12u64 {
+        if is_shutdown(h.shutdown) {
+            return .Err(.ServiceUnavailable)
+        }
         let sm: sanguine.raft.ShardMap = h.shard_map()
         let ep_before: u64 = sm.epoch
         if sm.shards.len() <= 1u64 {
@@ -745,19 +743,25 @@ priv fn sync_bucket_cmd_to_data_shards(
                 with_bucket_cmd_expected_range(cmd, .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash })
             match sync_bucket_cmd_to_one_shard(h, meta, gid, bucket, pinned_cmd, allow_already_owned, wf) {
                 .Ok(_) => { let _ = synced.insert(gid) },
-                .Err(.ServiceUnavailable) => {
+                .Err(.EpochMismatch) => break true,
+                .Err(.S3(.ServiceUnavailable)) => {
                     if h.shard_map_epoch() != ep_before {
                         break true
                     }
                     return .Err(.ServiceUnavailable)
                 },
-                .Err(err) => return .Err(err),
+                .Err(.S3(err)) => return .Err(err),
             }
         } else {
             false
         }
         if !saw_split && h.shard_map_epoch() == ep_before {
             return .Ok(())
+        }
+        // If a remote shard already split but local gossip hasn't updated our ShardMap yet,
+        // wait briefly before retrying so we don't burn through passes with a stale map.
+        if h.shard_map_epoch() == ep_before && pass + 1u64 < 12u64 {
+            let _ = wf.wait_timeout(100_000_000u64)
         }
     }
     .Err(.ServiceUnavailable)

@@ -2711,3 +2711,796 @@ test "Wave2: spawn_dynamic_group_inner fails closed on dropped/rejected SeedSnap
         std.sync.Shared.release_atomic<u64>(move shard_epoch_b)
     }
 }
+
+priv layer FailMetaKvRemoveFs: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.contains("meta_kv") {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.remove(path)?
+    }
+
+    ..
+}
+
+priv layer FailSyncOnSplitFlushFs(
+    sync_count: std.sync.Shared<std.sync.Atomic<u64>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let n: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(sync_count, { a =>
+            let cur: u64 = a.load(std.sync.Ordering.Acquire) + 1u64
+            a.store(cur, std.sync.Ordering.Release)
+            cur
+        })
+        // Let the 1st sync (split_by_hash_range's `Kv.apply_batch`) succeed, then fail the
+        // 2nd sync (`ds.flush()`) so the test specifically exercises the post-split flush guard.
+        if n >= 2u64 {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: "meta_kv" }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+
+    ..
+}
+
+priv layer FailShardMapWriteFs: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let to_s: str = to.to_str_lossy()
+        if to_s.contains("shard_map") {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: to_s }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+
+    ..
+}
+
+test "Wave2 MF1: replaying old split 0->1 after child 1 already split to 2 succeeds and preserves epoch-3 map" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-w2-mf1-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        // 1. ShardMap 0 -> 1 (epoch 2), then 1 -> 2 (epoch 3).
+        let sm1: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(1u64)
+        let .Ok(spec_0_1) = sm1.plan_split(0u64, .None) else { assert false; return }
+        let .Ok(sm2) = sm1.apply_split_committed(spec_0_1) else { assert false; return }
+        let .Ok(spec_1_2) = sm2.plan_split(1u64, .None) else { assert false; return }
+        let .Ok(sm3) = sm2.apply_split_committed(spec_1_2) else { assert false; return }
+        assert sm3.epoch == 3u64
+        assert sm3.shards.len() == 3u64
+
+        // Replaying old `spec_0_1` against `sm3` MUST succeed idempotently and preserve `sm3` (epoch 3)!
+        let .Ok(replayed) = sm3.apply_split_committed(spec_0_1) else { assert false; return }
+        assert replayed == sm3
+
+        // A genuinely conflicting split reusing gid 1 with a different split_hash MUST still fail.
+        let bad_spec: sanguine.raft.ShardSplitSpec = spec_0_1
+        bad_spec.split_hash = spec_0_1.split_hash - 1u64
+        assert sm3.apply_split_committed(bad_spec) == .Err(.GroupIdAlreadyExists)
+
+        // 2. Exercise `spawn_dynamic_group_inner` when registry is already at `sm3` and child 1 is live.
+        let node_cfg: sanguine.config.Node = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+            node_id: "sanguine-1",
+            port_raw: "0",
+            peers_raw: "",
+            data_dir: tmp.path(),
+        })
+        let meta: std.sync.Shared<std.sync.Mutex<NodeMeta>> =
+            std.sync.Shared.new_mutex<NodeMeta>(NodeMeta {
+                config: node_cfg,
+                blobs_dir: std.path.join(tmp.path(), "blobs"),
+                raft_id: 1u64,
+                peers: [],
+            })
+        defer std.sync.Shared.release_mutex<NodeMeta>(move meta)
+        let pins: PinShards = PinShards.new()
+        defer pins.release()
+        let obs: SanguineObs = SanguineObs.new(1u64)?
+        defer obs.release()
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic<bool>(move shutdown)
+        let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(3u64)
+        defer std.sync.Shared.release_atomic<u64>(move shard_epoch)
+
+        let child1_ch: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(4u64)
+        let child1_tx: std.sync.Sink<RaftEvent> = child1_ch.sink()
+        let child1_st: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
+            std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                raft_id: 1u64,
+                role: .Leader,
+                term: 1u64,
+                commit_index: 5u64,
+                applied_index: 5u64,
+                leader_id: .Some(1u64),
+                snapshot_index: 1u64,
+                snapshots_taken: 0u64,
+            })
+        let child1_voters: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        let child1_eng: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
+        let child1_fast: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+
+        let dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                sm3,
+                64u64,
+                .None,
+                Vec.new_linear<PeerOutbound>(),
+                .None,
+            ))
+        std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(dyn_shards, { mut reg =>
+            reg.groups.push_linear(GroupHandle {
+                group_id: 1u64,
+                tx: move child1_tx,
+                status: child1_st.share(),
+                active_voters_box: child1_voters.share(),
+                meta_engine: child1_eng.share(),
+                fast_read_until_ns: child1_fast.share(),
+            })
+        })
+
+        scope {
+            let child_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if child1_ch.recv_timeout(2_000_000_000u64) is .Ok(ev) {
+                    match move ev {
+                        .SeedSnapshot { snapshot: _, reply } => {
+                            let _ = reply.try_send(true)
+                            std.sync.Sink.release<bool>(move reply)
+                        },
+                        other => release_raft_event(move other),
+                    }
+                }
+            }
+            let replay_res: Option<sanguine.raft.ShardMap> = spawn_dynamic_group_inner(
+                tmp.path(),
+                1u64,
+                1u64,
+                sanguine.raft.ClusterConfig.single([1u64]),
+                .Some([1u8, 2u8, 3u8]),
+                .Some(spec_0_1),
+                meta,
+                pins,
+                obs,
+                shard_epoch,
+                dyn_shards,
+                shutdown,
+            )
+            assert replay_res is .Some(got_sm) && got_sm == sm3
+            assert load_shard_epoch(shard_epoch) == 3u64
+            std.tasks.Task.join_ok<()>(move child_task)
+        }
+
+        std.sync.Channel.close_drain<RaftEvent>(move child1_ch, { move ev => release_raft_event(move ev) })
+        std.sync.Shared.release_mutex<RaftStatus>(move child1_st)
+        std.sync.Shared.release_mutex<Vec<u64>>(move child1_voters)
+        std.sync.Shared.release_mutex<sanguine.meta.Engine>(move child1_eng)
+        std.sync.Shared.release_atomic<u64>(move child1_fast)
+        std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move dyn_shards, { move reg => reg.release() })
+    }
+}
+
+test "Wave2: fail-closed split flush/save_shard_map, open_primary_meta reset_dir EIO, and real child SeedSnapshot handler" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-w2-gaps-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        // 1. `open_primary_meta_for_group` MUST fail closed (`.None`) when `Meta.reset_dir` hits EIO.
+        let reset_dir_root: str = std.path.join(tmp.path(), "reset-eio")
+        let kv0_dir: str = sanguine.store.meta_kv_dir_for_group(reset_dir_root, 0u64)
+        {
+            let ds: sanguine.store.Meta = sanguine.store.Meta.open(kv0_dir)?
+            ds.flush_and_close_quiet()
+        }
+        let dyn_reset: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                sanguine.raft.ShardMap.uniform(1u64),
+                64u64,
+                .None,
+                Vec.new_linear<PeerOutbound>(),
+                .None,
+            ))
+        defer std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move dyn_reset, { move reg => reg.release() })
+        let reset_res: Option<(
+            std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>>,
+            sanguine.meta.Engine,
+            Option<sanguine.raft.ShardRange>,
+        )> = provide { FailMetaKvRemoveFs } {
+            open_primary_meta_for_group(
+                reset_dir_root,
+                0u64,
+                .None,
+                [],
+                1u64,
+                sanguine.raft.ShardMap.uniform(1u64),
+                dyn_reset,
+                true,
+            )
+        }
+        assert reset_res.is_none()
+        if move reset_res is .Some((kb, _, _)) {
+            std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kb, { move d => d.close_quiet() })
+        }
+
+        // 2 & 3. `apply_shard_split_entry` MUST fail closed on BOTH `ds.flush()` EIO AND `save_shard_map` EIO.
+        for fail_flush in [true, false] {
+            let sub: str = std.path.join(tmp.path(), if fail_flush { "split-flush-eio" } else { "split-map-eio" })
+            let (store, _rec): (sanguine.store.Local, sanguine.store.RecoveredRaftState) =
+                sanguine.store.Local.open_group_strict(sub, 0u64)?
+            let kv_path: str = sanguine.store.meta_kv_dir_for_group(sub, 0u64)
+            let raw_meta_ds: sanguine.store.Meta = sanguine.store.Meta.open(kv_path)?
+            let obs_res: Result<SanguineObs, metrics.Error> = try {
+                .Ok(SanguineObs.new(1u64)?)
+            } catch {
+                err => .Err(err),
+            }
+            let obs: SanguineObs = match move obs_res {
+                .Ok(o) => move o,
+                .Err(e) => {
+                    raw_meta_ds.close_quiet()
+                    fail e
+                },
+            }
+            let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64])
+            let raft: sanguine.raft.Node = sanguine.raft.Node.new(
+                sanguine.raft.group_config(make_raft_config(1u64), [1u64], 0u64),
+                [],
+                11u64,
+            )
+            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move raw_meta_ds)
+            let eng0: sanguine.meta.Engine = sanguine.meta.Engine.new(16u64, 8u64)
+            let seeded_eng0: bool = provide { sanguine.store.MetaKv(kv_box) } {
+                try {
+                    assert eng0.apply(.CreateBucket { bucket: "sp-b", owner: "sanguine" }, 1u64)?.is_ok()
+                    assert eng0.apply(.PutObject { bucket: "sp-b", key: "k1", body: [1u8, 2u8], content_type: "application/octet-stream" }, 2u64)?.is_ok()
+                    true
+                } catch {
+                    err => {
+                        let _ = err
+                        false
+                    },
+                }
+            }
+            assert seeded_eng0
+            let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
+            let spawn_ch: std.sync.Channel<RaftEngineStart> = std.sync.Channel.new<RaftEngineStart>(4u64)
+            let node_cfg: sanguine.config.Node = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+                node_id: "sanguine-1",
+                port_raw: "0",
+                peers_raw: "",
+                data_dir: sub.clone(),
+            })
+            let meta: std.sync.Shared<std.sync.Mutex<NodeMeta>> =
+                std.sync.Shared.new_mutex<NodeMeta>(NodeMeta {
+                    config: node_cfg,
+                    blobs_dir: store.blobs_dir.clone(),
+                    raft_id: 1u64,
+                    peers: [],
+                })
+            let status: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
+                std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                    raft_id: 1u64,
+                    role: .Leader,
+                    term: 1u64,
+                    commit_index: 3u64,
+                    applied_index: 2u64,
+                    leader_id: .Some(1u64),
+                    snapshots_taken: 0u64,
+                })
+            let voters_box: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+            let meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+                std.sync.Shared.new_mutex<sanguine.meta.Engine>(move eng0)
+            let fast_read: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+            let shard_ep: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+            let dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+                std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                    sanguine.raft.ShardMap.uniform(1u64),
+                    64u64,
+                    .Some(spawn_ch.sink()),
+                    Vec.new_linear<PeerOutbound>(),
+                    .Some(dyn_ch.sink()),
+                ))
+            let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+            let pins: PinShards = PinShards.new()
+
+            let rt: RaftGroupRuntime = RaftGroupRuntime {
+                group_id: 0u64,
+                owned_range: .Some(sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: std.u64.MAX }),
+                raft: move raft,
+                meta_engine: meta_engine.share(),
+                fast_read_until_ns: move fast_read,
+                shard_epoch: move shard_ep,
+                dyn_shards: move dyn_shards,
+                shutdown: move shutdown,
+                lease: sanguine.raft.LeaderLease.new(),
+                propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
+                store: move store,
+                wal_fd: .None,
+                meta_kv: .Some(move kv_box),
+                initial_config: init_cfg,
+                peers_out: Vec.new_linear<PeerOutbound>(),
+                meta: move meta,
+                dyn_out: dyn_ch.sink(),
+                status: move status,
+                active_voters_box: move voters_box,
+                pins: move pins,
+                obs: move obs,
+                snapshot_threshold: 0u64,
+                snapshots_taken: 0u64,
+                snapshots_installed: 0u64,
+                prev_joint_committed: 0u64,
+                pending_writes: Vec.new_linear<PendingWrite>(),
+                pending_configs: Vec.new_linear<PendingConfigChange>(),
+                pending_reads: Vec.new_linear<PendingRead>(),
+                rng_state: 1u64,
+                last_published_status: .None,
+                last_published_voters: [],
+            }
+
+            let split_spec: sanguine.raft.ShardSplitSpec = sanguine.raft.ShardSplitSpec {
+                expected_epoch: 1u64,
+                new_epoch: 2u64,
+                source_group_id: 0u64,
+                new_group_id: 1u64,
+                start_hash: 0u64,
+                split_hash: std.u64.MAX / 2u64,
+                end_hash: std.u64.MAX,
+            }
+            let sync_counter: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+            let out: Result<ProposeOutcome, bool> = if fail_flush {
+                provide { FailSyncOnSplitFlushFs(sync_counter) } { rt.apply_shard_split_entry(split_spec, 3u64) }
+            } else {
+                provide { FailShardMapWriteFs } { rt.apply_shard_split_entry(split_spec, 3u64) }
+            }
+            std.sync.Shared.release_atomic<u64>(move sync_counter)
+            assert out.is_err()
+
+            rt.release()
+            std.sync.Shared.release_mutex<sanguine.meta.Engine>(move meta_engine)
+            std.sync.Channel.close_drain<RaftEngineStart>(move spawn_ch, { move s => release_raft_engine_start(move s) })
+            std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
+        }
+
+        // 4. Exercise the REAL `run_raft_engine` `.SeedSnapshot` handler:
+        //    (a) corrupt snapshot payload -> real child actor MUST reply `false`,
+        //    (b) valid SS3K snapshot payload -> real child actor MUST reply `true` & install state.
+        let valid_ss3k: Vec<u8> = {
+            let sdir: str = std.path.join(tmp.path(), "seed-src")
+            let kb: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(sanguine.store.Meta.open(sdir)?)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kb, { move d => d.close_quiet() })
+            let eng: sanguine.meta.Engine = sanguine.meta.Engine.new(16u64, 8u64)
+            provide { sanguine.store.MetaKv(kb) } {
+                assert eng.apply(.CreateBucket { bucket: "seeded-b", owner: "sanguine" }, 1u64)?.is_ok()
+                sanguine.meta.meta_kv_export_full_snapshot()?
+            }
+        }
+
+        for want_valid in [false, true] {
+            let cdir: str = std.path.join(tmp.path(), if want_valid { "real-seed-ok" } else { "real-seed-bad" })
+            let (cstore, crecov): (sanguine.store.Local, sanguine.store.RecoveredRaftState) =
+                sanguine.store.Local.open_group_strict(cdir, 1u64)?
+            let cobs: SanguineObs = SanguineObs.new(1u64)?
+            let passive_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([])
+            let cinbox: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(32u64)
+            let ctx: std.sync.Sink<RaftEvent> = cinbox.sink()
+            let cstatus: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
+                std.sync.Shared.new_mutex<RaftStatus>(init_raft_status_from_recovered(1u64, crecov, passive_cfg))
+            let cvoters: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([])
+            let ceng: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+                std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
+            let cfast: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+            let cepoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(2u64)
+            let cshut: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+            let cpins: PinShards = PinShards.new()
+            let cdyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
+            let cnode_cfg: sanguine.config.Node = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+                node_id: "sanguine-1",
+                port_raw: "0",
+                peers_raw: "",
+                data_dir: cdir.clone(),
+            })
+            let cmeta: std.sync.Shared<std.sync.Mutex<NodeMeta>> =
+                std.sync.Shared.new_mutex<NodeMeta>(NodeMeta {
+                    config: cnode_cfg,
+                    blobs_dir: cstore.blobs_dir.clone(),
+                    raft_id: 1u64,
+                    peers: [],
+                })
+            let sm2: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(2u64)
+            let cdyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+                std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                    sm2,
+                    64u64,
+                    .None,
+                    Vec.new_linear<PeerOutbound>(),
+                    .None,
+                ))
+            let start_box: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> =
+                std.sync.Shared.new_mutex<Option<RaftEngineStart>>(.Some(RaftEngineStart {
+                    group_id: 1u64,
+                    raft_id: 1u64,
+                    initial_config: passive_cfg,
+                    snapshot_threshold: 64u64,
+                    store: move cstore,
+                    recovered: move crecov,
+                    inbox: move cinbox,
+                    peers_out: Vec.new_linear<PeerOutbound>(),
+                    dyn_out: cdyn_ch.sink(),
+                    meta: cmeta.share(),
+                    status: cstatus.share(),
+                    active_voters_box: cvoters.share(),
+                    pins: cpins.share(),
+                    obs: cobs.share(),
+                    meta_engine: ceng.share(),
+                    fast_read_until_ns: cfast.share(),
+                    shard_epoch: cepoch.share(),
+                    dyn_shards: cdyn_shards.share(),
+                    shutdown: cshut.share(),
+                }))
+
+            scope {
+                let child_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    let sb: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> = start_box.share()
+                    defer {
+                        std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move sb, { move opt =>
+                            if move opt is .Some(s) { release_raft_engine_start(move s) }
+                        })
+                    }
+                    let sopt: Option<RaftEngineStart> =
+                        std.sync.Shared.with_mutex<Option<RaftEngineStart>, Option<RaftEngineStart>>(sb, { mut slot =>
+                            std.mem.replace<Option<RaftEngineStart>>(mut slot, .None)
+                        })
+                    if move sopt is .Some(s) { run_raft_engine(move s) }
+                }
+
+                let snap: sanguine.raft.Snapshot = sanguine.raft.Snapshot {
+                    last_included_index: 1u64,
+                    last_included_term: 1u64,
+                    data: if want_valid { valid_ss3k.clone() } else { [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8] },
+                    config: .Some(sanguine.raft.ClusterConfig.single([1u64])),
+                }
+                let ok: bool = deliver_seed_snapshot_durable(ctx, move snap, cshut)
+                assert ok == want_valid
+                if want_valid {
+                    let sidx: u64 = std.sync.Shared.with_mutex<RaftStatus, u64>(cstatus, { mut st => st.snapshot_index })
+                    assert sidx == 1u64
+                    let has_b: bool = std.sync.Shared.with_mutex<sanguine.meta.Engine, bool>(ceng, { mut e =>
+                        e.state.buckets.contains("seeded-b")
+                    })
+                    assert has_b
+                }
+
+                let _ = try_send_raft_event(ctx, .Shutdown)
+                std.tasks.Task.join_ok<()>(move child_task)
+            }
+
+            std.sync.Sink.release<RaftEvent>(move ctx)
+            std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move start_box, { move opt =>
+                if move opt is .Some(s) { release_raft_engine_start(move s) }
+            })
+            std.sync.Shared.release_mutex<RaftStatus>(move cstatus)
+            std.sync.Shared.release_mutex<Vec<u64>>(move cvoters)
+            std.sync.Shared.release_mutex<sanguine.meta.Engine>(move ceng)
+            std.sync.Shared.release_atomic<u64>(move cfast)
+            std.sync.Shared.release_atomic<u64>(move cepoch)
+            std.sync.Shared.release_atomic<bool>(move cshut)
+            cpins.release()
+            cobs.release()
+            std.sync.Channel.release<DynamicEnvelope>(move cdyn_ch)
+            std.sync.Shared.release_mutex<NodeMeta>(move cmeta)
+            std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move cdyn_shards, { move reg => reg.release() })
+        }
+    }
+}
+
+test "Wave2: multi-shard authoritative config sync and delete rollback sync, prevent resurrection, and restore cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-w2-msync-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let node_cfg: sanguine.config.Node = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+            node_id: "sanguine-1",
+            port_raw: "0",
+            peers_raw: "",
+            data_dir: tmp.path(),
+        })
+        let sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(2u64)
+        let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64])
+        let (s0, r0): (sanguine.store.Local, sanguine.store.RecoveredRaftState) =
+            sanguine.store.Local.open_group_strict(tmp.path(), 0u64)?
+        let (s1, r1): (sanguine.store.Local, sanguine.store.RecoveredRaftState) =
+            sanguine.store.Local.open_group_strict(tmp.path(), 1u64)?
+        let (raw_pack_idx, raw_pack_ws): (sanguine.store.PackIndex, sanguine.store.PackWriterState) =
+            sanguine.store.open_pack_store(std.path.join(tmp.path(), "blobs"), 1_048_576u64, .Never)?
+        raw_pack_ws.close()
+        let obs_res: Result<SanguineObs, metrics.Error> = try {
+            .Ok(SanguineObs.new(1u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let obs: SanguineObs = match move obs_res {
+            .Ok(o) => move o,
+            .Err(e) => {
+                raw_pack_idx.close()
+                fail e
+            },
+        }
+        let pins: PinShards = PinShards.new()
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let shard_ep: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+        let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(16u64)
+        let pack_ch: std.sync.Channel<PackWriterMsg> = std.sync.Channel.new<PackWriterMsg>(8u64)
+        let pack_tx: std.sync.Sink<PackWriterMsg> = pack_ch.sink()
+        let pack_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move raw_pack_idx)
+        let peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>> =
+            std.sync.Shared.new_mutex<PeerConnPool>(PeerConnPool.new())
+        let shared_meta: std.sync.Shared<std.sync.Mutex<NodeMeta>> =
+            std.sync.Shared.new_mutex<NodeMeta>(NodeMeta {
+                config: node_cfg,
+                blobs_dir: std.path.join(tmp.path(), "blobs"),
+                raft_id: 1u64,
+                peers: [],
+            })
+        let smeta_val: StaticNodeMeta = StaticNodeMeta {
+            raft_id: 1u64,
+            node_id: "sanguine-1",
+            blobs_dir: std.path.join(tmp.path(), "blobs"),
+            shard_map: sm.clone(),
+        }
+        let shared_static: std.sync.Shared<StaticNodeMeta> = std.sync.Shared.new<StaticNodeMeta>(smeta_val.clone())
+        let shared_has_peers: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let shared_sigv4: std.sync.Shared<std.sync.Mutex<Option<sanguine.auth.SigV4CachedKey>>> =
+            std.sync.Shared.new_mutex<Option<sanguine.auth.SigV4CachedKey>>(.None)
+        let shared_bg: std.sync.Shared<std.sync.Mutex<BgStats>> = std.sync.Shared.new_mutex<BgStats>(BgStats {})
+        let shared_seq: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let shared_d: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let shared_t: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let shared_f: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                sm,
+                64u64,
+                .None,
+                Vec.new_linear<PeerOutbound>(),
+                .Some(dyn_ch.sink()),
+            ))
+
+        let ch0: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx0: std.sync.Sink<RaftEvent> = ch0.sink()
+        let st0: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
+            std.sync.Shared.new_mutex<RaftStatus>(init_raft_status_from_recovered(1u64, r0, init_cfg))
+        let av0: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        let eng0: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
+        let fr0: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+
+        let ch1: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx1: std.sync.Sink<RaftEvent> = ch1.sink()
+        let st1: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
+            std.sync.Shared.new_mutex<RaftStatus>(init_raft_status_from_recovered(1u64, r1, init_cfg))
+        let av1: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        let eng1: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
+        let fr1: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+
+        std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(dyn_shards, { mut reg =>
+            reg.groups.push_linear(GroupHandle {
+                group_id: 0u64,
+                tx: tx0.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                meta_engine: eng0.share(),
+                fast_read_until_ns: fr0.share(),
+            })
+            reg.groups.push_linear(GroupHandle {
+                group_id: 1u64,
+                tx: tx1.share(),
+                status: st1.share(),
+                active_voters_box: av1.share(),
+                meta_engine: eng1.share(),
+                fast_read_until_ns: fr1.share(),
+            })
+        })
+
+        let sb0: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> =
+            std.sync.Shared.new_mutex<Option<RaftEngineStart>>(.Some(RaftEngineStart {
+                group_id: 0u64,
+                raft_id: 1u64,
+                initial_config: init_cfg.clone(),
+                snapshot_threshold: 64u64,
+                store: move s0,
+                recovered: move r0,
+                inbox: move ch0,
+                peers_out: Vec.new_linear<PeerOutbound>(),
+                dyn_out: dyn_ch.sink(),
+                meta: shared_meta.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                pins: pins.share(),
+                obs: obs.share(),
+                meta_engine: eng0.share(),
+                fast_read_until_ns: fr0.share(),
+                shard_epoch: shard_ep.share(),
+                dyn_shards: dyn_shards.share(),
+                shutdown: shutdown.share(),
+            }))
+        let sb1: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> =
+            std.sync.Shared.new_mutex<Option<RaftEngineStart>>(.Some(RaftEngineStart {
+                group_id: 1u64,
+                raft_id: 1u64,
+                initial_config: init_cfg,
+                snapshot_threshold: 64u64,
+                store: move s1,
+                recovered: move r1,
+                inbox: move ch1,
+                peers_out: Vec.new_linear<PeerOutbound>(),
+                dyn_out: dyn_ch.sink(),
+                meta: shared_meta.share(),
+                status: st1.share(),
+                active_voters_box: av1.share(),
+                pins: pins.share(),
+                obs: obs.share(),
+                meta_engine: eng1.share(),
+                fast_read_until_ns: fr1.share(),
+                shard_epoch: shard_ep.share(),
+                dyn_shards: dyn_shards.share(),
+                shutdown: shutdown.share(),
+            }))
+
+        let handle: RaftHandle = RaftHandle {
+            meta: shared_meta.share(),
+            static_meta: shared_static.share(),
+            has_peers: shared_has_peers.share(),
+            sigv4_key_cache: shared_sigv4.share(),
+            group0: GroupHandle {
+                group_id: 0u64,
+                tx: tx0.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                meta_engine: eng0.share(),
+                fast_read_until_ns: fr0.share(),
+            },
+            bg_stats: shared_bg.share(),
+            pins: pins.share(),
+            obs: obs.share(),
+            req_seq: shared_seq.share(),
+            shutdown: shutdown.share(),
+            shard_epoch: shard_ep.share(),
+            dyn_shards: dyn_shards.share(),
+            direct_s3_inflight: shared_d.share(),
+            max_direct_s3: 4u64,
+            total_s3_inflight: shared_t.share(),
+            max_total_s3: 4u64,
+            forward_inflight: shared_f.share(),
+            max_forwards: 2u64,
+            pack: PackHandle { index: pack_idx.share(), tx: pack_tx.share() },
+            peer_pool: peer_pool.share(),
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+        }
+
+        scope {
+            let t0: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let b: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> = sb0.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move b, { move o =>
+                        if move o is .Some(s) { release_raft_engine_start(move s) }
+                    })
+                }
+                let sopt: Option<RaftEngineStart> =
+                    std.sync.Shared.with_mutex<Option<RaftEngineStart>, Option<RaftEngineStart>>(b, { mut sl =>
+                        std.mem.replace<Option<RaftEngineStart>>(mut sl, .None)
+                    })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+            let t1: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let b: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> = sb1.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move b, { move o =>
+                        if move o is .Some(s) { release_raft_engine_start(move s) }
+                    })
+                }
+                let sopt: Option<RaftEngineStart> =
+                    std.sync.Shared.with_mutex<Option<RaftEngineStart>, Option<RaftEngineStart>>(b, { mut sl =>
+                        std.mem.replace<Option<RaftEngineStart>>(mut sl, .None)
+                    })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+
+            let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            defer { wf.close() }
+            let both_leaders: bool = false
+            for _ in 0u64..40u64 {
+                if handle.snapshot_for(0u64).role == .Leader && handle.snapshot_for(1u64).role == .Leader {
+                    both_leaders = true
+                    break
+                }
+                let _ = wf.wait_timeout(50_000_000u64)
+            }
+            assert both_leaders
+
+            // 1. CreateBucket on G0 + authoritative sync to G1 -> G1 gets bucket at rev 1.
+            assert handle.propose(.CreateBucket { bucket: "sync-b", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(handle, smeta_val, "sync-b", true).is_ok()
+            let .BucketConfig(g1_c1) = handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) else {
+                assert false
+                return
+            }
+            assert g1_c1.config_revision == 1u64
+
+            // 2. PutBucketVersioning on G0 + authoritative sync (`create_if_missing: false`) -> G1 gets Enabled at rev 2.
+            assert handle.propose(.PutBucketVersioning { bucket: "sync-b", status: .Enabled, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(handle, smeta_val, "sync-b", false).is_ok()
+            let .BucketConfig(g1_c2) = handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) else {
+                assert false
+                return
+            }
+            assert g1_c2.versioning == .Enabled
+            assert g1_c2.config_revision == 2u64
+
+            // 3. Delete on G1 only, then rollback via `restore_deleted_bucket_shards` -> G1 restored cleanly!
+            let .Some(r1_rng) = handle.shard_map().find_range(1u64) else { assert false; return }
+            assert handle.propose_for(1u64, .DeleteBucket {
+                bucket: "sync-b",
+                expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
+            }) is .Applied(.Ok(_))
+            assert handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) is .S3Err(.NoSuchBucket)
+            assert restore_deleted_bucket_shards(handle, smeta_val, "sync-b", [1u64], g1_c2, 1u64)
+            let .BucketConfig(g1_restored) = handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) else {
+                assert false
+                return
+            }
+            assert g1_restored.versioning == .Enabled
+            assert g1_restored.config_revision == 2u64
+
+            // 4. Delete on BOTH G1 and G0; subsequent `sync_authoritative_bucket_config_to_data_shards(..., false)`
+            //    MUST NOT resurrect `sync-b` on G1!
+            assert handle.propose_for(1u64, .DeleteBucket {
+                bucket: "sync-b",
+                expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
+            }) is .Applied(.Ok(_))
+            assert handle.propose(.DeleteBucket { bucket: "sync-b", expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(handle, smeta_val, "sync-b", false).is_ok()
+            assert handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) is .S3Err(.NoSuchBucket)
+
+            let _ = try_send_raft_event(tx0, .Shutdown)
+            let _ = try_send_raft_event(tx1, .Shutdown)
+            std.tasks.Task.join_ok<()>(move t0)
+            std.tasks.Task.join_ok<()>(move t1)
+        }
+
+        handle.release()
+        std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move sb0, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move sb1, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        std.sync.Sink.release<RaftEvent>(move tx0)
+        std.sync.Sink.release<RaftEvent>(move tx1)
+        std.sync.Shared.release_mutex<RaftStatus>(move st0)
+        std.sync.Shared.release_mutex<RaftStatus>(move st1)
+        std.sync.Shared.release_mutex<Vec<u64>>(move av0)
+        std.sync.Shared.release_mutex<Vec<u64>>(move av1)
+        std.sync.Shared.release_mutex<sanguine.meta.Engine>(move eng0)
+        std.sync.Shared.release_mutex<sanguine.meta.Engine>(move eng1)
+        std.sync.Shared.release_atomic<u64>(move fr0)
+        std.sync.Shared.release_atomic<u64>(move fr1)
+        std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move dyn_shards, { move reg => reg.release() })
+        std.sync.Shared.release_mutex<NodeMeta>(move shared_meta)
+        std.sync.Shared.release<StaticNodeMeta>(move shared_static)
+        std.sync.Shared.release_atomic<bool>(move shared_has_peers)
+        std.sync.Shared.release_mutex<Option<sanguine.auth.SigV4CachedKey>>(move shared_sigv4)
+        std.sync.Shared.release_mutex<BgStats>(move shared_bg)
+        pins.release()
+        obs.release()
+        std.sync.Shared.release_atomic<u64>(move shared_seq)
+        std.sync.Shared.release_atomic<bool>(move shutdown)
+        std.sync.Shared.release_atomic<u64>(move shard_ep)
+        std.sync.Shared.release_atomic<u64>(move shared_d)
+        std.sync.Shared.release_atomic<u64>(move shared_t)
+        std.sync.Shared.release_atomic<u64>(move shared_f)
+        std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move pack_idx, { move idx => idx.close() })
+        std.sync.Channel.close_drain<PackWriterMsg>(move pack_ch, { move m => release_pack_writer_msg(move m) })
+        std.sync.Sink.release<PackWriterMsg>(move pack_tx)
+        std.sync.Shared.release_mutex_with<PeerConnPool>(move peer_pool, { move cp => cp.close() })
+        std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
+    }
+}

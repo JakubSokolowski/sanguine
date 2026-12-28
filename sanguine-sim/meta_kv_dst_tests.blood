@@ -1500,3 +1500,244 @@ test "Wave2 DST: versioned BucketConfigSnapshot prevents out-of-order policy ove
         }
     }
 }
+
+test "Wave2 MF2+SF3 DST: legacy rev-0 bucket repair never mints shard-local revisions; m/crev persists across deletes and splits; create_if_missing=false blocks resurrection" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let mid: u64 = std.u64.MAX / 2u64
+        // Group 0 owns [0, mid] (catalog authority); Shard 1 owns [mid+1, MAX] (data shard).
+        let g0: sanguine.s3.State = sanguine.s3.State.new()
+        g0.owned_range = .Some((0u64, mid))
+        let s1: sanguine.s3.State = sanguine.s3.State.new()
+        s1.owned_range = .Some((mid + 1u64, std.u64.MAX))
+
+        // Seed 10 legacy pre-Wave-2 buckets (config_revision == 0) on both Group 0 and Shard 1.
+        for i in 0u64..10u64 {
+            let bn: str = "legacy-$i"
+            let legacy_cfg: sanguine.s3.BucketConfigSnapshot = sanguine.s3.BucketConfigSnapshot {
+                owner: "sanguine",
+                config_revision: 0u64,
+            }
+            assert g0.apply(.RestoreBucketConfig {
+                bucket: bn.clone(),
+                config: legacy_cfg.clone(),
+                expected_range: .Unpinned,
+                create_if_missing: true,
+            }).is_ok()
+            assert s1.apply(.RestoreBucketConfig {
+                bucket: bn.clone(),
+                config: legacy_cfg.clone(),
+                expected_range: .Unpinned,
+                create_if_missing: true,
+            }).is_ok()
+            // Simulate repeated CreateBucket (409 repair) sending rev-0 RestoreBucketConfig to Shard 1.
+            assert s1.apply(.RestoreBucketConfig {
+                bucket: bn.clone(),
+                config: legacy_cfg,
+                expected_range: .Unpinned,
+                create_if_missing: true,
+            }).is_ok()
+            let .Ok(scfg) = s1.get_bucket_config(bn) else { assert false; return }
+            assert scfg.config_revision == 0u64
+        }
+        assert s1.next_config_revision == 1u64
+
+        // Simulate a rolling-upgrade raw PutBucketAcl from an old binary directly on Shard 1:
+        // data shard MUST NOT allocate a local revision.
+        assert s1.apply(.PutBucketAcl { bucket: "legacy-9", acl: .PublicRead, expected_range: .Unpinned }).is_ok()
+        let .Ok(after_raw) = s1.get_bucket_config("legacy-9") else { assert false; return }
+        assert after_raw.config_revision == 0u64
+        assert s1.next_config_revision == 1u64
+
+        // Now Group 0 enables versioning on `legacy-9` (allocates rev 1) and syncs with `create_if_missing: false`:
+        // Shard 1 MUST apply versioning (previously silently dropped because S1 had allocated local rev >= 1!).
+        assert g0.apply(.PutBucketVersioning { bucket: "legacy-9", status: .Enabled, expected_range: .Unpinned }).is_ok()
+        let .Ok(g0_cfg) = g0.get_bucket_config("legacy-9") else { assert false; return }
+        assert g0_cfg.config_revision == 1u64
+        let sync_ver: sanguine.s3.Command = .RestoreBucketConfig {
+            bucket: "legacy-9",
+            config: g0_cfg.clone(),
+            expected_range: .Pinned { start_hash: mid + 1u64, end_hash: std.u64.MAX },
+            create_if_missing: false,
+        }
+        // Verify `create_if_missing: false` round-trips through command codec.
+        let enc: Vec<u8> = sanguine.codec.encode_s3_command(sync_ver)
+        let dec: sanguine.s3.Command = sanguine.codec.decode_s3_command(enc.view_of())?
+        assert dec == sync_ver
+        assert s1.apply(move dec).is_ok()
+        let .Ok(s1_ver) = s1.get_bucket_config("legacy-9") else { assert false; return }
+        assert s1_ver.versioning == .Enabled
+        assert s1_ver.config_revision == 1u64
+
+        // SF3: Delete `legacy-9` on Shard 1; a late config sync (`create_if_missing: false`) MUST return
+        // `.Err(.NoSuchBucket)` and MUST NOT resurrect the deleted bucket.
+        assert s1.apply(.DeleteBucket { bucket: "legacy-9", expected_range: .Unpinned }).is_ok()
+        let late_cfg: sanguine.s3.BucketConfigSnapshot = g0_cfg
+        late_cfg.config_revision = 2u64
+        let res_no_create: Result<sanguine.s3.ApplyResult, sanguine.s3.Error> = s1.apply(.RestoreBucketConfig {
+            bucket: "legacy-9",
+            config: late_cfg,
+            expected_range: .Unpinned,
+            create_if_missing: false,
+        })
+        assert res_no_create == .Err(.NoSuchBucket)
+        assert !s1.buckets.contains("legacy-9")
+
+        // Mutation gaps 9 & 10: Verify `m/crev` is persisted on bucket writes (survives cold reopen even
+        // when all buckets are deleted!) AND is passed into the child SS3K snapshot on `split_by_hash_range`.
+        let crev_dir: str = "/sim-w2-crev-persist"
+        {
+            let ds: sanguine.store.Meta = sanguine.store.Meta.open(crev_dir)?
+            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv_box, { move s => s.close_quiet() })
+            let eng: sanguine.meta.Engine = sanguine.meta.Engine.new(16u64, 8u64)
+            provide { sanguine.store.MetaKv(kv_box) } {
+                assert eng.apply(.CreateBucket { bucket: "ephemeral", owner: "sanguine" }, 1u64)?.is_ok()
+                assert eng.apply(.PutBucketVersioning { bucket: "ephemeral", status: .Enabled, expected_range: .Unpinned }, 2u64)?.is_ok()
+                assert eng.apply(.DeleteBucket { bucket: "ephemeral", expected_range: .Unpinned }, 3u64)?.is_ok()
+                // No `b/` keys remain in KV; `m/crev` MUST still be persisted with value >= 3.
+                assert sanguine.meta.Kv.get(sanguine.meta.kv_key_meta_crev().view_of())?.is_some()
+            }
+            std.sync.Shared.with_mutex<sanguine.store.Meta, ()>(kv_box, { mut s => s.flush()? })
+        }
+
+        let child_snap: Vec<u8> = {
+            let ds2: sanguine.store.Meta = sanguine.store.Meta.open(crev_dir)?
+            let kv2: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds2)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv2, { move s => s.close_quiet() })
+            provide { sanguine.store.MetaKv(kv2) } {
+                let eng2: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv(16u64, 8u64)?
+                assert eng2.state.next_config_revision >= 3u64
+                assert eng2.apply(.CreateBucket { bucket: "after-reopen", owner: "sanguine" }, 4u64)?.is_ok()
+                let .Ok(c_new) = eng2.state.get_bucket_config("after-reopen") else { assert false; return }
+                assert c_new.config_revision >= 3u64
+                assert eng2.apply(.DeleteBucket { bucket: "after-reopen", expected_range: .Unpinned }, 5u64)?.is_ok()
+                // Split with ZERO buckets remaining: child snapshot MUST still inherit `m/crev >= 4`.
+                eng2.split_by_hash_range(0u64, mid, std.u64.MAX, 6u64)?
+            }
+        }
+
+        let child_dir: str = "/sim-w2-crev-child"
+        {
+            let dsc: sanguine.store.Meta = sanguine.store.Meta.open(child_dir)?
+            let kvc: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move dsc)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kvc, { move s => s.close_quiet() })
+            provide { sanguine.store.MetaKv(kvc) } {
+                let ap: sanguine.meta.KvSnapshotApplier = sanguine.meta.KvSnapshotApplier.new()
+                assert sanguine.meta.meta_kv_apply_snapshot_chunk(mut ap, child_snap.view_of())?
+                let v: sanguine.meta.ValidatedSnapshotInstall = ap.take_validated()?
+                v.publish(.Some(1u64))?
+                let eng_c: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv(16u64, 8u64)?
+                assert eng_c.state.next_config_revision >= 4u64
+            }
+        }
+    }
+}
+
+test "Wave2 DST: DeleteBucket bulk upload cleanup and meta_kv_sync_from_state mark m/dirty on mid-batch crash" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        // Case A: DeleteBucket deleting residual multipart uploads under mid-batch failure MUST leave m/dirty == true.
+        let del_dir: str = "/sim-w2-del-dirty"
+        {
+            let ds: sanguine.store.Meta = sanguine.store.Meta.open(del_dir)?
+            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv_box, { move s => s.close_quiet() })
+            let eng: sanguine.meta.Engine = sanguine.meta.Engine.new(16u64, 8u64)
+            provide { sanguine.store.MetaKv(kv_box) } {
+                assert eng.apply(.CreateBucket { bucket: "del-bulk", owner: "sanguine" }, 1u64)?.is_ok()
+                for i in 0u64..5u64 {
+                    assert eng.apply(.CreateMultipartUpload {
+                        bucket: "del-bulk",
+                        key: "u-$i",
+                        upload_id: "id-$i",
+                        content_type: "application/octet-stream",
+                        initiated_s: 10u64,
+                    }, 2u64 + i)?.is_ok()
+                }
+            }
+            let batch_count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move batch_count)
+            // Batch 1 is delete_prefix_keys("u/del-bulk\0") (marks m/dirty); batch 2 fails before DeleteBucket commits.
+            let del_failed: bool = provide { FailSecondBatchKv(kv_box, batch_count) } {
+                try {
+                    let _ = eng.apply(.DeleteBucket { bucket: "del-bulk", expected_range: .Unpinned }, 10u64)?
+                    false
+                } catch {
+                    err => {
+                        let _ = err
+                        true
+                    },
+                }
+            }
+            assert del_failed
+            assert eng.poisoned
+            std.sync.Shared.with_mutex<sanguine.store.Meta, ()>(kv_box, { mut s => s.flush()? })
+        }
+        {
+            let ds: sanguine.store.Meta = sanguine.store.Meta.open(del_dir)?
+            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv_box, { move s => s.close_quiet() })
+            provide { sanguine.store.MetaKv(kv_box) } {
+                assert sanguine.meta.meta_kv_is_dirty()?
+                assert sanguine.meta.meta_kv_get_applied_index()? == 6u64
+            }
+        }
+
+        // Case B: meta_kv_sync_from_state crashing mid-batch MUST leave m/dirty == true and m/aidx == 0.
+        let sync_dir: str = "/sim-w2-sync-dirty"
+        let big_st: sanguine.s3.State = sanguine.s3.State.new()
+        assert big_st.apply(.CreateBucket { bucket: "sync-b", owner: "sanguine" }).is_ok()
+        for i in 0u64..270u64 {
+            assert big_st.apply(.PutObject {
+                bucket: "sync-b",
+                key: "k-$i",
+                body: [(i & 0xffu64).to_u8()],
+                content_type: "application/octet-stream",
+            }).is_ok()
+        }
+        big_st.applied_index = 300u64
+        {
+            let ds: sanguine.store.Meta = sanguine.store.Meta.open(sync_dir)?
+            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv_box, { move s => s.close_quiet() })
+            let batch_count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+            defer std.sync.Shared.release_atomic<u64>(move batch_count)
+            let sync_failed: bool = provide { FailSecondBatchKv(kv_box, batch_count) } {
+                try {
+                    sanguine.meta.meta_kv_sync_from_state(big_st)?
+                    false
+                } catch {
+                    err => {
+                        let _ = err
+                        true
+                    },
+                }
+            }
+            assert sync_failed
+            std.sync.Shared.with_mutex<sanguine.store.Meta, ()>(kv_box, { mut s => s.flush()? })
+        }
+        {
+            let ds: sanguine.store.Meta = sanguine.store.Meta.open(sync_dir)?
+            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+                std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds)
+            defer std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv_box, { move s => s.close_quiet() })
+            provide { sanguine.store.MetaKv(kv_box) } {
+                assert sanguine.meta.meta_kv_is_dirty()?
+                assert sanguine.meta.meta_kv_get_applied_index()? == 0u64
+            }
+        }
+    }
+}

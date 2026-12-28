@@ -318,7 +318,7 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
                 content_type: "text/plain",
             }) is .Applied(.Ok(.Put { .. }))
 
-            assert handle.propose(.DeleteBucket { bucket: "alpha" }) is .Applied(.Err(.BucketNotEmpty))
+            assert handle.propose(.DeleteBucket { bucket: "alpha", expected_range: .Unpinned }) is .Applied(.Err(.BucketNotEmpty))
 
             match handle.read_linearizable(.GetObjectMeta { bucket: "alpha", key: "dir/hello.txt" }) {
                 .ObjMeta(entry) => {
@@ -336,6 +336,7 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
             match handle.read_linearizable(.ListObjectsV2 {
                 bucket: "alpha",
                 options: sanguine.s3.ListObjectsV2Options { prefix: "dir/", max_keys: 10u64 },
+                expected_range: .Unpinned,
             }) {
                 .ListV2(lr) => {
                     assert lr.key_count == 1u64
@@ -345,7 +346,26 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
             }
 
             assert handle.propose(.DeleteObject { bucket: "alpha", key: "dir/hello.txt" }) is .Applied(.Ok(.Delete { .. }))
-            assert handle.propose(.DeleteBucket { bucket: "alpha" }) is .Applied(.Ok(.Unit))
+            assert handle.propose(.DeleteBucket { bucket: "alpha", expected_range: .Unpinned }) is .Applied(.Ok(.Unit))
+
+            // Wave 1 (Defect 5): `resolve_forwarded_principal` must fail closed on unknown strings
+            // instead of falling back to `.Root`, while accepting `"anonymous"` and `"root"`.
+            let smeta: StaticNodeMeta = std.sync.Shared.with<StaticNodeMeta, StaticNodeMeta>(handle.static_meta, { m => m.clone() })
+            if make_test_fwd_principal_req("anonymous") is .Some(r_anon) {
+                assert resolve_forwarded_principal(handle, smeta, r_anon, 1000u64) == .Ok(.Anonymous)
+            } else {
+                assert false
+            }
+            if make_test_fwd_principal_req("root") is .Some(r_root) {
+                assert resolve_forwarded_principal(handle, smeta, r_root, 1000u64) is .Ok(.Root { .. })
+            } else {
+                assert false
+            }
+            if make_test_fwd_principal_req("bogus-principal") is .Some(r_bogus) {
+                assert resolve_forwarded_principal(handle, smeta, r_bogus, 1000u64) == .Err(.AccessDenied)
+            } else {
+                assert false
+            }
 
             match tx.try_send(.Shutdown) {
                 .Ok(_) => (),
@@ -1433,21 +1453,21 @@ test "resolve_initial_owned_range recovers pre-split range on pre-compaction res
     let list_op: S3ReadOp = .ListObjectsV2 {
         bucket: "sanguine-data",
         options: sanguine.s3.ListObjectsV2Options { prefix: "obj/", max_keys: 100u64 },
-        expected_range: .Some((r1.start_hash, split_hash)),
+        expected_range: .Pinned { start_hash: r1.start_hash, end_hash: split_hash },
     }
     assert !read_op_in_hash_range(list_op, r1.start_hash, r1.end_hash)
     assert read_op_in_hash_range(list_op, r1.start_hash, split_hash)
 
     let empty_op: S3ReadOp = .IsBucketEmpty {
         bucket: "sanguine-ephem",
-        expected_range: .Some((r1.start_hash, r1.end_hash)),
+        expected_range: .Pinned { start_hash: r1.start_hash, end_hash: r1.end_hash },
     }
     assert read_op_in_hash_range(empty_op, r1.start_hash, r1.end_hash)
     assert !read_op_in_hash_range(empty_op, r1.start_hash, split_hash)
 
     let del_cmd: sanguine.s3.Command = .DeleteBucket {
         bucket: "sanguine-ephem",
-        expected_range: .Some((r1.start_hash, r1.end_hash)),
+        expected_range: .Pinned { start_hash: r1.start_hash, end_hash: r1.end_hash },
     }
     assert sanguine.shard.s3_command_in_hash_range(del_cmd, r1.start_hash, r1.end_hash)
     assert !sanguine.shard.s3_command_in_hash_range(del_cmd, r1.start_hash, split_hash)
@@ -2056,5 +2076,390 @@ test "spawn_dynamic_group_inner publishes shard_epoch atomically and rolls back 
         pins.release()
         obs.release()
         std.sync.Shared.release_mutex<NodeMeta>(move meta)
+    }
+}
+
+// Wave 1 (Defects 3 & 7): `apply_committed_entries` MUST fail closed on undecodable normal
+// entries without advancing `applied_index`, and `apply_shard_split_entry` MUST reject splits
+// whose `config_at(e_idx)` is a joint configuration.
+test "Wave1: undecodable committed entry fails closed and joint-config split is rejected deterministically" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-wave1-apply-")?
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let (store, _rec): (sanguine.store.Local, sanguine.store.RecoveredRaftState) =
+            sanguine.store.Local.open_group(tmp.path(), 0u64)?
+        let obs: SanguineObs = SanguineObs.new(1u64)?
+        let kv_res: Result<sanguine.store.Meta, sanguine.meta.Error> = try {
+            .Ok(sanguine.store.Meta.open(std.path.join(tmp.path(), "meta_kv"))?)
+        } catch {
+            err => .Err(err),
+        }
+        let kv: sanguine.store.Meta = match move kv_res {
+            .Ok(m) => move m,
+            .Err(err) => {
+                obs.release()
+                fail err
+            },
+        }
+        let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+            std.sync.Shared.new_mutex<sanguine.store.Meta>(move kv)
+        let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64])
+        let joint_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.joint([1u64], [1u64, 2u64])
+        let raft_config: sanguine.raft.Config = make_raft_config(1u64)
+        let raft: sanguine.raft.Node = sanguine.raft.Node.recover_with_config(
+            raft_config,
+            init_cfg,
+            sanguine.raft.HardState { current_term: 1u64, voted_for: .Some(1u64) },
+            .None,
+            [
+                sanguine.raft.LogEntry {
+                    index: 1u64,
+                    term: 1u64,
+                    kind: .ConfigChange,
+                    data: sanguine.raft.encode_cluster_config(joint_cfg),
+                },
+            ],
+            42u64,
+        )
+
+        let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
+        let node_cfg: sanguine.config.Node = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+            node_id: "sanguine-1",
+            port_raw: "0",
+            peers_raw: "",
+            data_dir: tmp.path(),
+        })
+        let meta: std.sync.Shared<std.sync.Mutex<NodeMeta>> =
+            std.sync.Shared.new_mutex<NodeMeta>(NodeMeta {
+                config: node_cfg,
+                blobs_dir: store.blobs_dir.clone(),
+                raft_id: 1u64,
+                peers: [],
+            })
+        let status: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
+            std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                raft_id: 1u64,
+                role: .Leader,
+                term: 1u64,
+                commit_index: 1u64,
+                applied_index: 0u64,
+                leader_id: .Some(1u64),
+                snapshots_taken: 0u64,
+            })
+        let voters_box: std.sync.Shared<std.sync.Mutex<Vec<u64>>> =
+            std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        let meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
+        let fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(0u64)
+        let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(1u64)
+        let dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                sanguine.raft.ShardMap.uniform(1u64),
+                64u64,
+                .None,
+                Vec.new_linear<PeerOutbound>(),
+                .None,
+            ))
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> =
+            std.sync.Shared.new_atomic<bool>(false)
+        let pins: PinShards = PinShards.new()
+
+        let rt: RaftGroupRuntime = RaftGroupRuntime {
+            group_id: 0u64,
+            owned_range: .Some(sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: std.u64.MAX }),
+            raft: move raft,
+            meta_engine: meta_engine.share(),
+            fast_read_until_ns: move fast_read_until_ns,
+            shard_epoch: move shard_epoch,
+            dyn_shards: move dyn_shards,
+            shutdown: move shutdown,
+            lease: sanguine.raft.LeaderLease.new(),
+            propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
+            store: move store,
+            wal_fd: .None,
+            meta_kv: .Some(move kv_box),
+            initial_config: init_cfg,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            meta: move meta,
+            dyn_out: dyn_ch.sink(),
+            status: move status,
+            active_voters_box: move voters_box,
+            pins: move pins,
+            obs: move obs,
+            snapshot_threshold: 0u64,
+            snapshots_taken: 0u64,
+            snapshots_installed: 0u64,
+            prev_joint_committed: 0u64,
+            pending_writes: Vec.new_linear<PendingWrite>(),
+            pending_configs: Vec.new_linear<PendingConfigChange>(),
+            pending_reads: Vec.new_linear<PendingRead>(),
+            rng_state: 1u64,
+            last_published_status: .None,
+            last_published_voters: [],
+        }
+
+        // 1. SplitShard at index 2 (where `config_at(2)` is `joint_cfg`) MUST be deterministically
+        //    rejected with `.Applied(.Err(.InvalidRequest))` without mutating `owned_range`.
+        let split_spec: sanguine.raft.ShardSplitSpec = sanguine.raft.ShardSplitSpec {
+            expected_epoch: 1u64,
+            new_epoch: 2u64,
+            source_group_id: 0u64,
+            new_group_id: 1u64,
+            start_hash: 0u64,
+            split_hash: std.u64.MAX / 2u64,
+            end_hash: std.u64.MAX,
+        }
+        let split_out: Result<ProposeOutcome, bool> = rt.apply_shard_split_entry(split_spec, 2u64)
+        assert split_out is .Ok(.Applied(.Err(.InvalidRequest)))
+        assert rt.owned_range == .Some(sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: std.u64.MAX })
+
+        // 2. An undecodable committed `.Normal` entry MUST latch poisoned state (`.Err(true)`),
+        //    refuse `try_reopen` (no wipe/rebuild loop), and MUST NOT advance `applied_index`.
+        let bad_entries: Vec<sanguine.raft.LogEntry> = [
+            sanguine.raft.LogEntry {
+                index: 2u64,
+                term: 1u64,
+                kind: .Normal,
+                data: [0xFEu8, 0x01u8, 0x02u8, 0x03u8],
+            },
+        ]
+        let apply_res: Result<u64, bool> = rt.apply_committed_entries(bad_entries)
+        assert apply_res == .Err(true)
+        assert rt.decode_poisoned
+        assert !rt.try_reopen("decode poisoned retry", true)
+        assert rt.raft.applied_index == 0u64
+        let (eng_aidx, eng_poisoned): (u64, bool) =
+            std.sync.Shared.with_mutex<sanguine.meta.Engine, (u64, bool)>(meta_engine, { mut eng =>
+                (eng.state.applied_index, eng.poisoned)
+            })
+        assert eng_aidx == 0u64
+        assert eng_poisoned
+
+        rt.release()
+        std.sync.Shared.release_mutex<sanguine.meta.Engine>(move meta_engine)
+        std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
+    }
+}
+
+// Wave 1 (Defects 4 & 5): `with_shard_expected_range` pins `IsBucketEmpty`, single-shard list
+// pins reject narrowed post-split ranges, `extract_secure_transport` ignores spoofed headers,
+// `collect_forward_headers_for_send` never copies client `x-sanguine-auth-principal`, and
+// `resolve_forwarded_principal` fails closed on unknown principal strings.
+test "Wave1: RangePin exhaustiveness and auth forwarding fail-closed invariants" {
+    let sr: sanguine.raft.ShardRange = sanguine.raft.ShardRange {
+        group_id: 1u64,
+        start_hash: 100u64,
+        end_hash: 500u64,
+    }
+    let pinned_empty: sanguine.shard.ReadRequest = with_shard_expected_range(
+        .IsBucketEmpty { bucket: "bkt", expected_range: .Unpinned },
+        sr,
+    )
+    assert pinned_empty == .IsBucketEmpty {
+        bucket: "bkt",
+        expected_range: .Pinned { start_hash: 100u64, end_hash: 500u64 },
+    }
+
+    let full_pin: sanguine.s3.RangePin = .Pinned { start_hash: 0u64, end_hash: std.u64.MAX }
+    let half_hi: u64 = std.u64.MAX / 2u64
+    assert !read_op_in_hash_range(.ListObjectsV2 { bucket: "b", options: sanguine.s3.ListObjectsV2Options {}, expected_range: full_pin }, 0u64, half_hi)
+    assert !read_op_in_hash_range(.ListObjectVersions { bucket: "b", options: sanguine.s3.ListObjectVersionsOptions {}, expected_range: full_pin }, 0u64, half_hi)
+    assert !read_op_in_hash_range(.ListMultipartUploads { bucket: "b", options: sanguine.s3.ListMultipartUploadsOptions {}, expected_range: full_pin }, 0u64, half_hi)
+
+    let raw_http: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_http.push_str("GET /bkt HTTP/1.1\r\nHost: localhost\r\nx-forwarded-proto: https\r\nx-sanguine-auth-principal: root\r\n\r\n")
+    let head: http.RequestHead = http.parse_head(raw_http.view_of(), raw_http.len())?
+    let spoof_req: http.Request = http.Request {
+        head,
+        body_span: std.bytes.Span { off: 0u32, len: 0u32 },
+        rx: move raw_http,
+    }
+    assert !extract_secure_transport(spoof_req)
+
+    let sent_hdrs: Vec<(str, str)> = collect_forward_headers_for_send(spoof_req, [], .Anonymous)
+    let seen_principal: Option<str> = .None
+    let principal_count: u64 = 0u64
+    for (k, v) in sent_hdrs {
+        if k == "x-sanguine-auth-principal" {
+            seen_principal = .Some(v.clone())
+            principal_count += 1u64
+        }
+    }
+    assert principal_count == 1u64
+    assert seen_principal == .Some("anonymous")
+}
+
+priv fn make_test_fwd_principal_req(hdr_val: str) -> Option<http.Request> {
+    try {
+        let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+        raw.push_str("GET / HTTP/1.1\r\nHost: localhost\r\nx-sanguine-auth-principal: $hdr_val\r\n\r\n")
+        let hd: http.RequestHead = http.parse_head(raw.view_of(), raw.len())?
+        .Some(http.Request {
+            head: hd,
+            body_span: std.bytes.Span { off: 0u32, len: 0u32 },
+            rx: move raw,
+        })
+    } catch {
+        http.Rejected { .. } => .None,
+    }
+}
+
+priv layer MetaDirEioOnReopen: std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if path.contains("meta_kv") {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.make_dir_all(path)?
+    }
+
+    ..
+}
+
+// Wave 1 (Must-Fix 2): Exercises the real `RaftGroupRuntime.try_reopen` when `open_group_live`
+// reseals `wal.bin` to a longer layout and `open_primary_meta_for_group` then fails — `try_reopen`
+// MUST carry the resealed floor onto `rt.store` so a retry with tail bitrot refuses to truncate.
+test "Wave1: try_reopen carries resealed WAL floor across failed meta-store reopen" {
+    provide { std.sys.Host } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-wave1-reopen-")?
+        defer {
+            let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
+        }
+        let (store, _rec): (sanguine.store.Local, sanguine.store.RecoveredRaftState) =
+            sanguine.store.Local.open_group(tmp.path(), 0u64)?
+        let acked: Vec<sanguine.raft.LogEntry> = []
+        for i in 1u64..11u64 {
+            acked.push(sanguine.raft.LogEntry { index: i, term: 1u64, kind: .Normal, data: [] })
+        }
+        store.persist_log(acked, 1u64)?
+        store.compact_log(acked)?
+        acked.push(sanguine.raft.LogEntry { index: 11u64, term: 1u64, kind: .Normal, data: [] })
+        store.persist_log(acked, 11u64)?
+
+        let obs: SanguineObs = SanguineObs.new(1u64)?
+        let kv_res: Result<sanguine.store.Meta, sanguine.meta.Error> = try {
+            .Ok(sanguine.store.Meta.open(std.path.join(tmp.path(), "meta_kv"))?)
+        } catch {
+            err => .Err(err),
+        }
+        let kv: sanguine.store.Meta = match move kv_res {
+            .Ok(m) => move m,
+            .Err(err) => {
+                obs.release()
+                fail err
+            },
+        }
+        let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+            std.sync.Shared.new_mutex<sanguine.store.Meta>(move kv)
+        let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64])
+        let raft_config: sanguine.raft.Config = make_raft_config(1u64)
+        let raft: sanguine.raft.Node = sanguine.raft.Node.new_with_config(raft_config, init_cfg, 42u64)
+        let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
+        let node_cfg: sanguine.config.Node = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+            node_id: "sanguine-1",
+            port_raw: "0",
+            peers_raw: "",
+            data_dir: tmp.path(),
+        })
+        let meta: std.sync.Shared<std.sync.Mutex<NodeMeta>> =
+            std.sync.Shared.new_mutex<NodeMeta>(NodeMeta {
+                config: node_cfg,
+                blobs_dir: store.blobs_dir.clone(),
+                raft_id: 1u64,
+                peers: [],
+            })
+        let status: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
+            std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                raft_id: 1u64,
+                role: .Leader,
+                term: 1u64,
+                commit_index: 11u64,
+                applied_index: 0u64,
+                leader_id: .Some(1u64),
+                snapshots_taken: 0u64,
+            })
+        let voters_box: std.sync.Shared<std.sync.Mutex<Vec<u64>>> =
+            std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        let meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
+        let fast_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(0u64)
+        let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(1u64)
+        let dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                sanguine.raft.ShardMap.uniform(1u64),
+                64u64,
+                .None,
+                Vec.new_linear<PeerOutbound>(),
+                .None,
+            ))
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> =
+            std.sync.Shared.new_atomic<bool>(false)
+        let pins: PinShards = PinShards.new()
+
+        let rt: RaftGroupRuntime = RaftGroupRuntime {
+            group_id: 0u64,
+            owned_range: .Some(sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: std.u64.MAX }),
+            raft: move raft,
+            meta_engine: meta_engine.share(),
+            fast_read_until_ns: move fast_read_until_ns,
+            shard_epoch: move shard_epoch,
+            dyn_shards: move dyn_shards,
+            shutdown: move shutdown,
+            lease: sanguine.raft.LeaderLease.new(),
+            propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
+            store: move store,
+            wal_fd: .None,
+            meta_kv: .Some(move kv_box),
+            initial_config: init_cfg,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            meta: move meta,
+            dyn_out: dyn_ch.sink(),
+            status: move status,
+            active_voters_box: move voters_box,
+            pins: move pins,
+            obs: move obs,
+            snapshot_threshold: 0u64,
+            snapshots_taken: 0u64,
+            snapshots_installed: 0u64,
+            prev_joint_committed: 0u64,
+            pending_writes: Vec.new_linear<PendingWrite>(),
+            pending_configs: Vec.new_linear<PendingConfigChange>(),
+            pending_reads: Vec.new_linear<PendingRead>(),
+            rng_state: 1u64,
+            last_published_status: .None,
+            last_published_voters: [],
+        }
+
+        let wal_p: str = std.path.join(std.path.join(tmp.path(), "raft"), "wal.bin")
+        let floor0: u64 = rt.store.synced_wal_len()
+        let raw0: Vec<u8> = try { std.sys.Fs.read(wal_p)? } catch { std.sys.IoError { .. } => [] }
+        assert raw0.len() == floor0
+        let first: bool = provide { MetaDirEioOnReopen } { rt.try_reopen("wave1 first", true) }
+        let resealed: Vec<u8> = try { std.sys.Fs.read(wal_p)? } catch { std.sys.IoError { .. } => [] }
+        let floor1: u64 = rt.store.synced_wal_len()
+        assert !first
+        assert resealed.len() > floor0
+        assert floor1 >= resealed.len()
+
+        let bad: Vec<u8> = resealed.clone()
+        bad[bad.len() - 1u64] = bad[bad.len() - 1u64] ^ 0x40u8
+        let wrote_bad: bool = try { std.sys.Fs.write(wal_p, bad)?; true } catch { std.sys.IoError { .. } => false }
+        assert wrote_bad
+        assert !rt.try_reopen("wave1 retry with tail bitrot", true)
+        let after_bad: Vec<u8> = try { std.sys.Fs.read(wal_p)? } catch { std.sys.IoError { .. } => [] }
+        assert after_bad == bad
+        let wrote_good: bool = try { std.sys.Fs.write(wal_p, resealed)?; true } catch { std.sys.IoError { .. } => false }
+        assert wrote_good
+        assert rt.try_reopen("wave1 healed", true)
+        assert rt.raft.log.len() == 11u64
+
+        rt.release()
+        std.sync.Shared.release_mutex<sanguine.meta.Engine>(move meta_engine)
+        std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
     }
 }

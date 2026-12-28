@@ -480,18 +480,15 @@ priv fn eval_read_op_primary(
                 .Err(.DeleteMarkerVersion { version_id: vid }) => .DeleteMarkerVersion { version_id: vid },
             }
         },
-        .GetMaintenanceDigestState { page_cursor, max_digests, .. } => {
-            let page: sanguine.meta.MaintenanceScanPage = eng.maintenance_scan_page(page_cursor.view_of(), max_digests)?
+        .GetMaintenanceDigestState { candidates } => {
+            let chk: sanguine.meta.LiveDigestCheck = eng.check_live_digests(candidates)?
             .MaintDigest(sanguine.shard.MaintDigestState {
                 leader_id: 0u64,
                 owned_range: eng.state.owned_range,
                 applied_index: eng.state.applied_index,
                 commit_index: eng.state.applied_index,
-                gc_fence: page.gc_fence,
-                unchanged: false,
-                referenced_digests: move page.referenced_digests,
-                ec_manifests: move page.ec_manifests,
-                next_cursor: move page.next_cursor,
+                gc_fence: chk.gc_fence,
+                live_digests: move chk.live_digests,
                 voters: [],
             })
         },
@@ -1394,6 +1391,7 @@ pub fn RaftGroupRuntime.update_status_snapshot(mut rt: RaftGroupRuntime) {
         snapshots_installed: rt.snapshots_installed,
         log_len: rt.raft.log.len(),
         voter_count: all_v.len(),
+        is_committed_voter: rt.raft.committed_config.contains_voter(rt.raft.node_config.id),
         is_joint: rt.raft.config.is_joint(),
         joint_configs_committed: rt.raft.joint_configs_committed,
     }
@@ -2205,43 +2203,7 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                 } else {
                     let (res, pinned, kv_err): (S3ReadOutcome, Vec<str>, bool) =
                         std.sync.Shared.with_mutex<sanguine.meta.Engine, (S3ReadOutcome, Vec<str>, bool)>(rt.meta_engine, { mut eng =>
-                            let fast_unchanged_maint: Option<S3ReadOutcome> = match op {
-                                .GetMaintenanceDigestState { known_applied_index, known_gc_fence, page_cursor, max_digests: _, expected_applied_index } => {
-                                    if !page_cursor.is_empty() && expected_applied_index > 0u64 && rt.raft.applied_index != expected_applied_index {
-                                        // Snapshot drifted between paginated calls; signal caller to restart from page 0.
-                                        .Some(.EpochMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
-                                    } else if !eng.is_poisoned()
-                                        && rt.meta_kv.is_some()
-                                        && page_cursor.is_empty()
-                                        && known_applied_index > 0u64
-                                        && rt.raft.applied_index == known_applied_index
-                                        && eng.state.gc_fence == known_gc_fence
-                                    {
-                                        let eff_rng: Option<(u64, u64)> = match rt.owned_range {
-                                            .Some(r) => .Some((r.start_hash, r.end_hash)),
-                                            .None => eng.state.owned_range,
-                                        }
-                                        .Some(.MaintDigest(sanguine.shard.MaintDigestState {
-                                            leader_id: rt.raft.leader_id ?? rt.raft.node_config.id,
-                                            owned_range: eff_rng,
-                                            applied_index: rt.raft.applied_index,
-                                            commit_index: rt.raft.commit_index,
-                                            gc_fence: eng.state.gc_fence,
-                                            unchanged: true,
-                                            referenced_digests: [],
-                                            ec_manifests: [],
-                                            next_cursor: [],
-                                            voters: rt.raft.committed_config.all_voters(),
-                                        }))
-                                    } else {
-                                        .None
-                                    }
-                                },
-                                _ => .None,
-                            }
-                            let r_opt: Option<S3ReadOutcome> = if move fast_unchanged_maint is .Some(u) {
-                                .Some(move u)
-                            } else if eval_read_op_cached(mut eng, op.clone()) is .Some(cached) {
+                            let r_opt: Option<S3ReadOutcome> = if eval_read_op_cached(mut eng, op.clone()) is .Some(cached) {
                                 .Some(move cached)
                             } else if rt.meta_kv is .Some(kv_box) {
                                 provide { sanguine.store.MetaKvRead(kv_box) } {
@@ -2272,10 +2234,7 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                                         applied_index: rt.raft.applied_index,
                                         commit_index: rt.raft.commit_index,
                                         gc_fence: m.gc_fence,
-                                        unchanged: m.unchanged,
-                                        referenced_digests: move m.referenced_digests,
-                                        ec_manifests: move m.ec_manifests,
-                                        next_cursor: move m.next_cursor,
+                                        live_digests: move m.live_digests,
                                         voters: rt.raft.committed_config.all_voters(),
                                     })
                                 },
@@ -2753,6 +2712,39 @@ pub fn RaftGroupRuntime.upload_still_idle_for_abort(
     })
 }
 
+pub fn RaftGroupRuntime.handle_propose_abort_if_idle(
+    rt: RaftGroupRuntime,
+    needs_reopen: bool,
+    bucket: str,
+    key: str,
+    upload_id: str,
+    expected_fingerprint: u64,
+    mut batch: OpenBatch,
+    move reply: std.sync.Sink<ProposeOutcome>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if needs_reopen {
+        let _ = reply.try_send(.Unavailable)
+        std.sync.Sink.release<ProposeOutcome>(move reply)
+    } else if rt.raft.role != .Leader {
+        let _ = reply.try_send(.NotLeader { leader_hint: rt.raft.leader_id })
+        std.sync.Sink.release<ProposeOutcome>(move reply)
+    } else if !rt.upload_still_idle_for_abort(bucket, upload_id, expected_fingerprint, batch.cmds) {
+        // Upload already completed, aborted, or received new part activity; skip safely.
+        let _ = reply.try_send(.Applied(.Ok(.Unit)))
+        std.sync.Sink.release<ProposeOutcome>(move reply)
+    } else {
+        let cmd_bytes: Vec<u8> = sanguine.codec.encode_s3_command(.AbortMultipartUpload {
+            bucket: bucket.clone(),
+            key: key.clone(),
+            upload_id: upload_id.clone(),
+        })
+        if batch.cmds.is_empty() {
+            release_open_batch(std.mem.replace<OpenBatch>(mut batch, OpenBatch.new(std.sys.Clock.now())))
+        }
+        batch.add(move cmd_bytes, move reply)
+    }
+}
+
 priv fn RaftGroupRuntime.handle_maintenance_state_request(
     mut rt: RaftGroupRuntime,
     needs_reopen: bool,
@@ -2831,13 +2823,13 @@ pub fn RaftGroupRuntime.handle_recv_envelope(
 }
 
 // Proposals waiting for one shared WAL sync.
-priv linear struct OpenBatch {
+pub linear struct OpenBatch {
     cmds: Vec<Vec<u8>>,
     replies: Vec<std.sync.Sink<ProposeOutcome>>,
     scan: sanguine.s3.BatchScan,
 }
 
-priv fn OpenBatch.new(now_ns: u64) -> OpenBatch {
+pub fn OpenBatch.new(now_ns: u64) -> OpenBatch {
     OpenBatch {
         cmds: Vec.with_capacity<Vec<u8>>(8u64),
         replies: Vec.new_linear<std.sync.Sink<ProposeOutcome>>(),
@@ -3242,27 +3234,9 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
                     }
                 },
                 .ProposeAbortIfUploadIdle { bucket, key, upload_id, expected_fingerprint, reply } => {
-                    if needs_reopen {
-                        let _ = reply.try_send(.Unavailable)
-                        std.sync.Sink.release<ProposeOutcome>(move reply)
-                    } else if rt.raft.role != .Leader {
-                        let _ = reply.try_send(.NotLeader { leader_hint: rt.raft.leader_id })
-                        std.sync.Sink.release<ProposeOutcome>(move reply)
-                    } else if !rt.upload_still_idle_for_abort(bucket, upload_id, expected_fingerprint, batch.cmds) {
-                        // Upload already completed, aborted, or received new part activity; skip safely.
-                        let _ = reply.try_send(.Applied(.Ok(.Unit)))
-                        std.sync.Sink.release<ProposeOutcome>(move reply)
-                    } else {
-                        let cmd_bytes: Vec<u8> = sanguine.codec.encode_s3_command(.AbortMultipartUpload {
-                            bucket,
-                            key,
-                            upload_id,
-                        })
-                        if batch.cmds.is_empty() {
-                            release_open_batch(std.mem.replace<OpenBatch>(mut batch, OpenBatch.new(std.sys.Clock.now())))
-                        }
-                        batch.add(move cmd_bytes, move reply)
-                    }
+                    rt.handle_propose_abort_if_idle(
+                        needs_reopen, bucket, key, upload_id, expected_fingerprint, mut batch, move reply,
+                    )
                 },
                 .ProposeConfigChange { new_voters, reply } => {
                     if needs_reopen {

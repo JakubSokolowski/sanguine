@@ -201,9 +201,16 @@ pub struct MaintenanceScan {
     pub gc_fence: u64,
     pub referenced_digests: Vec<str>,
     pub ec_manifests: Vec<sanguine.erasure.ShardManifest>,
-    pub has_stale_uploads: bool,
+    pub active_uploads: Vec<sanguine.s3.IdleUploadProbe>,
+    pub active_uploads_truncated: bool = false,
+    pub next_upload_cursor: Vec<u8> = [],
     pub has_due_lifecycle: bool,
     pub due_notifications: Vec<sanguine.s3.NotificationEvent>,
+}
+
+pub struct LiveDigestCheck {
+    pub gc_fence: u64,
+    pub live_digests: Vec<str>,
 }
 
 pub struct Engine {
@@ -930,6 +937,22 @@ priv fn engine_abort_stale_uploads(
     removed
 }
 
+pub fn Engine.upload_fingerprint(
+    eng: Engine,
+    bucket: str,
+    upload_id: str,
+) -> Option<u64> needs { KvRead } fails { Error } {
+    if eng.poisoned {
+        fail .Poisoned
+    }
+    let raw_opt: Option<Vec<u8>> = KvRead.get(kv_key_upload(bucket, upload_id).view_of())?
+    let .Some(raw) = move raw_opt else {
+        return .None
+    }
+    let up: sanguine.s3.MultipartUpload = decode_multipart_upload(raw.view_of())?
+    .Some(up.activity_fingerprint())
+}
+
 priv fn engine_apply_lifecycle(
     mut eng: Engine,
     now_ms: u64,
@@ -1247,14 +1270,153 @@ pub fn Engine.split_by_hash_range(
     w.finish()
 }
 
+priv const MAX_IDLE_UPLOAD_PROBES_PER_SCAN: u64 = 4096u64
+
+priv fn kv_key_ge(a: [u8], b: [u8]) -> bool {
+    let min_len: u64 = std.num.min<u64>(a.len(), b.len())
+    for i in 0u64..min_len {
+        if a[i] < b[i] {
+            return false
+        }
+        if a[i] > b[i] {
+            return true
+        }
+    }
+    a.len() >= b.len()
+}
+
+priv fn collect_matching_digests(mut remaining: Set<str>, mut found: Vec<str>, seen: Set<str>) {
+    for d in seen.items_view() {
+        if remaining.remove(d) {
+            found.push(d.clone())
+            if remaining.is_empty() {
+                return
+            }
+        }
+    }
+}
+
+// Single-ReadIndex bounded liveness probe over `o/` then `u/` for remote maintenance RPCs.
+// Streams `MetaKv` in `META_SCAN_BATCH` chunks with O(candidates.len()) RAM and O(candidates.len())
+// response size at any shard scale (even millions of objects), never paginating across commits
+// and short-circuiting as soon as all candidate digests are found live.
+pub fn Engine.check_live_digests(
+    eng: Engine,
+    candidates: Vec<str>,
+) -> LiveDigestCheck needs { KvRead } fails { Error } {
+    if eng.poisoned {
+        fail .Poisoned
+    }
+    if candidates.is_empty() {
+        return LiveDigestCheck {
+            gc_fence: eng.state.gc_fence,
+            live_digests: [],
+        }
+    }
+    let remaining: Set<str> = Set.new()
+    for c in candidates {
+        if !c.is_empty() {
+            let _ = remaining.insert(c.clone())
+        }
+    }
+    if remaining.is_empty() {
+        return LiveDigestCheck {
+            gc_fence: eng.state.gc_fence,
+            live_digests: [],
+        }
+    }
+    let found: Vec<str> = []
+
+    // Phase 1: object stacks `o/`
+    let o_pfx: Vec<u8> = kv_key_str("o/")
+    let o_end: Vec<u8> = prefix_upper_bound(o_pfx.view_of())
+    let o_cur: Vec<u8> = o_pfx
+    loop {
+        if remaining.is_empty() {
+            break
+        }
+        let batch: Vec<Entry> = KvRead.scan_range(o_cur.view_of(), o_end.view_of(), META_SCAN_BATCH)?
+        if batch.is_empty() {
+            break
+        }
+        let n: u64 = batch.len()
+        let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+        let seen: Set<str> = Set.new()
+        for ent in move batch {
+            let stack: Vec<sanguine.s3.ObjectEntry> = decode_object_record(ent.key.view_of(), ent.val.view_of())?
+            if stack.is_empty() {
+                continue
+            }
+            if eng.state.bugs.gc_ignore_noncurrent_versions {
+                sanguine.s3.collect_entry_digests(mut seen, stack[stack.len() - 1u64].clone())
+            } else {
+                for si in 0u64..stack.len() {
+                    sanguine.s3.collect_entry_digests(mut seen, stack[si].clone())
+                }
+            }
+        }
+        collect_matching_digests(mut remaining, mut found, seen)
+        if remaining.is_empty() || n < META_SCAN_BATCH {
+            break
+        }
+        o_cur = next_key_after(last_k.view_of())
+    }
+
+    // Phase 2: multipart uploads `u/`
+    if !remaining.is_empty() {
+        let u_pfx: Vec<u8> = kv_key_str("u/")
+        let u_end: Vec<u8> = prefix_upper_bound(u_pfx.view_of())
+        let u_cur: Vec<u8> = u_pfx
+        loop {
+            if remaining.is_empty() {
+                break
+            }
+            let batch: Vec<Entry> = KvRead.scan_range(u_cur.view_of(), u_end.view_of(), META_SCAN_BATCH)?
+            if batch.is_empty() {
+                break
+            }
+            let n: u64 = batch.len()
+            let last_k: Vec<u8> = batch[n - 1u64].key.clone()
+            let seen: Set<str> = Set.new()
+            for ent in move batch {
+                let up: sanguine.s3.MultipartUpload = decode_multipart_upload(ent.val.view_of())?
+                for pn in up.parts.keys_view() {
+                    if up.parts.get_view(pn) is .Some(part) {
+                        if !part.digest.is_empty() {
+                            let _ = seen.insert(part.digest.clone())
+                        }
+                        if part.ec is .Some(pm) {
+                            sanguine.s3.push_ec_digests(mut seen, pm)
+                        }
+                        sanguine.s3.collect_chunk_digests(mut seen, part.chunks)
+                    }
+                }
+            }
+            collect_matching_digests(mut remaining, mut found, seen)
+            if remaining.is_empty() || n < META_SCAN_BATCH {
+                break
+            }
+            u_cur = next_key_after(last_k.view_of())
+        }
+    }
+
+    found.sort()
+    LiveDigestCheck {
+        gc_fence: eng.state.gc_fence,
+        live_digests: move found,
+    }
+}
+
 // Streams `o/` and `u/` prefixes in bounded batches to produce the exact same
-// GC references, EC manifests, stale-upload / lifecycle flags, and due notifications
-// as `S3State`, without hydrating objects into RAM.
+// GC references, EC manifests, active upload probes (with rotating cursor to avoid
+// starvation past 4,096 uploads), lifecycle flags, and due notifications as `S3State`,
+// without hydrating objects into RAM.
 pub fn Engine.maintenance_scan(
     eng: Engine,
-    stale_cutoff_s: u64,
     now_ms: u64,
     lifecycle_day_ms: u64,
+    collect_active_uploads: bool = false,
+    upload_cursor: [u8] = [],
 ) -> MaintenanceScan needs { KvRead } fails { Error } {
     if eng.poisoned {
         fail .Poisoned
@@ -1262,7 +1424,9 @@ pub fn Engine.maintenance_scan(
     let refs: Set<str> = Set.new()
     let seen_ec: Set<str> = Set.new()
     let ec_manifests: Vec<sanguine.erasure.ShardManifest> = []
-    let has_stale: bool = false
+    let active_uploads: Vec<sanguine.s3.IdleUploadProbe> = []
+    let active_uploads_truncated: bool = !upload_cursor.is_empty()
+    let next_upload_cursor: Vec<u8> = []
     let has_due_lc: bool = false
     let eff_day_ms: u64 = if lifecycle_day_ms == 0u64 { sanguine.s3.DEFAULT_LIFECYCLE_DAY_MS } else { lifecycle_day_ms }
     let now_s: u64 = now_ms / 1000u64
@@ -1331,10 +1495,20 @@ pub fn Engine.maintenance_scan(
         let n: u64 = batch.len()
         let last_k: Vec<u8> = batch[n - 1u64].key.clone()
         for ent in move batch {
-            let (bname, _): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
+            let (bname, uid): (str, str) = split_bucket_and_rest(ent.key.view_of(), 2u64)?
             let up: sanguine.s3.MultipartUpload = decode_multipart_upload(ent.val.view_of())?
-            if stale_cutoff_s > 0u64 && up.initiated_s <= stale_cutoff_s {
-                has_stale = true
+            if collect_active_uploads && (upload_cursor.is_empty() || kv_key_ge(ent.key.view_of(), upload_cursor)) {
+                if active_uploads.len() < MAX_IDLE_UPLOAD_PROBES_PER_SCAN {
+                    active_uploads.push(sanguine.s3.IdleUploadProbe {
+                        bucket: bname.clone(),
+                        key: up.key.clone(),
+                        upload_id: uid,
+                        fingerprint: up.activity_fingerprint(),
+                    })
+                } else if next_upload_cursor.is_empty() {
+                    active_uploads_truncated = true
+                    next_upload_cursor = ent.key.clone()
+                }
             }
             if now_ms > 0u64 && !has_due_lc {
                 if eng.state.buckets.get_view(bname) is .Some(b) {
@@ -1389,7 +1563,9 @@ pub fn Engine.maintenance_scan(
         gc_fence: eng.state.gc_fence,
         referenced_digests: move ref_vec,
         ec_manifests: move ec_manifests,
-        has_stale_uploads: has_stale,
+        active_uploads: move active_uploads,
+        active_uploads_truncated,
+        next_upload_cursor: move next_upload_cursor,
         has_due_lifecycle: has_due_lc,
         due_notifications: move due_notifs,
     }

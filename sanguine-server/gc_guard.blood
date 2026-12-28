@@ -14,14 +14,44 @@ namespace sanguine.server.gc
 //      per-group fences captured in the same snapshot, and
 //   7. Consuming the linear `SweepPermit` through `release(...)` to clear the sweeping lock.
 
+// Provenance of a per-group maintenance report fed into `CoveredLiveSet`.
+// A local Raft replica is authoritative ONLY when this node is in the group's
+// committed voter set and observes an active leader; a non-voter's local replica
+// receives no Raft replication and is frozen at a stale index/fence, so it MUST
+// NOT be accepted as `.LocalVoter` and MUST instead be fetched via linearizable
+// `ReadIndex` from the group's leader (`.RemoteLinearizable`).
+@derive(Copy, Eq, Show)
+pub enum GroupAuthority {
+    LocalVoter { leader_id: u64 },
+    RemoteLinearizable { leader_id: u64 },
+    Unauthoritative,
+}
+
+pub fn GroupAuthority.from_local_snapshot(
+    is_committed_voter: bool,
+    leader_id: Option<u64>,
+) -> GroupAuthority {
+    if !is_committed_voter {
+        return .Unauthoritative
+    }
+    match leader_id {
+        .Some(lid) if lid > 0u64 => .LocalVoter { leader_id: lid },
+        _ => .Unauthoritative,
+    }
+}
+
 pub struct GroupMaintReport {
     pub group_id: u64,
     pub owned_range: Option<(u64, u64)>,
-    pub leader_id: Option<u64>,
+    pub authority: GroupAuthority,
     pub applied_index: u64,
     pub commit_index: u64,
     pub gc_fence: u64,
     pub referenced_digests: Vec<str>,
+    // `.None` means `referenced_digests` is a full scan of the shard; `.Some(cands)`
+    // means only digests in `cands` were checked at a single ReadIndex, so `CoveredLiveSet`
+    // MUST refuse `SweepPermit` for any digest outside the intersection of checked sets.
+    pub checked_candidates: Option<Vec<str>> = .None,
 }
 
 // Verifies that the collected shard ranges strictly tile `[0, u64::MAX]` with no gaps
@@ -71,16 +101,59 @@ pub fn ranges_tile_full_hash_space(ranges: Vec<(u64, u64)>) -> bool {
     covered_end == std.u64.MAX
 }
 
+// Monotonic per-group applied-index and GC-fence watermarks.
+// Prevents remote-to-local authority regression (e.g. a node switching from an
+// authoritative remote snapshot back to a stale local follower mid-snapshot-install)
+// from ever settling leases or sweeping blobs against an older state.
+@derive(Copy, Eq, Show)
+pub struct GroupFloor {
+    pub applied_index: u64 = 0u64,
+    pub gc_fence: u64 = 0u64,
+}
+
+pub struct Watermark {
+    priv floors: Map<u64, GroupFloor>,
+}
+
+pub fn Watermark.new() -> Watermark {
+    Watermark { floors: Map.new() }
+}
+
+pub fn Watermark.floor_for(w: Watermark, group_id: u64) -> GroupFloor {
+    w.floors.lookup(group_id) ?? GroupFloor {}
+}
+
+pub fn Watermark.observe(mut w: Watermark, group_id: u64, applied_index: u64, gc_fence: u64) {
+    let prev: GroupFloor = w.floor_for(group_id)
+    w.floors.insert(group_id, GroupFloor {
+        applied_index: std.num.max<u64>(prev.applied_index, applied_index),
+        gc_fence: std.num.max<u64>(prev.gc_fence, gc_fence),
+    })
+}
+
+pub fn Watermark.advance_from_covered(mut w: Watermark, c: CoveredLiveSet) {
+    for gid in c.group_ids {
+        let prev: GroupFloor = w.floor_for(gid)
+        let aidx: u64 = c.applied_indices.lookup(gid) ?? prev.applied_index
+        let fence: u64 = c.fences.lookup(gid) ?? prev.gc_fence
+        w.observe(gid, aidx, fence)
+    }
+}
+
 pub struct CoveredLiveSet {
     priv group_ids: Vec<u64>,
     priv sum_applied_index: u64,
+    priv applied_indices: Map<u64, u64>,
     priv fences: Map<u64, u64>,
     priv live_digests: Set<str>,
+    priv authorized_candidates: Option<Set<str>>,
 }
 
 pub fn CoveredLiveSet.try_build(
     expected_gids: Vec<u64>,
     reports: Vec<GroupMaintReport>,
+    watermark: Watermark = Watermark.new(),
+    published_fences: Map<u64, u64> = Map.new(),
 ) -> Option<CoveredLiveSet> {
     if expected_gids.is_empty() {
         return .None
@@ -98,15 +171,29 @@ pub fn CoveredLiveSet.try_build(
     let seen_gids: Set<u64> = Set.new()
     let group_ids: Vec<u64> = []
     let observed_ranges: Vec<(u64, u64)> = []
+    let applied_indices: Map<u64, u64> = Map.new()
     let fences: Map<u64, u64> = Map.new()
     let live_digests: Set<str> = Set.new()
+    let authorized_candidates: Option<Set<str>> = .None
     let sum_applied_index: u64 = 0u64
 
     for r in reports {
         if !expected_set.contains(r.group_id) || !seen_gids.insert(r.group_id) {
             return .None
         }
-        if r.leader_id.is_none() || r.applied_index < r.commit_index {
+        let authoritative: bool = match r.authority {
+            .LocalVoter { leader_id } => leader_id > 0u64 && r.applied_index >= r.commit_index,
+            .RemoteLinearizable { leader_id } => leader_id > 0u64 && r.applied_index >= r.commit_index,
+            .Unauthoritative => false,
+        }
+        if !authoritative {
+            return .None
+        }
+        // Reject any per-group applied_index or gc_fence regression below our monotonic
+        // high-water mark or below any fence already published to local PinShards.
+        let floor: GroupFloor = watermark.floor_for(r.group_id)
+        let pub_fence: u64 = published_fences.lookup(r.group_id) ?? 0u64
+        if r.applied_index < floor.applied_index || r.gc_fence < floor.gc_fence || r.gc_fence < pub_fence {
             return .None
         }
         match r.owned_range {
@@ -120,10 +207,29 @@ pub fn CoveredLiveSet.try_build(
             },
         }
         group_ids.push(r.group_id)
+        applied_indices.insert(r.group_id, r.applied_index)
         fences.insert(r.group_id, r.gc_fence)
         sum_applied_index += r.applied_index
         for d in r.referenced_digests {
             let _ = live_digests.insert(d.clone())
+        }
+        if r.checked_candidates is .Some(cands) {
+            let cur_set: Set<str> = Set.new()
+            for c in cands {
+                let _ = cur_set.insert(c.clone())
+            }
+            authorized_candidates = match move authorized_candidates {
+                .None => .Some(move cur_set),
+                .Some(prev_set) => {
+                    let inter: Set<str> = Set.new()
+                    for k in prev_set.items_view() {
+                        if cur_set.contains(k) {
+                            let _ = inter.insert(k.clone())
+                        }
+                    }
+                    .Some(move inter)
+                },
+            }
         }
     }
 
@@ -137,8 +243,10 @@ pub fn CoveredLiveSet.try_build(
     .Some(CoveredLiveSet {
         group_ids: move group_ids,
         sum_applied_index,
+        applied_indices: move applied_indices,
         fences: move fences,
         live_digests: move live_digests,
+        authorized_candidates: move authorized_candidates,
     })
 }
 
@@ -152,6 +260,40 @@ pub fn CoveredLiveSet.fences(c: CoveredLiveSet) -> Map<u64, u64> {
 
 pub fn CoveredLiveSet.contains_live(c: CoveredLiveSet, digest: str) -> bool {
     c.live_digests.contains(digest)
+}
+
+// Reports the number of live (or not-yet-checked in this cycle's bounded remote window)
+// blobs for `/healthz` observability (`live_blob_count`).
+// - When every group reported a full local snapshot (`authorized_candidates == .None`),
+//   returns `live_digests.len()` directly.
+// - When one or more groups fell back to a bounded remote candidate check
+//   (`authorized_candidates == .Some(checked)`), any on-disk blob outside `checked` and
+//   outside `live_digests` has not been proven unreferenced in this cycle, so it is
+//   counted conservatively as live rather than garbage.
+pub fn CoveredLiveSet.live_blob_count(c: CoveredLiveSet, disk_blobs: Vec<str>) -> u64 {
+    let count: u64 = c.live_digests.len()
+    if c.authorized_candidates is .Some(checked) {
+        let unchecked_seen: Set<str> = Set.new()
+        for d in disk_blobs {
+            if !checked.contains(d) && !c.live_digests.contains(d) && unchecked_seen.insert(d.clone()) {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+pub fn CoveredLiveSet.has_unreferenced_checked(c: CoveredLiveSet, disk_blobs: Vec<str>) -> bool {
+    for d in disk_blobs {
+        let checked: bool = match c.authorized_candidates {
+            .Some(allowed) => allowed.contains(d),
+            .None => true,
+        }
+        if checked && !c.contains_live(d) {
+            return true
+        }
+    }
+    false
 }
 
 pub fn CoveredLiveSet.plan_sweep(
@@ -169,6 +311,7 @@ pub fn CoveredLiveSet.plan_sweep(
         c.live_digests,
         read_pins,
         write_pins,
+        c.authorized_candidates,
     )
 }
 
@@ -184,6 +327,11 @@ pub fn CoveredLiveSet.try_acquire_sweep_permit(
 ) -> Option<SweepPermit> {
     if c.live_digests.contains(digest) {
         return .None
+    }
+    if c.authorized_candidates is .Some(allowed) {
+        if !allowed.contains(digest) {
+            return .None
+        }
     }
     if !gate.is_open(c.group_ids) {
         return .None

@@ -2732,9 +2732,10 @@ priv layer FailSyncOnSplitFlushFs(
             a.store(cur, std.sync.Ordering.Release)
             cur
         })
-        // Let the 1st sync (split_by_hash_range's `Kv.apply_batch`) succeed, then fail the
-        // 2nd sync (`ds.flush()`) so the test specifically exercises the post-split flush guard.
-        if n >= 2u64 {
+        // Let the 1st sync (split_by_hash_range's `Kv.apply_batch`) succeed, fail ONLY the
+        // 2nd sync (`ds.flush()`), and let subsequent syncs succeed so reverting the split-flush
+        // guard cannot be masked by a later `save_shard_map` failure.
+        if n == 2u64 {
             fail std.sys.IoError { kind: .Other { code: 5i32 }, path: "meta_kv" }
         }
         std.sys.Fs.sync(fd, how)?
@@ -3420,16 +3421,16 @@ test "Wave2: multi-shard authoritative config sync and delete rollback sync, pre
             }
             assert both_leaders
 
-            // 1. CreateBucket on G0 + authoritative sync to G1 -> G1 gets bucket at rev 1.
+            // 1. CreateBucket on G0 + authoritative sync to G1 -> G1 gets bucket at G0's Raft log index.
             assert handle.propose(.CreateBucket { bucket: "sync-b", owner: "sanguine" }) is .Applied(.Ok(_))
             assert sync_authoritative_bucket_config_to_data_shards(handle, smeta_val, "sync-b", true).is_ok()
             let .BucketConfig(g1_c1) = handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) else {
                 assert false
                 return
             }
-            assert g1_c1.config_revision == 1u64
+            assert g1_c1.config_revision >= 1u64
 
-            // 2. PutBucketVersioning on G0 + authoritative sync (`create_if_missing: false`) -> G1 gets Enabled at rev 2.
+            // 2. PutBucketVersioning on G0 + authoritative sync (`create_if_missing: false`) -> G1 gets Enabled at higher rev.
             assert handle.propose(.PutBucketVersioning { bucket: "sync-b", status: .Enabled, expected_range: .Unpinned }) is .Applied(.Ok(_))
             assert sync_authoritative_bucket_config_to_data_shards(handle, smeta_val, "sync-b", false).is_ok()
             let .BucketConfig(g1_c2) = handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) else {
@@ -3437,7 +3438,7 @@ test "Wave2: multi-shard authoritative config sync and delete rollback sync, pre
                 return
             }
             assert g1_c2.versioning == .Enabled
-            assert g1_c2.config_revision == 2u64
+            assert g1_c2.config_revision > g1_c1.config_revision
 
             // 3. Delete on G1 only, then rollback via `restore_deleted_bucket_shards` -> G1 restored cleanly!
             let .Some(r1_rng) = handle.shard_map().find_range(1u64) else { assert false; return }
@@ -3452,17 +3453,121 @@ test "Wave2: multi-shard authoritative config sync and delete rollback sync, pre
                 return
             }
             assert g1_restored.versioning == .Enabled
-            assert g1_restored.config_revision == 2u64
+            assert g1_restored.config_revision == g1_c2.config_revision
 
-            // 4. Delete on BOTH G1 and G0; subsequent `sync_authoritative_bucket_config_to_data_shards(..., false)`
-            //    MUST NOT resurrect `sync-b` on G1!
+            // 4. Delete on BOTH G1 and G0; a late in-flight config sync (`create_if_missing: false`)
+            //    that already read `g1_c2` from G0 BEFORE G0 deleted MUST return `.Err(.NoSuchBucket)`
+            //    and MUST NOT resurrect `sync-b` on G1!
             assert handle.propose_for(1u64, .DeleteBucket {
                 bucket: "sync-b",
                 expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
             }) is .Applied(.Ok(_))
             assert handle.propose(.DeleteBucket { bucket: "sync-b", expected_range: .Unpinned }) is .Applied(.Ok(_))
-            assert sync_authoritative_bucket_config_to_data_shards(handle, smeta_val, "sync-b", false).is_ok()
+            let late_sync_cmd: sanguine.s3.Command = .RestoreBucketConfig {
+                bucket: "sync-b",
+                config: g1_c2,
+                expected_range: .Unpinned,
+                create_if_missing: false,
+            }
+            assert sync_bucket_cmd_to_data_shards(handle, smeta_val, "sync-b", late_sync_cmd, false) == .Err(.NoSuchBucket)
             assert handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) is .S3Err(.NoSuchBucket)
+
+            // 5. SF-B: Delayed EpochMismatch retry + backoff for BOTH `sync_bucket_cmd_to_data_shards`
+            //    and `restore_deleted_bucket_shards`!
+            //    Temporarily point `dyn_shards.shard_map` at a stale range for Group 1 (epoch 1 with
+            //    narrowed end_hash) so G1 rejects with `.EpochMismatch`, while a background task
+            //    restores the real range at epoch 2 after 150ms (simulating delayed ShardMap gossip).
+            assert handle.propose(.CreateBucket { bucket: "ep-b", owner: "sanguine" }) is .Applied(.Ok(_))
+            let .BucketConfig(ep_cfg) = handle.read_linearizable(.GetBucketConfig { bucket: "ep-b" }) else {
+                assert false
+                return
+            }
+            let real_sm: sanguine.raft.ShardMap = handle.shard_map()
+            let stale_sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap {
+                epoch: 1u64,
+                shards: [
+                    real_sm.shards[0u64],
+                    sanguine.raft.ShardRange {
+                        group_id: 1u64,
+                        start_hash: r1_rng.start_hash,
+                        end_hash: r1_rng.end_hash - 1u64,
+                    },
+                ],
+            }
+            let refreshed_sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap {
+                epoch: 2u64,
+                shards: real_sm.shards.clone(),
+            }
+            std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(dyn_shards, { mut reg =>
+                reg.shard_map = stale_sm.clone()
+            })
+            let ds_sync_ref: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> = dyn_shards.share()
+            let ep_sync_ref: std.sync.Shared<std.sync.Atomic<u64>> = shard_ep.share()
+            let sm_for_sync: sanguine.raft.ShardMap = refreshed_sm
+            let gossip_sync_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let d: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> = ds_sync_ref.share()
+                let e: std.sync.Shared<std.sync.Atomic<u64>> = ep_sync_ref.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move d, { move r => r.release() })
+                    std.sync.Shared.release_atomic<u64>(move e)
+                }
+                let gw: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                defer { gw.close() }
+                let _ = gw.wait_timeout(150_000_000u64)
+                std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(d, { mut reg =>
+                    reg.shard_map = sm_for_sync.clone()
+                })
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(e, { a =>
+                    a.store(2u64, std.sync.Ordering.Release)
+                })
+            }
+            assert sync_authoritative_bucket_config_to_data_shards(handle, smeta_val, "ep-b", true).is_ok()
+            std.tasks.Task.join_ok<()>(move gossip_sync_task)
+            std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move ds_sync_ref, { move r => r.release() })
+            std.sync.Shared.release_atomic<u64>(move ep_sync_ref)
+            assert handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "ep-b" }) is .BucketConfig(_)
+
+            // Same delayed-gossip EpochMismatch check for `restore_deleted_bucket_shards`.
+            assert handle.propose_for(1u64, .DeleteBucket {
+                bucket: "ep-b",
+                expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
+            }) is .Applied(.Ok(_))
+            let stale_sm2: sanguine.raft.ShardMap = sanguine.raft.ShardMap {
+                epoch: 2u64,
+                shards: stale_sm.shards,
+            }
+            let refreshed_sm3: sanguine.raft.ShardMap = sanguine.raft.ShardMap {
+                epoch: 3u64,
+                shards: real_sm.shards,
+            }
+            std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(dyn_shards, { mut reg =>
+                reg.shard_map = stale_sm2
+            })
+            let ds_rb_ref: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> = dyn_shards.share()
+            let ep_rb_ref: std.sync.Shared<std.sync.Atomic<u64>> = shard_ep.share()
+            let sm_for_rb: sanguine.raft.ShardMap = refreshed_sm3
+            let gossip_rb_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let d: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> = ds_rb_ref.share()
+                let e: std.sync.Shared<std.sync.Atomic<u64>> = ep_rb_ref.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move d, { move r => r.release() })
+                    std.sync.Shared.release_atomic<u64>(move e)
+                }
+                let gw: std.sync.WaitFlag = std.sync.WaitFlag.new()
+                defer { gw.close() }
+                let _ = gw.wait_timeout(150_000_000u64)
+                std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(d, { mut reg =>
+                    reg.shard_map = sm_for_rb.clone()
+                })
+                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(e, { a =>
+                    a.store(3u64, std.sync.Ordering.Release)
+                })
+            }
+            assert restore_deleted_bucket_shards(handle, smeta_val, "ep-b", [1u64], ep_cfg, 2u64)
+            std.tasks.Task.join_ok<()>(move gossip_rb_task)
+            std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move ds_rb_ref, { move r => r.release() })
+            std.sync.Shared.release_atomic<u64>(move ep_rb_ref)
+            assert handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "ep-b" }) is .BucketConfig(_)
 
             let _ = try_send_raft_event(tx0, .Shutdown)
             let _ = try_send_raft_event(tx1, .Shutdown)

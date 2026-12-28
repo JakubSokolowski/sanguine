@@ -1,9 +1,13 @@
 #define _GNU_SOURCE
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -380,4 +384,39 @@ void sanguine_sigterm_guard_stop(void) {
 
 int32_t sanguine_sigterm_guard_is_shutdown(void) {
     return (int32_t)atomic_load_explicit(&g_guard.shutdown_requested, memory_order_acquire);
+}
+
+int32_t sanguine_peer_ip(int32_t fd, uint8_t *buf, size_t cap) {
+    if (fd < 0 || buf == NULL || cap == 0) {
+        return 0;
+    }
+    struct sockaddr_storage ss;
+    socklen_t len = (socklen_t)sizeof(ss);
+    if (getpeername((int)fd, (struct sockaddr *)&ss, &len) != 0) {
+        return 0;
+    }
+    char tmp[INET6_ADDRSTRLEN];
+    const char *res = NULL;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&ss;
+        res = inet_ntop(AF_INET, &sin->sin_addr, tmp, sizeof(tmp));
+    } else if (ss.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&ss;
+        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+            struct in_addr v4;
+            memcpy(&v4, sin6->sin6_addr.s6_addr + 12, sizeof(v4));
+            res = inet_ntop(AF_INET, &v4, tmp, sizeof(tmp));
+        } else {
+            res = inet_ntop(AF_INET6, &sin6->sin6_addr, tmp, sizeof(tmp));
+        }
+    }
+    if (res == NULL) {
+        return 0;
+    }
+    size_t n = strlen(tmp);
+    if (n == 0 || n > cap) {
+        return 0;
+    }
+    memcpy(buf, tmp, n);
+    return (int32_t)n;
 }

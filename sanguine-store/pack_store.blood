@@ -70,6 +70,10 @@ pub linear struct PackWriterState {
     active_fd: Option<std.os.Fd>,
     sealed_up_to: u64,
     dirty_sync_seen: bool,
+    // Segments written via `SyncMode.Ordered` (WAL-journaled small-object materialization) that
+    // have not yet received a `SyncMode.Stable` barrier. Includes rotated segments whose write
+    // FDs were closed so `sync_all_ordered_segments` always flushes every segment before WAL compaction.
+    ordered_unsynced_segs: Set<u64>,
 }
 
 priv fn pack_dir_path(blobs_dir: str) -> str {
@@ -424,6 +428,7 @@ pub fn PackWriterState.close(move w: PackWriterState) needs { std.sys.Fs } {
         active_fd,
         sealed_up_to: _,
         dirty_sync_seen: _,
+        ordered_unsynced_segs: _,
     } = move w
     if move active_fd is .Some(fd) {
         std.sys.Fs.close_quiet(move fd)
@@ -677,7 +682,10 @@ priv fn PackWriterState.rotate_segment(
     idx_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
 ) needs { std.sys.Fs } fails { Error } {
     let prev_seg_id: u64 = w.active_seg_id
-    let can_seal_prev: bool = !w.dirty_sync_seen && w.active_fd.is_some() && prev_seg_id > w.sealed_up_to
+    let can_seal_prev: bool = !w.dirty_sync_seen
+        && w.active_fd.is_some()
+        && prev_seg_id > w.sealed_up_to
+        && w.ordered_unsynced_segs.is_empty()
     let next_seg: u64 = prev_seg_id + 1u64
     replace_opt_fd(mut w.active_fd, .None)
     let prepared: Result<PreparedPackSegment, Error> = try {
@@ -916,6 +924,7 @@ pub fn open_pack_store(
         active_fd: .Some(move active_fd),
         sealed_up_to,
         dirty_sync_seen: false,
+        ordered_unsynced_segs: Set.new(),
     }
     (move idx, move writer)
 }
@@ -945,6 +954,7 @@ pub fn open_dormant_pack_store(
         active_fd: .None,
         sealed_up_to: 0u64,
         dirty_sync_seen: false,
+        ordered_unsynced_segs: Set.new(),
     }
     (move idx, move writer)
 }
@@ -986,6 +996,19 @@ pub fn PackWriterState.commit_batch(
     mut w: PackWriterState,
     idx_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
     ops: Vec<PackBatchOp>,
+) -> Vec<bool> needs { std.sys.Fs } fails { Error } {
+    w.commit_batch_with_sync(idx_shared, ops, std.os.SyncMode.Stable)?
+}
+
+// Appends a batch of pack records with the requested `sync_mode` (`SyncMode.Stable` for standalone
+// blob writes, `SyncMode.Ordered` for WAL-journaled P2 materialization). Any segment written with
+// `SyncMode.Ordered` is tracked in `ordered_unsynced_segs` until `sync_all_ordered_segments` (or a
+// subsequent `SyncMode.Stable` commit on that active segment) makes it power-loss durable.
+pub fn PackWriterState.commit_batch_with_sync(
+    mut w: PackWriterState,
+    idx_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+    ops: Vec<PackBatchOp>,
+    sync_mode: std.os.SyncMode,
 ) -> Vec<bool> needs { std.sys.Fs } fails { Error } {
     let results: Vec<bool> = Vec.with_capacity<bool>(ops.len())
     for _ in 0u64..ops.len() {
@@ -1107,7 +1130,7 @@ pub fn PackWriterState.commit_batch(
                         cur_off += f.bytes.len()
                     }
                 }
-                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                std.sys.Fs.sync(fd, sync_mode)?
                 .Ok(())
             } catch {
                 err => .Err(.Io(err)),
@@ -1139,7 +1162,7 @@ pub fn PackWriterState.commit_batch(
         match w.active_fd {
             .Some(fd) => try {
                 std.sys.Fs.write_all(fd, frame_buf.view_of())?
-                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                std.sys.Fs.sync(fd, sync_mode)?
                 .Ok(())
             } catch {
                 err => .Err(.Io(err)),
@@ -1159,6 +1182,11 @@ pub fn PackWriterState.commit_batch(
     }
 
     w.active_offset = cur_off
+    if sync_mode is .Stable {
+        let _ = w.ordered_unsynced_segs.remove(w.active_seg_id)
+    } else {
+        let _ = w.ordered_unsynced_segs.insert(w.active_seg_id)
+    }
 
     let dead_segs: Vec<u64> = []
     std.sync.Shared.with_mutex<PackIndex, ()>(idx_shared, { mut idx =>
@@ -1188,6 +1216,7 @@ pub fn PackWriterState.commit_batch(
     for dsid in dead_segs {
         let dpath: str = pack_segment_path(w.packs_dir, dsid)
         let _ = try { std.sys.Fs.remove(dpath)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = w.ordered_unsynced_segs.remove(dsid)
     }
     if !dead_segs.is_empty() {
         let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.packs_dir))?; true } catch { std.sys.IoError { .. } => false }
@@ -1268,6 +1297,7 @@ pub fn PackWriterState.compact_underutilized(
         let ep: str = pack_segment_path(w.packs_dir, esid)
         if (try { std.sys.Fs.remove(ep)?; true } catch { std.sys.IoError { .. } => false }) {
             reclaimed_segs += 1u64
+            let _ = w.ordered_unsynced_segs.remove(esid)
         }
     }
 
@@ -1364,6 +1394,7 @@ pub fn PackWriterState.compact_underutilized(
             let up: str = pack_segment_path(w.packs_dir, usid)
             if (try { std.sys.Fs.remove(up)?; true } catch { std.sys.IoError { .. } => false }) {
                 reclaimed_segs += 1u64
+                let _ = w.ordered_unsynced_segs.remove(usid)
             }
         }
     }
@@ -1372,6 +1403,83 @@ pub fn PackWriterState.compact_underutilized(
         let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.packs_dir))?; true } catch { std.sys.IoError { .. } => false }
     }
     reclaimed_segs
+}
+
+// All-segment compaction barrier for WAL-journaled P2 materialization:
+// `SyncMode.Stable`-syncs EVERY pack segment touched by `SyncMode.Ordered` writes (including
+// rotated segments whose write FDs were already closed) plus the `packs/` directory.
+// Fails closed on any I/O error so callers never advance `pack_durable_applied_index` or
+// truncate authoritative WAL entries before every blob is power-loss durable.
+pub fn PackWriterState.sync_all_ordered_segments(mut w: PackWriterState) needs { std.sys.Fs } fails { Error } {
+    if w.ordered_unsynced_segs.is_empty() {
+        return
+    }
+    let sids: Vec<u64> = []
+    for sid in w.ordered_unsynced_segs.items_view() {
+        sids.push(sid)
+    }
+    sids.sort()
+    let max_closed_synced: u64 = 0u64
+    for sid in sids {
+        if sid == w.active_seg_id {
+            if w.active_fd is .Some(fd) {
+                let res: Result<(), Error> = try {
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    .Ok(())
+                } catch {
+                    err => .Err(.Io(err)),
+                }
+                if res is .Err(err) {
+                    w.dirty_sync_seen = true
+                    fail err
+                }
+                continue
+            }
+        }
+        let spath: str = pack_segment_path(w.packs_dir, sid)
+        let open_res: Result<std.os.Fd, Error> = try {
+            .Ok(std.sys.Fs.open(spath, .Append)?)
+        } catch {
+            err => .Err(.Io(err)),
+        }
+        let fd: std.os.Fd = match move open_res {
+            .Ok(f) => move f,
+            .Err(err) => {
+                w.dirty_sync_seen = true
+                fail err
+            },
+        }
+        let sync_res: Result<(), Error> = try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            .Ok(())
+        } catch {
+            err => .Err(.Io(err)),
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if sync_res is .Err(err) {
+            w.dirty_sync_seen = true
+            fail err
+        }
+        if sid < w.active_seg_id && sid > max_closed_synced {
+            max_closed_synced = sid
+        }
+    }
+    let dir_res: Result<(), Error> = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.packs_dir))?
+        .Ok(())
+    } catch {
+        err => .Err(.Io(err)),
+    }
+    if dir_res is .Err(err) {
+        w.dirty_sync_seen = true
+        fail err
+    }
+    w.ordered_unsynced_segs = Set.new()
+    if !w.dirty_sync_seen && max_closed_synced > w.sealed_up_to {
+        if write_pack_sealed_up_to(w.packs_dir, max_closed_synced) {
+            w.sealed_up_to = max_closed_synced
+        }
+    }
 }
 
 priv fn note_dead_if_empty(

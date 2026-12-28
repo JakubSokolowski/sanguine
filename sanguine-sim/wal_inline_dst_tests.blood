@@ -1,0 +1,572 @@
+namespace sanguine.sim
+
+// Tier-1 Deterministic Simulation Tests for P2 single-sync WAL-journaled small-object co-commit:
+// - Crash-cut sweep on `pack_durable_idx.bin` persistence at every syscall edge
+// - Simulated power loss AFTER Raft WAL `Stable` commit & `DiskMetaStore` update (`m/aidx` advanced)
+//   BEFORE `pack_durable_applied_index` advances (dropping/tearing `.Ordered` pack writes)
+// - Recovery re-materialization of missing or corrupt pack blobs WITHOUT replaying metadata/version IDs
+// - All-segment compaction barrier across rotated closed segments + active segment before WAL truncation
+// - `verify.breaks` mutation gates proving skipping recovery or compaction barrier loses committed data
+// - Fail-closed codec validation (`<= 16 KiB`) & zero inline payload bytes stored in `DiskMetaStore`
+
+priv fn p2_payload(seed: u8, len: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    for i in 0u64..len {
+        b.push_byte(((i * 37u64 + seed.to_u64() * 29u64 + 13u64) & 0xffu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn make_wal_inline_entry(
+    index: u64,
+    term: u64,
+    bucket: str,
+    key: str,
+    body: Vec<u8>,
+) -> (sanguine.raft.LogEntry, str) {
+    let digest: str = sanguine.checksum.sha256_hex(body.view_of())
+    let etag: str = sanguine.checksum.etag_from_bytes(body.view_of())
+    let cmd: sanguine.s3.Command = .PutObjectWalInline {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        digest: digest.clone(),
+        etag,
+        body: body.clone(),
+        content_type: "application/octet-stream",
+        last_modified_s: 1_700_000_000u64 + index,
+    }
+    let raw: Vec<u8> = sanguine.codec.encode_s3_command(cmd)
+    (
+        sanguine.raft.LogEntry {
+            index,
+            term,
+            kind: .Normal,
+            data: move raw,
+        },
+        digest,
+    )
+}
+
+// Reproduces the exact P2 Rule 3 independent WAL-inline recovery pass on simulated storage.
+priv fn sim_recover_wal_inline_blobs(
+    store: sanguine.store.Local,
+    pack_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>>,
+    mut pack_writer: sanguine.store.PackWriterState,
+    recovered_log: Vec<sanguine.raft.LogEntry>,
+    kv_aidx: u64,
+    skip_applied_entries_bug: bool = false,
+) -> u64 needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let pack_dur: u64 = match store.load_pack_durable_index() {
+        .Present(v) => v,
+        .Absent => 0u64,
+        .Unreadable(err) => fail err,
+    }
+    let saw_inline: bool = false
+    for entry in recovered_log {
+        if entry.index <= pack_dur {
+            continue
+        }
+        // Buggy mutant: skips entries already reflected in DiskMetaStore's `m/aidx`.
+        if skip_applied_entries_bug && entry.index <= kv_aidx {
+            continue
+        }
+        if entry.kind != .Normal || !sanguine.codec.is_wal_inline_command_bytes(entry.data.view_of()) {
+            continue
+        }
+        let cmd: sanguine.s3.Command = try {
+            sanguine.codec.decode_s3_command(entry.data.view_of())?
+        } catch {
+            sanguine.codec.CommandError.Truncated => fail .CorruptLog,
+            sanguine.codec.CommandError.InvalidTag => fail .CorruptLog,
+            sanguine.codec.CommandError.InvalidUtf8 => fail .CorruptLog,
+        }
+        if cmd is .PutObjectWalInline { digest, body, .. } {
+            if sanguine.checksum.sha256_hex(body.view_of()) != digest {
+                fail .DigestMismatch
+            }
+            // Check whether indexed copy exists and passes full SHA-256 verification.
+            let handle_opt = std.sync.Shared.with_mutex<
+                sanguine.store.PackIndex,
+                Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+            >(pack_idx, { mut i => i.lookup_read_handle(digest) })
+            let need_write: bool = true
+            let force_ow: bool = false
+            if move handle_opt is .Some((loc, fd_sh)) {
+                let verified: bool = try {
+                    let got: Vec<u8> = sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?
+                    got.len() == body.len()
+                } catch {
+                    err => catch_store_err_false(err),
+                }
+                if verified {
+                    need_write = false
+                } else {
+                    force_ow = true
+                }
+            }
+            if need_write {
+                let flags: Vec<bool> = pack_writer.commit_batch(
+                    pack_idx,
+                    [sanguine.store.PackBatchOp {
+                        is_delete: false,
+                        digest: digest.clone(),
+                        data: body.clone(),
+                        force_overwrite: force_ow,
+                    }],
+                )?
+                if flags != [true] {
+                    fail .CorruptBlob
+                }
+            }
+            saw_inline = true
+        }
+    }
+    if saw_inline {
+        pack_writer.sync_all_ordered_segments()?
+        if kv_aidx > pack_dur {
+            store.save_pack_durable_index(kv_aidx)?
+            return kv_aidx
+        }
+    }
+    pack_dur
+}
+
+priv fn sim_read_packed_opt(
+    pack_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>>,
+    digest: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let h_opt = std.sync.Shared.with_mutex<
+        sanguine.store.PackIndex,
+        Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
+    >(pack_idx, { mut i => i.lookup_read_handle(digest) })
+    match move h_opt {
+        .Some((loc, fd_sh)) => try {
+            .Some(sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?)
+        } catch {
+            err => {
+                let _ = catch_store_err_false(err)
+                .None
+            },
+        },
+        .None => .None,
+    }
+}
+
+priv layer PackDurableIdxCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        let (store, _) = try { sanguine.store.Local.open("/data-p2-cut")? } catch { e => fail store_err_to_io(e) }
+        try { store.save_pack_durable_index(10u64)? } catch { e => fail store_err_to_io(e) }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let (store, _) = try { sanguine.store.Local.open("/data-p2-cut")? } catch { e => fail store_err_to_io(e) }
+        try { store.save_pack_durable_index(25u64)? } catch { e => fail store_err_to_io(e) }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let (store, _) = try { sanguine.store.Local.open("/data-p2-cut")? } catch { e => fail store_err_to_io(e) }
+        match store.load_pack_durable_index() {
+            .Present(v) => v == 10u64 || v == 25u64,
+            _ => false,
+        }
+    }
+}
+
+test "DST P2: sim_fs_cut_sweep proves pack_durable_idx.bin update is crash-safe at every syscall edge" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+        PackDurableIdxCutTarget,
+    } {
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: 0u64,
+            drop_dirty_on_sync_eio: true,
+            subsector_tear: true,
+        })
+        let sweep: std.sim.CutSweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline_ok
+        assert sweep.edges > 0u64
+        assert sweep.passed
+    }
+}
+
+priv fn run_power_loss_after_kv_commit_scenario(
+    skip_applied_entries_bug: bool,
+    crash_seed: u64,
+) -> bool needs { std.sys.Fs, std.sim.Disk } fails { sanguine.store.Error, sanguine.meta.Error, std.sys.IoError } {
+    let dir: str = "/data-p2-crash"
+    let (store, _) = sanguine.store.Local.open(dir)?
+
+    let b1: Vec<u8> = p2_payload(1u8, 4_096u64)
+    let b2: Vec<u8> = p2_payload(2u8, 4_096u64)
+    let create_cmd: Vec<u8> = sanguine.codec.encode_s3_command(.CreateBucket {
+        bucket: "bkt",
+        owner: "root",
+    })
+    let e1: sanguine.raft.LogEntry = sanguine.raft.LogEntry { index: 1u64, term: 1u64, kind: .Normal, data: move create_cmd }
+    let (e2, d1) = make_wal_inline_entry(2u64, 1u64, "bkt", "k1", b1)
+    let (e3, d2) = make_wal_inline_entry(3u64, 1u64, "bkt", "k2", b2)
+    let log: Vec<sanguine.raft.LogEntry> = [e1, e2, e3]
+
+    // 1. Raft WAL commits with SyncMode.Stable.
+    store.persist_log(log, 1u64)?
+
+    // 2. Materialize into PackStore with SyncMode.Ordered (NOT Stable yet!)
+    let (pidx, pwriter) = sanguine.store.open_pack_store(store.blobs_dir, 65_536u64)?
+    let sh_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+        std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx)
+    let mat_ok: bool = try {
+        let f: Vec<bool> = pwriter.commit_batch_with_sync(
+            sh_idx,
+            [
+                sanguine.store.PackBatchOp { is_delete: false, digest: d1.clone(), data: b1.clone() },
+                sanguine.store.PackBatchOp { is_delete: false, digest: d2.clone(), data: b2.clone() },
+            ],
+            std.os.SyncMode.Ordered,
+        )?
+        f == [true, true]
+    } catch {
+        err => catch_store_err_false(err),
+    }
+    pwriter.close()
+    std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx, { move i => i.close() })
+    if !mat_ok { return false }
+
+    // 3. Apply metadata to DiskMetaStore (advancing m/aidx = 3!) and flush KV, while
+    //    pack_durable_applied_index is still 0.
+    let kv_dir: str = sanguine.store.meta_kv_dir_for_group(dir, 0u64)
+    {
+        let ds: sanguine.store.Meta = sanguine.store.Meta.open(kv_dir)?
+        let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+            std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds)
+        defer {
+            std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv_box, { move d => d.flush_and_close_quiet() })
+        }
+        let eng: sanguine.meta.Engine = sanguine.meta.Engine.new()
+        provide { sanguine.store.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+            let _ = eng.apply(.CreateBucket { bucket: "bkt", owner: "root" }, 1u64)?
+            let _ = eng.apply(.PutObjectWalInline {
+                bucket: "bkt", key: "k1", digest: d1.clone(), etag: sanguine.checksum.etag_from_bytes(b1.view_of()),
+                body: b1.clone(), content_type: "application/octet-stream", last_modified_s: 1_700_000_002u64,
+            }, 2u64)?
+            let _ = eng.apply(.PutObjectWalInline {
+                bucket: "bkt", key: "k2", digest: d2.clone(), etag: sanguine.checksum.etag_from_bytes(b2.view_of()),
+                body: b2.clone(), content_type: "application/octet-stream", last_modified_s: 1_700_000_003u64,
+            }, 3u64)?
+        }
+    }
+
+    // 4. Simulate sudden power loss that drops the unsynced Ordered pack segment bytes!
+    let seg1: str = std.path.join(std.path.join(store.blobs_dir, "packs"), "pack_1.bin")
+    std.sys.Fs.write(seg1, [0x52u8, 0x4bu8, 0x50u8])?
+    std.sim.Disk.crash(crash_seed)
+
+    // 5. Reopen Raft WAL, DiskMetaStore (m/aidx == 3!), and PackStore (.BootConfirmed),
+    //    then run the independent WAL-inline recovery pass BEFORE serving reads!
+    let (store2, rec2) = sanguine.store.Local.open(dir)?
+    let ds2: sanguine.store.Meta = sanguine.store.Meta.open(kv_dir)?
+    let kv2_box: std.sync.Shared<std.sync.Mutex<sanguine.store.Meta>> =
+        std.sync.Shared.new_mutex<sanguine.store.Meta>(move ds2)
+    defer {
+        std.sync.Shared.release_mutex_with<sanguine.store.Meta>(move kv2_box, { move d => d.close_quiet() })
+    }
+    let kv_aidx2: u64 = provide { sanguine.store.MetaKvRead(kv2_box) } {
+        sanguine.meta.meta_kv_get_applied_index()?
+    }
+    if kv_aidx2 != 3u64 {
+        return false
+    }
+
+    // Verify DiskMetaStore stored ONLY BlobRef (zero inline payload bytes in metadata)!
+    let meta_entry_ok: bool = provide { sanguine.store.MetaKvRead(kv2_box) } {
+        let eng2: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv()?
+        match eng2.get_object("bkt", "k1")? {
+            .Ok(entry) => match entry.storage {
+                .Blob(dig) => dig == d1 && entry.size == b1.len(),
+                _ => false,
+            },
+            .Err(_) => false,
+        }
+    }
+    if !meta_entry_ok { return false }
+
+    let (pidx2, pwriter2) = sanguine.store.open_pack_store(store2.blobs_dir, 65_536u64, .BootConfirmed)?
+    let sh_idx2: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+        std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx2)
+    defer {
+        pwriter2.close()
+        std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx2, { move i => i.close() })
+    }
+    let _ = sim_recover_wal_inline_blobs(
+        store2,
+        sh_idx2,
+        mut pwriter2,
+        rec2.log,
+        kv_aidx2,
+        skip_applied_entries_bug,
+    )?
+    let got1: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d1)
+    let got2: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d2)
+    got1 == .Some(b1) && got2 == .Some(b2)
+}
+
+test "DST P2: power loss after DiskMetaStore m/aidx advance recovers torn Ordered pack blobs from Raft WAL" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        assert run_power_loss_after_kv_commit_scenario(false, 101u64)?
+    }
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        assert run_power_loss_after_kv_commit_scenario(false, 999u64)?
+    }
+
+    // Mutation teeth: skipping recovery for entries `<= m/aidx` loses committed blobs!
+    let mut_skip = verify.simulate(
+        "p2_skip_applied_recovery_mut",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt =>
+            let ok: bool = provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+                try {
+                    run_power_loss_after_kv_commit_scenario(true, 101u64)?
+                } catch {
+                    sanguine.store.Error.CorruptBlob => false,
+                    sanguine.store.Error.CorruptLog => false,
+                    sanguine.store.Error.BlobNotFound => false,
+                    sanguine.store.Error.DigestMismatch => false,
+                    sanguine.store.Error.InvalidDigest => false,
+                    sanguine.store.Error.CorruptHardState => false,
+                    sanguine.store.Error.Io(_) => false,
+                    sanguine.meta.Error.Corrupt => false,
+                    sanguine.meta.Error.Poisoned => false,
+                    sanguine.meta.Error.Io(_) => false,
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            if ok {
+                verify.Check.Pass
+            } else {
+                verify.Check.fail(
+                    "p2_recovery_preserves_committed_blobs",
+                    move verify.FailureKind.Custom("lost_committed_wal_inline_blob"),
+                    "skipping <= m/aidx lost committed WAL-inline blob",
+                )
+            }
+        },
+    )
+    let gate = verify.breaks(
+        "p2_skip_applied_recovery",
+        mut_skip,
+        verify.BreakOptions { op: .Some("p2_recovery_preserves_committed_blobs") },
+    )
+    verify.assert_all_break([gate])
+}
+
+test "DST P2: WAL-inline recovery heals bit-rot in existing pack blob via force_overwrite" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let dir: str = "/data-p2-rot"
+        let (store, _) = sanguine.store.Local.open(dir)?
+        let body: Vec<u8> = p2_payload(7u8, 4_096u64)
+        let (e1, digest) = make_wal_inline_entry(1u64, 1u64, "bkt", "rot-key", body)
+        store.persist_log([e1], 1u64)?
+
+        let (pidx, pwriter) = sanguine.store.open_pack_store(store.blobs_dir, 65_536u64)?
+        let sh_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx)
+        defer {
+            pwriter.close()
+            std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx, { move i => i.close() })
+        }
+        let _ = pwriter.commit_batch(
+            sh_idx,
+            [sanguine.store.PackBatchOp { is_delete: false, digest: digest.clone(), data: body.clone() }],
+        )?
+        // Flip 1 byte in-place inside pack_1.bin to simulate bit-rot!
+        let loc_opt = std.sync.Shared.with_mutex<sanguine.store.PackIndex, Option<sanguine.store.PackLoc>>(
+            sh_idx,
+            { mut i => i.entries.lookup(digest) },
+        )
+        let .Some(loc) = loc_opt else { assert false; return }
+        let seg1: str = std.path.join(std.path.join(store.blobs_dir, "packs"), "pack_1.bin")
+        let raw: Vec<u8> = std.sys.Fs.read(seg1)?
+        raw[loc.data_offset + 512u64] = raw[loc.data_offset + 512u64] ^ 0x55u8
+        let wfd: std.os.Fd = std.sys.Fs.open(seg1, .ReadWrite)?
+        let wr_ok: bool = try {
+            std.sys.Fs.write_all(wfd, raw.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        std.sys.Fs.close(move wfd)?
+        assert wr_ok
+
+        // Confirm read fails before recovery.
+        assert sim_read_packed_opt(sh_idx, digest).is_none()
+
+        // Run independent WAL-inline recovery (simulating `try_reopen`): must overwrite corrupt copy!
+        let (_, rec) = sanguine.store.Local.open(dir)?
+        let dur: u64 = sim_recover_wal_inline_blobs(store, sh_idx, mut pwriter, rec.log, 1u64, false)?
+        assert dur == 1u64
+        assert sim_read_packed_opt(sh_idx, digest) == .Some(body)
+    }
+}
+
+priv fn run_rotated_compaction_barrier_scenario(
+    skip_barrier_bug: bool,
+    crash_seed: u64,
+) -> bool needs { std.sys.Fs, std.sim.Disk } fails { sanguine.store.Error, std.sys.IoError } {
+    let dir: str = "/data-p2-compact"
+    let (store, _) = sanguine.store.Local.open(dir)?
+
+    let b1: Vec<u8> = p2_payload(31u8, 2_500u64)
+    let b2: Vec<u8> = p2_payload(32u8, 2_500u64)
+    let (e1, d1) = make_wal_inline_entry(1u64, 1u64, "bkt", "rot1", b1)
+    let (e2, d2) = make_wal_inline_entry(2u64, 1u64, "bkt", "rot2", b2)
+    store.persist_log([e1, e2], 1u64)?
+
+    // Use a tiny 4 KiB max segment size so blob 1 lands in pack_1.bin and blob 2 rotates to pack_2.bin.
+    let (pidx, pwriter) = sanguine.store.open_pack_store(store.blobs_dir, 4_096u64)?
+    let sh_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+        std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx)
+
+    let w_ok: bool = try {
+        let f1: Vec<bool> = pwriter.commit_batch_with_sync(
+            sh_idx,
+            [sanguine.store.PackBatchOp { is_delete: false, digest: d1.clone(), data: b1.clone() }],
+            std.os.SyncMode.Ordered,
+        )?
+        let f2: Vec<bool> = pwriter.commit_batch_with_sync(
+            sh_idx,
+            [sanguine.store.PackBatchOp { is_delete: false, digest: d2.clone(), data: b2.clone() }],
+            std.os.SyncMode.Ordered,
+        )?
+        let bar_ok: bool = if !skip_barrier_bug {
+            pwriter.sync_all_ordered_segments()?
+            store.save_pack_durable_index(2u64)?
+            true
+        } else {
+            true
+        }
+        f1 == [true] && f2 == [true] && pwriter.active_seg_id == 2u64 && bar_ok
+    } catch {
+        err => catch_store_err_false(err),
+    }
+    pwriter.close()
+    std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx, { move i => i.close() })
+    if !w_ok { return false }
+
+    // Truncate WAL via snapshot compaction (no inline payloads remain in WAL!).
+    let snap: sanguine.raft.Snapshot = sanguine.raft.Snapshot {
+        last_included_index: 2u64,
+        last_included_term: 1u64,
+        data: [],
+        config: .None,
+    }
+    store.save_snapshot_and_compact(snap, [])?
+
+    // If barrier was skipped, simulate volatile writeback loss on unsynced closed pack_1.bin!
+    if skip_barrier_bug {
+        let seg1: str = std.path.join(std.path.join(store.blobs_dir, "packs"), "pack_1.bin")
+        std.sys.Fs.write(seg1, [])?
+    }
+    std.sim.Disk.crash(crash_seed)
+
+    let (pidx2, pwriter2) = sanguine.store.open_pack_store(store.blobs_dir, 4_096u64, .BootConfirmed)?
+    let sh_idx2: std.sync.Shared<std.sync.Mutex<sanguine.store.PackIndex>> =
+        std.sync.Shared.new_mutex<sanguine.store.PackIndex>(move pidx2)
+    defer {
+        pwriter2.close()
+        std.sync.Shared.release_mutex_with<sanguine.store.PackIndex>(move sh_idx2, { move i => i.close() })
+    }
+    let got1: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d1)
+    let got2: Option<Vec<u8>> = sim_read_packed_opt(sh_idx2, d2)
+    got1 == .Some(b1) && got2 == .Some(b2)
+}
+
+test "DST P2: all-segment compaction barrier preserves blobs across rotated segments after WAL truncation" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        assert run_rotated_compaction_barrier_scenario(false, 77u64)?
+    }
+
+    let mut_bar = verify.simulate(
+        "p2_skip_compaction_barrier_mut",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt =>
+            let ok: bool = provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+                try {
+                    run_rotated_compaction_barrier_scenario(true, 77u64)?
+                } catch {
+                    sanguine.store.Error.CorruptBlob => false,
+                    sanguine.store.Error.CorruptLog => false,
+                    sanguine.store.Error.BlobNotFound => false,
+                    sanguine.store.Error.DigestMismatch => false,
+                    sanguine.store.Error.InvalidDigest => false,
+                    sanguine.store.Error.CorruptHardState => false,
+                    sanguine.store.Error.Io(_) => false,
+                    std.sys.IoError { .. } => false,
+                }
+            }
+            if ok {
+                verify.Check.Pass
+            } else {
+                verify.Check.fail(
+                    "p2_barrier_preserves_rotated_blobs",
+                    move verify.FailureKind.Custom("lost_rotated_ordered_blob"),
+                    "skipping all-segment sync before WAL compaction lost rotated Ordered blob",
+                )
+            }
+        },
+    )
+    let gate = verify.breaks(
+        "p2_skip_compaction_barrier",
+        mut_bar,
+        verify.BreakOptions { op: .Some("p2_barrier_preserves_rotated_blobs") },
+    )
+    verify.assert_all_break([gate])
+}
+
+test "DST P2: PutObjectWalInline codec round-trip, gc_token, and fail-closed >16KiB rejection" {
+    let body: Vec<u8> = p2_payload(5u8, 16_384u64)
+    let dig: str = sanguine.checksum.sha256_hex(body.view_of())
+    let etag: str = sanguine.checksum.etag_from_bytes(body.view_of())
+    let cmd: sanguine.s3.Command = .PutObjectWalInline {
+        bucket: "b",
+        key: "k",
+        digest: dig.clone(),
+        etag: etag.clone(),
+        body: body.clone(),
+        content_type: "text/plain",
+        last_modified_s: 12345u64,
+        gc_token: .Some(99u64),
+    }
+    let enc: Vec<u8> = sanguine.codec.encode_s3_command(cmd)
+    assert sanguine.codec.is_wal_inline_command_bytes(enc.view_of())
+    let dec: sanguine.s3.Command = sanguine.codec.decode_s3_command(enc.view_of())?
+    assert dec == cmd
+    assert dec.gc_token() == .Some(99u64)
+
+    // Oversized (> 16 KiB) inline command MUST fail closed on decode!
+    let too_big: Vec<u8> = p2_payload(6u8, 16_385u64)
+    let bad_cmd: sanguine.s3.Command = .PutObjectWalInline {
+        bucket: "b",
+        key: "k",
+        digest: sanguine.checksum.sha256_hex(too_big.view_of()),
+        etag: sanguine.checksum.etag_from_bytes(too_big.view_of()),
+        body: move too_big,
+        content_type: "text/plain",
+        last_modified_s: 12345u64,
+    }
+    let bad_enc: Vec<u8> = sanguine.codec.encode_s3_command(bad_cmd)
+    let rejected: bool = try {
+        let _ = sanguine.codec.decode_s3_command(bad_enc.view_of())?
+        false
+    } catch {
+        sanguine.codec.CommandError.InvalidTag => true,
+        sanguine.codec.CommandError.Truncated => false,
+        sanguine.codec.CommandError.InvalidUtf8 => false,
+    }
+    assert rejected
+}

@@ -4,8 +4,10 @@ priv const STREAM_MAX_BUFFERED_BODY: u64 = 33_554_432u64 // 32 MiB cap for non-s
 priv const STREAM_IDLE_TIMEOUT_NS: u64 = 15_000_000_000u64 // 15s idle keep-alive timeout
 priv const STREAM_REAP_INTERVAL_NS: u64 = 250_000_000u64
 // Bounds of one worker turn on a keep-alive connection; see `serve_connection_turn`.
-priv const KEEP_ALIVE_TURN_REQUESTS: u64 = 16u64
-priv const KEEP_ALIVE_TURN_NS: u64 = 2_000_000u64
+priv const KEEP_ALIVE_TURN_REQUESTS: u64 = 64u64
+priv const KEEP_ALIVE_TURN_NS: u64 = 4_000_000u64
+priv const KEEP_ALIVE_LINGER_SLICE_NS: u64 = 200_000u64
+priv const KEEP_ALIVE_LINGER_SLICES: u64 = 2u64
 
 priv const TIER_DIRECT: u8 = 0u8
 priv const TIER_FORWARDED: u8 = 1u8
@@ -426,23 +428,31 @@ priv fn process_one_stream_job(
     let StreamConnJob { fd, peer_ip, head, head_end, rx } = move job
     let keep_alive: bool = should_keep_alive(head)
     let is_head: bool = head.method == http.Method.Head
+    let empty_buffered_body: bool = !head.chunked && head.content_length == 0u64 && !head.expect_continue
 
-    // Build header-only view of request first to classify route & check Expect/streaming!
-    let head_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_end)
-    head_rx.push_bytes(rx.view_range(0u64, head_end))
-    let head_req: http.Request = build_routed_http_request(
-        router,
-        head,
-        std.bytes.Span { off: 0u32, len: 0u32 },
-        move head_rx,
-    )
+    // For empty-body requests (HEAD, GET, DELETE, LIST, OPTIONS) move `rx` directly into `head_req`
+    // without allocating/copying `head_rx` or routing a second time on Path 4.
+    let early_leftover: std.bytes.Bytes = std.bytes.Bytes.new()
+    let body_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_req: http.Request = if empty_buffered_body {
+        if rx.len() > head_end {
+            early_leftover.push_bytes(rx.view_range(head_end, rx.len()))
+            rx.truncate(head_end)
+        }
+        build_routed_http_request(router, head, std.bytes.Span { off: head_end.to_u32(), len: 0u32 }, move rx)
+    } else {
+        let head_rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_end)
+        head_rx.push_bytes(rx.view_range(0u64, head_end))
+        body_rx = move rx
+        build_routed_http_request(router, head, std.bytes.Span { off: 0u32, len: 0u32 }, move head_rx)
+    }
 
     if head_req.header("expect") is .Some(raw_exp) {
         let low: str = std.text.ascii_lower_str(raw_exp.trim())
         if !low.is_empty() && low != "100-continue" {
             let p_opt: Option<std.sys.Poller> = .None
             defer { close_opt_poller(mut p_opt) }
-            let _ = write_http_response_to_fd(fd, mut p_opt, http.Response.empty(417u16), is_head, false, h.shutdown)
+            let _ = write_http_response_to_fd(fd, mut p_opt, http.Response.empty(417u16), is_head, false, h.shutdown, .Some(h.cached_http_date_now()))
             std.sys.Net.close_quiet(move fd)
             return .None
         }
@@ -451,13 +461,13 @@ priv fn process_one_stream_job(
     let rid: u32 = head_req.route_id()
 
     // Path 1: Multi-GB Streaming Upload (`PutObject` / `UploadPart`) — O(chunk_size) RAM!
-    if should_stream_upload(head_req, rid, chunk_size) {
+    if !empty_buffered_body && should_stream_upload(head_req, rid, chunk_size) {
         let after: Option<std.bytes.Bytes> = handle_streaming_upload(
             h,
             meta,
             fd,
             head_req,
-            rx.view_range(head_end, rx.len()),
+            body_rx.view_range(head_end, body_rx.len()),
             chunk_size,
             max_object_bytes,
             keep_alive,
@@ -468,44 +478,45 @@ priv fn process_one_stream_job(
     }
 
     // Path 2: a peer's blob or shard, received straight into its pack frame.
-    if rid == ROUTE_INTERNAL_BLOB_PUT
+    if !empty_buffered_body
+        && rid == ROUTE_INTERNAL_BLOB_PUT
         && !head.chunked
         && !head.expect_continue
         && head.content_length <= sanguine.store.PACK_MAX_BLOB_BYTES
-        && rx.len() <= head_end + head.content_length
+        && body_rx.len() <= head_end + head.content_length
     {
-        let reusable: bool = handle_internal_blob_put(h, meta, fd, head_req, rx.view_range(head_end, rx.len()), keep_alive)
+        let reusable: bool = handle_internal_blob_put(h, meta, fd, head_req, body_rx.view_range(head_end, body_rx.len()), keep_alive)
         return keep_or_close(move fd, move peer_ip, std.bytes.Bytes.new(), reusable, h.shutdown)
     }
 
     // Path 3: Streaming Download (`GetObject` / `Range` / Multi-Range) — O(chunk_size) RAM!
-    if head.content_length == 0u64 && !head.chunked && should_stream_download(head_req, meta, rid) {
-        let leftover: std.bytes.Bytes = std.bytes.Bytes.new()
-        if rx.len() > head_end {
-            leftover.push_bytes(rx.view_range(head_end, rx.len()))
-        }
+    if empty_buffered_body && should_stream_download(head_req, meta, rid) {
         let reusable: bool = handle_streaming_get_object(h, meta, fd, head_req, keep_alive, peer_ip)
-        return keep_or_close(move fd, move peer_ip, move leftover, reusable, h.shutdown)
+        return keep_or_close(move fd, move peer_ip, move early_leftover, reusable, h.shutdown)
     }
 
     // Path 4: Standard buffered request (`handle_worker_request` or inline `/_internal/raft`, `/healthz`, `/metrics`).
     let p_opt: Option<std.sys.Poller> = .None
     defer { close_opt_poller(mut p_opt) }
-    let (body_span, leftover) = match read_buffered_request_body(fd, mut p_opt, head, head_end, mut rx, h.shutdown) {
-        .Ok(pair) => move pair,
-        .Err(status) => {
-            let _ = write_http_response_to_fd(fd, mut p_opt, http.Response.empty(status), is_head, false, h.shutdown)
-            std.sys.Net.close_quiet(move fd)
-            return .None
-        },
+    let (full_req, leftover): (http.Request, std.bytes.Bytes) = if empty_buffered_body {
+        (move head_req, move early_leftover)
+    } else {
+        let (body_span, lo) = match read_buffered_request_body(fd, mut p_opt, head, head_end, mut body_rx, h.shutdown) {
+            .Ok(pair) => move pair,
+            .Err(status) => {
+                let _ = write_http_response_to_fd(fd, mut p_opt, http.Response.empty(status), is_head, false, h.shutdown, .Some(h.cached_http_date_now()))
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            },
+        }
+        (build_routed_http_request(router, head, body_span, move body_rx), move lo)
     }
-    let full_req: http.Request = build_routed_http_request(router, head, body_span, move rx)
     let resp: http.Response = if rid == ROUTE_HEALTHZ || rid == ROUTE_METRICS || rid == ROUTE_INTERNAL_RAFT {
         handle_inline_reactor_route(reactor, rid, full_req)
     } else {
         handle_worker_request(h, full_req, peer_ip)
     }
-    let wrote_ok: bool = write_http_response_to_fd(fd, mut p_opt, resp, is_head, keep_alive, h.shutdown)
+    let wrote_ok: bool = write_http_response_to_fd(fd, mut p_opt, resp, is_head, keep_alive, h.shutdown, .Some(h.cached_http_date_now()))
     keep_or_close(move fd, move peer_ip, move leftover, wrote_ok && keep_alive, h.shutdown)
 }
 
@@ -533,35 +544,134 @@ priv linear enum NextOnConn {
     Closed,
 }
 
-// Looks at `conn` once, without waiting: the reactor waits for quiet connections, workers do not.
-priv fn take_ready_request(tier: u8, split_tiers: bool, move conn: ReturnedConn) -> NextOnConn needs { std.sys.Net } {
+priv fn deregister_opt_poller(
+    mut poller_opt: Option<std.sys.Poller>,
+    mut fd_registered: bool,
+    fd: std.os.Fd,
+) needs { std.sys.Poll } {
+    if !fd_registered {
+        return
+    }
+    let taken: Option<std.sys.Poller> = std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None)
+    if move taken is .Some(p) {
+        let _ = try { std.sys.Poll.deregister_fd(mut p, fd.borrow())?; true } catch { std.sys.IoError { .. } => false }
+        poller_opt = .Some(move p)
+    }
+    fd_registered = false
+}
+
+priv fn poll_linger_slice(
+    mut poller_opt: Option<std.sys.Poller>,
+    mut fd_registered: bool,
+    fd: std.os.Fd,
+    slice_ns: u64,
+) -> Option<bool> needs { std.sys.Poll } {
+    let taken: Option<std.sys.Poller> = std.mem.replace<Option<std.sys.Poller>>(mut poller_opt, .None)
+    let .Some(p) = move taken else {
+        return .None
+    }
+    if !fd_registered {
+        let reg_ok: bool = try {
+            std.sys.Poll.register_fd(
+                mut p,
+                fd.borrow(),
+                std.sys.Token { raw: 1u64 },
+                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !reg_ok {
+            poller_opt = .Some(move p)
+            return .None
+        }
+        fd_registered = true
+    }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(2u64)
+    let n_ev: u64 = try {
+        std.sys.Poll.wait(mut p, mut evs, .Some(slice_ns))?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    poller_opt = .Some(move p)
+    .Some(n_ev > 0u64)
+}
+
+// Looks at `conn` for the next request. When `linger_poller` is present and spare workers are
+// sitting idle (`idle_workers > 0 && queue.len() == 0`), briefly polls `conn` on the worker's
+// own poller so hot keep-alive clients skip the single-reactor bounce without ever starving
+// waiting connections. Tracks `fd_registered` so the caller always deregisters `fd` before
+// handing it back to the reactor or closing it.
+priv fn take_ready_request(
+    tier: u8,
+    split_tiers: bool,
+    mut linger_poller: Option<std.sys.Poller>,
+    mut fd_registered: bool,
+    queue: std.sync.Shared<std.sync.Channel<StreamConnJob>>,
+    idle_workers: std.sync.Shared<std.sync.Atomic<u64>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    can_linger: bool,
+    move conn: ReturnedConn,
+) -> NextOnConn needs { std.sys.Net, std.sys.Poll } {
     let ReturnedConn { fd, peer_ip, rx } = move conn
-    if rx.is_empty() {
+    let limits: http.ConnLimits = http.ConnLimits { max_head: http.MAX_HEAD, max_body: 0u64, max_headers: 64u64 }
+    let slices_left: u64 = if can_linger && linger_poller.is_some() { KEEP_ALIVE_LINGER_SLICES } else { 0u64 }
+
+    loop {
+        if !rx.is_empty() {
+            let scan: u64 = 0u64
+            // The reactor answers malformed heads and serves `/healthz` and `/metrics`.
+            if http.next_head(rx.view_of(), mut scan, limits) is .Whole { head, end } {
+                let from: u64 = head.target.off.to_u64()
+                let raw_t: [u8] = rx.view_range(from, from + head.target.len.to_u64())
+                let inline_route: bool = raw_t == b"/healthz" || raw_t == b"/metrics"
+                if !inline_route && request_tier(split_tiers, raw_t, rx.view_range(0u64, end)) == tier {
+                    return .Request(StreamConnJob { fd: move fd, peer_ip: move peer_ip, head, head_end: end, rx: move rx })
+                }
+                deregister_opt_poller(mut linger_poller, mut fd_registered, fd)
+                return .HandBack(ReturnedConn { fd: move fd, peer_ip: move peer_ip, rx: move rx })
+            }
+        }
+
         let got: Result<u64, std.sys.IoError> = try {
             .Ok(std.sys.Net.recv_upto(fd, mut rx, 8192u64)?)
         } catch {
             err => .Err(err),
         }
-        let gone: bool = match got {
-            .Ok(n) => n == 0u64,
-            .Err(err) => err.kind != .WouldBlock,
+        match got {
+            .Ok(0u64) => {
+                deregister_opt_poller(mut linger_poller, mut fd_registered, fd)
+                std.sys.Net.close_quiet(move fd)
+                return .Closed
+            },
+            .Ok(_) => continue,
+            .Err(err) => {
+                if err.kind != .WouldBlock {
+                    deregister_opt_poller(mut linger_poller, mut fd_registered, fd)
+                    std.sys.Net.close_quiet(move fd)
+                    return .Closed
+                }
+            },
         }
-        if gone {
-            std.sys.Net.close_quiet(move fd)
-            return .Closed
+
+        if slices_left == 0u64 || is_shutdown(shutdown) {
+            break
+        }
+        let queued: u64 = std.sync.Shared.with<std.sync.Channel<StreamConnJob>, u64>(queue, { ch => ch.len() })
+        let idle: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(idle_workers, { a => a.load(std.sync.Ordering.Acquire) })
+        if queued > 0u64 || idle == 0u64 {
+            break
+        }
+        slices_left -= 1u64
+        match poll_linger_slice(mut linger_poller, mut fd_registered, fd, KEEP_ALIVE_LINGER_SLICE_NS) {
+            .Some(true) => continue,
+            .Some(false) => (),
+            .None => break,
         }
     }
-    let limits: http.ConnLimits = http.ConnLimits { max_head: http.MAX_HEAD, max_body: 0u64, max_headers: 64u64 }
-    let scan: u64 = 0u64
-    // The reactor answers malformed heads and serves `/healthz` and `/metrics`.
-    if http.next_head(rx.view_of(), mut scan, limits) is .Whole { head, end } {
-        let from: u64 = head.target.off.to_u64()
-        let raw_t: [u8] = rx.view_range(from, from + head.target.len.to_u64())
-        let inline_route: bool = raw_t == b"/healthz" || raw_t == b"/metrics"
-        if !inline_route && request_tier(split_tiers, raw_t, rx.view_range(0u64, end)) == tier {
-            return .Request(StreamConnJob { fd: move fd, peer_ip: move peer_ip, head, head_end: end, rx: move rx })
-        }
-    }
+
+    deregister_opt_poller(mut linger_poller, mut fd_registered, fd)
     .HandBack(ReturnedConn { fd: move fd, peer_ip: move peer_ip, rx: move rx })
 }
 
@@ -571,39 +681,62 @@ priv fn turn_goes_on(served: u64, now_ns: u64, turn_end_ns: u64, queued: u64, st
     served < KEEP_ALIVE_TURN_REQUESTS && now_ns < turn_end_ns && queued == 0u64 && !stopping
 }
 
-// Serves `job` and then, for a bounded turn, further requests that are already waiting on the same
-// connection, so a client that sends its next request at once is not passed worker -> reactor -> worker
-// every time. The turn ends as soon as `turn_goes_on` says so: no connection holds a worker while
-// others wait. Raft RPC workers serve exactly one request.
+// Serves `job` and then, for a bounded turn, further requests on the same connection so a client
+// that sends its next request at once skips the worker -> reactor -> worker bounce. Linger polling
+// runs only while spare workers are idle (`idle_workers > 0`) and `queue` is empty, and `fd` is
+// always deregistered from `linger_poller` before returning or closing.
 priv fn serve_connection_turn(
     h: RaftHandle,
     meta: StaticNodeMeta,
     reactor: ReactorHandle,
     router: http.Router,
     move job: StreamConnJob,
+    mut linger_poller: Option<std.sys.Poller>,
     tier: u8,
     split_tiers: bool,
     queue: std.sync.Shared<std.sync.Channel<StreamConnJob>>,
+    idle_workers: std.sync.Shared<std.sync.Atomic<u64>>,
     chunk_size: u64,
     max_object_bytes: u64,
 ) -> Option<ReturnedConn> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let turn_end_ns: u64 = std.sys.Clock.now() + KEEP_ALIVE_TURN_NS
     let current: StreamConnJob = move job
     let served: u64 = 0u64
+    let fd_registered: bool = false
     loop {
         served += 1u64
         let .Some(conn) = process_one_stream_job(h, meta, reactor, router, move current, chunk_size, max_object_bytes) else {
+            // `process_one_stream_job` already closed `fd`; kernel auto-removes closed fds from kqueue/epoll.
+            fd_registered = false
             return .None
         }
         if tier == TIER_RAFT_RPC {
             return .Some(move conn)
         }
-        match take_ready_request(tier, split_tiers, move conn) {
+        let now_ns: u64 = std.sys.Clock.now()
+        let queued_now: u64 = std.sync.Shared.with<std.sync.Channel<StreamConnJob>, u64>(queue, { ch => ch.len() })
+        let can_continue: bool = turn_goes_on(served, now_ns, turn_end_ns, queued_now, is_shutdown(h.shutdown))
+        if !can_continue {
+            deregister_opt_poller(mut linger_poller, mut fd_registered, conn.fd)
+            return .Some(move conn)
+        }
+        match take_ready_request(
+            tier,
+            split_tiers,
+            mut linger_poller,
+            mut fd_registered,
+            queue,
+            idle_workers,
+            h.shutdown,
+            true,
+            move conn,
+        ) {
             .Request(next) => {
                 let queued: u64 = std.sync.Shared.with<std.sync.Channel<StreamConnJob>, u64>(queue, { ch => ch.len() })
                 if !turn_goes_on(served, std.sys.Clock.now(), turn_end_ns, queued, is_shutdown(h.shutdown)) {
                     // The reactor dispatches it again, behind everyone who was waiting.
                     let StreamConnJob { fd, peer_ip, head: _, head_end: _, rx } = move next
+                    deregister_opt_poller(mut linger_poller, mut fd_registered, fd)
                     return .Some(ReturnedConn { fd: move fd, peer_ip: move peer_ip, rx: move rx })
                 }
                 current = move next
@@ -637,7 +770,15 @@ priv fn run_stream_worker_pool(
         std.sync.Shared.new<std.sync.Channel<StreamConnJob>>(move int_ch)
     let shared_raft_rpc: std.sync.Shared<std.sync.Channel<StreamConnJob>> =
         std.sync.Shared.new<std.sync.Channel<StreamConnJob>>(move raft_rpc_ch)
+    let idle_direct: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let idle_fwd: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let idle_int: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let idle_raft: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
     defer {
+        std.sync.Shared.release_atomic<u64>(move idle_direct)
+        std.sync.Shared.release_atomic<u64>(move idle_fwd)
+        std.sync.Shared.release_atomic<u64>(move idle_int)
+        std.sync.Shared.release_atomic<u64>(move idle_raft)
         std.sync.Shared.release_with<std.sync.Channel<StreamConnJob>>(move shared_direct, { move ch =>
             std.sync.Channel.close_drain<StreamConnJob>(move ch, { move j => release_stream_conn_job(move j) })
         })
@@ -685,7 +826,15 @@ priv fn run_stream_worker_pool(
                 let s_fwd: std.sync.Shared<std.sync.Channel<StreamConnJob>> = shared_fwd.share()
                 let s_int: std.sync.Shared<std.sync.Channel<StreamConnJob>> = shared_int.share()
                 let s_raft: std.sync.Shared<std.sync.Channel<StreamConnJob>> = shared_raft_rpc.share()
+                let i_dir: std.sync.Shared<std.sync.Atomic<u64>> = idle_direct.share()
+                let i_fwd: std.sync.Shared<std.sync.Atomic<u64>> = idle_fwd.share()
+                let i_int: std.sync.Shared<std.sync.Atomic<u64>> = idle_int.share()
+                let i_raft: std.sync.Shared<std.sync.Atomic<u64>> = idle_raft.share()
                 defer {
+                    std.sync.Shared.release_atomic<u64>(move i_dir)
+                    std.sync.Shared.release_atomic<u64>(move i_fwd)
+                    std.sync.Shared.release_atomic<u64>(move i_int)
+                    std.sync.Shared.release_atomic<u64>(move i_raft)
                     std.sync.Shared.release_with<std.sync.Channel<StreamConnJob>>(move s_dir, { move ch =>
                         std.sync.Channel.close_drain<StreamConnJob>(move ch, { move j => release_stream_conn_job(move j) })
                     })
@@ -738,13 +887,27 @@ priv fn run_stream_worker_pool(
                         },
                     }
                     let wmeta: StaticNodeMeta = std.sync.Shared.with<StaticNodeMeta, StaticNodeMeta>(wh.static_meta, { m => m.clone() })
+                    wh.install_worker_cache()
                     let queue: std.sync.Shared<std.sync.Channel<StreamConnJob>> = match tier {
                         TIER_RAFT_RPC => s_raft.share(),
                         TIER_INTERNAL => s_int.share(),
                         TIER_FORWARDED => s_fwd.share(),
                         _ => s_dir.share(),
                     }
+                    let idle_atom: std.sync.Shared<std.sync.Atomic<u64>> = match tier {
+                        TIER_RAFT_RPC => i_raft.share(),
+                        TIER_INTERNAL => i_int.share(),
+                        TIER_FORWARDED => i_fwd.share(),
+                        _ => i_dir.share(),
+                    }
+                    let linger_poller: Option<std.sys.Poller> = if tier == TIER_RAFT_RPC {
+                        .None
+                    } else {
+                        try { .Some(std.sys.Poll.open()?) } catch { std.sys.IoError { .. } => .None }
+                    }
                     defer {
+                        close_opt_poller(mut linger_poller)
+                        std.sync.Shared.release_atomic<u64>(move idle_atom)
                         std.sync.Shared.release_with<std.sync.Channel<StreamConnJob>>(move queue, { move ch =>
                             std.sync.Channel.close_drain<StreamConnJob>(move ch, { move j => release_stream_conn_job(move j) })
                         })
@@ -754,15 +917,21 @@ priv fn run_stream_worker_pool(
                             if is_shutdown(wsd) {
                                 break
                             }
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(idle_atom, { a =>
+                                let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                            })
                             let got: Result<StreamConnJob, std.sync.RecvTimeoutError> =
                                 std.sync.Shared.with<std.sync.Channel<StreamConnJob>, Result<StreamConnJob, std.sync.RecvTimeoutError>>(
                                     queue,
                                     { ch => ch.recv_timeout(20_000_000u64) },
                                 )
+                            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(idle_atom, { a =>
+                                let _ = a.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+                            })
                             match move got {
                                 .Ok(job) => {
                                     if serve_connection_turn(
-                                        wh, wmeta, wr, router, move job, tier, split_tiers, queue, wcs, wmax,
+                                        wh, wmeta, wr, router, move job, mut linger_poller, tier, split_tiers, queue, idle_atom, wcs, wmax,
                                     ) is .Some(conn) {
                                         return_conn_to_reactor(wret, wwaker, move conn)
                                     }

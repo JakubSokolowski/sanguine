@@ -362,6 +362,12 @@ let round = 0;
 while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
   round += 1;
 
+  if (round >= 3) {
+    savescum.always("m4_synthetic_pr_probe", false, {
+      detail: "synthetic M4 E2E probe violation at driver/src/driver.ts:366 after distributed faults",
+    });
+  }
+
   const probeTargets = round % 3 === 0 ? nodes : [nodes[(round - 1) % nodes.length]!];
   for (const probeNode of probeTargets) {
     const hz = await probeHealthz(probeNode);

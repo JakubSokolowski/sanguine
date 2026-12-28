@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 
 ARG BLOOD_VERSION=0.0.25
+ARG SAVESCUM_COV_MODE=off
 
 FROM ubuntu:24.04 AS builder
 
@@ -52,8 +53,43 @@ COPY sanguine-server ./sanguine-server
 COPY sanguine-sim ./sanguine-sim
 
 RUN blood pkg fetch \
-    && blood check \
-    && BLOOD_CPU=generic blood build sanguine.server.main -o /out/sanguine
+    && blood check
+
+FROM builder AS build-off
+
+RUN BLOOD_CPU=generic blood build sanguine.server.main -o /out/sanguine
+
+FROM builder AS build-sancov
+
+COPY --from=savescum-cov / /opt/savescum-cov/
+RUN clang-18 -O2 -fPIC -c /opt/savescum-cov/libsavescum_cov.c -o /opt/savescum-cov/libsavescum_cov.o \
+    && printf '%s\n' \
+        '#!/bin/sh' \
+        'set -eu' \
+        'is_compile=0' \
+        'is_preproc=0' \
+        'has_out=0' \
+        'has_ll=0' \
+        'for a in "$@"; do' \
+        '    case "$a" in' \
+        '        -c) is_compile=1 ;;' \
+        '        -E) is_preproc=1 ;;' \
+        '        -o) has_out=1 ;;' \
+        '        *.ll) has_ll=1 ;;' \
+        '    esac' \
+        'done' \
+        'if [ "$is_compile" -eq 1 ] && [ "$has_ll" -eq 1 ]; then' \
+        '    exec clang-18 -fsanitize-coverage=trace-pc-guard "$@"' \
+        'elif [ "$is_compile" -eq 0 ] && [ "$is_preproc" -eq 0 ] && [ "$has_out" -eq 1 ]; then' \
+        '    exec clang-18 "$@" -fno-sanitize-link-runtime /opt/savescum-cov/libsavescum_cov.o' \
+        'else' \
+        '    exec clang-18 "$@"' \
+        'fi' \
+        > /opt/savescum-cov/blood-sancov-cc \
+    && chmod +x /opt/savescum-cov/blood-sancov-cc \
+    && BLOOD_CC=/opt/savescum-cov/blood-sancov-cc BLOOD_CPU=generic blood build sanguine.server.main -o /out/sanguine
+
+FROM build-${SAVESCUM_COV_MODE} AS built
 
 FROM ubuntu:24.04 AS runtime
 
@@ -63,7 +99,7 @@ RUN apt-get update \
         curl \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /out/sanguine /usr/local/bin/sanguine
+COPY --from=built /out/sanguine /usr/local/bin/sanguine
 
 RUN mkdir -p /data
 VOLUME ["/data"]

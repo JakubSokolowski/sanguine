@@ -6,7 +6,11 @@ priv const MAGIC_WAL_REC: u32 = 0x53524543u32
 
 priv const WAL_REC_TRUNCATE: u8 = 2u8
 priv const WAL_REC_APPEND_V2: u8 = 3u8
+priv const WAL_REC_PAD: u8 = 4u8
+priv const WAL_REC_BATCH: u8 = 5u8
+priv const WAL_PAGE_BYTES: u64 = 4096u64
 priv const WAL_COMPACT_THRESHOLD: u64 = 8192u64
+priv const WAL_MAX_BYTES: u64 = 16_777_216u64 // 16 MiB cap before compacting page-aligned WAL
 
 priv fn hard_state_path(raft_dir: str) -> str {
     std.path.join(raft_dir, "hard_state.bin")
@@ -143,15 +147,94 @@ priv fn push_wal_record(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
     out.push_u64_le(crc)
 }
 
-priv fn push_wal_append(mut out: std.bytes.Bytes, entry: sanguine.raft.LogEntry) {
-    let body: Vec<u8> = sanguine.raft.encode_log_entry(entry)
-    push_wal_record(mut out, WAL_REC_APPEND_V2, body.view_of())
+// Appends a CRC-covered `WAL_REC_PAD` record so `base_offset + out.len()` lands on an exact
+// 4 KiB page boundary. Every `wal.bin` write therefore starts and ends on a 4 KiB boundary,
+// preventing Linux buffered I/O partial-page Read-Modify-Write from reading (and re-persisting
+// bit-flipped bytes from) previously-committed pages under read-path bitrot.
+priv fn push_wal_pad_to_page(mut out: std.bytes.Bytes, base_offset: u64) {
+    let total: u64 = base_offset + out.len()
+    let rem: u64 = total % WAL_PAGE_BYTES
+    if rem == 0u64 {
+        return
+    }
+    let need: u64 = WAL_PAGE_BYTES - rem
+    let pad_total: u64 = if need < 17u64 { need + WAL_PAGE_BYTES } else { need }
+    let body_len: u64 = pad_total - 17u64
+    let start: u64 = out.len()
+    out.push_u32_le(MAGIC_WAL_REC)
+    out.push_byte(WAL_REC_PAD)
+    out.push_u32_le(body_len.to_u32())
+    if body_len > 0u64 {
+        out.resize(out.len() + body_len, 0u8)
+    }
+    let crc: u64 = std.hash.fnv1a(out.view_range(start + 4u64, out.len()))
+    out.push_u64_le(crc)
 }
 
-priv fn push_wal_truncate(mut out: std.bytes.Bytes, new_len: u64) {
-    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
-    body.push_u64_le(new_len)
-    push_wal_record(mut out, WAL_REC_TRUNCATE, body.view_of())
+// Encodes a complete 4 KiB WAL header page (`SEGMENT_HDR_LEN` header + `WAL_REC_PAD`).
+priv fn encode_wal_header_page(checkpoint_seq: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_PAGE_BYTES)
+    out.push_bytes(encode_segment_header(MAGIC_WAL_HDR, checkpoint_seq).view_of())
+    push_wal_pad_to_page(mut out, 0u64)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Encodes one atomic flush batch (`truncate_to` optional + `entries`) as a single `WAL_REC_BATCH`
+// frame with no inner `MAGIC_WAL_REC` markers. Because Raft never overlaps flush `N+1` with flush
+// `N`, even a power-loss reordered multi-page write of flush `N+1` never produces a valid `SREC`
+// record after its start and therefore always classifies cleanly as a torn tail.
+priv fn push_wal_batch_frame(
+    mut out: std.bytes.Bytes,
+    truncate_to: Option<u64>,
+    entries: [sanguine.raft.LogEntry],
+) -> u64 {
+    let op_count: u64 = (if truncate_to.is_some() { 1u64 } else { 0u64 }) + entries.len()
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + entries.len() * 64u64)
+    body.push_u32_le(op_count.to_u32())
+    if truncate_to is .Some(new_len) {
+        body.push_byte(WAL_REC_TRUNCATE)
+        body.push_u32_le(8u32)
+        body.push_u64_le(new_len)
+    }
+    for e in entries {
+        let enc: Vec<u8> = sanguine.raft.encode_log_entry(e)
+        body.push_byte(WAL_REC_APPEND_V2)
+        body.push_u32_le(enc.len().to_u32())
+        body.push_bytes(enc.view_of())
+    }
+    push_wal_record(mut out, WAL_REC_BATCH, body.view_of())
+    op_count
+}
+
+priv fn is_wal_data_record_kind(kind: u8) -> bool {
+    kind == WAL_REC_TRUNCATE || kind == WAL_REC_APPEND_V2 || kind == WAL_REC_BATCH
+}
+
+// Trims ONLY a confirmed unacknowledged torn tail (`valid_end >= SEGMENT_HDR_LEN`) and re-pads
+// the surviving valid prefix to a 4 KiB boundary. Never wipes or reinitializes a corrupt header.
+priv fn repair_torn_wal_tail(
+    path: str,
+    raw: [u8],
+    valid_end: u64,
+    policy: TruncationPolicy,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    if valid_end < SEGMENT_HDR_LEN || valid_end > raw.len() {
+        fail .CorruptLog
+    }
+    match policy {
+        .Never => fail .CorruptLog,
+        .KeepAtLeast(floor) => {
+            if valid_end < floor {
+                fail .CorruptLog
+            }
+        },
+        .BootConfirmed => {},
+    }
+    let repaired: std.bytes.Bytes = std.bytes.Bytes.with_capacity(valid_end + WAL_PAGE_BYTES)
+    repaired.push_bytes(raw[0u64..valid_end])
+    push_wal_pad_to_page(mut repaired, 0u64)
+    write_durable_stable(path, repaired.view_of())?
+    repaired.len()
 }
 
 @derive(Copy, Eq)
@@ -172,13 +255,16 @@ priv fn has_valid_wal_record_after(raw: [u8], from_pos: u64) -> bool {
     let i: u64 = from_pos + 1u64
     while i <= limit {
         if std.bytes.load_u32_le(raw, i) == MAGIC_WAL_REC {
-            let blen: u64 = std.bytes.load_u32_le(raw, i + 5u64).to_u64()
-            let rec_end: u64 = i + 9u64 + blen + 8u64
-            if rec_end <= raw.len() {
-                let chk_slice: [u8] = raw[i + 4u64..i + 9u64 + blen]
-                let want_crc: u64 = std.bytes.load_u64_le(raw, i + 9u64 + blen)
-                if want_crc == std.hash.fnv1a(chk_slice) {
-                    return true
+            let kind: u8 = raw[i + 4u64]
+            if is_wal_data_record_kind(kind) {
+                let blen: u64 = std.bytes.load_u32_le(raw, i + 5u64).to_u64()
+                let rec_end: u64 = i + 9u64 + blen + 8u64
+                if rec_end <= raw.len() {
+                    let chk_slice: [u8] = raw[i + 4u64..i + 9u64 + blen]
+                    let want_crc: u64 = std.bytes.load_u64_le(raw, i + 9u64 + blen)
+                    if want_crc == std.hash.fnv1a(chk_slice) {
+                        return true
+                    }
                 }
             }
         }
@@ -245,6 +331,95 @@ priv fn replay_wal(
             return (records, classify_wal_record_corruption(raw, pos), pos)
         }
         let body: [u8] = raw[pos + 9u64..pos + 9u64 + blen]
+        if kind == WAL_REC_PAD {
+            pos = rec_end
+            continue
+        }
+        if kind == WAL_REC_BATCH {
+            if blen < 4u64 {
+                return (records, classify_wal_record_corruption(raw, pos), pos)
+            }
+            let op_count: u64 = std.bytes.load_u32_le(body, 0u64).to_u64()
+            if op_count == 0u64 {
+                return (records, classify_wal_record_corruption(raw, pos), pos)
+            }
+            let bpos: u64 = 4u64
+            let sim_last: u64 = base_index + log.len()
+            let batch_ops: Vec<(bool, u64, Option<sanguine.raft.LogEntry>)> = []
+            for _ in 0u64..op_count {
+                if bpos + 5u64 > blen {
+                    return (records, classify_wal_record_corruption(raw, pos), pos)
+                }
+                let okind: u8 = body[bpos]
+                let olen: u64 = std.bytes.load_u32_le(body, bpos + 1u64).to_u64()
+                bpos += 5u64
+                if bpos + olen > blen {
+                    return (records, classify_wal_record_corruption(raw, pos), pos)
+                }
+                let obody: [u8] = body[bpos..bpos + olen]
+                bpos += olen
+                if okind == WAL_REC_TRUNCATE {
+                    if olen != 8u64 {
+                        return (records, classify_wal_record_corruption(raw, pos), pos)
+                    }
+                    let new_last_idx: u64 = std.bytes.load_u64_le(obody, 0u64)
+                    if new_last_idx <= base_index {
+                        sim_last = base_index
+                    } else if new_last_idx < sim_last {
+                        sim_last = new_last_idx
+                    }
+                    batch_ops.push((true, new_last_idx, .None))
+                } else if okind == WAL_REC_APPEND_V2 {
+                    let entry_opt: Option<sanguine.raft.LogEntry> = try {
+                        .Some(sanguine.raft.decode_log_entry(obody)?)
+                    } catch {
+                        sanguine.raft.CodecError.Truncated => .None,
+                        sanguine.raft.CodecError.BadMagic => .None,
+                        sanguine.raft.CodecError.ChecksumMismatch => .None,
+                        sanguine.raft.CodecError.InvalidTag => .None,
+                    }
+                    let .Some(entry) = move entry_opt else {
+                        return (records, classify_wal_record_corruption(raw, pos), pos)
+                    }
+                    let e_idx: u64 = entry.index
+                    if e_idx <= base_index || e_idx > sim_last + 1u64 {
+                        return (records, classify_wal_record_corruption(raw, pos), pos)
+                    }
+                    sim_last = e_idx
+                    batch_ops.push((false, e_idx, .Some(move entry)))
+                } else {
+                    return (records, classify_wal_record_corruption(raw, pos), pos)
+                }
+            }
+            if bpos != blen {
+                return (records, classify_wal_record_corruption(raw, pos), pos)
+            }
+            for (is_trunc, val_idx, entry_opt) in move batch_ops {
+                if is_trunc {
+                    let cur_last: u64 = base_index + log.len()
+                    if val_idx <= base_index {
+                        log.clear()
+                    } else if val_idx < cur_last {
+                        let keep_len: u64 = val_idx - base_index
+                        let prefix: Vec<sanguine.raft.LogEntry> = log.slice(0u64, keep_len)
+                        log = move prefix
+                    }
+                } else if move entry_opt is .Some(entry) {
+                    let cur_last: u64 = base_index + log.len()
+                    if entry.index == cur_last + 1u64 {
+                        log.push(move entry)
+                    } else {
+                        let offset: u64 = entry.index - base_index - 1u64
+                        let prefix: Vec<sanguine.raft.LogEntry> = log.slice(0u64, offset)
+                        log = move prefix
+                        log.push(move entry)
+                    }
+                }
+            }
+            records += op_count
+            pos = rec_end
+            continue
+        }
         if kind == WAL_REC_APPEND_V2 {
             let entry_opt: Option<sanguine.raft.LogEntry> = try {
                 .Some(sanguine.raft.decode_log_entry(body)?)
@@ -686,47 +861,28 @@ pub fn Local.read_group_slot(
                 if !confirmed_persistent {
                     fail .CorruptLog
                 }
-                let (reinit, new_end): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), valid_end, MAGIC_WAL_HDR, checkpoint_seq, policy)?
+                synced_wal_len = repair_torn_wal_tail(wal_p, raw_wal.view_of(), valid_end, policy)?
                 wal_initialized = true
-                synced_wal_len = new_end
-                if reinit {
-                    wal_records = 0u64
-                }
             },
             .CorruptHeader => {
-                // When `policy` is not `.BootConfirmed` or reads disagreed, fail closed without
-                // mutating `wal.bin` so transient read-path bitrot heals without data loss.
-                if policy != .BootConfirmed || !confirmed_persistent {
-                    fail .CorruptLog
-                }
-                let (reinit, new_end): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), 0u64, MAGIC_WAL_HDR, checkpoint_seq, policy)?
-                wal_initialized = true
-                synced_wal_len = new_end
-                if reinit {
-                    wal_records = 0u64
-                }
+                // `wal.bin` is always created or replaced atomically via `write_durable_stable`,
+                // so a corrupt header is media corruption or read-path bitrot — never a torn tail.
+                // Always fail closed so a node can never wipe committed Raft entries and rejoin
+                // consensus as an amnesiac voter.
+                fail .CorruptLog
             },
             .CorruptRecordMidFile => {
-                if policy != .BootConfirmed || !confirmed_persistent {
-                    fail .CorruptLog
-                }
-                let (reinit, new_end): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), valid_end, MAGIC_WAL_HDR, checkpoint_seq, policy)?
-                wal_initialized = true
-                synced_wal_len = new_end
-                if reinit {
-                    wal_records = 0u64
-                }
+                // Valid CRC-verified data records exist after `valid_end`, so this is corruption
+                // inside already-persisted history — never an unacknowledged torn tail. Always
+                // fail closed instead of truncating committed Raft history.
+                fail .CorruptLog
             },
             .CorruptRecordAtTail => {
                 if !confirmed_persistent {
                     fail .CorruptLog
                 }
-                let (reinit, new_end): (bool, u64) = repair_torn_segment(wal_p, raw_wal.view_of(), valid_end, MAGIC_WAL_HDR, checkpoint_seq, policy)?
+                synced_wal_len = repair_torn_wal_tail(wal_p, raw_wal.view_of(), valid_end, policy)?
                 wal_initialized = true
-                synced_wal_len = new_end
-                if reinit {
-                    wal_records = 0u64
-                }
             },
         }
     }
@@ -781,14 +937,20 @@ priv fn Local.reseal_tracking_floor(
         s.save_hard_state(rec.hard_state)?
     }
     if s.wal_records == 0u64 {
+        if s.wal_initialized && s.synced_wal_len % WAL_PAGE_BYTES != 0u64 {
+            let hdr: Vec<u8> = encode_wal_header_page(s.checkpoint_seq)
+            if hdr.len() > floor {
+                floor = hdr.len()
+            }
+            write_durable_stable(wal_path(s.raft_dir), hdr.view_of())?
+            s.synced_wal_len = hdr.len()
+        }
         return
     }
-    let frames: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    frames.push_bytes(encode_segment_header(MAGIC_WAL_HDR, s.checkpoint_seq).view_of())
-    push_wal_truncate(mut frames, s.snapshot_index)
-    for e in rec.log {
-        push_wal_append(mut frames, e)
-    }
+    let frames: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_PAGE_BYTES * 2u64)
+    frames.push_bytes(encode_wal_header_page(s.checkpoint_seq).view_of())
+    let added_ops: u64 = push_wal_batch_frame(mut frames, .Some(s.snapshot_index), rec.log.view_of())
+    push_wal_pad_to_page(mut frames, 0u64)
     // Carry the new resealed WAL length forward BEFORE writing so an EIO after atomic rename
     // (or a later metadata-store reopen failure) never leaves the next retry applying a stale,
     // smaller floor against the longer resealed `wal.bin`.
@@ -796,7 +958,7 @@ priv fn Local.reseal_tracking_floor(
         floor = frames.len()
     }
     write_durable_stable(wal_path(s.raft_dir), frames.view_of())?
-    s.wal_records = 1u64 + rec.log.len()
+    s.wal_records = added_ops
     s.synced_wal_len = frames.len()
 }
 
@@ -897,7 +1059,7 @@ pub fn Local.compact_log_with_snapshot(
     write_durable_stable(checkpoint_slot_path(s.raft_dir, 2u8), ckpt_bytes.view_of())?
     write_durable_stable(checkpoint_slot_path(s.raft_dir, 1u8), ckpt_bytes.view_of())?
     write_durable_stable(checkpoint_path(s.raft_dir), ckpt_bytes.view_of())?
-    let hdr_bytes: Vec<u8> = encode_segment_header(MAGIC_WAL_HDR, next_seq)
+    let hdr_bytes: Vec<u8> = encode_wal_header_page(next_seq)
     write_durable_stable(wal_path(s.raft_dir), hdr_bytes.view_of())?
     let new_base: u64 = match snap_opt {
         .Some(sn) => sn.last_included_index,
@@ -907,7 +1069,7 @@ pub fn Local.compact_log_with_snapshot(
     s.wal_records = 0u64
     s.wal_initialized = true
     s.wal_dirty_after_error = false
-    s.synced_wal_len = SEGMENT_HDR_LEN
+    s.synced_wal_len = hdr_bytes.len()
     s.snapshot_index = new_base
     s.snapshot = snap_opt.clone()
     s.persisted_last_index = new_base + log.len()
@@ -943,7 +1105,11 @@ pub fn Local.persist_log_with_fd(
     log: Vec<sanguine.raft.LogEntry>,
     from_index: u64,
 ) needs { std.sys.Fs } fails { Error } {
-    if s.wal_dirty_after_error || s.wal_records >= WAL_COMPACT_THRESHOLD {
+    if s.wal_dirty_after_error
+        || s.wal_records >= WAL_COMPACT_THRESHOLD
+        || s.synced_wal_len >= WAL_MAX_BYTES
+        || (s.wal_initialized && s.synced_wal_len % WAL_PAGE_BYTES != 0u64)
+    {
         replace_opt_fd(mut wal_fd, .None)
         s.compact_log(log)?
         return
@@ -952,33 +1118,33 @@ pub fn Local.persist_log_with_fd(
     let wal_p: str = wal_path(s.raft_dir)
     if !s.wal_initialized {
         replace_opt_fd(mut wal_fd, .None)
-        let hdr: Vec<u8> = encode_segment_header(MAGIC_WAL_HDR, s.checkpoint_seq)
+        let hdr: Vec<u8> = encode_wal_header_page(s.checkpoint_seq)
         write_durable_stable(wal_p, hdr.view_of())?
         s.wal_initialized = true
-        s.synced_wal_len = SEGMENT_HDR_LEN
+        s.synced_wal_len = hdr.len()
     }
 
     let min_idx: u64 = s.snapshot_index + 1u64
     let start_idx: u64 = if from_index < min_idx { min_idx } else { from_index }
     let log_last_idx: u64 = s.snapshot_index + log.len()
-    let frames: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    let added_records: u64 = 0u64
-
-    if start_idx <= s.persisted_last_index {
-        push_wal_truncate(mut frames, start_idx - 1u64)
-        added_records += 1u64
+    let trunc_opt: Option<u64> = if start_idx <= s.persisted_last_index {
+        .Some(start_idx - 1u64)
+    } else {
+        .None
     }
-    let idx: u64 = start_idx
-    while idx <= log_last_idx {
-        let offset: u64 = idx - s.snapshot_index - 1u64
-        push_wal_append(mut frames, log[offset])
-        added_records += 1u64
-        idx += 1u64
+    let slice_start: u64 = if start_idx <= log_last_idx {
+        start_idx - s.snapshot_index - 1u64
+    } else {
+        log.len()
     }
-
-    if added_records == 0u64 {
+    let slice_entries: [sanguine.raft.LogEntry] = log.view_of()[slice_start..log.len()]
+    if trunc_opt.is_none() && slice_entries.len() == 0u64 {
         return
     }
+
+    let frames: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_PAGE_BYTES)
+    let added_records: u64 = push_wal_batch_frame(mut frames, trunc_opt, slice_entries)
+    push_wal_pad_to_page(mut frames, s.synced_wal_len)
 
     if wal_fd.is_none() {
         let opened: std.os.Fd = try {

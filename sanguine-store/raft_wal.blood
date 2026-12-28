@@ -4,6 +4,7 @@ priv const MAGIC_CKPT_V2: u32 = 0x53434b32u32
 priv const MAGIC_CKPT_V3: u32 = 0x53434b33u32
 priv const MAGIC_WAL_HDR: u32 = 0x5357414cu32
 priv const MAGIC_WAL_REC: u32 = 0x53524543u32
+priv const MAGIC_PACK_DUR_IDX: u32 = 0x53504449u32 // "SPDI" — per-group durable pack watermark
 
 priv const WAL_REC_TRUNCATE: u8 = 2u8
 priv const WAL_REC_APPEND_V2: u8 = 3u8
@@ -44,6 +45,57 @@ priv fn checkpoint_slot_path(raft_dir: str, slot: u8) -> str {
 
 priv fn wal_path(raft_dir: str) -> str {
     std.path.join(raft_dir, "wal.bin")
+}
+
+priv fn pack_durable_index_path(raft_dir: str) -> str {
+    std.path.join(raft_dir, "pack_durable_idx.bin")
+}
+
+// Loads the per-group contiguous durable pack watermark (`pack_durable_applied_index`).
+// Distinguished explicitly via `Loaded<u64>` so corrupt/unreadable files fail closed instead of
+// silently regressing to 0 or skipping recovery.
+pub fn Local.load_pack_durable_index(s: Local) -> Loaded<u64> needs { std.sys.Fs } {
+    let p: str = pack_durable_index_path(s.raft_dir)
+    let exists_res: Result<bool, Error> = try {
+        .Ok(std.sys.Fs.exists(p)?)
+    } catch {
+        err => .Err(.Io(err)),
+    }
+    let exists: bool = match exists_res {
+        .Ok(b) => b,
+        .Err(err) => return .Unreadable(err),
+    }
+    if !exists {
+        return .Absent
+    }
+    let raw_res: Result<Vec<u8>, Error> = try {
+        .Ok(std.sys.Fs.read(p)?)
+    } catch {
+        err => .Err(.Io(err)),
+    }
+    let raw: Vec<u8> = match move raw_res {
+        .Ok(r) => move r,
+        .Err(err) => return .Unreadable(err),
+    }
+    if raw.len() != 20u64 || std.bytes.load_u32_le(raw.view_of(), 0u64) != MAGIC_PACK_DUR_IDX {
+        return .Unreadable(.CorruptLog)
+    }
+    let want_crc: u64 = std.bytes.load_u64_le(raw.view_of(), 12u64)
+    if std.hash.xxh64(raw.view_of()[0u64..12u64], 0u64) != want_crc {
+        return .Unreadable(.CorruptLog)
+    }
+    .Present(std.bytes.load_u64_le(raw.view_of(), 4u64))
+}
+
+// Atomically persists the per-group contiguous durable pack watermark with `SyncMode.Stable`.
+// Callers MUST `SyncMode.Stable`-sync all ordered pack segments before advancing this watermark.
+pub fn Local.save_pack_durable_index(s: Local, idx: u64) needs { std.sys.Fs } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    buf.push_u32_le(MAGIC_PACK_DUR_IDX)
+    buf.push_u64_le(idx)
+    let crc: u64 = std.hash.xxh64(buf.view_of(), 0u64)
+    buf.push_u64_le(crc)
+    write_durable_stable(pack_durable_index_path(s.raft_dir), buf.view_of())?
 }
 
 priv fn decode_raft_log_or_corrupt(raw: [u8]) -> Vec<sanguine.raft.LogEntry> fails { Error } {
@@ -1266,6 +1318,50 @@ pub fn Local.save_snapshot_and_compact_with_fd(
 
 pub fn Local.compact_log(mut s: Local, log: Vec<sanguine.raft.LogEntry>) needs { std.sys.Fs } fails { Error } {
     s.compact_log_with_snapshot(s.snapshot.clone(), log)?
+}
+
+// H2: Rewrites ONLY `wal.bin` at the current `checkpoint_seq` (with `Truncate(snapshot_index)`
+// followed by `log` and a sealed page-aligned header), avoiding rewriting the three full metadata
+// snapshot checkpoint mirrors (`checkpoint.{bin,bak,bak2}`). Closes any caller-held WAL append FD
+// before atomically replacing `wal.bin` with `SyncMode.Stable`. Falls back to full compaction only
+// on the one-time legacy upgrade path where V3 checkpoint mirrors are not yet persisted.
+pub fn Local.rewrite_wal_only_with_fd(
+    mut s: Local,
+    mut wal_fd: Option<std.os.Fd>,
+    log: Vec<sanguine.raft.LogEntry>,
+) needs { std.sys.Fs } fails { Error } {
+    replace_opt_fd(mut wal_fd, .None)
+    if !s.ckpt_v3_persisted {
+        s.compact_log_with_snapshot(s.snapshot.clone(), log)?
+        return
+    }
+    s.wal_dirty_after_error = true
+    let body_pages: std.bytes.Bytes = std.bytes.Bytes.with_capacity(WAL_PAGE_BYTES)
+    let added_ops: u64 = push_wal_batch_frame(mut body_pages, .Some(s.snapshot_index), log.view_of())
+    push_wal_pad_to_page(mut body_pages, WAL_PAGE_BYTES)
+    let total_sealed_len: u64 = WAL_PAGE_BYTES + body_pages.len()
+    let frames: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_sealed_len)
+    frames.push_bytes(encode_wal_header_page_with_seal(s.checkpoint_seq, total_sealed_len).view_of())
+    frames.push_bytes(body_pages.view_of())
+    write_durable_stable(wal_path(s.raft_dir), frames.view_of())?
+    s.wal_records = added_ops
+    s.wal_initialized = true
+    s.wal_dirty_after_error = false
+    s.synced_wal_len = frames.len()
+    s.persisted_last_index = s.snapshot_index + log.len()
+}
+
+pub fn Local.rewrite_wal_only(
+    mut s: Local,
+    log: Vec<sanguine.raft.LogEntry>,
+) needs { std.sys.Fs } fails { Error } {
+    let no_fd: Option<std.os.Fd> = .None
+    defer {
+        if move no_fd is .Some(f) {
+            std.sys.Fs.close_quiet(move f)
+        }
+    }
+    s.rewrite_wal_only_with_fd(mut no_fd, log)?
 }
 
 pub fn Local.persist_log_with_fd(

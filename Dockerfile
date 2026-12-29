@@ -20,25 +20,30 @@ RUN apt-get update \
 ENV BLOOD_CC=clang-18
 ENV BLOOD_CPU=generic
 
-# Install pinned Blood toolchain with fail-closed SHA-256 verification.
+# Install pinned Blood toolchain with fail-closed in-repo SHA-256 verification.
 RUN set -eu; \
+    if [ "${BLOOD_VERSION}" != "0.0.26" ]; then \
+        echo "update pinned Blood SHA-256 digests in Dockerfile for ${BLOOD_VERSION}" >&2; \
+        exit 1; \
+    fi; \
     arch="$(uname -m)"; \
     case "$arch" in \
-        x86_64) host="linux-x86_64" ;; \
-        aarch64|arm64) host="linux-arm64" ;; \
+        x86_64) \
+            host="linux-x86_64"; \
+            expected_sha="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6" ;; \
+        aarch64|arm64) \
+            host="linux-arm64"; \
+            expected_sha="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870" ;; \
         *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
     esac; \
     archive="blood-${BLOOD_VERSION}-${host}.tar.gz"; \
     base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"; \
     mkdir -p /tmp/blood-dl /opt/blood; \
-    curl -fsSL "${base}/${archive}" -o "/tmp/blood-dl/${archive}"; \
-    curl -fsSL "${base}/SHA256SUMS.txt" -o /tmp/blood-dl/SHA256SUMS.txt; \
-    cd /tmp/blood-dl; \
-    grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256; \
-    sha256sum -c archive.sha256; \
-    tar -xzf "${archive}" -C /opt/blood; \
+    curl --retry 3 --retry-all-errors -fsSL "${base}/${archive}" -o "/tmp/blood-dl/${archive}"; \
+    printf '%s  %s\n' "${expected_sha}" "/tmp/blood-dl/${archive}" | sha256sum -c -; \
+    tar -xzf "/tmp/blood-dl/${archive}" -C /opt/blood; \
     rm -rf /tmp/blood-dl; \
-    /opt/blood/blood --version
+    /opt/blood/blood --version | grep -Fq "blood ${BLOOD_VERSION}"
 
 ENV PATH="/opt/blood:${PATH}"
 ENV BLOOD_TOOLCHAIN="${BLOOD_VERSION}"

@@ -1,6 +1,6 @@
 # Savescum Blood SUT SDK (`sdk/blood`)
 
-Native Blood (`0.0.25+`; upgrade Sanguine's pinned `0.0.19` toolchain when adopting) SUT assertion SDK implementing [Savescum Assertions v2](../../docs/sdk-wire-protocol.md), designed for Blood systems with a pure functional core (`caps: []`) and imperative server/runtime layer (such as **Sanguine**).
+Native Blood (`0.0.26`) SUT assertion SDK implementing [Savescum Assertions v2](../../docs/sdk-wire-protocol.md), designed for Blood systems with a pure functional core (`caps: []`) and imperative server/runtime layer (such as **Sanguine**).
 
 ## Capabilities & Boundary
 
@@ -34,5 +34,5 @@ Native Blood (`0.0.25+`; upgrade Sanguine's pinned `0.0.19` toolchain when adopt
 ## Running Tests
 
 ```bash
-cd sdk/blood && BLOOD_TOOLCHAIN=local blood test
+blood test libs/savescum
 ```

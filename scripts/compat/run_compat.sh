@@ -11,6 +11,9 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 SANGUINE_BIN="${SANGUINE_BIN:-/tmp/sanguine}"
 AK="${SANGUINE_ACCESS_KEY:-sanguine-dev}"
 SK="${SANGUINE_SECRET_KEY:-sanguine-dev-secret}"
+STRICT_COMPAT="${STRICT_COMPAT:-0}"
+RCLONE_IMAGE="${RCLONE_IMAGE:-rclone/rclone:1.69.1}"
+SKIPPED_COUNT=0
 RUN_ID="$(date +%s)-$$"
 
 # shellcheck source=../lib/cluster_3node.sh
@@ -43,8 +46,8 @@ if [[ -z "${SANGUINE_ENDPOINT:-}" ]]; then
   SANGUINE_ENDPOINTS="http://127.0.0.1:$PORT1,http://127.0.0.1:$PORT2,http://127.0.0.1:$PORT3"
 
   echo "==> Waiting for Raft leader election..."
-  if ! sanguine_cluster_wait_ready "$PORT1" 80; then
-    echo "ERROR: Sanguine cluster failed to elect a leader" >&2
+  if ! sanguine_cluster_wait_all_ready "$PORT1" "$PORT2" "$PORT3" 80; then
+    echo "ERROR: Sanguine cluster failed to reach healthy 3-node quorum" >&2
     sanguine_cluster_dump_logs "$TMPDIR_WORK"
     exit 1
   fi
@@ -355,6 +358,11 @@ PY
   echo "PASS: AWS CLI v2 compatibility suite"
 else
   echo "SKIP: aws CLI not installed"
+  SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+  if [[ "$STRICT_COMPAT" == "1" ]]; then
+    echo "ERROR: STRICT_COMPAT=1 requires aws CLI" >&2
+    exit 1
+  fi
 fi
 
 echo "==> [3/3] Running rclone compatibility suite..."
@@ -380,8 +388,13 @@ run_rclone() {
       RCLONE_CONFIG_SANG_CHUNK_SIZE=5M \
       rclone "$@"
   else
-    target_ep="${target_ep/127.0.0.1/host.docker.internal}"
-    target_ep="${target_ep/localhost/host.docker.internal}"
+    local net_flags=()
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      net_flags+=(--network host --user "$(id -u):$(id -g)")
+    else
+      target_ep="${target_ep/127.0.0.1/host.docker.internal}"
+      target_ep="${target_ep/localhost/host.docker.internal}"
+    fi
     local env_flags=(
       -e RCLONE_CONFIG_SANG_TYPE=s3
       -e RCLONE_CONFIG_SANG_PROVIDER=Other
@@ -394,7 +407,7 @@ run_rclone() {
       -e RCLONE_CONFIG_SANG_COPY_CUTOFF=5M
       -e RCLONE_CONFIG_SANG_CHUNK_SIZE=5M
     )
-    docker run --rm -v "$TMPDIR_WORK:/work" "${env_flags[@]}" rclone/rclone:latest "$@"
+    docker run --rm "${net_flags[@]}" -v "$TMPDIR_WORK:/work" "${env_flags[@]}" "$RCLONE_IMAGE" "$@"
   fi
 }
 
@@ -435,6 +448,15 @@ if [[ "$HAS_RCLONE" == "1" ]]; then
   echo "PASS: rclone compatibility suite"
 else
   echo "SKIP: neither rclone nor docker available"
+  SKIPPED_COUNT=$((SKIPPED_COUNT + 1))
+  if [[ "$STRICT_COMPAT" == "1" ]]; then
+    echo "ERROR: STRICT_COMPAT=1 requires rclone or docker" >&2
+    exit 1
+  fi
 fi
 
-echo "==> ALL REAL-WORLD S3 COMPATIBILITY SUITES PASSED!"
+if [[ "$SKIPPED_COUNT" -gt 0 ]]; then
+  echo "==> S3 COMPATIBILITY SUITES FINISHED WITH ${SKIPPED_COUNT} SKIPPED SUITE(S)"
+else
+  echo "==> ALL REAL-WORLD S3 COMPATIBILITY SUITES PASSED!"
+fi

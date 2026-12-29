@@ -12,6 +12,16 @@ if [ -z "$BLOOD_VERSION" ]; then
   exit 1
 fi
 
+verify_sha256() {
+  local expected="$1"
+  local file="$2"
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s  %s\n' "$expected" "$file" | sha256sum -c -
+  else
+    printf '%s  %s\n' "$expected" "$file" | shasum -a 256 -c -
+  fi
+}
+
 find_clang() {
   local candidate
   for candidate in clang-18 clang-19 clang-20 clang; do
@@ -23,24 +33,52 @@ find_clang() {
   return 1
 }
 
+os="$(uname -s)"
+arch="$(uname -m)"
+
 BLOOD_CC="$(find_clang || true)"
 if [ -z "$BLOOD_CC" ]; then
-  sudo apt-get update
-  sudo apt-get install -y --no-install-recommends --no-upgrade clang-18
-  BLOOD_CC="$(find_clang)"
+  if [ "$os" = "Linux" ]; then
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends --no-upgrade clang-18 lld-18
+    BLOOD_CC="$(find_clang)"
+  else
+    echo "ERROR: clang is required on ${os}:${arch}" >&2
+    exit 1
+  fi
 fi
 "$BLOOD_CC" --version
 
-if [ ! -x "$INSTALL_DIR/blood" ] || [ ! -s "$INSTALL_DIR/std-store/sysroot.k2" ]; then
-  arch="$(uname -m)"
-  case "$arch" in
-    x86_64) host="linux-x86_64" ;;
-    aarch64|arm64) host="linux-arm64" ;;
+installed_matches() {
+  [ -x "$INSTALL_DIR/blood" ] \
+    && [ -s "$INSTALL_DIR/std-store/sysroot.k2" ] \
+    && "$INSTALL_DIR/blood" --version 2>/dev/null | grep -Fq "blood ${BLOOD_VERSION}"
+}
+
+if ! installed_matches; then
+  case "${os}:${arch}" in
+    Linux:x86_64)
+      host="linux-x86_64"
+      pinned_sha256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+      ;;
+    Linux:aarch64|Linux:arm64)
+      host="linux-arm64"
+      pinned_sha256="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+      ;;
+    Darwin:arm64)
+      host="macos-arm64"
+      pinned_sha256="d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+      ;;
     *)
-      echo "ERROR: unsupported architecture: $arch" >&2
+      echo "ERROR: unsupported platform: ${os}:${arch}" >&2
       exit 1
       ;;
   esac
+
+  if [ "$BLOOD_VERSION" != "0.0.26" ]; then
+    echo "ERROR: update pinned Blood SHA-256 digests in scripts/ci/install_blood.sh for version ${BLOOD_VERSION}" >&2
+    exit 1
+  fi
 
   archive="blood-${BLOOD_VERSION}-${host}.tar.gz"
   base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
@@ -50,19 +88,17 @@ if [ ! -x "$INSTALL_DIR/blood" ] || [ ! -s "$INSTALL_DIR/std-store/sysroot.k2" ]
   }
   trap cleanup EXIT
 
-  curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
-  curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
-  (
-    cd "$tmp"
-    grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
-    sha256sum -c archive.sha256
-  )
+  curl --retry 3 --retry-all-errors -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+  verify_sha256 "$pinned_sha256" "${tmp}/${archive}"
 
   rm -rf "$INSTALL_DIR"
   mkdir -p "$INSTALL_DIR"
   tar -xzf "${tmp}/${archive}" -C "$INSTALL_DIR"
-  test -x "$INSTALL_DIR/blood"
-  test -s "$INSTALL_DIR/std-store/sysroot.k2"
+fi
+
+if ! installed_matches; then
+  echo "ERROR: Blood installation at $INSTALL_DIR does not match expected version ${BLOOD_VERSION}" >&2
+  exit 1
 fi
 
 if [ -n "${GITHUB_PATH:-}" ]; then

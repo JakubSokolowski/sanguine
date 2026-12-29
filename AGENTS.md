@@ -22,9 +22,8 @@ Apps (`apps/`):
 Commands:
 - `blood check`
 - `blood test`
-- `blood lint`
+- `blood lint libs/savescum && blood lint --dead libs/checksum libs/erasure libs/raft libs/protocol libs/engine libs/store libs/store/blob libs/store/raft libs/store/meta libs/store/recovery apps/server apps/sim apps/lint apps/bench`
 - `blood run sanguine.lint.main -- --check .`
-- `./scripts/ci/check_architecture.sh`
 - `BLOOD_CPU=generic blood build sanguine.server.main -o ./sanguine`
 
 Invariants (zero shortcuts):

@@ -176,8 +176,8 @@ scrape_configs:
 
 ### OpenTelemetry Trace Context Propagation
 
-Sanguine integrates Blood's `pkg/otel` W3C Trace Context propagation on every S3 and admin request:
-- Extracts incoming `traceparent` headers (`otel.parse_traceparent`), creating a child span context for the request (or minting a fresh trace/span ID when none is supplied).
+Sanguine integrates W3C Trace Context propagation via Blood's `std.log.SpanContext` on every S3 and admin request:
+- Extracts incoming `traceparent` headers (`std.log.SpanContext.parse_traceparent`), creating a child span context (`SpanContext.child`) for the request (or minting a fresh trace/span ID when none is supplied).
 - Echoes `traceparent` alongside `x-amz-request-id` in HTTP responses and forwards `traceparent` across follower-to-leader RPCs for end-to-end distributed trace correlation.
 - Operates without spawning background exporter threads so `SIGTERM` graceful shutdown remains deterministic under tight memory/PID cgroup limits.
 

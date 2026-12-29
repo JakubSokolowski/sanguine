@@ -133,10 +133,25 @@ static int connect_unix_sock(const char *path) {
     if (!path || !*path) {
         return -1;
     }
+#ifdef SOCK_CLOEXEC
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         return -1;
     }
+#else
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    int fd_flags = fcntl(fd, F_GETFD);
+    if (fd_flags >= 0) {
+        (void)fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    }
+#endif
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
     struct timeval tv;
     tv.tv_sec = g_sock_timeout_ms / 1000;
     tv.tv_usec = (g_sock_timeout_ms % 1000) * 1000;
@@ -199,7 +214,11 @@ int32_t savescum_wire_is_active(void) {
 static int send_all_sock(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
+#ifdef MSG_NOSIGNAL
         ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
+#else
+        ssize_t n = send(fd, buf + off, len - off, 0);
+#endif
         if (n < 0) {
             if (errno == EINTR) {
                 continue;

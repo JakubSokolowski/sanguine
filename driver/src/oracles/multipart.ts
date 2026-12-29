@@ -10,11 +10,10 @@ import {
   UploadPartCommand,
   UploadPartCopyCommand,
 } from "@aws-sdk/client-s3";
-import { createHash } from "node:crypto";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, LARGE_TIMEOUT_MS } from "../config";
 import { pickNode, pickThreeNodes } from "../cluster";
-import { compositeEtag, md5Etag, sha256Hex } from "../crypto";
+import { compositeEtag, md5Base64, md5Etag, sha256Hex } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers } from "../sigv4";
 
@@ -495,7 +494,7 @@ export async function doLargeEcUpcChaos(): Promise<void> {
 
   const badMd5Path = `/${DATA_BUCKET}/adv-badmd5.txt`;
   const badMd5Body = Buffer.from("actual-body-bytes", "utf8");
-  const wrongMd5B64 = createHash("md5").update("different-bytes", "utf8").digest("base64");
+  const wrongMd5B64 = md5Base64("different-bytes");
   const md5Hdrs = {
     ...buildSigV4Headers({
       method: "PUT",

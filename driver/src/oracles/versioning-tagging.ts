@@ -1,5 +1,4 @@
 import {
-  CreateBucketCommand,
   DeleteBucketCommand,
   CreateMultipartUploadCommand,
   CompleteMultipartUploadCommand,
@@ -17,7 +16,7 @@ import {
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, SUSPENDED_BUCKET, VERSIONED_BUCKET } from "../config";
-import { pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
+import { ensureBucketCreated, pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf } from "../http-raw";
 import { buildPayload } from "../payload";
 
@@ -30,15 +29,7 @@ let suspBucketReady = false;
 
 async function ensureVersionedBucket(node: NodeTarget): Promise<boolean> {
   if (verBucketReady) return true;
-  try {
-    await node.client.send(new CreateBucketCommand({ Bucket: VERSIONED_BUCKET }), {
-      abortSignal: abortSignal(),
-    });
-  } catch (err) {
-    const st = httpStatusOf(err);
-    assertAllowedHttpStatus("CreateBucket(ver)", node, st, err);
-    if (st !== 409) return false;
-  }
+  if (!(await ensureBucketCreated(node, VERSIONED_BUCKET, "ver"))) return false;
   try {
     await node.client.send(
       new PutBucketVersioningCommand({
@@ -599,15 +590,7 @@ export async function doVersioningCopyMetaStorm(): Promise<void> {
 
 async function ensureSuspendedBucket(node: NodeTarget): Promise<boolean> {
   if (suspBucketReady) return true;
-  try {
-    await node.client.send(new CreateBucketCommand({ Bucket: SUSPENDED_BUCKET }), {
-      abortSignal: abortSignal(),
-    });
-  } catch (err) {
-    const st = httpStatusOf(err);
-    assertAllowedHttpStatus("CreateBucket(susp)", node, st, err);
-    if (st !== 409) return false;
-  }
+  if (!(await ensureBucketCreated(node, SUSPENDED_BUCKET, "susp"))) return false;
   suspBucketReady = true;
   return true;
 }

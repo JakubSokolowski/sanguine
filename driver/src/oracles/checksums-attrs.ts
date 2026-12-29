@@ -13,11 +13,11 @@ import { pickThreeNodes } from "../cluster";
 import {
   compositeSha256Base64,
   crc32cBase64,
+  hmacSha256Hex,
   sha256Base64,
   sha256Hex,
 } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
-import { createHmac } from "node:crypto";
 import { deriveSigningKey, formatAmzDate, sigv4Encode } from "../sigv4";
 
 let ckSeq = 0;
@@ -142,14 +142,14 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
   const canonReq = `PUT\n${sigv4Encode(trailerPath, false)}\n\n${canonHdrs}\n${signedHdrs}\n${modeHdr}`;
   const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonReq)}`;
   const kSigning = deriveSigningKey(SECRET_KEY, dateStamp);
-  const seedSig = createHmac("sha256", kSigning).update(sts, "utf8").digest("hex");
+  const seedSig = hmacSha256Hex(kSigning, sts);
   const emptyHash = sha256Hex(Buffer.alloc(0));
   const c1Sts = `AWS4-HMAC-SHA256-PAYLOAD\n${amzDate}\n${scope}\n${seedSig}\n${emptyHash}\n${sha256Hex(payload)}`;
-  const c1Sig = createHmac("sha256", kSigning).update(c1Sts, "utf8").digest("hex");
+  const c1Sig = hmacSha256Hex(kSigning, c1Sts);
   const c0Sts = `AWS4-HMAC-SHA256-PAYLOAD\n${amzDate}\n${scope}\n${c1Sig}\n${emptyHash}\n${emptyHash}`;
-  const c0Sig = createHmac("sha256", kSigning).update(c0Sts, "utf8").digest("hex");
+  const c0Sig = hmacSha256Hex(kSigning, c0Sts);
   const trSts = `AWS4-HMAC-SHA256-TRAILER\n${amzDate}\n${scope}\n${c0Sig}\n${sha256Hex(`x-amz-checksum-crc32c:${wantCrc32c}\n`)}`;
-  const trSig = createHmac("sha256", kSigning).update(trSts, "utf8").digest("hex");
+  const trSig = hmacSha256Hex(kSigning, trSts);
   const wireBody = Buffer.concat([
     Buffer.from(`${payload.length.toString(16)};chunk-signature=${c1Sig}\r\n`, "utf8"),
     payload,

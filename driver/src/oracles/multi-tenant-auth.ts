@@ -1,44 +1,9 @@
 import * as savescum from "@savescum/sdk";
-import { pickNode, type NodeTarget } from "../cluster";
-import { rawHttpRequest } from "../http-raw";
-import { buildSigV4Headers } from "../sigv4";
+import { pickNode } from "../cluster";
+import { rawHttpRequest, signedRawRequest } from "../http-raw";
 
 const AUTH_POLICY_BUCKET = "sanguine-auth-policy";
 let authPolicySeq = 0;
-
-async function signedReq(opts: {
-  node: NodeTarget;
-  method: string;
-  path: string;
-  query?: string;
-  body?: Buffer;
-  accessKey?: string;
-  secretKey?: string;
-  sessionToken?: string;
-  extraHeaders?: Record<string, string>;
-}) {
-  const hdrs = buildSigV4Headers({
-    method: opts.method,
-    path: opts.path,
-    query: opts.query,
-    hostHeader: opts.node.hostHeader,
-    body: opts.body,
-    date: new Date(),
-    accessKey: opts.accessKey,
-    secretKey: opts.secretKey,
-    sessionToken: opts.sessionToken,
-    extraHeaders: opts.extraHeaders,
-  });
-  const target = opts.query ? `${opts.path}?${opts.query}` : opts.path;
-  return rawHttpRequest({
-    host: opts.node.host,
-    port: opts.node.port,
-    method: opts.method,
-    target,
-    headers: hdrs,
-    body: opts.body,
-  });
-}
 
 export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
   authPolicySeq += 1;
@@ -46,7 +11,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
   const n2 = pickNode(n1.index);
 
   // Ensure auth-policy bucket exists.
-  const mk = await signedReq({ node: n1, method: "PUT", path: `/${AUTH_POLICY_BUCKET}` });
+  const mk = await signedRawRequest({ node: n1, method: "PUT", path: `/${AUTH_POLICY_BUCKET}` });
   if (mk === null || (mk.status !== 200 && mk.status !== 409)) {
     return;
   }
@@ -56,7 +21,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     `<Tagging><TagSet><Tag><Key>round</Key><Value>r${authPolicySeq}</Value></Tag></TagSet></Tagging>`,
     "utf8"
   );
-  const putTag = await signedReq({
+  const putTag = await signedRawRequest({
     node: n1,
     method: "PUT",
     path: `/${AUTH_POLICY_BUCKET}`,
@@ -64,7 +29,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     body: tagXml,
   });
   if (putTag !== null && putTag.status === 204) {
-    const getTag = await signedReq({
+    const getTag = await signedRawRequest({
       node: n2,
       method: "GET",
       path: `/${AUTH_POLICY_BUCKET}`,
@@ -84,13 +49,13 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
   const pubKey = `pub/item-${authPolicySeq}.txt`;
   const deniedKey = `pub/denied.txt`;
   const pubBody = Buffer.from(`public-data-${authPolicySeq}`, "utf8");
-  const putPub = await signedReq({
+  const putPub = await signedRawRequest({
     node: n1,
     method: "PUT",
     path: `/${AUTH_POLICY_BUCKET}/${pubKey}`,
     body: pubBody,
   });
-  const putDenied = await signedReq({
+  const putDenied = await signedRawRequest({
     node: n1,
     method: "PUT",
     path: `/${AUTH_POLICY_BUCKET}/${deniedKey}`,
@@ -122,7 +87,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     }),
     "utf8"
   );
-  const putPol = await signedReq({
+  const putPol = await signedRawRequest({
     node: n1,
     method: "PUT",
     path: `/${AUTH_POLICY_BUCKET}`,
@@ -179,7 +144,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     }),
     "utf8"
   );
-  const cRes = await signedReq({
+  const cRes = await signedRawRequest({
     node: n1,
     method: "POST",
     path: "/_admin/credentials",
@@ -190,7 +155,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
   }
 
   // Scoped key can write inside its prefix via n2 with session token.
-  const okPut = await signedReq({
+  const okPut = await signedRawRequest({
     node: n2,
     method: "PUT",
     path: `/${AUTH_POLICY_BUCKET}/t-${authPolicySeq}/ok.txt`,
@@ -204,7 +169,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
   }
 
   // Scoped key MUST be denied outside its prefix.
-  const escPut = await signedReq({
+  const escPut = await signedRawRequest({
     node: n2,
     method: "PUT",
     path: `/${AUTH_POLICY_BUCKET}/other/escape.txt`,
@@ -231,14 +196,14 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     }),
     "utf8"
   );
-  const rRes = await signedReq({
+  const rRes = await signedRawRequest({
     node: n1,
     method: "POST",
     path: "/_admin/credentials",
     body: rotBody,
   });
   if (rRes !== null && rRes.status === 200) {
-    const oldGet = await signedReq({
+    const oldGet = await signedRawRequest({
       node: n2,
       method: "GET",
       path: `/${AUTH_POLICY_BUCKET}/t-${authPolicySeq}/ok.txt`,
@@ -254,7 +219,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
       });
       if (ok) savescum.reachable("s3_auth_rotated_old_secret_403");
     }
-    const newGet = await signedReq({
+    const newGet = await signedRawRequest({
       node: n2,
       method: "GET",
       path: `/${AUTH_POLICY_BUCKET}/t-${authPolicySeq}/ok.txt`,
@@ -268,7 +233,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
   }
 
   // Revoke key cleanly so credentials map stays bounded across long soaks.
-  const delRes = await signedReq({
+  const delRes = await signedRawRequest({
     node: n1,
     method: "DELETE",
     path: `/_admin/credentials/${ak}`,
@@ -278,7 +243,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
   }
 
   // 4. Bucket ACL check (?acl).
-  const aclGet = await signedReq({
+  const aclGet = await signedRawRequest({
     node: n2,
     method: "GET",
     path: `/${AUTH_POLICY_BUCKET}`,

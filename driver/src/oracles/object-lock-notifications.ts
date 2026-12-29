@@ -1,7 +1,6 @@
 import * as savescum from "@savescum/sdk";
-import { pickNode, type NodeTarget } from "../cluster";
-import { rawHttpRequest } from "../http-raw";
-import { buildSigV4Headers } from "../sigv4";
+import { pickNode } from "../cluster";
+import { signedRawRequest } from "../http-raw";
 
 const WORM_BUCKET = "sanguine-worm-lock";
 const NOTIF_BUCKET = "sanguine-notif-events";
@@ -58,41 +57,13 @@ function ensureWebhookServer(): number {
   return webhookPort;
 }
 
-async function signedReq(opts: {
-  node: NodeTarget;
-  method: string;
-  path: string;
-  query?: string;
-  body?: Buffer;
-  extraHeaders?: Record<string, string>;
-}) {
-  const hdrs = buildSigV4Headers({
-    method: opts.method,
-    path: opts.path,
-    query: opts.query,
-    hostHeader: opts.node.hostHeader,
-    body: opts.body,
-    date: new Date(),
-    extraHeaders: opts.extraHeaders,
-  });
-  const target = opts.query ? `${opts.path}?${opts.query}` : opts.path;
-  return rawHttpRequest({
-    host: opts.node.host,
-    port: opts.node.port,
-    method: opts.method,
-    target,
-    headers: hdrs,
-    body: opts.body,
-  });
-}
-
 export async function doObjectLockWormCheck(): Promise<void> {
   wormSeq += 1;
   const n1 = pickNode();
   const n2 = pickNode(n1.index);
 
   // 1. Ensure Object Lock bucket exists (with x-amz-bucket-object-lock-enabled: true).
-  const mk = await signedReq({
+  const mk = await signedRawRequest({
     node: n1,
     method: "PUT",
     path: `/${WORM_BUCKET}`,
@@ -107,7 +78,7 @@ export async function doObjectLockWormCheck(): Promise<void> {
     `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>`,
     "utf8"
   );
-  const suspRes = await signedReq({
+  const suspRes = await signedRawRequest({
     node: n2,
     method: "PUT",
     path: `/${WORM_BUCKET}`,
@@ -127,7 +98,7 @@ export async function doObjectLockWormCheck(): Promise<void> {
   const futureDate = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
   const compKey = `worm/comp-${wormSeq}.txt`;
   const compBody = Buffer.from(`worm-immutable-payload-${wormSeq}`, "utf8");
-  const putComp = await signedReq({
+  const putComp = await signedRawRequest({
     node: n1,
     method: "PUT",
     path: `/${WORM_BUCKET}/${compKey}`,
@@ -142,7 +113,7 @@ export async function doObjectLockWormCheck(): Promise<void> {
     const vid = putComp.headers["x-amz-version-id"];
     if (vid) {
       // Permanent delete WITH bypass-governance MUST be rejected with 403 AccessDenied.
-      const delComp = await signedReq({
+      const delComp = await signedRawRequest({
         node: n2,
         method: "DELETE",
         path: `/${WORM_BUCKET}/${compKey}`,
@@ -161,7 +132,7 @@ export async function doObjectLockWormCheck(): Promise<void> {
       }
 
       // Locked version MUST still be readable by versionId on another node.
-      const getComp = await signedReq({
+      const getComp = await signedRawRequest({
         node: n2,
         method: "GET",
         path: `/${WORM_BUCKET}/${compKey}`,
@@ -185,7 +156,7 @@ export async function doObjectLockWormCheck(): Promise<void> {
 
   // 4. GOVERNANCE lock: blocked without bypass, allowed with bypass.
   const govKey = `worm/gov-${wormSeq}.txt`;
-  const putGov = await signedReq({
+  const putGov = await signedRawRequest({
     node: n1,
     method: "PUT",
     path: `/${WORM_BUCKET}/${govKey}`,
@@ -198,7 +169,7 @@ export async function doObjectLockWormCheck(): Promise<void> {
   if (putGov !== null && putGov.status === 200) {
     const gvid = putGov.headers["x-amz-version-id"];
     if (gvid) {
-      const delNoBypass = await signedReq({
+      const delNoBypass = await signedRawRequest({
         node: n2,
         method: "DELETE",
         path: `/${WORM_BUCKET}/${govKey}`,
@@ -211,7 +182,7 @@ export async function doObjectLockWormCheck(): Promise<void> {
           status: delNoBypass.status,
         });
       }
-      const delWithBypass = await signedReq({
+      const delWithBypass = await signedRawRequest({
         node: n1,
         method: "DELETE",
         path: `/${WORM_BUCKET}/${govKey}`,
@@ -234,7 +205,7 @@ export async function doBucketNotificationCheck(): Promise<void> {
     return;
   }
 
-  const mk = await signedReq({ node: n1, method: "PUT", path: `/${NOTIF_BUCKET}` });
+  const mk = await signedRawRequest({ node: n1, method: "PUT", path: `/${NOTIF_BUCKET}` });
   if (mk === null || (mk.status !== 200 && mk.status !== 409)) {
     return;
   }
@@ -250,7 +221,7 @@ export async function doBucketNotificationCheck(): Promise<void> {
     "utf8"
   );
 
-  const putCfg = await signedReq({
+  const putCfg = await signedRawRequest({
     node: n1,
     method: "PUT",
     path: `/${NOTIF_BUCKET}`,
@@ -261,7 +232,7 @@ export async function doBucketNotificationCheck(): Promise<void> {
     return;
   }
 
-  const getCfg = await signedReq({
+  const getCfg = await signedRawRequest({
     node: n2,
     method: "GET",
     path: `/${NOTIF_BUCKET}`,
@@ -275,7 +246,7 @@ export async function doBucketNotificationCheck(): Promise<void> {
   }
 
   const key = `events/item-${wormSeq}.json`;
-  const putObj = await signedReq({
+  const putObj = await signedRawRequest({
     node: n2,
     method: "PUT",
     path: `/${NOTIF_BUCKET}/${key}`,

@@ -17,7 +17,7 @@ import { buildPayload, verifyPayloadFraming } from "../payload";
 
 let casSeq = 0;
 let casC16Seq = 0;
-let concStormSeq = 0;
+let concurrentLinearizabilitySeq = 0;
 let selfCopySeq = 0;
 
 export async function doConditionalCasRace(): Promise<void> {
@@ -169,11 +169,11 @@ interface LinReadEvent {
   observedEtag: string | null;
 }
 
-export async function doConcurrentLinStorm(): Promise<void> {
-  concStormSeq += 1;
-  const key = `adv-lin/hot-${concStormSeq}.dat`;
+export async function checkConcurrentLinearizability(): Promise<void> {
+  concurrentLinearizabilitySeq += 1;
+  const key = `adv-lin/hot-${concurrentLinearizabilitySeq}.dat`;
   const pool = activeNodes();
-  const baseSeq = concStormSeq * 100;
+  const baseSeq = concurrentLinearizabilitySeq * 100;
 
   // Phase 1: Seed initial committed value v1 on a random node so we have a known baseline.
   // Use monotonic `Bun.nanoseconds()` (CLOCK_MONOTONIC) so system `clock_jump` / `clock_skew`

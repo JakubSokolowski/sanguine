@@ -52,6 +52,7 @@ COPY sanguine-raft ./sanguine-raft
 COPY sanguine-store ./sanguine-store
 COPY sanguine-server ./sanguine-server
 COPY sanguine-sim ./sanguine-sim
+COPY sanguine-lint ./sanguine-lint
 
 RUN blood pkg fetch \
     && blood check

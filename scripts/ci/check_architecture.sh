@@ -22,6 +22,13 @@ if [[ -z "$ver_file" || "$ver_file" != "$ver_ws" || "$ver_file" != "$ver_docker"
   err "Blood version drift: .blood-version='$ver_file' workspace.blood='$ver_ws' Dockerfile='$ver_docker'"
 fi
 
+# 1b. Every workspace member in workspace.blood must be copied into Dockerfile.
+while IFS= read -r member; do
+  if ! grep -qE "^COPY[[:space:]]+${member}[[:space:]]+\\./${member}$" Dockerfile; then
+    err "Workspace member '${member}' in workspace.blood is missing 'COPY ${member} ./${member}' in Dockerfile"
+  fi
+done < <(sed -n '/members:[[:space:]]*\[/,/\]/p' workspace.blood | sed -nE 's/^[[:space:]]*"([^"]+)".*/\1/p')
+
 # 2. Driver raw-TCP HTTP & crypto boundaries:
 #    - Zero outbound fetch() calls in driver/src/ (Bun 1.2.9 TCP RST auto-retry bug; Bun.serve's `async fetch(` is allowed).
 #    - Zero direct node:crypto imports outside driver/src/crypto.ts.
@@ -48,15 +55,15 @@ $hits"
   fi
 fi
 
-# 4. All wire-decode Vec.with_capacity<...> allocations in codecs must use bin_capacity/reader_capacity.
+# 4. All wire-decode Vec.with_capacity<...> allocations in codecs must use bounded_capacity/reader_capacity.
 codec_files=(
-  sanguine-core/bin_codec.blood
+  sanguine-core/binary_codec.blood
   sanguine-core/command_codec.blood
   sanguine-core/snapshot_codec.blood
   sanguine-core/shard_rpc.blood
   sanguine-raft/codec.blood
 )
-if hits="$(grep -n 'Vec\.with_capacity<' "${codec_files[@]}" | grep -vE '(bin_capacity|reader_capacity)\(' || true)"; [[ -n "$hits" ]]; then
+if hits="$(grep -n 'Vec\.with_capacity<' "${codec_files[@]}" | grep -vE '(bounded_capacity|reader_capacity)\(' || true)"; [[ -n "$hits" ]]; then
   err "Unguarded Vec.with_capacity<...> in wire-decode codec:
 $hits"
 fi

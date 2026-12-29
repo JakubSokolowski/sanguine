@@ -67,7 +67,7 @@ function validateShardCoverage(shards: ShardEntryJson[]): boolean {
   return true;
 }
 
-export async function doShardSplitAndTransferChaos(node: NodeTarget): Promise<void> {
+export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void> {
   // 1. Inspect GET /_admin/cluster/shards (SigV4 authenticated).
   const getHdrs = buildSigV4Headers({
     method: "GET",

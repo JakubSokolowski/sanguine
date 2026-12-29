@@ -18,10 +18,10 @@ import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } fr
 import { buildSigV4Headers } from "../sigv4";
 
 let mpuSeq = 0;
-let upcSeq = 0;
+let uploadPartCopySeq = 0;
 let mpuOvSeq = 0;
 let largeDone = false;
-let largeUpcDone = false;
+let largeUploadPartCopyDone = false;
 
 export function isLargeObjectDone(): boolean {
   return largeDone;
@@ -317,13 +317,13 @@ export async function doLargeObjectRoundtrip(): Promise<void> {
 }
 
 export async function doUploadPartCopyCheck(): Promise<void> {
-  upcSeq += 1;
-  const srcKey = `m7upc/src-${upcSeq}.bin`;
-  const dstKey = `m7upc/dst-${upcSeq}.bin`;
+  uploadPartCopySeq += 1;
+  const srcKey = `m7upc/src-${uploadPartCopySeq}.bin`;
+  const dstKey = `m7upc/dst-${uploadPartCopySeq}.bin`;
   const part1Size = 6144;
   const part2Size = 6144;
   const totalSize = part1Size + part2Size;
-  const unit = Buffer.from(`UPC-${upcSeq}-0123456789abcdef`, "utf8");
+  const unit = Buffer.from(`UPC-${uploadPartCopySeq}-0123456789abcdef`, "utf8");
   const repeats = Math.ceil(totalSize / unit.length);
   const srcBuf = Buffer.concat(Array.from({ length: repeats }, () => unit)).subarray(0, totalSize);
   const p1Expected = srcBuf.subarray(0, part1Size);
@@ -489,7 +489,7 @@ export async function doUploadPartCopyCheck(): Promise<void> {
   }
 }
 
-export async function doLargeEcUpcChaos(): Promise<void> {
+export async function checkLargeEcUploadPartCopy(): Promise<void> {
   const [n1, n2, n3] = pickThreeNodes();
 
   const badMd5Path = `/${DATA_BUCKET}/adv-badmd5.txt`;
@@ -524,7 +524,7 @@ export async function doLargeEcUpcChaos(): Promise<void> {
     if (ok) savescum.reachable("s3_adv_bad_md5_400_ok");
   }
 
-  if (largeUpcDone) return;
+  if (largeUploadPartCopyDone) return;
 
   // Upload a 2.2 MiB 3-part EC multipart source object across 3 nodes, then server-side copy via
   const srcKey = "adv-large/src-2m.bin";
@@ -698,7 +698,7 @@ export async function doLargeEcUpcChaos(): Promise<void> {
     });
 
     if (shaOk && p2Ok && rngOk) {
-      largeUpcDone = true;
+      largeUploadPartCopyDone = true;
       savescum.reachable("s3_adv_large_upc_ok");
     }
   } catch (err) {
@@ -706,7 +706,7 @@ export async function doLargeEcUpcChaos(): Promise<void> {
   }
 }
 
-export async function doMultipartOverwriteAndLifecycleNc(): Promise<void> {
+export async function checkMultipartPartOverwrite(): Promise<void> {
   mpuOvSeq += 1;
   const key = `adv-mpu-ov/k-${mpuOvSeq}.bin`;
   const n1 = pickNode();

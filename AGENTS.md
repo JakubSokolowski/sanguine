@@ -6,11 +6,13 @@ Packages:
 - `sanguine-store` (`caps: [.Fs, .Clock]`): Local durable storage layer.
 - `sanguine-server`: HTTP/S3 server binary with graceful `SIGTERM` drain.
 - `sanguine-sim`: Tier-1 deterministic simulation tests (`pkg/verify` + `std.sim`).
+- `sanguine-lint`: Naming convention & glossary linter (`naming-glossary.json`).
 
 Commands:
 - `blood check`
 - `blood test`
 - `blood lint`
+- `blood run sanguine.lint.main -- --check .`
 - `BLOOD_CPU=generic blood build sanguine.server.main -o ./sanguine`
 
 Invariants (zero shortcuts):

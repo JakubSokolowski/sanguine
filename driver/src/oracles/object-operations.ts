@@ -9,7 +9,7 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
-import { DATA_BUCKET, EPHEM_BUCKET, KEY_SLOTS } from "../config";
+import { DATA_BUCKET, EPHEMERAL_BUCKET, KEY_SLOTS } from "../config";
 import { type NodeTarget } from "../cluster";
 import { md5Etag } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, errorNameOf, httpStatusOf, isClockSkewError } from "../http-raw";
@@ -62,7 +62,7 @@ for (let i = 0; i < KEY_SLOTS; i++) {
 }
 
 let writeSeq = 0;
-let ephemExists: "absent" | "present" | "indeterminate" = "absent";
+let ephemeralBucketExists: "absent" | "present" | "indeterminate" = "absent";
 
 export function pickCleanPresentKey(): { key: string; payload: string; etag: string } | null {
   for (const [k, t] of keyTrackers.entries()) {
@@ -389,33 +389,33 @@ export async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promi
     }
   }
 
-  const b = EPHEM_BUCKET;
-  if (ephemExists === "absent") {
+  const b = EPHEMERAL_BUCKET;
+  if (ephemeralBucketExists === "absent") {
     try {
       await node.client.send(new CreateBucketCommand({ Bucket: b }), { abortSignal: abortSignal() });
-      ephemExists = "present";
+      ephemeralBucketExists = "present";
     } catch (err) {
       const status = httpStatusOf(err);
       assertAllowedHttpStatus("CreateBucket(ephem)", node, status, err);
       if (status === 409) {
-        ephemExists = "present";
+        ephemeralBucketExists = "present";
       } else if (status === undefined || status >= 500) {
-        ephemExists = "indeterminate";
+        ephemeralBucketExists = "indeterminate";
       }
       return;
     }
-  } else if (ephemExists === "indeterminate") {
+  } else if (ephemeralBucketExists === "indeterminate") {
     try {
       await node.client.send(new HeadBucketCommand({ Bucket: b }), { abortSignal: abortSignal() });
-      ephemExists = "present";
+      ephemeralBucketExists = "present";
     } catch (err) {
       const status = httpStatusOf(err);
-      if (status === 404) ephemExists = "absent";
+      if (status === 404) ephemeralBucketExists = "absent";
       return;
     }
   }
 
-  if (ephemExists === "present") {
+  if (ephemeralBucketExists === "present") {
     const guardKey = `guard-${writeSeq + 1}.txt`;
     const putOk = await (async () => {
       try {
@@ -456,15 +456,15 @@ export async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promi
         await node.client.send(new DeleteBucketCommand({ Bucket: b }), {
           abortSignal: abortSignal(),
         });
-        ephemExists = "absent";
+        ephemeralBucketExists = "absent";
         savescum.reachable("s3_bucket_lifecycle_complete");
       } catch (err) {
         const status = httpStatusOf(err);
         assertAllowedHttpStatus("Cleanup(ephem)", node, status, err);
         if (status === 404) {
-          ephemExists = "absent";
+          ephemeralBucketExists = "absent";
         } else if (status === undefined || status >= 500) {
-          ephemExists = "indeterminate";
+          ephemeralBucketExists = "indeterminate";
         }
       }
     }

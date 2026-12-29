@@ -745,10 +745,14 @@ test "Defect #94 MF1/SF5: collect_maintenance_snapshots blocks remote-to-local r
                 max_sweep_per_cycle: 32u64,
                 bugs: sanguine.s3.GcBugs.none(),
             })
+            let gc_sweep_cur_r4: u64 = 0u64
+            let gc_del_retry_r4: Map<str, u64> = Map.new()
             let _ = run_local_blob_gc(
                 h,
                 cur_meta_r4,
                 mut gc_tr_r4,
+                mut gc_sweep_cur_r4,
+                mut gc_del_retry_r4,
                 60_000_000_000u64,
                 std.sys.Clock.now(),
                 st1,
@@ -852,10 +856,11 @@ test "Defect #94 MF1/SF5: collect_maintenance_snapshots blocks remote-to-local r
             let gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
             gate.observe(2u64, 5u64, std.sys.Clock.now())
             let peers_with_fences: Set<u64> = Set.new()
+            let peer_probe_retry_ns: Map<u64, u64> = Map.new()
             let cur_meta: NodeInfo = h.node_info()
             let f_map: Map<u64, u64> = Map.new()
             f_map.insert(2u64, 5u64)
-            advance_gc_fences(h, cur_meta, mut gate, mut peers_with_fences, f_map, [1u64, 3u64], 1_000_000_000u64)
+            advance_gc_fences(h, cur_meta, mut gate, mut peers_with_fences, mut peer_probe_retry_ns, f_map, [1u64, 3u64], 1_000_000_000u64)
             assert peers_with_fences.contains(3u64)
 
             std.tasks.Task.join_ok<()>(move tg0)
@@ -1697,6 +1702,9 @@ test "Defect #42/#94 E2E reaper, upload_cursor persistence, timeout retention, a
         })
         let gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
         let pwf: Set<u64> = Set.new()
+        let probe_retry_ns: Map<u64, u64> = Map.new()
+        let sweep_cur: u64 = 0u64
+        let del_retry_ns: Map<str, u64> = Map.new()
         let partial_state: CollectedMaintenanceState = CollectedMaintenanceState {
             all_snaps_ok: false,
             covered: .None,
@@ -1712,13 +1720,1008 @@ test "Defect #42/#94 E2E reaper, upload_cursor persistence, timeout retention, a
         ]
         run_maintenance_post_collect(
             h, repair_meta, partial_state, .Some([live_repair_dig.clone()]), 1u64, 0u64, std.sys.Clock.now(),
-            mut ec_cur, mut ec_sc, mut pull_cur, mut rep_sc, mut push_cur, mut gc_tr, mut gate, mut pwf,
+            mut ec_cur, mut ec_sc, mut pull_cur, mut rep_sc, mut push_cur, mut gc_tr, mut sweep_cur, mut del_retry_ns, mut gate, mut pwf, mut probe_retry_ns,
         )
         // `pull_cur` advanced from 0 -> 16 proving repair ran despite `all_snaps_ok == false`,
         // while GC sweep stayed blocked (`total_swept == 0` and blob remains on disk).
         assert pull_cur == 16u64
         assert gc_tr.total_swept == 0u64
         assert pack_has_blob(h.pack, bdir, live_repair_dig)
+    }
+}
+
+test "Defect #94: fail-closed follower remote fallback, overlapped mark-while-gated, and non-short-circuiting fence probes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-d94-live-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let secret: str = "d94-live-secret"
+        let mid: u64 = std.u64.MAX / 2u64
+
+        let lfd3: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions { reuse_addr: true })?
+        let lfd3_box: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> = std.sync.Shared.new_mutex<Option<std.os.Fd>>(.Some(move lfd3))
+        defer {
+            std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move lfd3_box, { move o =>
+                if move o is .Some(f) { std.sys.Net.close_quiet(move f) }
+            })
+        }
+        let p3_port: u16 = std.sync.Shared.with_mutex<Option<std.os.Fd>, u16>(lfd3_box, { opt =>
+            if opt is .Some(f) { (try std.sys.Net.local_port(f)).ok() ?? 0u16 } else { 0u16 }
+        })
+        assert p3_port > 0u16
+
+        let bdir: str = std.path.join(tmp.path(), "blobs")
+        let live_dig: str = sanguine.store.blob.put_blob_at(bdir, b"live-blob-d94")?.digest
+        let orphan_dig: str = sanguine.store.blob.put_blob_at(bdir, b"orphan-blob-d94")?.digest
+        let metrics: Metrics = Metrics.new(1u64)?
+        defer { metrics.release() }
+        let (pidx, pwriter): (sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState) = sanguine.store.blob.open_pack_store(bdir)?
+        let pack_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.blob.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine.store.blob.PackIndex>(move pidx)
+        let pack_ch: std.sync.Channel<PackWriterMessage> = std.sync.Channel.new<PackWriterMessage>(4u64)
+        let pack_tx: std.sync.Sink<PackWriterMessage> = pack_ch.sink()
+        let pins: PinStripes = PinStripes.new()
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>> =
+            std.sync.Shared.new_mutex<PeerConnPool>(PeerConnPool.new())
+        let maintenance_stats_shared: std.sync.Shared<std.sync.Mutex<MaintenanceStats>> =
+            std.sync.Shared.new_mutex<MaintenanceStats>(MaintenanceStats {})
+        let request_seq: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(2u64)
+        let has_peers: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        let sigv4_cache: std.sync.Shared<std.sync.Mutex<Option<sanguine.protocol.SigV4CachedKey>>> =
+            std.sync.Shared.new_mutex<Option<sanguine.protocol.SigV4CachedKey>>(.None)
+        let direct_inf: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let total_inf: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let fwd_inf: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap.from_ranges(2u64, [
+            sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: mid },
+            sanguine.raft.ShardRange { group_id: 2u64, start_hash: mid + 1u64, end_hash: std.u64.MAX },
+        ]) ?? sanguine.raft.ShardMap.single()
+
+        let g0_ch: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(8u64)
+        let g0_handle: GroupHandle = GroupHandle {
+            group_id: 0u64,
+            tx: g0_ch.sink(),
+            status: std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                raft_id: 1u64,
+                role: .Leader,
+                term: 1u64,
+                commit_index: 10u64,
+                applied_index: 10u64,
+                leader_id: .Some(1u64),
+                snapshot_index: 0u64,
+                snapshot_term: 0u64,
+                snapshots_taken: 0u64,
+                snapshots_installed: 0u64,
+                log_len: 10u64,
+                voter_count: 3u64,
+                is_joint: false,
+                joint_configs_committed: 0u64,
+            }),
+            active_voters_box: std.sync.Shared.new_mutex<Vec<u64>>([1u64, 2u64, 3u64]),
+            meta_engine: std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new(4u64, 4u64)),
+            lease_read_until_ns: std.sync.Shared.new_atomic<u64>(std.u64.MAX),
+        }
+        let g2_ch: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(8u64)
+        let g2_handle: GroupHandle = GroupHandle {
+            group_id: 2u64,
+            tx: g2_ch.sink(),
+            status: std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                raft_id: 1u64,
+                role: .Follower,
+                term: 1u64,
+                commit_index: 10u64,
+                applied_index: 10u64,
+                leader_id: .Some(3u64),
+                snapshot_index: 0u64,
+                snapshot_term: 0u64,
+                snapshots_taken: 0u64,
+                snapshots_installed: 0u64,
+                log_len: 10u64,
+                voter_count: 3u64,
+                is_joint: false,
+                joint_configs_committed: 0u64,
+            }),
+            active_voters_box: std.sync.Shared.new_mutex<Vec<u64>>([1u64, 2u64, 3u64]),
+            meta_engine: std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new(4u64, 4u64)),
+            lease_read_until_ns: std.sync.Shared.new_atomic<u64>(0u64),
+        }
+        let dyn_reg: DynamicShardRegistry = DynamicShardRegistry.new(sm, 4096u64, .None, Vec.new_linear<PeerOutbound>(), .None, 2u64)
+        dyn_reg.groups.push_linear(move g2_handle)
+        let dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(move dyn_reg)
+
+        let peers: Vec<PeerInfo> = [
+            // Peer 2 is intentionally unreachable to verify non-short-circuiting probe!
+            PeerInfo { id: 2u64, base_url: "http://127.0.0.1:1", host: "127.0.0.1", port: 1u16, cached_ip: .Some(std.sys.Ipv4Addr.LOCALHOST) },
+            PeerInfo { id: 3u64, base_url: "http://127.0.0.1:$p3_port", host: "127.0.0.1", port: p3_port, cached_ip: .Some(std.sys.Ipv4Addr.LOCALHOST) },
+        ]
+        let credentials: sanguine.protocol.SigV4Credentials = sanguine.protocol.SigV4Credentials { access_key: "ak", secret_key: secret.clone() }
+        let nmeta: NodeInfo = NodeInfo {
+            raft_id: 1u64,
+            config: sanguine.config.NodeConfig { node_id: "node-1", port: 0u16, peers: [], data_dir: tmp.path() },
+            blobs_dir: bdir.clone(),
+            peers: peers.clone(),
+            credentials: credentials.clone(),
+        }
+        let smeta: StaticNodeInfo = StaticNodeInfo {
+            raft_id: 1u64,
+            node_id: "node-1",
+            blobs_dir: bdir.clone(),
+            credentials: credentials.clone(),
+            shard_map: sm.clone(),
+            gc_grace_ns: 1_000_000_000u64,
+        }
+        let h: RaftHandle = RaftHandle {
+            meta: std.sync.Shared.new_mutex<NodeInfo>(move nmeta),
+            static_meta: std.sync.Shared.new<StaticNodeInfo>(smeta.clone()),
+            has_peers: move has_peers,
+            sigv4_key_cache: move sigv4_cache,
+            group0: move g0_handle,
+            maintenance_stats_shared: move maintenance_stats_shared,
+            pins: move pins,
+            metrics: metrics.share(),
+            request_seq: move request_seq,
+            shutdown: move shutdown,
+            shard_epoch: move shard_epoch,
+            dynamic_shards: move dynamic_shards,
+            direct_s3_inflight: move direct_inf,
+            max_direct_s3: 4u64,
+            total_s3_inflight: move total_inf,
+            max_total_s3: 4u64,
+            forward_inflight: move fwd_inf,
+            max_forwards: 2u64,
+            pack: PackHandle { index: move pack_idx, tx: move pack_tx },
+            peer_pool: move peer_pool,
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+        }
+        let g0_rx: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<RaftEvent>>>> =
+            std.sync.Shared.new_mutex<Option<std.sync.Channel<RaftEvent>>>(.Some(move g0_ch))
+        let g2_rx: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<RaftEvent>>>> =
+            std.sync.Shared.new_mutex<Option<std.sync.Channel<RaftEvent>>>(.Some(move g2_ch))
+        defer {
+            h.release()
+            pwriter.close()
+            std.sync.Channel.close_drain<PackWriterMessage>(move pack_ch, { move m => release_pack_writer_message(move m) })
+            std.sync.Shared.release_mutex_with<Option<std.sync.Channel<RaftEvent>>>(move g0_rx, { move o =>
+                if move o is .Some(c) { std.sync.Channel.close_drain<RaftEvent>(move c, { move ev => release_raft_event(move ev) }) }
+            })
+            std.sync.Shared.release_mutex_with<Option<std.sync.Channel<RaftEvent>>>(move g2_rx, { move o =>
+                if move o is .Some(c) { std.sync.Channel.close_drain<RaftEvent>(move c, { move ev => release_raft_event(move ev) }) }
+            })
+        }
+
+        scope {
+            let tg0: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let box0: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<RaftEvent>>>> = g0_rx.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<std.sync.Channel<RaftEvent>>>(move box0, { move o =>
+                        if move o is .Some(c) { std.sync.Channel.close_drain<RaftEvent>(move c, { move ev => release_raft_event(move ev) }) }
+                    })
+                }
+                let ch_opt: Option<std.sync.Channel<RaftEvent>> = std.sync.Shared.with_mutex<Option<std.sync.Channel<RaftEvent>>, Option<std.sync.Channel<RaftEvent>>>(box0, { mut o =>
+                    std.mem.replace<Option<std.sync.Channel<RaftEvent>>>(mut o, .None)
+                })
+                if move ch_opt is .Some(ch) {
+                    defer { std.sync.Channel.close_drain<RaftEvent>(move ch, { move ev => release_raft_event(move ev) }) }
+                    for _ in 0u64..2u64 {
+                        if ch.recv_timeout(5_000_000_000u64) is .Ok(ev) {
+                            match move ev {
+                                .GetMaintenanceState { reply, .. } => {
+                                    let _ = reply.try_send(MaintenanceSummary {
+                                        role: .Leader,
+                                        term: 1u64,
+                                        is_committed_voter: true,
+                                        voters: [1u64, 3u64],
+                                        leader_id: .Some(1u64),
+                                        commit_index: 10u64,
+                                        applied_index: 10u64,
+                                        active_uploads: [],
+                                        has_due_lifecycle: false,
+                                        gc_fence: 5u64,
+                                        owned_range: .Some((0u64, mid)),
+                                        referenced_digests: [],
+                                        ec_manifests: [],
+                                        due_notifications: [],
+                                    })
+                                    std.sync.Sink.release<MaintenanceSummary>(move reply)
+                                },
+                                .Propose { reply, .. } => {
+                                    let _ = reply.try_send(.Applied(.Ok(.GcFence(6u64))))
+                                    std.sync.Sink.release<ProposeOutcome>(move reply)
+                                },
+                                other => release_raft_event(move other),
+                            }
+                        }
+                    }
+                }
+            }
+            let tg2: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let box2: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<RaftEvent>>>> = g2_rx.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<std.sync.Channel<RaftEvent>>>(move box2, { move o =>
+                        if move o is .Some(c) { std.sync.Channel.close_drain<RaftEvent>(move c, { move ev => release_raft_event(move ev) }) }
+                    })
+                }
+                let ch_opt: Option<std.sync.Channel<RaftEvent>> = std.sync.Shared.with_mutex<Option<std.sync.Channel<RaftEvent>>, Option<std.sync.Channel<RaftEvent>>>(box2, { mut o =>
+                    std.mem.replace<Option<std.sync.Channel<RaftEvent>>>(mut o, .None)
+                })
+                if move ch_opt is .Some(ch) {
+                    defer { std.sync.Channel.close_drain<RaftEvent>(move ch, { move ev => release_raft_event(move ev) }) }
+                    // Simulate local MetaKv fail-closed (`needs_reopen == true`): drop reply without sending!
+                    if ch.recv_timeout(5_000_000_000u64) is .Ok(ev) {
+                        release_raft_event(move ev)
+                    }
+                }
+            }
+            let tp3: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let lb: std.sync.Shared<std.sync.Mutex<Option<std.os.Fd>>> = lfd3_box.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<std.os.Fd>>(move lb, { move o =>
+                        if move o is .Some(f) { std.sys.Net.close_quiet(move f) }
+                    })
+                }
+                let lopt: Option<std.os.Fd> = std.sync.Shared.with_mutex<Option<std.os.Fd>, Option<std.os.Fd>>(lb, { mut o =>
+                    std.mem.replace<Option<std.os.Fd>>(mut o, .None)
+                })
+                if move lopt is .Some(lf) {
+                    defer { std.sys.Net.close_quiet(move lf) }
+                    // 1. Pre-scan GetShardAppliedIndex for group 2 follower before local snapshot fails closed.
+                    let aidx_rep: Vec<u8> = sanguine.shard.encode_shard_read_reply(.ShardAppliedIndex(15u64))
+                    let _ = serve_mock_shard_rpc_once(lf, secret, aidx_rep.view_of())
+                    // 2. Pass-2 remote fallback GetMaintenanceDigestState after local meta_kv returns .None!
+                    let full_rep: Vec<u8> = sanguine.shard.encode_shard_read_reply(.MaintenanceDigest(sanguine.shard.MaintenanceDigestState {
+                        leader_id: 3u64,
+                        owned_range: .Some((mid + 1u64, std.u64.MAX)),
+                        applied_index: 15u64,
+                        commit_index: 15u64,
+                        gc_fence: 5u64,
+                        live_digests: [live_dig.clone()],
+                        voters: [1u64, 3u64],
+                    }))
+                    let _ = serve_mock_shard_rpc_once(lf, secret, full_rep.view_of())
+                    // 3. Warm-probe when due is empty (peer 2 unreachable, peer 3 reachable -> peer 3 learned!).
+                    let _ = serve_mock_http_custom_once(lf, secret, 200u16, "OK", [], b"lease 0 5\n", true)
+                    // 4. First due advance_gc_fences probe (peer 2 unreachable, peer 3 reachable -> bails without proposing).
+                    let _ = serve_mock_http_custom_once(lf, secret, 200u16, "OK", [], b"lease 0 5\n", true)
+                    // 5. Second due advance_gc_fences probe + AdvanceGcFence on group 2 returning GcFence(6).
+                    let _ = serve_mock_http_custom_once(lf, secret, 200u16, "OK", [], b"lease 0 5\n", true)
+                    let fence_rep: Vec<u8> = sanguine.shard.encode_shard_command_reply(.GcFence(6u64))
+                    let _ = serve_mock_shard_rpc_once(lf, secret, fence_rep.view_of())
+                }
+            }
+
+            let idle_tracker: sanguine.protocol.IdleUploadTracker = sanguine.protocol.IdleUploadTracker.new(sanguine.protocol.IdleUploadConfig {})
+            let upload_cursors: Map<u64, Vec<u8>> = Map.new()
+            let watermark: sanguine.server.gc.Watermark = sanguine.server.gc.Watermark.new()
+            let config: MaintenanceConfig = MaintenanceConfig { upload_ttl_s: 0u64 }
+            let wall: sanguine.protocol.WallInstant = sanguine.protocol.WallInstant.from_ms(10_000u64)
+            let gc_cand_cur: u64 = 0u64
+
+            // 1. Group 2 local replica fails closed (.None), MUST fall back to Pass-2 remote ReadIndex!
+            let st: CollectedMaintenanceState = collect_maintenance_snapshots(
+                h, [0u64, 2u64], config, wall, mut idle_tracker, mut upload_cursors, mut watermark,
+                [live_dig.clone(), orphan_dig.clone()], mut gc_cand_cur,
+            )
+            assert st.all_snaps_ok
+            assert st.covered.is_some()
+
+            // 2. Overlapped marking while `!gate.is_open`: two gated cycles age `orphan_dig` to
+            //    mark_epochs == 2 with ZERO deletions, then the first open cycle sweeps immediately!
+            let cur_meta: NodeInfo = h.node_info()
+            let gc_tr: sanguine.s3.BlobGcTracker = sanguine.s3.BlobGcTracker.new(sanguine.s3.GcConfig {
+                grace_ns: 0u64,
+                min_mark_cycles: 2u64,
+                max_sweep_per_cycle: 32u64,
+                bugs: sanguine.s3.GcBugs.none(),
+            })
+            let gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
+            gate.observe(0u64, 5u64, 1u64)
+            gate.set_base(0u64, 5u64)
+            gate.observe(2u64, 5u64, 1u64)
+            gate.set_base(2u64, 5u64)
+            assert !gate.is_open([0u64, 2u64])
+
+            let disk_both: Vec<str> = [live_dig.clone(), orphan_dig.clone()]
+            let snap_ns: u64 = std.sys.Clock.now()
+            let d94_sweep_cur: u64 = 0u64
+            let d94_del_retry: Map<str, u64> = Map.new()
+            assert run_local_blob_gc(h, cur_meta, mut gc_tr, mut d94_sweep_cur, mut d94_del_retry, 0u64, snap_ns, st, gate, .Some(disk_both.clone()))
+            assert run_local_blob_gc(h, cur_meta, mut gc_tr, mut d94_sweep_cur, mut d94_del_retry, 0u64, snap_ns, st, gate, .Some(disk_both.clone()))
+            assert gc_tr.total_swept == 0u64
+            assert pack_has_blob(h.pack, bdir, orphan_dig)
+            assert gc_tr.candidates.contains(orphan_dig)
+
+            // Open the gate (5 -> 7): orphan_dig must sweep on the VERY FIRST open cycle!
+            gate.observe(0u64, 7u64, 2u64)
+            gate.observe(2u64, 7u64, 2u64)
+            assert gate.is_open([0u64, 2u64])
+            let _ = run_local_blob_gc(h, cur_meta, mut gc_tr, mut d94_sweep_cur, mut d94_del_retry, 0u64, snap_ns, st, gate, .Some(disk_both))
+            assert gc_tr.total_swept == 1u64
+            assert !pack_has_blob(h.pack, bdir, orphan_dig)
+            assert pack_has_blob(h.pack, bdir, live_dig)
+
+            // 3. Warm-probe unconfirmed peers even before `due_advance` fires!
+            let warm_now: u64 = std.sys.Clock.now()
+            let warm_gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
+            warm_gate.observe(0u64, 5u64, warm_now)
+            warm_gate.set_base(0u64, 5u64)
+            warm_gate.observe(2u64, 5u64, warm_now)
+            warm_gate.set_base(2u64, 5u64)
+            let warm_pwf: Set<u64> = Set.new()
+            let warm_retry_ns: Map<u64, u64> = Map.new()
+            let f_map: Map<u64, u64> = Map.new()
+            f_map.insert(0u64, 5u64)
+            f_map.insert(2u64, 5u64)
+            advance_gc_fences(h, cur_meta, mut warm_gate, mut warm_pwf, mut warm_retry_ns, f_map, [1u64, 2u64, 3u64], 1_000_000_000u64)
+            assert !warm_pwf.contains(2u64)
+            assert warm_pwf.contains(3u64)
+            assert warm_retry_ns.contains(2u64)
+            assert !warm_retry_ns.contains(3u64)
+
+            // Backoff deterministically skips probing a peer whose retry_at is in the future (warm branch).
+            let bo_pwf: Set<u64> = Set.new()
+            let bo_retry_ns: Map<u64, u64> = Map.new()
+            bo_retry_ns.insert(2u64, std.sys.Clock.now() + 60_000_000_000u64)
+            bo_retry_ns.insert(3u64, std.sys.Clock.now() + 60_000_000_000u64)
+            advance_gc_fences(h, cur_meta, mut warm_gate, mut bo_pwf, mut bo_retry_ns, f_map, [1u64, 2u64, 3u64], 1_000_000_000u64)
+            assert !bo_pwf.contains(3u64)
+
+            // 4. Non-short-circuiting voter probe + due-branch backoff + immediate gate.observe on AdvanceGcFence!
+            let adv_gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
+            adv_gate.observe(0u64, 5u64, 1u64)
+            adv_gate.set_base(0u64, 5u64)
+            adv_gate.observe(2u64, 5u64, 1u64)
+            adv_gate.set_base(2u64, 5u64)
+            // Backoff on the due branch (`!due.is_empty()`): peer 3 is NOT probed while backed off,
+            // and unconfirmed peers keep `all_voters_capable == false` so AdvanceGcFence is NOT proposed!
+            let due_bo_pwf: Set<u64> = Set.new()
+            let due_bo_retry: Map<u64, u64> = Map.new()
+            due_bo_retry.insert(2u64, std.sys.Clock.now() + 60_000_000_000u64)
+            due_bo_retry.insert(3u64, std.sys.Clock.now() + 60_000_000_000u64)
+            advance_gc_fences(h, cur_meta, mut adv_gate, mut due_bo_pwf, mut due_bo_retry, f_map, [1u64, 2u64, 3u64], 1_000_000_000u64)
+            assert !due_bo_pwf.contains(3u64)
+            assert adv_gate.due_advance(0u64, std.sys.Clock.now(), 1_000_000_000u64) == .Some(5u64)
+
+            let pwf: Set<u64> = Set.new()
+            let adv_retry_ns: Map<u64, u64> = Map.new()
+            // Peer 2 is unreachable, Peer 3 is reachable -> Peer 3 MUST still be recorded in `pwf`!
+            advance_gc_fences(h, cur_meta, mut adv_gate, mut pwf, mut adv_retry_ns, f_map, [1u64, 2u64, 3u64], 1_000_000_000u64)
+            assert !pwf.contains(2u64)
+            assert pwf.contains(3u64)
+            assert adv_retry_ns.contains(2u64)
+            // Now with voters [1, 3], AdvanceGcFence moves both groups 5 -> 6 and immediately updates `adv_gate`!
+            advance_gc_fences(h, cur_meta, mut adv_gate, mut pwf, mut adv_retry_ns, f_map, [1u64, 3u64], 1_000_000_000u64)
+            // `adv_gate` observed fence 6 immediately at `now_ns`, so `due_advance` is no longer immediately due for 5!
+            assert adv_gate.due_advance(0u64, std.sys.Clock.now(), 1_000_000_000u64).is_none()
+            assert adv_gate.due_advance(2u64, std.sys.Clock.now(), 1_000_000_000u64).is_none()
+
+            std.tasks.Task.join_ok<()>(move tg0)
+            std.tasks.Task.join_ok<()>(move tg2)
+            std.tasks.Task.join_ok<()>(move tp3)
+        }
+    }
+}
+
+test "Defect #94 review: MF1 pre-no-op leader freshness, direct set_base, partial-shard advance, gated lease wakeup, and sweep cap/budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-d94-mf1-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let secret: str = "d94-mf1-secret"
+        let bdir: str = std.path.join(tmp.path(), "blobs")
+        let live_dig: str = sanguine.store.blob.put_blob_at(bdir, b"mf1-live-blob")?.digest
+        let orphan_digs: Vec<str> = []
+        for idx in 0u64..40u64 {
+            let body: Vec<u8> = std.bytes.of_str("mf1-orphan-blob-$idx")
+            let dig: str = sanguine.store.blob.put_blob_at(bdir, body.view_of())?.digest
+            orphan_digs.push(move dig)
+        }
+
+        let metrics: Metrics = Metrics.new(1u64)?
+        defer { metrics.release() }
+        let (pidx, pwriter): (sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState) = sanguine.store.blob.open_pack_store(bdir)?
+        let pack_idx: std.sync.Shared<std.sync.Mutex<sanguine.store.blob.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine.store.blob.PackIndex>(move pidx)
+        let pack_ch: std.sync.Channel<PackWriterMessage> = std.sync.Channel.new<PackWriterMessage>(4u64)
+        let pack_tx: std.sync.Sink<PackWriterMessage> = pack_ch.sink()
+        let pins: PinStripes = PinStripes.new()
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>> =
+            std.sync.Shared.new_mutex<PeerConnPool>(PeerConnPool.new())
+        let maintenance_stats_shared: std.sync.Shared<std.sync.Mutex<MaintenanceStats>> =
+            std.sync.Shared.new_mutex<MaintenanceStats>(MaintenanceStats {})
+        let request_seq: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+        let has_peers: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let sigv4_cache: std.sync.Shared<std.sync.Mutex<Option<sanguine.protocol.SigV4CachedKey>>> =
+            std.sync.Shared.new_mutex<Option<sanguine.protocol.SigV4CachedKey>>(.None)
+        let direct_inf: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let total_inf: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let fwd_inf: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap.single()
+
+        let eng0: sanguine.meta.Engine = sanguine.meta.Engine.new(4u64, 4u64)
+        eng0.state.applied_index = 10u64
+        let g0_meta: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(move eng0)
+        let g0_status: std.sync.Shared<std.sync.Mutex<RaftStatus>> = std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+            raft_id: 1u64,
+            role: .Leader,
+            term: 2u64,
+            commit_index: 10u64,
+            applied_index: 10u64,
+            leader_id: .Some(1u64),
+            snapshot_index: 0u64,
+            snapshot_term: 0u64,
+            snapshots_taken: 0u64,
+            snapshots_installed: 0u64,
+            log_len: 10u64,
+            voter_count: 1u64,
+            is_committed_voter: true,
+            is_joint: false,
+            joint_configs_committed: 0u64,
+        })
+        let g0_ch: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(8u64)
+        let g0_handle: GroupHandle = GroupHandle {
+            group_id: 0u64,
+            tx: g0_ch.sink(),
+            status: g0_status.share(),
+            active_voters_box: std.sync.Shared.new_mutex<Vec<u64>>([1u64]),
+            meta_engine: g0_meta.share(),
+            lease_read_until_ns: std.sync.Shared.new_atomic<u64>(std.u64.MAX),
+        }
+        let dyn_reg: DynamicShardRegistry = DynamicShardRegistry.new(sm, 4096u64, .None, Vec.new_linear<PeerOutbound>(), .None, 1u64)
+        let dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(move dyn_reg)
+        let credentials: sanguine.protocol.SigV4Credentials = sanguine.protocol.SigV4Credentials { access_key: "ak", secret_key: move secret }
+        let nmeta: NodeInfo = NodeInfo {
+            raft_id: 1u64,
+            config: sanguine.config.NodeConfig { node_id: "node-1", port: 0u16, peers: [], data_dir: tmp.path() },
+            blobs_dir: bdir.clone(),
+            peers: [],
+            credentials: credentials.clone(),
+        }
+        let smeta: StaticNodeInfo = StaticNodeInfo {
+            raft_id: 1u64,
+            node_id: "node-1",
+            blobs_dir: bdir.clone(),
+            credentials: credentials.clone(),
+            shard_map: sm.clone(),
+            gc_grace_ns: 1_000_000_000u64,
+        }
+        let h: RaftHandle = RaftHandle {
+            meta: std.sync.Shared.new_mutex<NodeInfo>(move nmeta),
+            static_meta: std.sync.Shared.new<StaticNodeInfo>(smeta.clone()),
+            has_peers: move has_peers,
+            sigv4_key_cache: move sigv4_cache,
+            group0: move g0_handle,
+            maintenance_stats_shared: move maintenance_stats_shared,
+            pins: move pins,
+            metrics: metrics.share(),
+            request_seq: move request_seq,
+            shutdown: move shutdown,
+            shard_epoch: move shard_epoch,
+            dynamic_shards: move dynamic_shards,
+            direct_s3_inflight: move direct_inf,
+            max_direct_s3: 4u64,
+            total_s3_inflight: move total_inf,
+            max_total_s3: 4u64,
+            forward_inflight: move fwd_inf,
+            max_forwards: 2u64,
+            pack: PackHandle { index: move pack_idx, tx: move pack_tx },
+            peer_pool: move peer_pool,
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+        }
+        let g0_rx: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<RaftEvent>>>> =
+            std.sync.Shared.new_mutex<Option<std.sync.Channel<RaftEvent>>>(.Some(move g0_ch))
+        defer {
+            h.release()
+            pwriter.close()
+            std.sync.Channel.close_drain<PackWriterMessage>(move pack_ch, { move m => release_pack_writer_message(move m) })
+            std.sync.Shared.release_mutex<sanguine.meta.Engine>(move g0_meta)
+            std.sync.Shared.release_mutex<RaftStatus>(move g0_status)
+            std.sync.Shared.release_mutex_with<Option<std.sync.Channel<RaftEvent>>>(move g0_rx, { move o =>
+                if move o is .Some(c) { std.sync.Channel.close_drain<RaftEvent>(move c, { move ev => release_raft_event(move ev) }) }
+            })
+        }
+
+        // 1. MF1 regression: same-term leader snapshot taken BEFORE the leader's no-op committed
+        //    (applied_index=8, gc_fence=3) MUST be rejected once applied_index=10 with lease ready!
+        let stale_leader_snap: MaintenanceSummary = MaintenanceSummary {
+            role: .Leader,
+            term: 2u64,
+            is_committed_voter: true,
+            voters: [1u64],
+            leader_id: .Some(1u64),
+            commit_index: 8u64,
+            applied_index: 8u64,
+            active_uploads: [],
+            has_due_lifecycle: false,
+            gc_fence: 3u64,
+            owned_range: .Some((0u64, std.u64.MAX)),
+            referenced_digests: [],
+            ec_manifests: [],
+            due_notifications: [],
+        }
+        assert !local_voter_snapshot_is_fresh(
+            h, smeta, 0u64, stale_leader_snap, sanguine.server.gc.GroupFloor {}, 0u64, .None,
+        )
+
+        // Healthy leader under concurrent writes: pre_leader_applied_index=10 was captured BEFORE
+        // the scan, and applied_index later grew to 15; snapshot at 10 MUST remain accepted.
+        std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(g0_meta, { mut eng => eng.state.applied_index = 15u64 })
+        let fresh_leader_snap: MaintenanceSummary = MaintenanceSummary {
+            role: .Leader,
+            term: 2u64,
+            is_committed_voter: true,
+            voters: [1u64],
+            leader_id: .Some(1u64),
+            commit_index: 10u64,
+            applied_index: 10u64,
+            active_uploads: [],
+            has_due_lifecycle: false,
+            gc_fence: 5u64,
+            owned_range: .Some((0u64, std.u64.MAX)),
+            referenced_digests: [live_dig.clone()],
+            ec_manifests: [],
+            due_notifications: [],
+        }
+        assert local_voter_snapshot_is_fresh(
+            h, smeta, 0u64, fresh_leader_snap, sanguine.server.gc.GroupFloor {}, 0u64, .Some(10u64),
+        )
+        std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(g0_meta, { mut eng => eng.state.applied_index = 10u64 })
+
+        // 2. Direct set_base in run_maintenance_post_collect (kills `remove set_base` mutant):
+        //    disk_blobs_opt == .None ensures advance_gc_fences is NOT called, yet base is recorded.
+        let cur_meta: NodeInfo = h.node_info()
+        let ec_cur: u64 = 0u64
+        let ec_sc: u64 = 0u64
+        let pull_cur: u64 = 0u64
+        let rep_sc: u64 = 0u64
+        let push_cur: u64 = 0u64
+        let base_fences: Map<u64, u64> = Map.new()
+        base_fences.insert(0u64, 5u64)
+        let base_gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
+        let base_pwf: Set<u64> = Set.new()
+        let base_retry: Map<u64, u64> = Map.new()
+        let base_gc: sanguine.s3.BlobGcTracker = make_maintenance_gc_tracker(0u64)
+        let base_sweep_cur: u64 = 0u64
+        let base_del_retry: Map<str, u64> = Map.new()
+        run_maintenance_post_collect(
+            h,
+            cur_meta,
+            CollectedMaintenanceState {
+                all_snaps_ok: false,
+                covered: .None,
+                fences: base_fences.clone(),
+                cluster_voters: [1u64],
+                refs: [],
+                ec_manifests: [],
+                due_notifications_by_group: [],
+            },
+            .None,
+            1u64,
+            0u64,
+            std.sys.Clock.now(),
+            mut ec_cur,
+            mut ec_sc,
+            mut pull_cur,
+            mut rep_sc,
+            mut push_cur,
+            mut base_gc,
+            mut base_sweep_cur,
+            mut base_del_retry,
+            mut base_gate,
+            mut base_pwf,
+            mut base_retry,
+        )
+        assert !base_gate.needs_base(0u64)
+
+        // 3. E2E checks:
+        //    (a) MF1 pre-no-op transition check (Follower term 1 -> Leader term 2 pre-no-op rejected)
+        //    (b) SF-C leader pre-read in `collect_maintenance_snapshots` (concurrent writes 10 -> 15 during scan stay accepted!)
+        //    (c) Partial-shard fence advance when `!gate.is_open` AND when triggered solely by `has_leases()` (`disk_blobs_opt == .None`)
+        let advance_count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        defer { std.sync.Shared.release_atomic<u64>(move advance_count) }
+        scope {
+            let tg0: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let box0: std.sync.Shared<std.sync.Mutex<Option<std.sync.Channel<RaftEvent>>>> = g0_rx.share()
+                let st0: std.sync.Shared<std.sync.Mutex<RaftStatus>> = g0_status.share()
+                let meta0: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> = g0_meta.share()
+                let cnt: std.sync.Shared<std.sync.Atomic<u64>> = advance_count.share()
+                defer {
+                    std.sync.Shared.release_atomic<u64>(move cnt)
+                    std.sync.Shared.release_mutex<sanguine.meta.Engine>(move meta0)
+                    std.sync.Shared.release_mutex<RaftStatus>(move st0)
+                    std.sync.Shared.release_mutex_with<Option<std.sync.Channel<RaftEvent>>>(move box0, { move o =>
+                        if move o is .Some(c) { std.sync.Channel.close_drain<RaftEvent>(move c, { move ev => release_raft_event(move ev) }) }
+                    })
+                }
+                let ch_opt: Option<std.sync.Channel<RaftEvent>> = std.sync.Shared.with_mutex<Option<std.sync.Channel<RaftEvent>>, Option<std.sync.Channel<RaftEvent>>>(box0, { mut o =>
+                    std.mem.replace<Option<std.sync.Channel<RaftEvent>>>(mut o, .None)
+                })
+                if move ch_opt is .Some(ch) {
+                    defer { std.sync.Channel.close_drain<RaftEvent>(move ch, { move ev => release_raft_event(move ev) }) }
+                    let msnap_calls: u64 = 0u64
+                    for _ in 0u64..5u64 {
+                        if ch.recv_timeout(2_000_000_000u64) is .Ok(ev) {
+                            match move ev {
+                                .GetMaintenanceState { reply, .. } => {
+                                    msnap_calls += 1u64
+                                    if msnap_calls == 1u64 {
+                                        // (a) Transition status to Leader term 2 with lease ready while returning pre-no-op index 8!
+                                        std.sync.Shared.with_mutex<RaftStatus, ()>(st0, { mut s =>
+                                            s.role = .Leader
+                                            s.term = 2u64
+                                            s.leader_id = .Some(1u64)
+                                        })
+                                        let _ = reply.try_send(MaintenanceSummary {
+                                            role: .Leader,
+                                            term: 2u64,
+                                            is_committed_voter: true,
+                                            voters: [1u64],
+                                            leader_id: .Some(1u64),
+                                            commit_index: 8u64,
+                                            applied_index: 8u64,
+                                            active_uploads: [],
+                                            has_due_lifecycle: false,
+                                            gc_fence: 3u64,
+                                            owned_range: .Some((0u64, std.u64.MAX)),
+                                            referenced_digests: [],
+                                            ec_manifests: [],
+                                            due_notifications: [],
+                                        })
+                                    } else {
+                                        // (b) Concurrent writes advance applied_index 10 -> 15 DURING the leader scan!
+                                        //     Snapshot at 10 MUST still pass ONLY because `collect_maintenance_snapshots`
+                                        //     captured `pre_leader_applied_index = 10` BEFORE the scan!
+                                        std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(meta0, { mut eng =>
+                                            eng.state.applied_index = 15u64
+                                        })
+                                        let _ = reply.try_send(MaintenanceSummary {
+                                            role: .Leader,
+                                            term: 2u64,
+                                            is_committed_voter: true,
+                                            voters: [1u64],
+                                            leader_id: .Some(1u64),
+                                            commit_index: 10u64,
+                                            applied_index: 10u64,
+                                            active_uploads: [],
+                                            has_due_lifecycle: false,
+                                            gc_fence: 5u64,
+                                            owned_range: .Some((0u64, std.u64.MAX)),
+                                            referenced_digests: [live_dig.clone()],
+                                            ec_manifests: [],
+                                            due_notifications: [],
+                                        })
+                                    }
+                                    std.sync.Sink.release<MaintenanceSummary>(move reply)
+                                },
+                                .Read { reply, .. } => {
+                                    // Fail Pass-2 remote self-read so the stale pre-no-op snapshot cannot populate fences!
+                                    let _ = reply.try_send(.Unavailable)
+                                    std.sync.Sink.release<S3ReadOutcome>(move reply)
+                                },
+                                .Propose { reply, .. } => {
+                                    let _ = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(cnt, { a =>
+                                        a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                                    })
+                                    let _ = reply.try_send(.Applied(.Ok(.GcFence(6u64))))
+                                    std.sync.Sink.release<ProposeOutcome>(move reply)
+                                },
+                                other => release_raft_event(move other),
+                            }
+                        }
+                    }
+                }
+            }
+
+            // (a) Start as Follower (term 1, no leader) before transitioning to pre-no-op Leader (term 2).
+            std.sync.Shared.with_mutex<RaftStatus, ()>(g0_status, { mut s =>
+                s.role = .Follower
+                s.term = 1u64
+                s.leader_id = .None
+            })
+            let st_idle: sanguine.protocol.IdleUploadTracker = sanguine.protocol.IdleUploadTracker.new(sanguine.protocol.IdleUploadConfig {})
+            let st_ucur: Map<u64, Vec<u8>> = Map.new()
+            let st_wm: sanguine.server.gc.Watermark = sanguine.server.gc.Watermark.new()
+            let st_cand_cur: u64 = 0u64
+            let stale_collected: CollectedMaintenanceState = collect_maintenance_snapshots(
+                h, [0u64], MaintenanceConfig { upload_ttl_s: 0u64 }, sanguine.protocol.WallInstant.from_ms(10_000u64),
+                mut st_idle, mut st_ucur, mut st_wm, [], mut st_cand_cur,
+            )
+            assert !stale_collected.all_snaps_ok
+            assert stale_collected.covered.is_none()
+            assert stale_collected.fences.lookup(0u64).is_none()
+
+            // (b) Healthy Leader (term 2, applied_index=10 before scan) under concurrent writes (10 -> 15 during scan):
+            //     kills `remove leader pre-read in collect_maintenance_snapshots` mutant!
+            let concurrent_collected: CollectedMaintenanceState = collect_maintenance_snapshots(
+                h, [0u64], MaintenanceConfig { upload_ttl_s: 0u64 }, sanguine.protocol.WallInstant.from_ms(10_000u64),
+                mut st_idle, mut st_ucur, mut st_wm, [], mut st_cand_cur,
+            )
+            assert concurrent_collected.all_snaps_ok
+            assert concurrent_collected.covered.is_some()
+            assert concurrent_collected.fences.lookup(0u64) == .Some(5u64)
+
+            // (c1) Partial-shard fence advance when `!gate.is_open` and `has_disk_blobs == true`.
+            let part_gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
+            part_gate.observe(0u64, 5u64, 1u64)
+            part_gate.set_base(0u64, 5u64)
+            let part_pwf: Set<u64> = Set.new()
+            let part_retry: Map<u64, u64> = Map.new()
+            run_maintenance_post_collect(
+                h,
+                cur_meta,
+                CollectedMaintenanceState {
+                    all_snaps_ok: false,
+                    covered: .None,
+                    fences: base_fences.clone(),
+                    cluster_voters: [1u64],
+                    refs: [],
+                    ec_manifests: [],
+                    due_notifications_by_group: [],
+                },
+                .Some([live_dig.clone()]),
+                1u64,
+                0u64,
+                std.sys.Clock.now(),
+                mut ec_cur,
+                mut ec_sc,
+                mut pull_cur,
+                mut rep_sc,
+                mut push_cur,
+                mut base_gc,
+                mut base_sweep_cur,
+                mut base_del_retry,
+                mut part_gate,
+                mut part_pwf,
+                mut part_retry,
+            )
+            assert part_gate.due_advance(0u64, std.sys.Clock.now(), 1_000_000_000u64).is_none()
+            assert base_gc.total_swept == 0u64
+            assert pack_has_blob(h.pack, bdir, live_dig)
+
+            // (c2) Partial-shard fence advance triggered SOLELY by `h.pins.has_leases()` (kills `drop has_leases()`
+            //      in partial mode mutant): `disk_blobs_opt == .None` and gate is already open (base=3, seen=5)!
+            let lease_gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
+            lease_gate.observe(0u64, 5u64, 1u64)
+            lease_gate.set_base(0u64, 3u64)
+            assert lease_gate.is_open([0u64])
+            h.pins.regrant([live_dig.clone()], sanguine.s3.BlobLease { group_id: 0u64, fence: 5u64 })
+            run_maintenance_post_collect(
+                h,
+                cur_meta,
+                CollectedMaintenanceState {
+                    all_snaps_ok: false,
+                    covered: .None,
+                    fences: base_fences.clone(),
+                    cluster_voters: [1u64],
+                    refs: [],
+                    ec_manifests: [],
+                    due_notifications_by_group: [],
+                },
+                .None,
+                1u64,
+                0u64,
+                std.sys.Clock.now(),
+                mut ec_cur,
+                mut ec_sc,
+                mut pull_cur,
+                mut rep_sc,
+                mut push_cur,
+                mut base_gc,
+                mut base_sweep_cur,
+                mut base_del_retry,
+                mut lease_gate,
+                mut part_pwf,
+                mut part_retry,
+            )
+            assert lease_gate.due_advance(0u64, std.sys.Clock.now(), 1_000_000_000u64).is_none()
+            std.tasks.Task.join_ok<()>(move tg0)
+        }
+        assert std.sync.Shared.with<std.sync.Atomic<u64>, u64>(advance_count, { a => a.load(std.sync.Ordering.Acquire) }) == 2u64
+
+        // 3b. SF-B regression: partial mode MUST settle expired leases for healthy groups while keeping
+        //     leases for missing groups intact!
+        h.pins.regrant([live_dig.clone()], sanguine.s3.BlobLease { group_id: 2u64, fence: 5u64 })
+        let settle_fences_g0: Map<u64, u64> = Map.new()
+        settle_fences_g0.insert(0u64, 9u64)
+        let settled_gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
+        settled_gate.observe(0u64, 9u64, std.sys.Clock.now())
+        settled_gate.set_base(0u64, 3u64)
+        let settle_pwf: Set<u64> = Set.new()
+        let settle_retry: Map<u64, u64> = Map.new()
+        run_maintenance_post_collect(
+            h,
+            cur_meta,
+            CollectedMaintenanceState {
+                all_snaps_ok: false,
+                covered: .None,
+                fences: settle_fences_g0.clone(),
+                cluster_voters: [1u64],
+                refs: [],
+                ec_manifests: [],
+                due_notifications_by_group: [],
+            },
+            .None,
+            1u64,
+            0u64,
+            std.sys.Clock.now(),
+            mut ec_cur,
+            mut ec_sc,
+            mut pull_cur,
+            mut rep_sc,
+            mut push_cur,
+            mut base_gc,
+            mut base_sweep_cur,
+            mut base_del_retry,
+            mut settled_gate,
+            mut settle_pwf,
+            mut settle_retry,
+        )
+        // Missing group 2's lease MUST stay protected!
+        assert h.pins.has_leases()
+        // Once group 2 is also observed at fence 9, both leases settle and `has_leases()` becomes false!
+        settle_fences_g0.insert(2u64, 9u64)
+        settled_gate.observe(2u64, 9u64, std.sys.Clock.now())
+        settled_gate.set_base(2u64, 3u64)
+        run_maintenance_post_collect(
+            h,
+            cur_meta,
+            CollectedMaintenanceState {
+                all_snaps_ok: false,
+                covered: .None,
+                fences: settle_fences_g0,
+                cluster_voters: [1u64],
+                refs: [],
+                ec_manifests: [],
+                due_notifications_by_group: [],
+            },
+            .None,
+            1u64,
+            0u64,
+            std.sys.Clock.now(),
+            mut ec_cur,
+            mut ec_sc,
+            mut pull_cur,
+            mut rep_sc,
+            mut push_cur,
+            mut base_gc,
+            mut base_sweep_cur,
+            mut base_del_retry,
+            mut settled_gate,
+            mut settle_pwf,
+            mut settle_retry,
+        )
+        assert !h.pins.has_leases()
+
+        // 4. Gated return `|| h.pins.has_leases()` (kills `drop has_leases()` mutant):
+        //    with ZERO unreferenced blobs on disk while gated, an active lease MUST still return true!
+        let wm: sanguine.server.gc.Watermark = sanguine.server.gc.Watermark.new()
+        let pub_fences: Map<u64, u64> = Map.new()
+        let cov_opt: Option<sanguine.server.gc.VerifiedLiveBlobs> = sanguine.server.gc.VerifiedLiveBlobs.build(
+            [0u64],
+            [sanguine.server.gc.GroupMaintenanceReport {
+                group_id: 0u64,
+                owned_range: .Some((0u64, std.u64.MAX)),
+                authority: sanguine.server.gc.GroupAuthority.from_local_snapshot(true, .Some(1u64)),
+                applied_index: 10u64,
+                commit_index: 10u64,
+                gc_fence: 5u64,
+                referenced_digests: [live_dig.clone()],
+                checked_candidates: .None,
+            }],
+            wm,
+            pub_fences,
+        )
+        assert cov_opt.is_some()
+        let cov_state: CollectedMaintenanceState = CollectedMaintenanceState {
+            all_snaps_ok: true,
+            covered: move cov_opt,
+            fences: base_fences.clone(),
+            cluster_voters: [1u64],
+            refs: [live_dig.clone()],
+            ec_manifests: [],
+            due_notifications_by_group: [],
+        }
+        let gated: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
+        gated.observe(0u64, 5u64, 1u64)
+        gated.set_base(0u64, 5u64)
+        assert !gated.is_open([0u64])
+        let snap_ns: u64 = std.sys.Clock.now()
+        // Without leases and with only `live_dig` on disk -> false.
+        assert !run_local_blob_gc(h, cur_meta, mut base_gc, mut base_sweep_cur, mut base_del_retry, 0u64, snap_ns, cov_state, gated, .Some([live_dig.clone()]))
+        // Grant a lease on `live_dig` -> MUST return true so fences keep advancing!
+        h.pins.regrant([live_dig.clone()], sanguine.s3.BlobLease { group_id: 0u64, fence: 5u64 })
+        assert run_local_blob_gc(h, cur_meta, mut base_gc, mut base_sweep_cur, mut base_del_retry, 0u64, snap_ns, cov_state, gated, .Some([live_dig.clone()]))
+
+        // 5. SF-A starvation guard + sweep batch 256 (`make_maintenance_gc_tracker`) + sweep wall-clock budget:
+        //    Place a failing/unresponsive lowest-sorted digest (`0000...`) ahead of all 40 real orphans.
+        assert DEFAULT_GC_MAX_SWEEP_COUNT == 256u64
+        let stuck_dig: str = "0000000000000000000000000000000000000000000000000000000000000000"
+        let all_disk: Vec<str> = [live_dig.clone(), stuck_dig.clone()]
+        for od in orphan_digs {
+            all_disk.push(od.clone())
+        }
+        // Two gated cycles age all 41 unreferenced candidates with zero deletions.
+        let _ = run_local_blob_gc(h, cur_meta, mut base_gc, mut base_sweep_cur, mut base_del_retry, 0u64, snap_ns, cov_state, gated, .Some(all_disk.clone()))
+        let _ = run_local_blob_gc(h, cur_meta, mut base_gc, mut base_sweep_cur, mut base_del_retry, 0u64, snap_ns, cov_state, gated, .Some(all_disk.clone()))
+        assert base_gc.total_swept == 0u64
+
+        // Open gate (5 -> 7) and run Cycle 1 with a 1 ns time budget:
+        // `stuck_dig` (lowest sorted) fails delete (`Ok(false)`) and exhausts the budget -> 0 swept,
+        // cursor rotates past index 0, and `stuck_dig` enters delete-failure backoff!
+        gated.observe(0u64, 7u64, 2u64)
+        assert gated.is_open([0u64])
+        let _ = run_local_blob_gc(h, cur_meta, mut base_gc, mut base_sweep_cur, mut base_del_retry, 0u64, snap_ns, cov_state, gated, .Some(all_disk.clone()), 1u64)
+        assert base_gc.total_swept == 0u64
+        assert base_sweep_cur == 1u64
+        assert base_del_retry.contains(stuck_dig)
+
+        // Cycle 1b (Follow-up #2): reset cursor back to 0 and run another 1 ns budgeted cycle.
+        // `stuck_dig` MUST still be skipped by `gc_delete_retry_ns` (independent of cursor rotation)
+        // so the first real orphan sweeps immediately (`total_swept == 1`).
+        base_sweep_cur = 0u64
+        let _ = run_local_blob_gc(h, cur_meta, mut base_gc, mut base_sweep_cur, mut base_del_retry, 0u64, snap_ns, cov_state, gated, .Some(all_disk.clone()), 1u64)
+        assert base_gc.total_swept == 1u64
+
+        // Cycle 2 with production budget (and `stuck_dig` STILL at index 0!):
+        // MUST skip `stuck_dig` and sweep all 39 (>32) remaining healthy orphans in ONE cycle!
+        let remaining_disk: Vec<str> = [live_dig.clone(), stuck_dig.clone()]
+        for od in orphan_digs {
+            if pack_has_blob(h.pack, bdir, od) {
+                remaining_disk.push(od.clone())
+            }
+        }
+        assert remaining_disk.len() - 2u64 == 39u64
+        let _ = run_local_blob_gc(h, cur_meta, mut base_gc, mut base_sweep_cur, mut base_del_retry, 0u64, snap_ns, cov_state, gated, .Some(remaining_disk))
+        assert base_gc.total_swept == 40u64
+        assert pack_has_blob(h.pack, bdir, live_dig)
+
+        // 6. Follow-up #1: >=256 failing digests sorted ahead of healthy orphans MUST NOT starve
+        //    healthy orphans because `gc_delete_retry_ns` excludes backed-off digests before
+        //    `plan_sweep`'s 256-item truncation!
+        let big_disk: Vec<str> = [live_dig.clone()]
+        let hex_digits: str = "0123456789abcdef"
+        for i in 0u64..300u64 {
+            let b0: u64 = (i / 256u64) % 16u64
+            let b1: u64 = (i / 16u64) % 16u64
+            let b2: u64 = i % 16u64
+            let h0: str = hex_digits[b0..b0 + 1u64].clone()
+            let h1: str = hex_digits[b1..b1 + 1u64].clone()
+            let h2: str = hex_digits[b2..b2 + 1u64].clone()
+            big_disk.push("0000000000000000000000000000000000000000000000000000000000000$h0$h1$h2")
+        }
+        let tail_orphans: Vec<str> = []
+        for idx in 0u64..3u64 {
+            let body: Vec<u8> = std.bytes.of_str("tail-orphan-after-300-stuck-$idx")
+            let dig: str = sanguine.store.blob.put_blob_at(bdir, body.view_of())?.digest
+            tail_orphans.push(dig.clone())
+            big_disk.push(move dig)
+        }
+        let big_gc: sanguine.s3.BlobGcTracker = make_maintenance_gc_tracker(0u64)
+        let big_sweep_cur: u64 = 0u64
+        let big_del_retry: Map<str, u64> = Map.new()
+        let big_gated: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
+        big_gated.observe(0u64, 5u64, 1u64)
+        big_gated.set_base(0u64, 5u64)
+        // Age all 303 unreferenced candidates while gated.
+        let _ = run_local_blob_gc(h, cur_meta, mut big_gc, mut big_sweep_cur, mut big_del_retry, 0u64, snap_ns, cov_state, big_gated, .Some(big_disk.clone()))
+        let _ = run_local_blob_gc(h, cur_meta, mut big_gc, mut big_sweep_cur, mut big_del_retry, 0u64, snap_ns, cov_state, big_gated, .Some(big_disk.clone()))
+        assert big_gc.total_swept == 0u64
+        // Open gate: Cycle 1 backs off the first 256 failing digests; Cycle 2 excludes them before
+        // truncation, backs off the remaining 44, and sweeps all 3 real orphans!
+        big_gated.observe(0u64, 7u64, 2u64)
+        let _ = run_local_blob_gc(h, cur_meta, mut big_gc, mut big_sweep_cur, mut big_del_retry, 0u64, snap_ns, cov_state, big_gated, .Some(big_disk.clone()))
+        let _ = run_local_blob_gc(h, cur_meta, mut big_gc, mut big_sweep_cur, mut big_del_retry, 0u64, snap_ns, cov_state, big_gated, .Some(big_disk))
+        assert big_gc.total_swept == 3u64
+        for td in tail_orphans {
+            assert !pack_has_blob(h.pack, bdir, td)
+        }
+        assert pack_has_blob(h.pack, bdir, live_dig)
     }
 }
 

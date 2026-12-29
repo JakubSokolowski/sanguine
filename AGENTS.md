@@ -1,4 +1,4 @@
-This is the Sanguine Blood workspace (`workspace.blood`, pinned to Blood `0.0.25`).
+This is the Sanguine Blood workspace (`workspace.blood`, pinned to Blood `0.0.26`).
 
 Packages:
 - `sanguine-core` (`caps: []`): Pure functional S3 protocol codecs, routing, config parsing, and state machine.

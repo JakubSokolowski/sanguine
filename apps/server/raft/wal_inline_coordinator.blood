@@ -200,23 +200,52 @@ pub fn RaftGroupRuntime.is_wal_inline_active(rt: RaftGroupRuntime, needs_reopen:
     }
 }
 
+// Sealed proof that all ordered pack segments up through `durable_index` have been F_FULLFSYNC'd
+// and `pack_durable_applied_index` persisted for `group_id`. Only `flush_pack_durable_barrier`
+// or verified boot recovery can construct this proof.
+@derive(Copy, Eq, Show)
+pub struct DurableStripProof {
+    priv group_id: u64,
+    priv durable_index: u64,
+}
+
+// Validates that boot recovery already established pack durability through `boot_applied_index`.
+pub fn RaftGroupRuntime.boot_durable_strip_proof(
+    rt: RaftGroupRuntime,
+    boot_applied_index: u64,
+) -> Option<DurableStripProof> {
+    if !rt.has_unsynced_inline_blobs && rt.pack_durable_applied_index >= boot_applied_index {
+        .Some(DurableStripProof { group_id: rt.group_id, durable_index: boot_applied_index })
+    } else {
+        .None
+    }
+}
+
+// Outcome of `flush_pack_durable_barrier`: distinguishes the empty-inline fast path
+// (no inline payloads exist to strip) from a persisted durability barrier covering `durable_index`.
+@derive(Copy, Eq, Show)
+pub enum PackBarrierResult {
+    NoInlineWork,
+    Durable(DurableStripProof),
+}
+
 // Mandatory P2 Rule 4 barrier: F_FULLFSYNC every ordered-synced pack segment (including rotated
 // closed segments) + `packs/` dir and persist `pack_durable_applied_index` BEFORE any WAL
 // truncation/compaction, log-body strip, shard split snapshot export, or membership expansion.
 pub fn RaftGroupRuntime.flush_pack_durable_barrier(
     mut rt: RaftGroupRuntime,
     up_to_index: u64,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> Option<PackBarrierResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !rt.has_unsynced_inline_blobs && rt.inline_log_bytes == 0u64 {
-        return true
+        return .Some(.NoInlineWork)
     }
     if rt.has_unsynced_inline_blobs {
         let .Some(pack) = rt.pack else {
-            return false
+            return .None
         }
         if !pack_sync_all_ordered_segments(pack) {
             std.sys.Stdio.eprintln("sanguine: fail-closed pack_sync_all_ordered_segments barrier error (group=${rt.group_id})")
-            return false
+            return .None
         }
     }
     if up_to_index > rt.pack_durable_applied_index {
@@ -230,22 +259,25 @@ pub fn RaftGroupRuntime.flush_pack_durable_barrier(
             },
         }
         if !saved {
-            return false
+            return .None
         }
         rt.pack_durable_applied_index = up_to_index
     }
     rt.has_unsynced_inline_blobs = false
-    true
+    .Some(.Durable(DurableStripProof { group_id: rt.group_id, durable_index: up_to_index }))
 }
 
-// Strips applied `PutObjectWalInline` payloads up to `up_to` and rewrites only the WAL file.
-// Caller must already have satisfied the pack durable barrier through `up_to`.
+// Strips applied `PutObjectWalInline` payloads up to `proof.durable_index` and rewrites only the
+// WAL file. Requiring `DurableStripProof` encodes the pack-durability precondition in the type.
 pub fn RaftGroupRuntime.rewrite_stripped_inline_wal(
     mut rt: RaftGroupRuntime,
-    up_to: u64,
+    proof: DurableStripProof,
     label: str,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    let stripped: u64 = sanguine.store.recovery.strip_applied_wal_inline_entries(mut rt.raft.log, up_to)
+    if proof.group_id != rt.group_id {
+        return false
+    }
+    let stripped: u64 = sanguine.store.recovery.strip_applied_wal_inline_entries(mut rt.raft.log, proof.durable_index)
     if stripped == 0u64 {
         return true
     }
@@ -270,24 +302,26 @@ pub fn RaftGroupRuntime.rewrite_stripped_inline_wal(
 // snapshot export and ZERO checkpoint-mirror rewrites (O(wal_log) disk I/O only)!
 pub fn RaftGroupRuntime.drop_inlined_payloads(
     mut rt: RaftGroupRuntime,
-) -> Result<(), bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> Result<(), GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !rt.has_unsynced_inline_blobs && rt.inline_log_bytes == 0u64 {
         return .Ok(())
     }
     let up_to: u64 = rt.raft.applied_index
-    if !rt.flush_pack_durable_barrier(up_to) {
-        return .Err(rt.fail_closed_meta_kv("strip inline pack barrier", false))
+    let proof: DurableStripProof = match rt.flush_pack_durable_barrier(up_to) {
+        .Some(.NoInlineWork) => return .Ok(()),
+        .Some(.Durable(p)) => p,
+        .None => return .Err(rt.fail_closed_meta_kv("strip inline pack barrier", false)),
     }
-    if !rt.rewrite_stripped_inline_wal(up_to, "strip_inline_wal rewrite_wal_only") {
+    if !rt.rewrite_stripped_inline_wal(proof, "strip_inline_wal rewrite_wal_only") {
         rt.invalidate_lease()
         close_wal_fd(mut rt.wal_fd)
         abort_all_pending_writes(mut rt.pending_writes)
         abort_all_pending_configs(mut rt.pending_configs)
         abort_all_pending_reads(mut rt.pending_reads)
         if rt.reopen("strip inline reopen", false) {
-            return .Err(false)
+            return .Err(.Reopened)
         }
-        return .Err(true)
+        return .Err(.NeedsReopen)
     }
     rt.sync_inline_log_bytes()
     .Ok(())
@@ -298,7 +332,7 @@ pub fn RaftGroupRuntime.drop_inlined_payloads(
 // When `SANGUINE_WAL_INLINE=0` (`!rt.wal_inline_enabled`), drains immediately as soon as applied_index advances (M2).
 pub fn RaftGroupRuntime.maybe_strip_inline_wal(
     mut rt: RaftGroupRuntime,
-) -> Result<(), bool> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> Result<(), GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if !rt.has_unsynced_inline_blobs && rt.inline_log_bytes == 0u64 {
         return .Ok(())
     }

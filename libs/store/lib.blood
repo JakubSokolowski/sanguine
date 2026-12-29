@@ -1,0 +1,278 @@
+namespace sanguine.store
+
+@derive(Eq, Show)
+pub enum Error {
+    Io(std.sys.IoError),
+    CorruptHardState,
+    CorruptLog,
+    InvalidDigest,
+    BlobNotFound,
+    CorruptBlob,
+    DigestMismatch,
+}
+
+// Controls whether store recovery may truncate or unlink torn/corrupt segment tail bytes.
+// Defaults everywhere are `.Never` (non-destructive); `.KeepAtLeast(floor)` allows live
+// recovery to trim only never-acknowledged bytes strictly past `floor`; `.BootConfirmed`
+// is permitted only after boot-time retry/backoff has ruled out transient read-path bitrot
+// (and for Raft WALs still never truncates `.CorruptHeader` or `.CorruptRecordMidFile`).
+@derive(Copy, Eq, Show)
+pub enum TruncationPolicy {
+    Never,
+    KeepAtLeast(u64),
+    BootConfirmed,
+}
+
+// Result of loading an optional persisted control file (`shard_map.bin`,
+// `jbod_admin_offline.json`, `pack_sealed.bin`, etc.). Distinguishes genuine
+// absence from I/O or decode failure so callers never silently treat a corrupt
+// or unreadable control file as "absent".
+@derive(Eq, Show)
+pub enum Loaded<T> {
+    Present(T),
+    Absent,
+    Unreadable(Error),
+}
+
+pub const SEGMENT_HEADER_LEN: u64 = 20u64
+
+pub fn encode_segment_header(magic: u32, id: u64) -> Vec<u8> {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    body.push_u32_le(magic)
+    body.push_u64_le(id)
+    let fnv1a_hash: u64 = std.hash.fnv1a(body.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SEGMENT_HEADER_LEN)
+    out.push_bytes(body.view_of())
+    out.push_u64_le(fnv1a_hash)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn validate_segment_header(raw: [u8], expected_magic: u32, expected_id: u64) -> bool {
+    if raw.len() < SEGMENT_HEADER_LEN {
+        return false
+    }
+    let magic: u32 = std.bytes.load_u32_le(raw, 0u64)
+    let segment_id: u64 = std.bytes.load_u64_le(raw, 4u64)
+    let header_hash: u64 = std.bytes.load_u64_le(raw, 12u64)
+    magic == expected_magic && segment_id == expected_id && header_hash == std.hash.fnv1a(raw[0u64..12u64])
+}
+
+// Truncates a torn segment back to its last valid record offset, or reinitializes a fresh header
+// when the header itself was corrupt. Returns `(reinitialized, new_valid_end)`.
+// Enforces `TruncationPolicy` at the destructive primitive itself:
+// - `.Never`: always fails closed.
+// - `.KeepAtLeast(floor)`: only trims unacknowledged tail bytes at `valid_end >= floor`.
+// - `.BootConfirmed`: allows confirmed boot-time repair.
+pub fn repair_torn_segment(
+    path: str,
+    raw: [u8],
+    valid_end: u64,
+    magic: u32,
+    id: u64,
+    policy: TruncationPolicy,
+) -> (bool, u64) needs { std.sys.Fs } fails { Error } {
+    match policy {
+        .Never => fail .CorruptLog,
+        .KeepAtLeast(floor) => {
+            if valid_end < SEGMENT_HEADER_LEN || valid_end < floor {
+                fail .CorruptLog
+            }
+        },
+        .BootConfirmed => {},
+    }
+    if valid_end >= SEGMENT_HEADER_LEN {
+        write_durable_stable(path, raw[0u64..valid_end])?
+        (false, valid_end)
+    } else {
+        let fresh: Vec<u8> = encode_segment_header(magic, id)
+        write_durable_stable(path, fresh.view_of())?
+        (true, SEGMENT_HEADER_LEN)
+    }
+}
+
+pub fn replace_opt_fd(mut slot: Option<std.os.Fd>, move next: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let old: Option<std.os.Fd> = std.mem.replace<Option<std.os.Fd>>(mut slot, move next)
+    if move old is .Some(f) {
+        std.sys.Fs.close_quiet(move f)
+    }
+}
+
+pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        err => fail .Io(err),
+    }
+}
+
+pub fn make_dir_durable(dir: str) needs { std.sys.Fs } fails { Error } {
+    let existed: bool = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        err => fail .Io(err),
+    }
+    if existed {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        err => fail .Io(err),
+    }
+    sync_dir(dir)?
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(dir)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if parent_opt is .Some(p) {
+        if !p.is_empty() && p != dir {
+            let _ = try {
+                std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+}
+
+pub fn write_durable_stable(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.write_durable(path, bytes, std.os.SyncMode.Stable)?
+    } catch {
+        err => fail .Io(err),
+    }
+}
+
+pub fn sweep_tmp_in_dir(dir: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => {
+            if err.kind == .NotFound {
+                return 0u64
+            }
+            fail .Io(err)
+        },
+    }
+    let removed: u64 = 0u64
+    for e in entries {
+        if !(e.kind is std.sys.FileKind.Dir) && e.name.ends_with(".tmp") {
+            let full: str = std.path.join(dir, e.name)
+            try {
+                std.sys.Fs.remove(full)?
+                removed += 1u64
+            } catch {
+                err => {
+                    if err.kind != .NotFound {
+                        fail .Io(err)
+                    }
+                },
+            }
+        }
+    }
+    if removed > 0u64 {
+        sync_dir(dir)?
+    }
+    removed
+}
+
+pub fn sweep_subdirs_tmp(parent_dir: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent_dir)?
+    } catch {
+        err => {
+            if err.kind == .NotFound {
+                return 0u64
+            }
+            fail .Io(err)
+        },
+    }
+    let total: u64 = 0u64
+    for e in entries {
+        if e.kind is std.sys.FileKind.Dir {
+            let sub: str = std.path.join(parent_dir, e.name)
+            total += sweep_tmp_in_dir(sub)?
+        }
+    }
+    total
+}
+
+pub fn sweep_orphans(data_dir: str) -> u64 needs { std.sys.Fs } fails { Error } {
+    let raft_dir: str = std.path.join(data_dir, "raft")
+    let blobs_dir: str = std.path.join(data_dir, "blobs")
+    let total: u64 = 0u64
+    total += sweep_tmp_in_dir(raft_dir)?
+    total += sweep_subdirs_tmp(std.path.join(raft_dir, "groups"))?
+    total += try {
+        sweep_tmp_in_dir(blobs_dir)? + sweep_subdirs_tmp(blobs_dir)?
+    } catch {
+        err => {
+            let _ = err
+            0u64
+        },
+    }
+    total
+}
+
+pub fn init_data_dir(data_dir: str, node_id: str, now_ns: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data_dir)?
+    let marker_path: str = std.path.join(data_dir, "node.marker")
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    payload.push_str("node_id=")
+    payload.push_str(node_id)
+    payload.push_str("\nboot_ns=")
+    payload.push_u64(now_ns)
+    payload.push_str("\n")
+    std.sys.Fs.write_durable(marker_path, payload.view_of(), std.os.SyncMode.Stable)?
+    marker_path
+}
+
+pub fn read_node_marker(data_dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let marker_path: str = std.path.join(data_dir, "node.marker")
+    std.sys.Fs.read_text(marker_path)?
+}
+
+// Loads a 20-byte integrity-checked control file: `[magic: u32_le][val: u64_le][xxh64: u64_le]`.
+pub fn load_u64_control_file(path: str, expected_magic: u32) -> Loaded<u64> needs { std.sys.Fs } {
+    let exists_res: Result<bool, Error> = try {
+        .Ok(std.sys.Fs.exists(path)?)
+    } catch {
+        err => .Err(.Io(err)),
+    }
+    let exists: bool = match exists_res {
+        .Ok(b) => b,
+        .Err(err) => return .Unreadable(err),
+    }
+    if !exists {
+        return .Absent
+    }
+    let raw_res: Result<Vec<u8>, Error> = try {
+        .Ok(std.sys.Fs.read(path)?)
+    } catch {
+        err => .Err(.Io(err)),
+    }
+    let raw: Vec<u8> = match move raw_res {
+        .Ok(r) => move r,
+        .Err(err) => return .Unreadable(err),
+    }
+    if raw.len() != 20u64 || std.bytes.load_u32_le(raw.view_of(), 0u64) != expected_magic {
+        return .Unreadable(.CorruptLog)
+    }
+    let expected_hash: u64 = std.bytes.load_u64_le(raw.view_of(), 12u64)
+    if std.hash.xxh64(raw.view_of()[0u64..12u64], 0u64) != expected_hash {
+        return .Unreadable(.CorruptLog)
+    }
+    .Present(std.bytes.load_u64_le(raw.view_of(), 4u64))
+}
+
+// Atomically persists a 20-byte integrity-checked control file with `SyncMode.Stable`.
+pub fn save_u64_control_file(path: str, magic: u32, value: u64) needs { std.sys.Fs } fails { Error } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    buf.push_u32_le(magic)
+    buf.push_u64_le(value)
+    let xxh64_hash: u64 = std.hash.xxh64(buf.view_of(), 0u64)
+    buf.push_u64_le(xxh64_hash)
+    write_durable_stable(path, buf.view_of())?
+}

@@ -1,0 +1,1497 @@
+namespace sanguine.store.blob
+
+pub const PACK_MAX_BLOB_BYTES: u64 = 4_194_304u64 // 4 MiB pack threshold (covers small objects, EC shards, 1 MiB blobs & 4 MiB streaming chunks)
+pub const PACK_SEGMENT_MAX_BYTES: u64 = 268_435_456u64 // 256 MiB per pack segment
+
+priv const MAGIC_PACK_HEADER: u32 = 0x53504b48u32 // "SPKH"
+priv const MAGIC_PACK_REC: u32 = 0x53504b52u32 // "SPKR"
+priv const MAGIC_PACK_SEALED: u32 = 0x53504b53u32 // "SPKS"
+priv const PACK_REC_PUT_XXH: u8 = 3u8
+priv const PACK_REC_DEL_XXH: u8 = 4u8
+priv const PACK_RECORD_PUT_CRC32C_64K: u8 = 5u8
+priv const PACK_BLOCK_BYTES: u64 = 65_536u64 // 64 KiB CRC32C verification block for partial pread Range GETs
+priv const PACK_RECORD_HEADER_LEN: u64 = 73u64 // magic(4) + kind(1) + len(4) + digest_ascii(64)
+priv const PACK_REC_OVERHEAD: u64 = 81u64 // PACK_REC_HDR_LEN + crc64(8)
+priv const PACK_COMPACT_MIN_BYTES: u64 = 16_384u64 // Minimum segment bytes before active-segment rotate+compact triggers
+
+@derive(Copy, Eq, Show)
+pub struct PackLocation {
+    pub segment_id: u64,
+    pub data_offset: u64,
+    pub data_len: u64,
+    pub has_block_crcs: bool = false,
+}
+
+// Opaque, integrity-sealed pre-encoded `SPKR` (`PACK_RECORD_PUT_CRC32C_64K`) pack frame:
+// private fields guarantee external callers cannot forge or mutate header, digest, block CRCs,
+// or trailer bytes without going through `encode_pack_put_frame`.
+pub struct EncodedPackFrame {
+    priv digest: str,
+    priv payload_len: u64,
+    priv bytes: Vec<u8>,
+}
+
+pub fn EncodedPackFrame.frame_len(f: EncodedPackFrame) -> u64 {
+    f.bytes.len()
+}
+
+pub fn EncodedPackFrame.payload_len(f: EncodedPackFrame) -> u64 {
+    f.payload_len
+}
+
+pub struct PackBatchOp {
+    pub is_delete: bool,
+    pub digest: str,
+    pub data: Vec<u8>,
+    pub encoded_frame: Option<EncodedPackFrame> = .None,
+    pub force_overwrite: bool = false,
+}
+
+priv linear struct PackReaderEntry {
+    segment_id: u64,
+    fd: std.sync.Shared<std.os.Fd>,
+}
+
+pub linear struct PackIndex {
+    pub packs_dir: str,
+    pub entries: Map<str, PackLocation>,
+    pub segment_live: Map<u64, u64>,
+    pub segment_live_bytes: Map<u64, u64>,
+    pub segment_total_bytes: Map<u64, u64>,
+    readers: Vec<PackReaderEntry>,
+}
+
+pub linear struct PackWriterState {
+    pub packs_dir: str,
+    pub active_segment_id: u64,
+    pub active_offset: u64,
+    pub max_segment_bytes: u64,
+    active_fd: Option<std.os.Fd>,
+    sealed_up_to: u64,
+    dirty_sync_seen: bool,
+    // Segments written via `SyncMode.Ordered` (WAL-journaled small-object materialization) that
+    // have not yet received a `SyncMode.Stable` barrier. Includes rotated segments whose write
+    // FDs were closed so `sync_all_ordered_segments` always flushes every segment before WAL compaction.
+    ordered_unsynced_segments: Set<u64>,
+}
+
+priv fn pack_dir_path(blobs_dir: str) -> str {
+    std.path.join(blobs_dir, "packs")
+}
+
+priv fn pack_segment_path(packs_dir: str, segment_id: u64) -> str {
+    std.path.join(packs_dir, "pack_$segment_id.bin")
+}
+
+priv fn pack_sealed_path(packs_dir: str) -> str {
+    std.path.join(packs_dir, "pack_sealed.bin")
+}
+
+// Reads the durable high-water mark of closed pack segments known to have been cleanly synced
+// with zero failed fsyncs. Returns `Loaded<u64>` so callers explicitly distinguish absent vs corrupt.
+priv fn read_pack_sealed_up_to(packs_dir: str) -> sanguine.store.Loaded<u64> needs { std.sys.Fs } {
+    sanguine.store.load_u64_control_file(pack_sealed_path(packs_dir), MAGIC_PACK_SEALED)
+}
+
+priv fn write_pack_sealed_up_to(packs_dir: str, segment_id: u64) -> bool needs { std.sys.Fs } {
+    let res: Result<(), sanguine.store.Error> = try {
+        sanguine.store.save_u64_control_file(pack_sealed_path(packs_dir), MAGIC_PACK_SEALED, segment_id)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    res.is_ok()
+}
+
+priv fn parse_pack_segment_id(name: str) -> Option<u64> {
+    if !name.starts_with("pack_") || !name.ends_with(".bin") {
+        return .None
+    }
+    let mid: str = name[5u64..name.len() - 4u64].clone()
+    if mid.is_empty() {
+        return .None
+    }
+    try {
+        let id: u64 = std.num.parse_u64(mid)?
+        if id > 0u64 { .Some(id) } else { .None }
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn pack_block_count(data_len: u64) -> u64 {
+    if data_len == 0u64 { 0u64 } else { (data_len + PACK_BLOCK_BYTES - 1u64) / PACK_BLOCK_BYTES }
+}
+
+priv fn pack_put_frame_bytes(data_len: u64) -> u64 {
+    PACK_REC_OVERHEAD + data_len + pack_block_count(data_len) * 4u64
+}
+
+// Bytes a frame buffer reserves in front of the payload for the record header.
+pub const PACK_FRAME_HEADER_BYTES: u64 = PACK_RECORD_HEADER_LEN
+
+// Capacity `seal_pack_put_frame` needs behind a payload of `data_len` bytes (CRC table and trailer).
+pub fn pack_frame_tail_bytes(data_len: u64) -> u64 {
+    pack_put_frame_bytes(data_len) - PACK_RECORD_HEADER_LEN - data_len
+}
+
+// A buffer for `seal_pack_put_frame`: the header space is reserved and there is room for `data_cap`
+// payload bytes plus the CRC table and trailer, so receiving and sealing never copy the payload.
+pub fn new_pack_frame_buffer(data_cap: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pack_put_frame_bytes(data_cap))
+    out.resize(PACK_RECORD_HEADER_LEN, 0u8)
+    out
+}
+
+// Turns `framed` (`PACK_FRAME_HEADER_BYTES` reserved bytes, then the payload) into a complete `SPKR`
+// (`PACK_RECORD_PUT_CRC32C_64K`) frame in place. Runs on the caller's worker thread, so the single-threaded
+// `PackWriter` never performs CPU-bound CRC32C/xxh64 hashing or 4 MiB copies.
+pub fn seal_pack_put_frame(digest: str, move framed: std.bytes.Bytes) -> EncodedPackFrame
+    requires framed.len() >= PACK_RECORD_HEADER_LEN && digest.len() == 64
+{
+    let data_len: u64 = framed.len() - PACK_RECORD_HEADER_LEN
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PACK_RECORD_HEADER_LEN)
+    hdr.push_u32_le(MAGIC_PACK_REC)
+    hdr.push_byte(PACK_RECORD_PUT_CRC32C_64K)
+    hdr.push_u32_le(data_len.to_u32())
+    hdr.push_str(digest)
+    framed.copy_from_slice(0u64, hdr.view_of(), 0u64, PACK_RECORD_HEADER_LEN)
+    for bi in 0u64..pack_block_count(data_len) {
+        let lo: u64 = PACK_RECORD_HEADER_LEN + bi * PACK_BLOCK_BYTES
+        let hi: u64 = std.num.min<u64>(lo + PACK_BLOCK_BYTES, PACK_RECORD_HEADER_LEN + data_len)
+        framed.push_u32_le(sanguine.checksum.crc32c_u32(framed.view_range(lo, hi)))
+    }
+    let xxh64_hash: u64 = std.hash.xxh64(framed.view_range(4u64, framed.len()), 0u64)
+    framed.push_u64_le(xxh64_hash)
+    EncodedPackFrame {
+        digest: digest.clone(),
+        payload_len: data_len,
+        bytes: std.bytes.Bytes.into_vec(move framed),
+    }
+}
+
+// The blob bytes inside a sealed frame.
+pub fn EncodedPackFrame.payload(f: EncodedPackFrame) -> [u8] {
+    f.bytes.view_of()[PACK_RECORD_HEADER_LEN..PACK_RECORD_HEADER_LEN + f.payload_len]
+}
+
+// Copies `data` into a new frame buffer and seals it.
+pub fn encode_pack_put_frame(digest: str, data: [u8]) -> EncodedPackFrame {
+    let framed: std.bytes.Bytes = new_pack_frame_buffer(data.len())
+    framed.push_bytes(data)
+    seal_pack_put_frame(digest, move framed)
+}
+
+priv fn push_pack_put_frame(mut out: std.bytes.Bytes, digest: str, data: [u8]) {
+    let start: u64 = out.len()
+    out.push_u32_le(MAGIC_PACK_REC)
+    out.push_byte(PACK_RECORD_PUT_CRC32C_64K)
+    out.push_u32_le(data.len().to_u32())
+    out.push_bytes(std.bytes.of_str(digest).view_of())
+    out.push_bytes(data)
+    let n_blocks: u64 = pack_block_count(data.len())
+    for bi in 0u64..n_blocks {
+        let lo: u64 = bi * PACK_BLOCK_BYTES
+        let hi: u64 = std.num.min<u64>(lo + PACK_BLOCK_BYTES, data.len())
+        out.push_u32_le(sanguine.checksum.crc32c_u32(data[lo..hi]))
+    }
+    let xxh64_hash: u64 = std.hash.xxh64(out.view_of()[start + 4u64..out.len()], 0u64)
+    out.push_u64_le(xxh64_hash)
+}
+
+priv fn push_pack_del_frame(mut out: std.bytes.Bytes, digest: str) {
+    let start: u64 = out.len()
+    out.push_u32_le(MAGIC_PACK_REC)
+    out.push_byte(PACK_REC_DEL_XXH)
+    out.push_u32_le(0u32)
+    out.push_bytes(std.bytes.of_str(digest).view_of())
+    let xxh64_hash: u64 = std.hash.xxh64(out.view_of()[start + 4u64..out.len()], 0u64)
+    out.push_u64_le(xxh64_hash)
+}
+
+priv fn dec_segment_live(
+    mut segment_live: Map<u64, u64>,
+    mut segment_live_bytes: Map<u64, u64>,
+    location: PackLocation,
+) {
+    let segment_id: u64 = location.segment_id
+    let rec_sz: u64 = if location.has_block_crcs {
+        pack_put_frame_bytes(location.data_len)
+    } else {
+        PACK_REC_OVERHEAD + location.data_len
+    }
+    if segment_live.lookup(segment_id) is .Some(cur) {
+        if cur <= 1u64 {
+            let _ = segment_live.remove(segment_id)
+            let _ = segment_live_bytes.remove(segment_id)
+        } else {
+            segment_live.insert(segment_id, cur - 1u64)
+            let prev_b: u64 = segment_live_bytes.lookup(segment_id) ?? 0u64
+            let next_b: u64 = if prev_b > rec_sz { prev_b - rec_sz } else { 0u64 }
+            segment_live_bytes.insert(segment_id, next_b)
+        }
+    }
+}
+
+priv fn inc_segment_live(
+    mut segment_live: Map<u64, u64>,
+    mut segment_live_bytes: Map<u64, u64>,
+    location: PackLocation,
+) {
+    let segment_id: u64 = location.segment_id
+    let rec_sz: u64 = if location.has_block_crcs {
+        pack_put_frame_bytes(location.data_len)
+    } else {
+        PACK_REC_OVERHEAD + location.data_len
+    }
+    let cur: u64 = segment_live.lookup(segment_id) ?? 0u64
+    segment_live.insert(segment_id, cur + 1u64)
+    let cur_b: u64 = segment_live_bytes.lookup(segment_id) ?? 0u64
+    segment_live_bytes.insert(segment_id, cur_b + rec_sz)
+}
+
+priv fn replay_pack_segment(
+    raw: [u8],
+    expected_segment_id: u64,
+    is_active_segment: bool,
+    mut entries: Map<str, PackLocation>,
+    mut segment_live: Map<u64, u64>,
+    mut segment_live_bytes: Map<u64, u64>,
+) -> (bool, u64) {
+    if raw.len() < sanguine.store.SEGMENT_HEADER_LEN {
+        return (is_active_segment && raw.len() > 0u64, 0u64)
+    }
+    if !sanguine.store.validate_segment_header(raw, MAGIC_PACK_HEADER, expected_segment_id) {
+        return (is_active_segment, 0u64)
+    }
+
+    let pos: u64 = sanguine.store.SEGMENT_HEADER_LEN
+    while pos < raw.len() {
+        if pos + PACK_REC_OVERHEAD > raw.len() {
+            return (is_active_segment, pos)
+        }
+        let rec_magic: u32 = std.bytes.load_u32_le(raw, pos)
+        if rec_magic != MAGIC_PACK_REC {
+            return (is_active_segment, pos)
+        }
+        let kind: u8 = raw[pos + 4u64]
+        let dlen: u64 = std.bytes.load_u32_le(raw, pos + 5u64).to_u64()
+        let is_put_crc: bool = kind == PACK_RECORD_PUT_CRC32C_64K
+        let is_put_legacy: bool = kind == PACK_REC_PUT_XXH
+        let is_del: bool = kind == PACK_REC_DEL_XXH
+        if !is_put_crc && !is_put_legacy && !is_del {
+            return (is_active_segment, pos)
+        }
+        if dlen > PACK_MAX_BLOB_BYTES || (is_del && dlen != 0u64) {
+            return (is_active_segment, pos)
+        }
+        let crc_tbl_bytes: u64 = if is_put_crc { pack_block_count(dlen) * 4u64 } else { 0u64 }
+        let body_end: u64 = pos + PACK_RECORD_HEADER_LEN + dlen + crc_tbl_bytes
+        let rec_end: u64 = body_end + 8u64
+        if rec_end > raw.len() {
+            return (is_active_segment, pos)
+        }
+
+        // Distinguish mid-segment bit-rot from a trailing crash-torn record at EOF:
+        // On a closed historical segment (or when another valid `MAGIC_PACK_REC` immediately
+        // follows `rec_end`), skip ONLY the damaged record and preserve all subsequent blobs!
+        let has_next_rec: bool = !is_active_segment
+            || (rec_end + 4u64 <= raw.len() && std.bytes.load_u32_le(raw, rec_end) == MAGIC_PACK_REC)
+
+        let expected_hash: u64 = std.bytes.load_u64_le(raw, body_end)
+        let frame_slice: [u8] = raw[pos + 4u64..body_end]
+        if expected_hash != std.hash.xxh64(frame_slice, 0u64) {
+            if has_next_rec {
+                pos = rec_end
+                continue
+            }
+            return (is_active_segment, pos)
+        }
+        let dig_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(raw[pos + 9u64..pos + PACK_RECORD_HEADER_LEN])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(digest) = dig_opt else {
+            if has_next_rec {
+                pos = rec_end
+                continue
+            }
+            return (is_active_segment, pos)
+        }
+        if !sanguine.checksum.is_valid_digest(digest) {
+            if has_next_rec {
+                pos = rec_end
+                continue
+            }
+            return (is_active_segment, pos)
+        }
+
+        if is_put_crc || is_put_legacy {
+            let data_off: u64 = pos + PACK_RECORD_HEADER_LEN
+            let payload: [u8] = raw[data_off..data_off + dlen]
+            if !sanguine.checksum.sha256_matches_hex(payload, digest) {
+                if has_next_rec {
+                    pos = rec_end
+                    continue
+                }
+                return (is_active_segment, pos)
+            }
+            if entries.lookup(digest) is .Some(prev_location) {
+                dec_segment_live(mut segment_live, mut segment_live_bytes, prev_location)
+            }
+            let new_loc: PackLocation = PackLocation {
+                segment_id: expected_segment_id,
+                data_offset: data_off,
+                data_len: dlen,
+                has_block_crcs: is_put_crc,
+            }
+            entries.insert(move digest, new_loc)
+            inc_segment_live(mut segment_live, mut segment_live_bytes, new_loc)
+        } else {
+            if entries.remove(digest) is .Some(prev_location) {
+                dec_segment_live(mut segment_live, mut segment_live_bytes, prev_location)
+            }
+        }
+        pos = rec_end
+    }
+    (false, pos)
+}
+
+priv fn close_shared_fd(move shared_fd: std.sync.Shared<std.os.Fd>) needs { std.sys.Fs } {
+    std.sync.Shared.release_with<std.os.Fd>(move shared_fd, { move f => std.sys.Fs.close_quiet(move f) })
+}
+
+pub fn PackIndex.close(move index: PackIndex) needs { std.sys.Fs } {
+    let PackIndex {
+        packs_dir: _,
+        entries: _,
+        segment_live: _,
+        segment_live_bytes: _,
+        segment_total_bytes: _,
+        readers,
+    } = move index
+    readers.drain_with { move r =>
+        let PackReaderEntry { segment_id: _, fd } = move r
+        close_shared_fd(move fd)
+    }
+}
+
+pub fn PackWriterState.close(move w: PackWriterState) needs { std.sys.Fs } {
+    let PackWriterState {
+        packs_dir: _,
+        active_segment_id: _,
+        active_offset: _,
+        max_segment_bytes: _,
+        active_fd,
+        sealed_up_to: _,
+        dirty_sync_seen: _,
+        ordered_unsynced_segments: _,
+    } = move w
+    if move active_fd is .Some(fd) {
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+priv fn PackIndex.set_reader(mut index: PackIndex, segment_id: u64, move fd_opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let old: Vec<PackReaderEntry> =
+        std.mem.replace<Vec<PackReaderEntry>>(mut index.readers, Vec.new_linear<PackReaderEntry>())
+    let kept: Vec<PackReaderEntry> = Vec.new_linear<PackReaderEntry>()
+    for r in move old {
+        let PackReaderEntry { segment_id: sid, fd: old_fd } = move r
+        if sid == segment_id {
+            close_shared_fd(move old_fd)
+        } else {
+            kept.push_linear(PackReaderEntry { segment_id: sid, fd: move old_fd })
+        }
+    }
+    if move fd_opt is .Some(fd) {
+        let shared_fd: std.sync.Shared<std.os.Fd> = std.sync.Shared.new<std.os.Fd>(move fd)
+        kept.push_linear(PackReaderEntry { segment_id, fd: move shared_fd })
+    }
+    let drop_empty: Vec<PackReaderEntry> = std.mem.replace<Vec<PackReaderEntry>>(mut index.readers, move kept)
+    drop_empty.drain_with { move r =>
+        let PackReaderEntry { segment_id: _, fd: d_fd } = move r
+        close_shared_fd(move d_fd)
+    }
+}
+
+priv fn PackIndex.add_reader(mut index: PackIndex, segment_id: u64, move fd: std.os.Fd) needs { std.sys.Fs } {
+    index.set_reader(segment_id, .Some(move fd))
+}
+
+priv fn PackIndex.remove_reader(mut index: PackIndex, segment_id: u64) needs { std.sys.Fs } {
+    index.set_reader(segment_id, .None)
+}
+
+pub fn PackIndex.lookup_read_handle(index: PackIndex, digest: str) -> Option<(PackLocation, std.sync.Shared<std.os.Fd>)> {
+    let .Some(location) = index.entries.lookup(digest) else {
+        return .None
+    }
+    for i in 0u64..index.readers.len() {
+        if index.readers[i].segment_id == location.segment_id {
+            return .Some((location, index.readers[i].fd.share()))
+        }
+    }
+    .None
+}
+
+pub fn PackIndex.contains(index: PackIndex, digest: str) -> bool {
+    index.entries.contains(digest)
+}
+
+pub fn PackIndex.list_digests(index: PackIndex) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(index.entries.len())
+    for k in index.entries.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+pub fn read_packed_blob_with_handle(
+    digest: str,
+    location: PackLocation,
+    move fd_shared: std.sync.Shared<std.os.Fd>,
+) -> Vec<u8> needs { std.sys.Fs } fails { sanguine.store.Error } {
+    defer { close_shared_fd(move fd_shared) }
+    if !sanguine.checksum.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    let read_res: Result<Vec<u8>, std.sys.IoError> =
+        std.sync.Shared.with<std.os.Fd, Result<Vec<u8>, std.sys.IoError>>(fd_shared, { fd =>
+            try {
+                .Ok(std.sys.Fs.read_exact_at(fd, location.data_offset, location.data_len)?)
+            } catch {
+                err => .Err(err),
+            }
+        })
+    let bytes: Vec<u8> = match move read_res {
+        .Ok(b) => move b,
+        .Err(err) => {
+            if err.kind == .NotFound {
+                fail .BlobNotFound
+            }
+            fail .Io(err)
+        },
+    }
+    if bytes.len() != location.data_len
+        || !sanguine.checksum.sha256_matches_hex(bytes.view_of(), digest)
+    {
+        fail .CorruptBlob
+    }
+    bytes
+}
+
+// Verified blob bytes inside the buffer they were read into. A range read has to verify whole
+// 64 KiB blocks; this hands out just the requested bytes without copying them.
+pub struct BlobSlice {
+    priv buf: Vec<u8>,
+    priv from: u64,
+    priv to: u64,
+}
+
+pub fn BlobSlice.whole(move buf: Vec<u8>) -> BlobSlice {
+    let to: u64 = buf.len()
+    BlobSlice { buf: move buf, from: 0u64, to }
+}
+
+// Bytes `[from..from + len)` of `buf`, or `.None` when they are out of bounds.
+pub fn BlobSlice.part(move buf: Vec<u8>, from: u64, len: u64) -> Option<BlobSlice> {
+    if from > buf.len() || len > buf.len() - from {
+        return .None
+    }
+    .Some(BlobSlice { buf: move buf, from, to: from + len })
+}
+
+pub fn BlobSlice.len(s: BlobSlice) -> u64 {
+    s.to - s.from
+}
+
+pub fn BlobSlice.view_of(s: BlobSlice) -> [u8] {
+    s.buf.view_of()[s.from..s.to]
+}
+
+// The bytes as an owned buffer; copies only when the slice is a strict part of it.
+pub fn BlobSlice.into_vec(move s: BlobSlice) -> Vec<u8> {
+    if s.from == 0u64 && s.to == s.buf.len() {
+        let BlobSlice { buf, from: _, to: _ } = move s
+        return buf
+    }
+    s.buf.slice(s.from, s.to)
+}
+
+// Reads an exact sub-range `[offset..offset+len)` directly from a packed blob via `pread`,
+// verifying every covering 64 KiB CRC32C block (or falling back to full SHA-256 verified read
+// for legacy records without block CRCs). Never returns unverified bytes.
+pub fn read_packed_blob_range_with_handle(
+    digest: str,
+    location: PackLocation,
+    move fd_shared: std.sync.Shared<std.os.Fd>,
+    offset: u64,
+    len: u64,
+) -> BlobSlice needs { std.sys.Fs } fails { sanguine.store.Error } {
+    if offset == 0u64 && len == location.data_len {
+        return BlobSlice.whole(read_packed_blob_with_handle(digest, location, move fd_shared)?)
+    }
+    if !location.has_block_crcs {
+        let full: Vec<u8> = read_packed_blob_with_handle(digest, location, move fd_shared)?
+        let .Some(part) = BlobSlice.part(move full, offset, len) else { fail .CorruptBlob }
+        return part
+    }
+    defer { std.sync.Shared.release_with<std.os.Fd>(move fd_shared, { move fd => std.sys.Fs.close_quiet(move fd) }) }
+    if !sanguine.checksum.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    if offset > location.data_len || len > location.data_len - offset {
+        fail .CorruptBlob
+    }
+    if len == 0u64 {
+        return BlobSlice.whole([])
+    }
+    let first_blk: u64 = offset / PACK_BLOCK_BYTES
+    let last_blk: u64 = (offset + len - 1u64) / PACK_BLOCK_BYTES
+    let aligned_lo: u64 = first_blk * PACK_BLOCK_BYTES
+    let aligned_hi: u64 = std.num.min<u64>((last_blk + 1u64) * PACK_BLOCK_BYTES, location.data_len)
+    let read_len: u64 = aligned_hi - aligned_lo
+    let crc_off: u64 = location.data_offset + location.data_len + first_blk * 4u64
+    let crc_len: u64 = (last_blk - first_blk + 1u64) * 4u64
+
+    let pair_res: Result<(Vec<u8>, Vec<u8>), std.sys.IoError> =
+        std.sync.Shared.with<std.os.Fd, Result<(Vec<u8>, Vec<u8>), std.sys.IoError>>(fd_shared, { fd =>
+            try {
+                let data_buf: Vec<u8> = std.sys.Fs.read_exact_at(fd, location.data_offset + aligned_lo, read_len)?
+                let crc_buf: Vec<u8> = std.sys.Fs.read_exact_at(fd, crc_off, crc_len)?
+                .Ok((move data_buf, move crc_buf))
+            } catch {
+                err => .Err(err),
+            }
+        })
+    let (aligned, crc_buf) = match move pair_res {
+        .Ok(p) => move p,
+        .Err(err) => {
+            if err.kind == .NotFound {
+                fail .BlobNotFound
+            }
+            fail .Io(err)
+        },
+    }
+    if aligned.len() != read_len || crc_buf.len() != crc_len {
+        fail .CorruptBlob
+    }
+    for bi in first_blk..=last_blk {
+        let rel_i: u64 = bi - first_blk
+        let rel_lo: u64 = rel_i * PACK_BLOCK_BYTES
+        let rel_hi: u64 = std.num.min<u64>(rel_lo + PACK_BLOCK_BYTES, read_len)
+        let want_crc: u32 = std.bytes.load_u32_le(crc_buf.view_of(), rel_i * 4u64)
+        if sanguine.checksum.crc32c_u32(aligned.view_of()[rel_lo..rel_hi]) != want_crc {
+            fail .CorruptBlob
+        }
+    }
+    let .Some(part) = BlobSlice.part(move aligned, offset - aligned_lo, len) else { fail .CorruptBlob }
+    part
+}
+
+// A new pack segment that is durable on disk but not yet visible in any `PackIndex`.
+priv linear struct PreparedPackSegment {
+    segment_id: u64,
+    reader: std.os.Fd,
+    writer: std.os.Fd,
+}
+
+// Creates segment `seg_id` with a `SyncMode.Stable` header and opens its read and append handles.
+// Takes no `PackIndex` argument on purpose: callers run this durable I/O before taking the index lock.
+priv fn prepare_pack_segment(
+    packs_dir: str,
+    segment_id: u64,
+) -> PreparedPackSegment needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let path: str = pack_segment_path(packs_dir, segment_id)
+    let hdr: Vec<u8> = sanguine.store.encode_segment_header(MAGIC_PACK_HEADER, segment_id)
+    sanguine.store.write_durable_stable(path, hdr.view_of())?
+    let reader: std.os.Fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        err => fail .Io(err),
+    }
+    errdefer { std.sys.Fs.close_quiet(move reader) }
+    let writer: std.os.Fd = try {
+        std.sys.Fs.open(path, .Append)?
+    } catch {
+        err => fail .Io(err),
+    }
+    PreparedPackSegment { segment_id, reader: move reader, writer: move writer }
+}
+
+// Publishes a prepared segment's reader in `idx` (memory only) and returns its append handle and offset.
+priv fn PackIndex.publish_segment(
+    mut index: PackIndex,
+    move segment: PreparedPackSegment,
+) -> (std.os.Fd, u64) needs { std.sys.Fs } {
+    let PreparedPackSegment { segment_id, reader, writer } = move segment
+    index.add_reader(segment_id, move reader)
+    index.segment_total_bytes.insert(segment_id, sanguine.store.SEGMENT_HEADER_LEN)
+    (move writer, sanguine.store.SEGMENT_HEADER_LEN)
+}
+
+// Rotates to a fresh active segment. Readers keep the index lock available for the whole header
+// `F_FULLFSYNC`; the lock is held only to publish the ready handles. On failure the index is
+// untouched and the writer keeps its position in the old segment.
+priv fn PackWriterState.rotate_segment(
+    mut w: PackWriterState,
+    index_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+) needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let prev_seg_id: u64 = w.active_segment_id
+    let can_seal_prev: bool = !w.dirty_sync_seen
+        && w.active_fd.is_some()
+        && prev_seg_id > w.sealed_up_to
+        && w.ordered_unsynced_segments.is_empty()
+    let next_seg: u64 = prev_seg_id + 1u64
+    sanguine.store.replace_opt_fd(mut w.active_fd, .None)
+    let prepared: Result<PreparedPackSegment, sanguine.store.Error> = try {
+        .Ok(prepare_pack_segment(w.packs_dir, next_seg)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move prepared {
+        .Ok(segment) => {
+            let (new_fd, new_off) = std.sync.Shared.with_mutex<PackIndex, (std.os.Fd, u64)>(index_shared, { mut index =>
+                index.publish_segment(move segment)
+            })
+            w.active_segment_id = next_seg
+            w.active_offset = new_off
+            sanguine.store.replace_opt_fd(mut w.active_fd, .Some(move new_fd))
+            if can_seal_prev && write_pack_sealed_up_to(w.packs_dir, prev_seg_id) {
+                w.sealed_up_to = prev_seg_id
+            }
+        },
+        .Err(err) => fail err,
+    }
+}
+
+// Reads a pack segment and, if replay reports a corrupt header or torn tail, re-reads up to 3
+// times to distinguish transient read-path bitrot from genuine persistent corruption on disk.
+// Never allows truncation or unlinking when consecutive reads disagree (intermittent bitrot).
+priv fn confirm_pack_segment_read(
+    path: str,
+    sid: u64,
+    is_active_segment: bool,
+    policy: sanguine.store.TruncationPolicy,
+) -> (Vec<u8>, bool, bool) needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let prev_raw: Option<Vec<u8>> = .None
+    let last_raw: Vec<u8> = []
+    let last_header_ok: bool = false
+    let last_had_torn: bool = false
+    let confirmed_identical: bool = false
+
+    for _attempt in 0u8..4u8 {
+        let raw: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            err => fail .Io(err),
+        }
+        let header_ok: bool = raw.len() >= sanguine.store.SEGMENT_HEADER_LEN
+            && sanguine.store.validate_segment_header(raw.view_of(), MAGIC_PACK_HEADER, sid)
+        let tmp_entries: Map<str, PackLocation> = Map.new()
+        let tmp_live: Map<u64, u64> = Map.new()
+        let tmp_live_bytes: Map<u64, u64> = Map.new()
+        let (had_torn, _valid_end) = replay_pack_segment(
+            raw.view_of(),
+            sid,
+            is_active_segment,
+            mut tmp_entries,
+            mut tmp_live,
+            mut tmp_live_bytes,
+        )
+        if header_ok && !had_torn {
+            return (move raw, true, false)
+        }
+        if policy != .BootConfirmed {
+            continue
+        }
+        if prev_raw is .Some(prev) {
+            if prev == raw {
+                confirmed_identical = true
+            }
+        }
+        prev_raw = .Some(raw.clone())
+        last_raw = move raw
+        last_header_ok = header_ok
+        last_had_torn = had_torn
+        if confirmed_identical {
+            break
+        }
+    }
+
+    if policy != .BootConfirmed || !confirmed_identical {
+        fail .CorruptLog
+    }
+    (move last_raw, last_header_ok, last_had_torn)
+}
+
+pub fn open_pack_store(
+    blobs_dir: str,
+    max_segment_bytes: u64 = PACK_SEGMENT_MAX_BYTES,
+    policy: sanguine.store.TruncationPolicy = .Never,
+) -> (PackIndex, PackWriterState) needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let packs_dir: str = pack_dir_path(blobs_dir)
+    sanguine.store.make_dir_durable(packs_dir)?
+
+    let dir_entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(packs_dir)?
+    } catch {
+        err => fail .Io(err),
+    }
+    let seg_ids: Vec<u64> = []
+    for e in dir_entries {
+        if !(e.kind is std.sys.FileKind.Dir) {
+            if parse_pack_segment_id(e.name) is .Some(sid) {
+                seg_ids.push(sid)
+            }
+        }
+    }
+    seg_ids.sort()
+
+    let entries: Map<str, PackLocation> = Map.new()
+    let segment_live: Map<u64, u64> = Map.new()
+    let segment_live_bytes: Map<u64, u64> = Map.new()
+    let segment_total_bytes: Map<u64, u64> = Map.new()
+    let readers: Vec<PackReaderEntry> = Vec.new_linear<PackReaderEntry>()
+    let index: PackIndex = PackIndex {
+        packs_dir: packs_dir.clone(),
+        entries: move entries,
+        segment_live: move segment_live,
+        segment_live_bytes: move segment_live_bytes,
+        segment_total_bytes: move segment_total_bytes,
+        readers: move readers,
+    }
+    errdefer { index.close() }
+
+    let sealed_up_to: u64 = match read_pack_sealed_up_to(packs_dir) {
+        .Present(v) => v,
+        .Absent => 0u64,
+        .Unreadable(_) => 0u64,
+    }
+    let max_clean_closed_sid: u64 = 0u64
+    let active_segment_id: u64 = 0u64
+    let active_offset: u64 = 0u64
+    let surviving_segs: Vec<u64> = []
+    let quarantined_segs: Set<u64> = Set.new()
+
+    let n_segs: u64 = seg_ids.len()
+    for si in 0u64..n_segs {
+        let sid: u64 = seg_ids[si]
+        let is_active_segment: bool = (si + 1u64) == n_segs
+        let path: str = pack_segment_path(packs_dir, sid)
+        let (raw, header_ok, _confirmed_torn) = confirm_pack_segment_read(path, sid, is_active_segment, policy)?
+        if !header_ok && !is_active_segment {
+            // Quarantine closed segments with persistently invalid headers: never unlink them!
+            let _ = quarantined_segs.insert(sid)
+            let rfd_q: std.os.Fd = try {
+                std.sys.Fs.open(path, .Read)?
+            } catch {
+                err => fail .Io(err),
+            }
+            index.segment_total_bytes.insert(sid, raw.len())
+            index.add_reader(sid, move rfd_q)
+            surviving_segs.push(sid)
+            active_segment_id = sid
+            active_offset = raw.len()
+            continue
+        }
+        let (had_torn, valid_end) = replay_pack_segment(
+            raw.view_of(),
+            sid,
+            is_active_segment,
+            mut index.entries,
+            mut index.segment_live,
+            mut index.segment_live_bytes,
+        )
+        if had_torn && is_active_segment {
+            let (_, repaired_end): (bool, u64) =
+                sanguine.store.repair_torn_segment(path, raw.view_of(), valid_end, MAGIC_PACK_HEADER, sid, policy)?
+            valid_end = repaired_end
+        } else if is_active_segment || sid > sealed_up_to {
+            // Reseal the active segment and any unsealed closed segments (e.g. rotated after a
+            // failed fsync) via durable temp-file + SyncMode.Stable + atomic rename so unsynced
+            // page-cache appends are guaranteed durable before commit_batch can dedup against them.
+            // Closed segments with `sid <= sealed_up_to` were already cleanly synced before rotation.
+            let seal_len: u64 = if is_active_segment { valid_end } else { raw.len() }
+            if seal_len >= sanguine.store.SEGMENT_HEADER_LEN && seal_len <= raw.len() {
+                sanguine.store.write_durable_stable(path, raw.view_of()[0u64..seal_len])?
+            }
+        }
+        if !is_active_segment && quarantined_segs.is_empty() && sid > max_clean_closed_sid {
+            max_clean_closed_sid = sid
+        }
+        let final_seg_bytes: u64 = if is_active_segment { valid_end } else { raw.len() }
+        index.segment_total_bytes.insert(sid, final_seg_bytes)
+        let rfd: std.os.Fd = try {
+            std.sys.Fs.open(path, .Read)?
+        } catch {
+            err => fail .Io(err),
+        }
+        index.add_reader(sid, move rfd)
+        surviving_segs.push(sid)
+        active_segment_id = sid
+        active_offset = valid_end
+    }
+
+    // Reclaim any closed segments that have zero live entries after replay (only under
+    // `.BootConfirmed`, never under strict `.Never` opens, and never quarantined segments).
+    if policy == .BootConfirmed {
+        for sid in surviving_segs {
+            if sid != active_segment_id
+                && !quarantined_segs.contains(sid)
+                && (index.segment_live.lookup(sid) ?? 0u64) == 0u64
+            {
+                index.remove_reader(sid)
+                let _ = index.segment_total_bytes.remove(sid)
+                let _ = index.segment_live_bytes.remove(sid)
+                let path: str = pack_segment_path(packs_dir, sid)
+                let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        }
+    }
+
+    let eff_max: u64 = if max_segment_bytes < 4096u64 { 4096u64 } else { max_segment_bytes }
+    let active_fd: std.os.Fd = if active_segment_id == 0u64 {
+        active_segment_id = 1u64
+        let segment: PreparedPackSegment = prepare_pack_segment(packs_dir, active_segment_id)?
+        let (wfd, off) = index.publish_segment(move segment)
+        active_offset = off
+        move wfd
+    } else {
+        let apath: str = pack_segment_path(packs_dir, active_segment_id)
+        try {
+            std.sys.Fs.open(apath, .Append)?
+        } catch {
+            err => fail .Io(err),
+        }
+    }
+
+    if quarantined_segs.is_empty() && max_clean_closed_sid > sealed_up_to {
+        if write_pack_sealed_up_to(packs_dir, max_clean_closed_sid) {
+            sealed_up_to = max_clean_closed_sid
+        }
+    }
+
+    let writer: PackWriterState = PackWriterState {
+        packs_dir: move packs_dir,
+        active_segment_id,
+        active_offset,
+        max_segment_bytes: eff_max,
+        active_fd: .Some(move active_fd),
+        sealed_up_to,
+        dirty_sync_seen: false,
+        ordered_unsynced_segments: Set.new(),
+    }
+    (move index, move writer)
+}
+
+// Creates a dormant (unopened) PackIndex + PackWriterState pair for a JBOD drive that is
+// offline at startup, so its PackWriter actor exists and can later execute `.Reopen`
+// cleanly if the drive comes online.
+pub fn open_offline_pack_store(
+    blobs_dir: str,
+    max_segment_bytes: u64 = PACK_SEGMENT_MAX_BYTES,
+) -> (PackIndex, PackWriterState) {
+    let packs_dir: str = pack_dir_path(blobs_dir)
+    let eff_max: u64 = if max_segment_bytes < 4096u64 { 4096u64 } else { max_segment_bytes }
+    let index: PackIndex = PackIndex {
+        packs_dir: packs_dir.clone(),
+        entries: Map.new(),
+        segment_live: Map.new(),
+        segment_live_bytes: Map.new(),
+        segment_total_bytes: Map.new(),
+        readers: Vec.new_linear<PackReaderEntry>(),
+    }
+    let writer: PackWriterState = PackWriterState {
+        packs_dir,
+        active_segment_id: 0u64,
+        active_offset: eff_max,
+        max_segment_bytes: eff_max,
+        active_fd: .None,
+        sealed_up_to: 0u64,
+        dirty_sync_seen: false,
+        ordered_unsynced_segments: Set.new(),
+    }
+    (move index, move writer)
+}
+
+// Rebuilds `PackWriterState` and its shared `PackIndex` cleanly from disk (closing all stale
+// open FDs to unlinked pack segments when a wiped/replaced drive returns online).
+pub fn PackWriterState.reopen_from_disk(
+    mut w: PackWriterState,
+    index_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+) -> bool needs { std.sys.Fs } {
+    let blobs_dir: str = try {
+        std.path.parent(w.packs_dir)?
+    } catch {
+        NotFound { .. } => return false,
+    }
+    sanguine.store.replace_opt_fd(mut w.active_fd, .None)
+    let reopen_res: Result<(PackIndex, PackWriterState), sanguine.store.Error> = try {
+        // Live server reopen must never perform destructive segment truncation/quarantine
+        // during a deterministic read-path bitrot window (`TruncationPolicy.Never`).
+        .Ok(open_pack_store(blobs_dir, w.max_segment_bytes, .Never)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move reopen_res {
+        .Ok((new_idx, new_w)) => {
+            std.sync.Shared.with_mutex<PackIndex, ()>(index_shared, { mut index =>
+                let old_idx: PackIndex = std.mem.replace<PackIndex>(mut index, move new_idx)
+                old_idx.close()
+            })
+            let old_w: PackWriterState = std.mem.replace<PackWriterState>(mut w, move new_w)
+            old_w.close()
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+pub fn PackWriterState.commit_batch(
+    mut w: PackWriterState,
+    index_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+    ops: Vec<PackBatchOp>,
+) -> Vec<bool> needs { std.sys.Fs } fails { sanguine.store.Error } {
+    w.commit_batch_with_sync(index_shared, ops, std.os.SyncMode.Stable)?
+}
+
+// Appends a batch of pack records with the requested `sync_mode` (`SyncMode.Stable` for standalone
+// blob writes, `SyncMode.Ordered` for WAL-journaled P2 materialization). Any segment written with
+// `SyncMode.Ordered` is tracked in `ordered_unsynced_segs` until `sync_all_ordered_segments` (or a
+// subsequent `SyncMode.Stable` commit on that active segment) makes it power-loss durable.
+pub fn PackWriterState.commit_batch_with_sync(
+    mut w: PackWriterState,
+    index_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+    ops: Vec<PackBatchOp>,
+    sync_mode: std.os.SyncMode,
+) -> Vec<bool> needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let results: Vec<bool> = Vec.with_capacity<bool>(ops.len())
+    for _ in 0u64..ops.len() {
+        results.push(false)
+    }
+    if ops.is_empty() {
+        return results
+    }
+
+    // Pre-filter already-present PUTs and absent DELETEs under the index lock.
+    let plan: Vec<(u64, bool)> = Vec.with_capacity<(u64, bool)>(ops.len()) // (op_idx, is_delete)
+    let est_bytes: u64 = 0u64
+    std.sync.Shared.with_mutex<PackIndex, ()>(index_shared, { mut index =>
+        let seen_put: Set<str> = Set.new()
+        let seen_del: Set<str> = Set.new()
+        for i in 0u64..ops.len() {
+            let op: PackBatchOp = ops[i]
+            if !sanguine.checksum.is_valid_digest(op.digest) {
+                continue
+            }
+            if op.is_delete {
+                if (index.entries.contains(op.digest) || seen_put.contains(op.digest)) && !seen_del.contains(op.digest) {
+                    let _ = seen_del.insert(op.digest.clone())
+                    plan.push((i, true))
+                    est_bytes += PACK_REC_OVERHEAD
+                }
+                results[i] = index.entries.contains(op.digest)
+            } else {
+                let p_len: u64 = match op.encoded_frame {
+                    .Some(f) => {
+                        if f.digest != op.digest || f.payload_len > PACK_MAX_BLOB_BYTES {
+                            continue
+                        }
+                        f.payload_len
+                    },
+                    .None => {
+                        if op.data.len() > PACK_MAX_BLOB_BYTES {
+                            continue
+                        }
+                        op.data.len()
+                    },
+                }
+                if !op.force_overwrite && index.entries.contains(op.digest) && !seen_del.contains(op.digest) {
+                    results[i] = true
+                    continue
+                }
+                if !op.force_overwrite && seen_put.contains(op.digest) && !seen_del.contains(op.digest) {
+                    results[i] = true
+                    continue
+                }
+                let _ = seen_put.insert(op.digest.clone())
+                let _ = seen_del.remove(op.digest)
+                plan.push((i, false))
+                est_bytes += pack_put_frame_bytes(p_len)
+            }
+        }
+    })
+
+    if plan.is_empty() {
+        return results
+    }
+
+    let had_deletes: bool = for (_, is_del) in plan {
+        if is_del {
+            break true
+        }
+    } else {
+        false
+    }
+    let had_force_overwrite: bool = for (op_idx, is_del) in plan {
+        if !is_del && ops[op_idx].force_overwrite {
+            break true
+        }
+    } else {
+        false
+    }
+
+    // Rotate active segment if this batch would exceed max_segment_bytes OR if any op requested
+    // `force_overwrite` (guarantees a truncated/damaged active segment cannot misalign
+    // `active_offset` with EOF when replacing a corrupt shard).
+    if had_force_overwrite || (w.active_offset > sanguine.store.SEGMENT_HEADER_LEN && w.active_offset + est_bytes > w.max_segment_bytes) {
+        w.rotate_segment(index_shared)?
+    }
+
+    if w.active_fd.is_none() {
+        let apath: str = pack_segment_path(w.packs_dir, w.active_segment_id)
+        let reopened: std.os.Fd = try {
+            std.sys.Fs.open(apath, .Append)?
+        } catch {
+            err => fail .Io(err),
+        }
+        sanguine.store.replace_opt_fd(mut w.active_fd, .Some(move reopened))
+    }
+
+    let all_preframed_large: bool = est_bytes > 262_144u64
+    if all_preframed_large {
+        for (op_idx, is_del) in plan {
+            if is_del || ops[op_idx].encoded_frame.is_none() {
+                all_preframed_large = false
+                break
+            }
+        }
+    }
+
+    let planned_locs: Vec<(u64, bool, str, PackLocation)> = Vec.with_capacity<(u64, bool, str, PackLocation)>(plan.len())
+    let cur_off: u64 = w.active_offset
+    let write_res: Result<(), sanguine.store.Error> = if all_preframed_large {
+        // Zero-copy large-batch path: write each opaque pre-framed buffer directly to the active
+        // segment fd without allocating or copying up to 32 MiB into an intermediate frame_buf.
+        match w.active_fd {
+            .Some(fd) => try {
+                for (op_idx, _) in plan {
+                    let op: PackBatchOp = ops[op_idx]
+                    if op.encoded_frame is .Some(f) {
+                        let data_off: u64 = cur_off + PACK_RECORD_HEADER_LEN
+                        let dlen: u64 = f.payload_len
+                        std.sys.Fs.write_all(fd, f.bytes.view_of())?
+                        planned_locs.push((op_idx, false, op.digest.clone(), PackLocation { segment_id: w.active_segment_id, data_offset: data_off, data_len: dlen, has_block_crcs: true }))
+                        cur_off += f.bytes.len()
+                    }
+                }
+                std.sys.Fs.sync(fd, sync_mode)?
+                .Ok(())
+            } catch {
+                err => .Err(.Io(err)),
+            },
+            .None => .Err(.CorruptLog),
+        }
+    } else {
+        let frame_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_bytes)
+        for (op_idx, is_del) in plan {
+            let op: PackBatchOp = ops[op_idx]
+            if is_del {
+                push_pack_del_frame(mut frame_buf, op.digest)
+                planned_locs.push((op_idx, true, op.digest.clone(), PackLocation { segment_id: w.active_segment_id, data_offset: 0u64, data_len: 0u64, has_block_crcs: false }))
+                cur_off += PACK_REC_OVERHEAD
+            } else if op.encoded_frame is .Some(f) {
+                let data_off: u64 = cur_off + PACK_RECORD_HEADER_LEN
+                let dlen: u64 = f.payload_len
+                frame_buf.push_bytes(f.bytes.view_of())
+                planned_locs.push((op_idx, false, op.digest.clone(), PackLocation { segment_id: w.active_segment_id, data_offset: data_off, data_len: dlen, has_block_crcs: true }))
+                cur_off += f.bytes.len()
+            } else {
+                let data_off: u64 = cur_off + PACK_RECORD_HEADER_LEN
+                let dlen: u64 = op.data.len()
+                push_pack_put_frame(mut frame_buf, op.digest, op.data.view_of())
+                planned_locs.push((op_idx, false, op.digest.clone(), PackLocation { segment_id: w.active_segment_id, data_offset: data_off, data_len: dlen, has_block_crcs: true }))
+                cur_off += pack_put_frame_bytes(dlen)
+            }
+        }
+        match w.active_fd {
+            .Some(fd) => try {
+                std.sys.Fs.write_all(fd, frame_buf.view_of())?
+                std.sys.Fs.sync(fd, sync_mode)?
+                .Ok(())
+            } catch {
+                err => .Err(.Io(err)),
+            },
+            .None => .Err(.CorruptLog),
+        }
+    }
+    if write_res is .Err(err) {
+        // Close fd and force rotation to a fresh segment on next write so a partial write
+        // cannot leave `active_offset` out of sync with EOF; fail-closed without mutating index.
+        // Mark `dirty_sync_seen` so `sealed_up_to` never advances past this failed-sync segment
+        // until reopen reseals it durably.
+        w.dirty_sync_seen = true
+        sanguine.store.replace_opt_fd(mut w.active_fd, .None)
+        w.active_offset = w.max_segment_bytes
+        fail err
+    }
+
+    w.active_offset = cur_off
+    if sync_mode is .Stable {
+        let _ = w.ordered_unsynced_segments.remove(w.active_segment_id)
+    } else {
+        let _ = w.ordered_unsynced_segments.insert(w.active_segment_id)
+    }
+
+    let dead_segments: Vec<u64> = []
+    std.sync.Shared.with_mutex<PackIndex, ()>(index_shared, { mut index =>
+        index.segment_total_bytes.insert(w.active_segment_id, cur_off)
+        for (op_idx, is_del, digest, location) in move planned_locs {
+            if is_del {
+                if index.entries.remove(digest) is .Some(prev_location) {
+                    note_dead_if_empty(mut index.segment_live, mut index.segment_live_bytes, w.active_segment_id, prev_location, mut dead_segments)
+                    results[op_idx] = true
+                }
+            } else {
+                if index.entries.lookup(digest) is .Some(prev_location) {
+                    note_dead_if_empty(mut index.segment_live, mut index.segment_live_bytes, w.active_segment_id, prev_location, mut dead_segments)
+                }
+                index.entries.insert(move digest, location)
+                inc_segment_live(mut index.segment_live, mut index.segment_live_bytes, location)
+                results[op_idx] = true
+            }
+        }
+        for dsid in dead_segments {
+            index.remove_reader(dsid)
+            let _ = index.segment_total_bytes.remove(dsid)
+            let _ = index.segment_live_bytes.remove(dsid)
+        }
+    })
+
+    for dsid in dead_segments {
+        let dpath: str = pack_segment_path(w.packs_dir, dsid)
+        let _ = try { std.sys.Fs.remove(dpath)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = w.ordered_unsynced_segments.remove(dsid)
+    }
+    if !dead_segments.is_empty() {
+        let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.packs_dir))?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    // Automatically compact underutilized segments (including rotating a bloated active segment
+    // when >= 50% dead) after delete batches so GC genuinely reclaims physical disk space.
+    if had_deletes {
+        let _ = try {
+            w.compact_underutilized(index_shared)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+    }
+
+    results
+}
+
+// Crash-safe PackStore segment compaction:
+// 1. If the active segment has >= PACK_COMPACT_MIN_BYTES and >50% dead bytes, rotates it first
+//    so it becomes an immutable closed segment eligible for compaction.
+// 2. For every closed segment with live_bytes * 2 < total_bytes, rewrites all live blobs into
+//    the active segment with `SyncMode.Stable`, atomically swaps `PackIndex` pointers, removes
+//    readers, unlinks the compacted segments, and syncs the packs directory.
+pub fn PackWriterState.compact_underutilized(
+    mut w: PackWriterState,
+    index_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+) -> u64 needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let should_rotate_active: bool = std.sync.Shared.with_mutex<PackIndex, bool>(index_shared, { mut index =>
+        let tot: u64 = index.segment_total_bytes.lookup(w.active_segment_id) ?? w.active_offset
+        let live_b: u64 = index.segment_live_bytes.lookup(w.active_segment_id) ?? 0u64
+        tot >= PACK_COMPACT_MIN_BYTES && live_b * 2u64 < tot
+    })
+
+    if should_rotate_active {
+        w.rotate_segment(index_shared)?
+    }
+
+    let victim_segs: Vec<u64> = []
+    let empty_segs: Vec<u64> = []
+    let live_to_move: Vec<(str, PackLocation)> = []
+    std.sync.Shared.with_mutex<PackIndex, ()>(index_shared, { mut index =>
+        for sid in index.segment_total_bytes.keys_view() {
+            if sid == w.active_segment_id {
+                continue
+            }
+            let cnt: u64 = index.segment_live.lookup(sid) ?? 0u64
+            let tot: u64 = index.segment_total_bytes.lookup(sid) ?? 0u64
+            let live_b: u64 = index.segment_live_bytes.lookup(sid) ?? 0u64
+            if cnt == 0u64 {
+                empty_segs.push(sid)
+            } else if tot >= 4096u64 && live_b * 2u64 < tot {
+                victim_segs.push(sid)
+            }
+        }
+        if !victim_segs.is_empty() {
+            for k in index.entries.keys_view() {
+                if index.entries.lookup(k) is .Some(location) {
+                    if victim_segs.contains(location.segment_id) {
+                        live_to_move.push((k.clone(), location))
+                    }
+                }
+            }
+        }
+        for esid in empty_segs {
+            index.remove_reader(esid)
+            let _ = index.segment_total_bytes.remove(esid)
+            let _ = index.segment_live_bytes.remove(esid)
+        }
+    })
+
+    let reclaimed_segs: u64 = 0u64
+    for esid in empty_segs {
+        let ep: str = pack_segment_path(w.packs_dir, esid)
+        if (try { std.sys.Fs.remove(ep)?; true } catch { std.sys.IoError { .. } => false }) {
+            reclaimed_segs += 1u64
+            let _ = w.ordered_unsynced_segments.remove(esid)
+        }
+    }
+
+    if !victim_segs.is_empty() {
+        let payloads: Vec<(str, PackLocation, Vec<u8>)> = []
+        for (dg, old_loc) in live_to_move {
+            let h_opt = std.sync.Shared.with_mutex<
+                PackIndex,
+                Option<(PackLocation, std.sync.Shared<std.os.Fd>)>,
+            >(index_shared, { mut index => index.lookup_read_handle(dg) })
+            let .Some((cur_loc, fd_sh)) = move h_opt else { continue }
+            if cur_loc != old_loc {
+                close_shared_fd(move fd_sh)
+                continue
+            }
+            let read_r: Result<Vec<u8>, sanguine.store.Error> = try {
+                .Ok(read_packed_blob_with_handle(dg, cur_loc, move fd_sh)?)
+            } catch {
+                err => .Err(err),
+            }
+            if move read_r is .Ok(bytes) {
+                payloads.push((dg.clone(), old_loc, move bytes))
+            }
+        }
+
+        // Append relocated live blobs into the active segment (rotating if needed) with Stable sync.
+        let moved_locs: Vec<(str, PackLocation, PackLocation)> = []
+        for (dg, old_loc, bytes) in move payloads {
+            let need_bytes: u64 = pack_put_frame_bytes(bytes.len())
+            if w.active_offset > sanguine.store.SEGMENT_HEADER_LEN && w.active_offset + need_bytes > w.max_segment_bytes {
+                w.rotate_segment(index_shared)?
+            }
+            if w.active_fd.is_none() {
+                let apath: str = pack_segment_path(w.packs_dir, w.active_segment_id)
+                let reopened: std.os.Fd = try {
+                    std.sys.Fs.open(apath, .Append)?
+                } catch {
+                    err => fail .Io(err),
+                }
+                sanguine.store.replace_opt_fd(mut w.active_fd, .Some(move reopened))
+            }
+            let frame_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(need_bytes)
+            let data_off: u64 = w.active_offset + PACK_RECORD_HEADER_LEN
+            let dlen: u64 = bytes.len()
+            push_pack_put_frame(mut frame_buf, dg, bytes.view_of())
+            let wr: Result<(), sanguine.store.Error> = match w.active_fd {
+                .Some(fd) => try {
+                    std.sys.Fs.write_all(fd, frame_buf.view_of())?
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    .Ok(())
+                } catch {
+                    err => .Err(.Io(err)),
+                },
+                .None => .Err(.CorruptLog),
+            }
+            if wr is .Err(err) {
+                w.dirty_sync_seen = true
+                sanguine.store.replace_opt_fd(mut w.active_fd, .None)
+                w.active_offset = w.max_segment_bytes
+                fail err
+            }
+            w.active_offset += need_bytes
+            let new_loc: PackLocation = PackLocation {
+                segment_id: w.active_segment_id,
+                data_offset: data_off,
+                data_len: dlen,
+                has_block_crcs: true,
+            }
+            moved_locs.push((dg, old_loc, new_loc))
+        }
+
+        let to_unlink: Vec<u64> = []
+        std.sync.Shared.with_mutex<PackIndex, ()>(index_shared, { mut index =>
+            index.segment_total_bytes.insert(w.active_segment_id, w.active_offset)
+            for (dg, old_loc, new_loc) in move moved_locs {
+                if index.entries.lookup(dg) == .Some(old_loc) {
+                    dec_segment_live(mut index.segment_live, mut index.segment_live_bytes, old_loc)
+                    index.entries.insert(move dg, new_loc)
+                    inc_segment_live(mut index.segment_live, mut index.segment_live_bytes, new_loc)
+                }
+            }
+            for vsid in victim_segs {
+                if vsid != w.active_segment_id && (index.segment_live.lookup(vsid) ?? 0u64) == 0u64 {
+                    index.remove_reader(vsid)
+                    let _ = index.segment_total_bytes.remove(vsid)
+                    let _ = index.segment_live_bytes.remove(vsid)
+                    to_unlink.push(vsid)
+                }
+            }
+        })
+
+        for usid in to_unlink {
+            let up: str = pack_segment_path(w.packs_dir, usid)
+            if (try { std.sys.Fs.remove(up)?; true } catch { std.sys.IoError { .. } => false }) {
+                reclaimed_segs += 1u64
+                let _ = w.ordered_unsynced_segments.remove(usid)
+            }
+        }
+    }
+
+    if reclaimed_segs > 0u64 {
+        let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.packs_dir))?; true } catch { std.sys.IoError { .. } => false }
+    }
+    reclaimed_segs
+}
+
+// All-segment compaction barrier for WAL-journaled P2 materialization:
+// `SyncMode.Stable`-syncs EVERY pack segment touched by `SyncMode.Ordered` writes (including
+// rotated segments whose write FDs were already closed) plus the `packs/` directory.
+// Fails closed on any I/O error so callers never advance `pack_durable_applied_index` or
+// truncate authoritative WAL entries before every blob is power-loss durable.
+pub fn PackWriterState.sync_all_ordered_segments(mut w: PackWriterState) needs { std.sys.Fs } fails { sanguine.store.Error } {
+    if w.dirty_sync_seen {
+        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() })
+    }
+    if w.ordered_unsynced_segments.is_empty() {
+        return
+    }
+    let sids: Vec<u64> = []
+    for sid in w.ordered_unsynced_segments.items_view() {
+        sids.push(sid)
+    }
+    sids.sort()
+    let max_closed_synced: u64 = 0u64
+    for sid in sids {
+        if sid == w.active_segment_id {
+            if w.active_fd is .Some(fd) {
+                let res: Result<(), sanguine.store.Error> = try {
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                    .Ok(())
+                } catch {
+                    err => .Err(.Io(err)),
+                }
+                if res is .Err(err) {
+                    w.dirty_sync_seen = true
+                    fail err
+                }
+                continue
+            }
+        }
+        let spath: str = pack_segment_path(w.packs_dir, sid)
+        let open_res: Result<std.os.Fd, sanguine.store.Error> = try {
+            .Ok(std.sys.Fs.open(spath, .Append)?)
+        } catch {
+            err => .Err(.Io(err)),
+        }
+        let fd: std.os.Fd = match move open_res {
+            .Ok(f) => move f,
+            .Err(err) => {
+                w.dirty_sync_seen = true
+                fail err
+            },
+        }
+        let sync_res: Result<(), sanguine.store.Error> = try {
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+            .Ok(())
+        } catch {
+            err => .Err(.Io(err)),
+        }
+        std.sys.Fs.close_quiet(move fd)
+        if sync_res is .Err(err) {
+            w.dirty_sync_seen = true
+            fail err
+        }
+        if sid < w.active_segment_id && sid > max_closed_synced {
+            max_closed_synced = sid
+        }
+    }
+    let dir_res: Result<(), sanguine.store.Error> = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.packs_dir))?
+        .Ok(())
+    } catch {
+        err => .Err(.Io(err)),
+    }
+    if dir_res is .Err(err) {
+        w.dirty_sync_seen = true
+        fail err
+    }
+    w.ordered_unsynced_segments = Set.new()
+    if !w.dirty_sync_seen && max_closed_synced > w.sealed_up_to {
+        if write_pack_sealed_up_to(w.packs_dir, max_closed_synced) {
+            w.sealed_up_to = max_closed_synced
+        }
+    }
+}
+
+priv fn note_dead_if_empty(
+    mut segment_live: Map<u64, u64>,
+    mut segment_live_bytes: Map<u64, u64>,
+    active_segment_id: u64,
+    prev_location: PackLocation,
+    mut dead_segments: Vec<u64>,
+) {
+    dec_segment_live(mut segment_live, mut segment_live_bytes, prev_location)
+    let prev_seg_id: u64 = prev_location.segment_id
+    if prev_seg_id != active_segment_id
+        && (segment_live.lookup(prev_seg_id) ?? 0u64) == 0u64
+        && !dead_segments.contains(prev_seg_id)
+    {
+        dead_segments.push(prev_seg_id)
+    }
+}
+
+// Verifies on-disk SHA-256 + CRC32C integrity of a packed blob. If the blob is corrupted on disk,
+// evicts the stale PackIndex entry so callers (such as clustered EC healing and read-repair)
+// immediately treat it as missing and repair it from healthy peers.
+pub fn pack_has_verified_blob(
+    index_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
+    digest: str,
+) -> bool needs { std.sys.Fs } {
+    let loc_fd_opt: Option<(PackLocation, std.sync.Shared<std.os.Fd>)> =
+        std.sync.Shared.with_mutex<PackIndex, Option<(PackLocation, std.sync.Shared<std.os.Fd>)>>(
+            index_shared,
+            { index => index.lookup_read_handle(digest) },
+        )
+    let .Some((location, fd_shared)) = move loc_fd_opt else {
+        return false
+    }
+    let read_res: Result<(), sanguine.store.Error> = try {
+        let _ = read_packed_blob_with_handle(digest, location, move fd_shared)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    match read_res {
+        .Ok(_) => true,
+        .Err(.CorruptBlob) | .Err(.DigestMismatch) => {
+            std.sync.Shared.with_mutex<PackIndex, ()>(index_shared, { mut index =>
+                if index.entries.lookup(digest) == .Some(location) {
+                    let _ = index.entries.remove(digest)
+                    dec_segment_live(mut index.segment_live, mut index.segment_live_bytes, location)
+                }
+            })
+            false
+        },
+        .Err(_) => false,
+    }
+}

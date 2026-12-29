@@ -1,0 +1,548 @@
+namespace sanguine.s3
+
+// Resolves the target entry index inside a version stack for in-place object metadata mutations
+// (tagging, retention, legal hold, ACL), enforcing S3 delete-marker and version-not-found semantics.
+pub fn resolve_version_index_for_write(
+    stack: Vec<ObjectEntry>,
+    version_id: Option<str>,
+) -> Result<u64, sanguine.protocol.Error> {
+    if stack.is_empty() {
+        return match version_id {
+            .Some(_) => .Err(.NoSuchVersion),
+            .None => .Err(.NoSuchKey),
+        }
+    }
+    match version_id {
+        .None => {
+            let top: u64 = stack.len() - 1u64
+            if stack[top].is_delete_marker() {
+                .Err(.NoSuchKey)
+            } else {
+                .Ok(top)
+            }
+        },
+        .Some(want_vid) => {
+            let i: u64 = stack.len()
+            while i > 0u64 {
+                i -= 1u64
+                if stack[i].version_id == want_vid {
+                    return if stack[i].is_delete_marker() {
+                        .Err(.MethodNotAllowed)
+                    } else {
+                        .Ok(i)
+                    }
+                }
+            }
+            .Err(.NoSuchVersion)
+        },
+    }
+}
+
+pub fn State.alloc_version_id(mut s: State, bucket: str, key: str) -> str {
+    let seq: u64 = s.next_version_seq
+    s.next_version_seq += 1u64
+    let seed: str = "$seq:$bucket:$key"
+    let h: str = sanguine.checksum.sha256_hex(std.bytes.of_str(seed).view_of())
+    let short_h: str = h[0u64..12u64].clone()
+    "v$seq-$short_h"
+}
+
+pub fn bucket_latest_entry(b: BucketEntry, key: str) -> Option<ObjectEntry> {
+    let .Some(stack) = b.versions.get_view(key) else {
+        return .None
+    }
+    if stack.is_empty() {
+        return .None
+    }
+    .Some(stack[stack.len() - 1u64].clone())
+}
+
+pub fn bucket_latest_live_entry(b: BucketEntry, key: str) -> Option<ObjectEntry> {
+    let .Some(top) = bucket_latest_entry(b, key) else {
+        return .None
+    }
+    if top.is_delete_marker() {
+        .None
+    } else {
+        .Some(move top)
+    }
+}
+
+priv fn make_delete_marker_entry(key: str, version_id: str, last_modified_s: u64) -> ObjectEntry {
+    ObjectEntry {
+        key: key.clone(),
+        version_id: version_id.clone(),
+        storage: .DeleteMarker,
+        size: 0u64,
+        etag: "",
+        content_type: "",
+        last_modified_s,
+        noncurrent_since_s: 0u64,
+        tags: [],
+    }
+}
+
+priv fn push_versioned_stack_entry(
+    mut stack: Vec<ObjectEntry>,
+    versioning: sanguine.protocol.VersioningStatus,
+    move entry: ObjectEntry,
+    now_s: u64,
+) {
+    if versioning == .Suspended {
+        let filtered: Vec<ObjectEntry> = []
+        for item in stack {
+            if item.version_id != "null" {
+                filtered.push(item.clone())
+            }
+        }
+        stack = move filtered
+    }
+    if !stack.is_empty() {
+        let top_idx: u64 = stack.len() - 1u64
+        if stack[top_idx].noncurrent_since_s == 0u64 {
+            stack[top_idx].noncurrent_since_s = now_s
+        }
+    }
+    stack.push(move entry)
+}
+
+pub fn bucket_store_new_version(
+    mut s: State,
+    mut b: BucketEntry,
+    key: str,
+    move entry: ObjectEntry,
+) -> Option<str> {
+    let lm: u64 = entry.last_modified_s
+    match b.versioning {
+        .Unversioned => {
+            entry.version_id = "null"
+            entry.noncurrent_since_s = 0u64
+            let stack: Vec<ObjectEntry> = [move entry]
+            b.versions.insert(key.clone(), move stack)
+            .None
+        },
+        .Enabled => {
+            let vid: str = s.alloc_version_id(b.name, key)
+            entry.version_id = vid.clone()
+            entry.noncurrent_since_s = 0u64
+            let stack: Vec<ObjectEntry> = b.versions.remove(key) ?? []
+            push_versioned_stack_entry(mut stack, .Enabled, move entry, lm)
+            b.versions.insert(key.clone(), move stack)
+            .Some(vid)
+        },
+        .Suspended => {
+            entry.version_id = "null"
+            entry.noncurrent_since_s = 0u64
+            let stack: Vec<ObjectEntry> = b.versions.remove(key) ?? []
+            push_versioned_stack_entry(mut stack, .Suspended, move entry, lm)
+            b.versions.insert(key.clone(), move stack)
+            .Some("null")
+        },
+    }
+}
+
+pub fn bucket_apply_delete(
+    mut s: State,
+    mut b: BucketEntry,
+    key: str,
+    version_id_opt: Option<str>,
+    last_modified_s: u64,
+    bypass_governance: bool = false,
+) -> Result<(Option<str>, bool), sanguine.protocol.Error> {
+    match version_id_opt {
+        .Some(target_vid) => {
+            let .Some(prev_stack) = b.versions.remove(key) else {
+                return .Ok((.None, false))
+            }
+            for item in prev_stack {
+                if item.version_id == target_vid {
+                    if is_version_worm_locked(item, last_modified_s, bypass_governance, s.bugs) {
+                        b.versions.insert(key.clone(), move prev_stack)
+                        return .Err(.AccessDenied)
+                    }
+                    break
+                }
+            }
+            let kept: Vec<ObjectEntry> = []
+            let found_dm: bool = false
+            let found_vid: Option<str> = .None
+            let deleted_etag: str = ""
+            let deleted_size: u64 = 0u64
+            for item in prev_stack {
+                if found_vid.is_none() && item.version_id == target_vid {
+                    found_dm = item.is_delete_marker()
+                    found_vid = .Some(item.version_id.clone())
+                    deleted_etag = item.etag.clone()
+                    deleted_size = item.effective_size()
+                } else {
+                    kept.push(item.clone())
+                }
+            }
+            if !kept.is_empty() {
+                let top_idx: u64 = kept.len() - 1u64
+                kept[top_idx].noncurrent_since_s = 0u64
+                b.versions.insert(key.clone(), move kept)
+            }
+            if found_vid.is_some() && !found_dm {
+                s.enqueue_bucket_event(
+                    b,
+                    sanguine.protocol.NotificationEmitInput {
+                        event_name: "s3:ObjectRemoved:Delete",
+                        key: key.clone(),
+                        size: deleted_size,
+                        etag: deleted_etag,
+                        version_id: found_vid.clone(),
+                        event_time_s: last_modified_s,
+                    },
+                )
+            }
+            .Ok((found_vid, found_dm))
+        },
+        .None => {
+            match b.versioning {
+                .Unversioned => {
+                    if b.versions.remove(key) is .Some(prev_stack) {
+                        if !prev_stack.is_empty() {
+                            let prev_top: ObjectEntry = prev_stack[prev_stack.len() - 1u64].clone()
+                            if !prev_top.is_delete_marker() {
+                                s.enqueue_bucket_event(
+                                    b,
+                                    sanguine.protocol.NotificationEmitInput {
+                                        event_name: "s3:ObjectRemoved:Delete",
+                                        key: key.clone(),
+                                        size: prev_top.effective_size(),
+                                        etag: prev_top.etag,
+                                        version_id: .None,
+                                        event_time_s: last_modified_s,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    .Ok((.None, false))
+                },
+                .Enabled => {
+                    let dm_vid: str = s.alloc_version_id(b.name, key)
+                    let dm: ObjectEntry = make_delete_marker_entry(key, dm_vid, last_modified_s)
+                    let stack: Vec<ObjectEntry> = b.versions.remove(key) ?? []
+                    push_versioned_stack_entry(mut stack, .Enabled, move dm, last_modified_s)
+                    b.versions.insert(key.clone(), move stack)
+                    s.enqueue_bucket_event(
+                        b,
+                        sanguine.protocol.NotificationEmitInput {
+                            event_name: "s3:ObjectRemoved:DeleteMarkerCreated",
+                            key: key.clone(),
+                            size: 0u64,
+                            etag: "",
+                            version_id: .Some(dm_vid.clone()),
+                            event_time_s: last_modified_s,
+                        },
+                    )
+                    .Ok((.Some(dm_vid), true))
+                },
+                .Suspended => {
+                    let dm: ObjectEntry = make_delete_marker_entry(key, "null", last_modified_s)
+                    let stack: Vec<ObjectEntry> = b.versions.remove(key) ?? []
+                    push_versioned_stack_entry(mut stack, .Suspended, move dm, last_modified_s)
+                    b.versions.insert(key.clone(), move stack)
+                    s.enqueue_bucket_event(
+                        b,
+                        sanguine.protocol.NotificationEmitInput {
+                            event_name: "s3:ObjectRemoved:DeleteMarkerCreated",
+                            key: key.clone(),
+                            size: 0u64,
+                            etag: "",
+                            version_id: .Some("null"),
+                            event_time_s: last_modified_s,
+                        },
+                    )
+                    .Ok((.Some("null"), true))
+                },
+            }
+        },
+    }
+}
+
+pub fn State.put_bucket_versioning(
+    mut s: State,
+    bucket: str,
+    status: sanguine.protocol.VersioningStatus,
+) -> Result<(), sanguine.protocol.Error> {
+    if status == .Unversioned {
+        return .Err(.MalformedXML)
+    }
+    let .Some(b) = s.buckets.remove(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    if b.object_lock.enabled && status == .Suspended {
+        s.buckets.insert(bucket.clone(), move b)
+        return .Err(.InvalidBucketState)
+    }
+    b.versioning = status
+    s.buckets.insert(bucket.clone(), move b)
+    .Ok(())
+}
+
+pub fn State.get_bucket_versioning(s: State, bucket: str) -> Result<sanguine.protocol.VersioningStatus, sanguine.protocol.Error> {
+    let .Some(b) = s.buckets.get_view(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    .Ok(b.versioning)
+}
+
+pub fn State.get_object_version(
+    s: State,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<(ObjectEntry, bool), sanguine.protocol.VersionLookupError> {
+    let .Some(b) = s.buckets.get_view(bucket) else {
+        return .Err(.S3(.NoSuchBucket))
+    }
+    let is_ver: bool = b.versioning != .Unversioned
+    let .Some(stack) = b.versions.get_view(key) else {
+        return match version_id {
+            .Some(_) => .Err(.S3(.NoSuchVersion)),
+            .None => .Err(.S3(.NoSuchKey)),
+        }
+    }
+    if stack.is_empty() {
+        return match version_id {
+            .Some(_) => .Err(.S3(.NoSuchVersion)),
+            .None => .Err(.S3(.NoSuchKey)),
+        }
+    }
+    match version_id {
+        .None => {
+            let top: ObjectEntry = stack[stack.len() - 1u64].clone()
+            if top.is_delete_marker() {
+                .Err(.DeleteMarkerCurrent { version_id: top.version_id })
+            } else {
+                .Ok((move top, is_ver))
+            }
+        },
+        .Some(want_vid) => {
+            let i: u64 = stack.len()
+            while i > 0u64 {
+                i -= 1u64
+                if stack[i].version_id == want_vid {
+                    let found: ObjectEntry = stack[i].clone()
+                    if found.is_delete_marker() {
+                        return .Err(.DeleteMarkerVersion { version_id: found.version_id })
+                    }
+                    return .Ok((move found, is_ver))
+                }
+            }
+            .Err(.S3(.NoSuchVersion))
+        },
+    }
+}
+
+pub fn State.head_object_version(
+    s: State,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<(sanguine.protocol.ObjectHead, bool), sanguine.protocol.VersionLookupError> {
+    match s.get_object_version(bucket, key, version_id) {
+        .Ok((entry, is_ver)) => .Ok((object_meta_of(entry), is_ver)),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn State.list_object_versions(
+    s: State,
+    bucket: str,
+    options: sanguine.protocol.ListObjectVersionsOptions,
+) -> Result<sanguine.protocol.ListObjectVersionsResult, sanguine.protocol.Error> {
+    let .Some(b) = s.buckets.get_view(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    let effective_max: u64 = if options.max_keys > 1000u64 { 1000u64 } else { options.max_keys }
+
+    let keys: Vec<str> = []
+    for k in b.versions.keys_view() {
+        if options.prefix.is_empty() || k.starts_with(options.prefix) {
+            keys.push(k.clone())
+        }
+    }
+    keys.sort()
+
+    let versions: Vec<sanguine.protocol.ObjectVersionSummary> = []
+    let delete_markers: Vec<sanguine.protocol.DeleteMarkerSummary> = []
+    let common_prefixes: Vec<str> = []
+    let is_truncated: bool = false
+    let emitted: u64 = 0u64
+    let last_key: str = ""
+    let last_vid: str = ""
+    let last_cp: Option<str> = .None
+
+    for k in keys {
+        if !options.delimiter.is_empty() {
+            let suffix_start: u64 = options.prefix.len()
+            if (try k.find_from(options.delimiter, suffix_start)).ok() is .Some(pos) {
+                let cp: str = k[0u64..pos + options.delimiter.len()].clone()
+                if last_cp == .Some(cp.clone()) {
+                    continue
+                }
+                last_cp = .Some(cp.clone())
+                if !options.key_marker.is_empty() && cp <= options.key_marker {
+                    continue
+                }
+                if effective_max == 0u64 {
+                    break
+                }
+                if emitted >= effective_max {
+                    is_truncated = true
+                    break
+                }
+                common_prefixes.push(cp.clone())
+                last_key = cp
+                last_vid = ""
+                emitted += 1u64
+                continue
+            }
+        }
+
+        if !options.key_marker.is_empty() {
+            if k < options.key_marker {
+                continue
+            }
+            if k == options.key_marker && options.version_id_marker.is_empty() {
+                continue
+            }
+        }
+
+        let .Some(stack) = b.versions.get_view(k) else {
+            continue
+        }
+        if stack.is_empty() {
+            continue
+        }
+
+        let passed_vid_marker: bool = options.key_marker.is_empty() || k != options.key_marker || options.version_id_marker.is_empty()
+        let index: u64 = stack.len()
+        while index > 0u64 {
+            index -= 1u64
+            let entry: ObjectEntry = stack[index].clone()
+            let is_latest: bool = index == stack.len() - 1u64
+            if !passed_vid_marker {
+                if entry.version_id == options.version_id_marker {
+                    passed_vid_marker = true
+                }
+                continue
+            }
+            if effective_max == 0u64 {
+                break
+            }
+            if emitted >= effective_max {
+                is_truncated = true
+                break
+            }
+            if entry.is_delete_marker() {
+                delete_markers.push(sanguine.protocol.DeleteMarkerSummary {
+                    key: entry.key.clone(),
+                    version_id: entry.version_id.clone(),
+                    is_latest,
+                    last_modified_s: entry.last_modified_s,
+                })
+            } else {
+                versions.push(sanguine.protocol.ObjectVersionSummary {
+                    key: entry.key.clone(),
+                    version_id: entry.version_id.clone(),
+                    is_latest,
+                    last_modified_s: entry.last_modified_s,
+                    etag: entry.etag.clone(),
+                    size: entry.effective_size(),
+                })
+            }
+            last_key = entry.key
+            last_vid = entry.version_id
+            emitted += 1u64
+        }
+        if is_truncated {
+            break
+        }
+    }
+
+    .Ok(sanguine.protocol.ListObjectVersionsResult {
+        bucket: bucket.clone(),
+        prefix: options.prefix.clone(),
+        delimiter: options.delimiter.clone(),
+        key_marker: options.key_marker.clone(),
+        version_id_marker: options.version_id_marker.clone(),
+        next_key_marker: if is_truncated { last_key } else { "" },
+        next_version_id_marker: if is_truncated { last_vid } else { "" },
+        max_keys: effective_max,
+        is_truncated,
+        encoding_type_url: options.encoding_type_url,
+        versions: move versions,
+        delete_markers: move delete_markers,
+        common_prefixes: move common_prefixes,
+    })
+}
+
+pub fn State.put_object_tagging(
+    mut s: State,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+    tags: Vec<sanguine.protocol.ObjectTag>,
+) -> Result<Option<str>, sanguine.protocol.Error> {
+    if key.is_empty() {
+        return .Err(.InvalidArgument)
+    }
+    if sanguine.protocol.validate_tags(tags) is .Err(e) {
+        return .Err(e)
+    }
+    let .Some(b) = s.buckets.remove(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    let is_ver: bool = b.versioning != .Unversioned
+    let .Some(stack) = b.versions.remove(key) else {
+        s.buckets.insert(bucket.clone(), move b)
+        return match version_id {
+            .Some(_) => .Err(.NoSuchVersion),
+            .None => .Err(.NoSuchKey),
+        }
+    }
+    let index: u64 = match resolve_version_index_for_write(stack, version_id) {
+        .Ok(i) => i,
+        .Err(e) => {
+            if !stack.is_empty() {
+                b.versions.insert(key.clone(), move stack)
+            }
+            s.buckets.insert(bucket.clone(), move b)
+            return .Err(e)
+        },
+    }
+    stack[index].tags = tags.clone()
+    let out_vid: Option<str> = if is_ver { .Some(stack[index].version_id.clone()) } else { .None }
+    b.versions.insert(key.clone(), move stack)
+    s.buckets.insert(bucket.clone(), move b)
+    .Ok(out_vid)
+}
+
+pub fn State.get_object_tagging(
+    s: State,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<(Vec<sanguine.protocol.ObjectTag>, Option<str>), sanguine.protocol.VersionLookupError> {
+    match s.get_object_version(bucket, key, version_id) {
+        .Ok((entry, is_ver)) => {
+            let out_vid: Option<str> = if is_ver { .Some(entry.version_id) } else { .None }
+            .Ok((entry.tags, out_vid))
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn State.delete_object_tagging(
+    mut s: State,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+) -> Result<Option<str>, sanguine.protocol.Error> {
+    s.put_object_tagging(bucket, key, version_id, [])
+}

@@ -11,7 +11,7 @@ export const REQUEST_TIMEOUT_MS = Number(process.env.DRIVER_TIMEOUT_MS ?? "2500"
 export const LARGE_TIMEOUT_MS = Number(process.env.DRIVER_LARGE_TIMEOUT_MS ?? "6000");
 
 export const DATA_BUCKET = "sanguine-data";
-export const EPHEM_BUCKET = "sanguine-ephem";
+export const EPHEMERAL_BUCKET = "sanguine-ephem";
 export const VERSIONED_BUCKET = "sanguine-ver";
 export const LIFECYCLE_BUCKET = "sanguine-lc";
 export const SUSPENDED_BUCKET = "sanguine-susp";

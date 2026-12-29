@@ -9,7 +9,7 @@ import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
 import { pickNode, type NodeTarget } from "../cluster";
 import { md5Etag } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf } from "../http-raw";
-import { pickCleanPresentKey } from "./core-kv";
+import { pickCleanPresentKey } from "./object-operations";
 
 let copySeq = 0;
 let batchSeq = 0;

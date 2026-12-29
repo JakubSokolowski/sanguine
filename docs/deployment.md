@@ -25,6 +25,12 @@ Sanguine supports two content-addressed blob storage modes per node (configurabl
 | `PORT` | `9000` | HTTP listen port |
 | `PEERS` | *(empty)* | Comma-separated peer endpoints (`sanguine-2:9000,sanguine-3:9000`) |
 | `DATA_DIR` | `/data` | Durable storage root (`raft/` WAL + snapshots, `blobs/` content-addressed shards) |
+| `DATA_DIRS` | *(falls back to `DATA_DIR`)* | Comma-separated local drive directories for multi-drive pack/blob pools |
+| `SANGUINE_CHUNK_SIZE` | `4194304` | Streaming object chunk size in bytes |
+| `SANGUINE_MAX_OBJECT_BYTES` | `5368709120` (5 GiB) | Maximum allowed single-object PUT size in bytes |
+| `SANGUINE_RAFT_GROUPS` | `1` (single voter) or `min(voters, 3)` | Initial Multi-Raft shard group count |
+| `SANGUINE_HTTP_WORKERS` | auto (`24` single-node / `28` multi-node; `4`–`8` under tight cgroups) | HTTP worker pool size |
+| `SANGUINE_WAL_INLINE` | `1` | Inline small object payloads in Raft WAL before pack sync (`0` to disable) |
 | `SANGUINE_ACCESS_KEY` / `SANGUINE_SECRET_KEY` | `sanguine-dev` / `sanguine-dev-secret` | SigV4 credentials (override with strong secrets in production!) |
 | `SANGUINE_AUTH_MODE` | `sigv4` | `sigv4` (enforced on all S3 + admin endpoints) or `none` (dev only) |
 | `SANGUINE_VHOST_DOMAINS` | *(empty)* | Comma-separated base domains for virtual-hosted-style routing (e.g., `s3.example.com`) |
@@ -37,7 +43,7 @@ Sanguine supports two content-addressed blob storage modes per node (configurabl
 | `SANGUINE_REPAIR_INTERVAL_MS` | `500` | Background anti-entropy pull/push + EC shard reconstruction interval |
 | `SANGUINE_UPLOAD_TTL_SECS` | `30` | TTL before abandoned multipart uploads are deterministically reaped |
 | `SANGUINE_UPLOAD_INFLIGHT_BYTES` | `201326592` | Node-wide budget for upload chunk bytes, encoded shards and pack frames (minimum 16 MiB). Bytes are reserved before a chunk is received and kept until its last frame is written; uploads wait for budget and answer `SlowDown` after 30 s. Chunks received from peers have a budget of their own, half as large, and are refused with `503` after 1 s. A chunk size that does not fit is reduced at start, with a log line |
-| `SANGUINE_INITIAL_VOTERS` | *(all peers)* | Comma-separated initial Raft voting node IDs (allows booting non-voting standbys) |
+| `SANGUINE_INITIAL_VOTERS` | *(all peers)* | Comma-separated initial Raft voting node IDs (allows booting non-voters) |
 | `SANGUINE_LIFECYCLE_DAY_MS` | `86400000` | Duration of one lifecycle expiration day in milliseconds (lower in tests) |
 
 ### Example: 6-Node (`4+2` EC) Node Environment
@@ -168,10 +174,10 @@ scrape_configs:
 | `sanguine_raft_joint_configs_committed_total` | Counter | Completed Raft §6 joint-consensus transitions |
 | `sanguine_ec_objects_encoded_total` | Counter | Objects/parts encoded via Reed-Solomon `GF(2^8)` |
 | `sanguine_ec_shards_reconstructed_total` | Counter | Reads reconstructed from parity shards due to missing/corrupt data shards |
-| `sanguine_ec_shards_repaired_total` | Counter | Missing/corrupt EC shards healed by background anti-entropy |
+| `sanguine_ec_shards_repaired_total` | Counter | Missing/corrupt EC shards repaired by background anti-entropy |
 | `sanguine_blobs_on_disk` | Gauge | Total content-addressed blobs/shards currently on local disk |
 | `sanguine_blobs_live` | Gauge | Total live blobs/shards referenced by committed S3 metadata |
-| `sanguine_blobs_repaired_total` | Counter | Total blobs/shards healed via anti-entropy |
+| `sanguine_blobs_repaired_total` | Counter | Total blobs/shards repaired via anti-entropy |
 | `sanguine_blob_gc_reclaimed_total` | Counter | Total unreferenced orphan blobs/shards reclaimed by two-phase GC |
 
 ### OpenTelemetry Trace Context Propagation

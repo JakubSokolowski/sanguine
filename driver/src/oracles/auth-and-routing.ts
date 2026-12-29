@@ -184,7 +184,7 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
   }
 }
 
-export async function doSigV4PresignedTamperGauntlet(): Promise<void> {
+export async function checkPresignedRequestTampering(): Promise<void> {
   presignAdvSeq += 1;
   const rawKey = `adv-pre/doc ${presignAdvSeq}+a&b.txt`;
   const body = `presigned-override-body-${presignAdvSeq}`;

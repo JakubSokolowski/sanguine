@@ -10,17 +10,17 @@ import {
   doListObjectsAndVerify,
   doPutObject,
   keyNames,
-} from "./oracles/core-kv";
+} from "./oracles/object-operations";
 import {
-  doConcurrentLinStorm,
+  checkConcurrentLinearizability,
   doConditionalCasRace,
   doHighConcurrencyCasContention,
   doSelfCopyAndCasMultipart,
 } from "./oracles/cas-and-concurrency";
 import {
-  doLargeEcUpcChaos,
+  checkLargeEcUploadPartCopy,
   doLargeObjectRoundtrip,
-  doMultipartOverwriteAndLifecycleNc,
+  checkMultipartPartOverwrite,
   doMultipartUploadFlow,
   doUploadPartCopyCheck,
   isLargeObjectDone,
@@ -32,27 +32,27 @@ import {
 } from "./oracles/range-copy-batch";
 import {
   doSigV4PresignedAndVhostChecks,
-  doSigV4PresignedTamperGauntlet,
+  checkPresignedRequestTampering,
 } from "./oracles/auth-and-routing";
 import { doChurnAndCompactionBurst, doGcConcurrentReadRace } from "./oracles/churn-and-gc";
 import { doAdminClusterAndJointReconfig, doMetricsAndOtelCheck } from "./oracles/observability-admin";
 import {
   doCrossShardListSnapshotCheck,
   doDeleteBucketRollbackMetadataCheck,
-  doShardSplitAndTransferChaos,
-} from "./oracles/shard-ops";
+  checkShardSplitAndTransfer,
+} from "./oracles/shard-operations";
 import {
   doBucketVersioningCheck,
   doObjectTaggingCheck,
-  doSuspendedVersioningGauntlet,
-  doVersioningCopyMetaStorm,
+  checkSuspendedVersioning,
+  checkVersionedCopyMetadata,
 } from "./oracles/versioning-tagging";
 import { doBucketLifecycleCheck } from "./oracles/lifecycle";
 import {
   doListingEncodingAndOverridesCheck,
   doObjectMetadataCheck,
 } from "./oracles/metadata-listing";
-import { doFlexibleChecksumCheck, doGetObjectAttributesCheck } from "./oracles/checksums-attrs";
+import { doFlexibleChecksumCheck, doGetObjectAttributesCheck } from "./oracles/checksums-attributes";
 import { doMultiTenantAuthAndPolicyCheck } from "./oracles/multi-tenant-auth";
 import {
   doBucketNotificationCheck,
@@ -64,10 +64,10 @@ import {
   doPresignedPostCheck,
 } from "./oracles/browser-compat";
 import {
-  doJbodDriveFaultIsolationOracle,
+  checkDriveFaultIsolation,
   doStreamingLargeObjectOracle,
   doStreamingSnapshotAndKvListingOracle,
-} from "./oracles/streaming-jbod-kv";
+} from "./oracles/streaming-drives-kv";
 
 await waitForClusterReady();
 savescum.setupComplete();
@@ -128,7 +128,7 @@ interface WeightedAction {
   id: string;
   enabled: () => boolean;
   weight: number;
-  /** Touches shared `core-kv` `keyTrackers` / `ephemExists`; never run two concurrently. */
+  /** Touches shared `object-operations` `keyTrackers` / `ephemeralBucketExists`; never run two concurrently. */
   sharedCoreKv?: boolean;
   /** Runs without concurrent driver chaos (e.g. healthy-quorum c=16 503-storm measurement). */
   exclusive?: boolean;
@@ -242,7 +242,7 @@ const weightedActions: WeightedAction[] = [
     id: "shard_split_and_transfer",
     enabled: () => features.shard_split_and_transfer,
     weight: 3,
-    run: () => doShardSplitAndTransferChaos(pickNode()),
+    run: () => checkShardSplitAndTransfer(pickNode()),
   },
   {
     id: "cross_shard_list_snapshot",
@@ -267,12 +267,12 @@ const weightedActions: WeightedAction[] = [
     weight: 2,
     run: doListingEncodingAndOverridesCheck,
   },
-  { id: "concurrent_lin_storm", enabled: () => features.concurrent_lin_storm, weight: 2, run: doConcurrentLinStorm },
+  { id: "concurrent_lin_storm", enabled: () => features.concurrent_lin_storm, weight: 2, run: checkConcurrentLinearizability },
   {
     id: "versioning_copy_meta_storm",
     enabled: () => features.versioning_copy_meta_storm,
     weight: 2,
-    run: doVersioningCopyMetaStorm,
+    run: checkVersionedCopyMetadata,
   },
   {
     id: "self_copy_and_cas_multipart",
@@ -284,20 +284,20 @@ const weightedActions: WeightedAction[] = [
     id: "suspended_versioning_gauntlet",
     enabled: () => features.suspended_versioning_gauntlet,
     weight: 2,
-    run: doSuspendedVersioningGauntlet,
+    run: checkSuspendedVersioning,
   },
-  { id: "large_ec_upc_chaos", enabled: () => features.large_ec_upc_chaos, weight: 2, run: doLargeEcUpcChaos },
+  { id: "large_ec_upc_chaos", enabled: () => features.large_ec_upc_chaos, weight: 2, run: checkLargeEcUploadPartCopy },
   {
     id: "sigv4_presigned_tamper_gauntlet",
     enabled: () => features.sigv4_presigned_tamper_gauntlet,
     weight: 2,
-    run: doSigV4PresignedTamperGauntlet,
+    run: checkPresignedRequestTampering,
   },
   {
     id: "multipart_overwrite_and_lifecycle_nc",
     enabled: () => features.multipart_overwrite_and_lifecycle_nc,
     weight: 2,
-    run: doMultipartOverwriteAndLifecycleNc,
+    run: checkMultipartPartOverwrite,
   },
   { id: "flexible_checksums", enabled: () => features.flexible_checksums, weight: 2, run: doFlexibleChecksumCheck },
   { id: "object_attributes", enabled: () => features.object_attributes, weight: 2, run: doGetObjectAttributesCheck },
@@ -347,7 +347,7 @@ const weightedActions: WeightedAction[] = [
     id: "jbod_fault_isolation",
     enabled: () => features.jbod_fault_isolation,
     weight: 2,
-    run: doJbodDriveFaultIsolationOracle,
+    run: checkDriveFaultIsolation,
   },
   {
     id: "kv_streaming_snapshots",

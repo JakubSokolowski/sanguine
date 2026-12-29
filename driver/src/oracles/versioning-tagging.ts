@@ -22,7 +22,7 @@ import { buildPayload } from "../payload";
 
 let verSeq = 0;
 let tagSeq = 0;
-let verUpcSeq = 0;
+let versionedUploadPartCopySeq = 0;
 let suspSeq = 0;
 let verBucketReady = false;
 let suspBucketReady = false;
@@ -355,16 +355,16 @@ export async function doObjectTaggingCheck(): Promise<void> {
   }
 }
 
-export async function doVersioningCopyMetaStorm(): Promise<void> {
+export async function checkVersionedCopyMetadata(): Promise<void> {
   const [n1, n2, n3] = pickThreeNodes();
   if (!(await ensureVersionedBucket(n1))) return;
 
-  verUpcSeq += 1;
-  const srcKey = `adv-ver/src-${verUpcSeq}.bin`;
-  const dstKey = `adv-ver/assembled-${verUpcSeq}.bin`;
-  const v1Buf = Buffer.from(`V1-${verUpcSeq}-`.repeat(512), "utf8").subarray(0, 4096);
-  const v2Buf = Buffer.from(`V2-${verUpcSeq}-`.repeat(512), "utf8").subarray(0, 4096);
-  const v3Buf = Buffer.from(`V3-${verUpcSeq}-`.repeat(512), "utf8").subarray(0, 4096);
+  versionedUploadPartCopySeq += 1;
+  const srcKey = `adv-ver/src-${versionedUploadPartCopySeq}.bin`;
+  const dstKey = `adv-ver/assembled-${versionedUploadPartCopySeq}.bin`;
+  const v1Buf = Buffer.from(`V1-${versionedUploadPartCopySeq}-`.repeat(512), "utf8").subarray(0, 4096);
+  const v2Buf = Buffer.from(`V2-${versionedUploadPartCopySeq}-`.repeat(512), "utf8").subarray(0, 4096);
+  const v3Buf = Buffer.from(`V3-${versionedUploadPartCopySeq}-`.repeat(512), "utf8").subarray(0, 4096);
 
   let v1Id: string | undefined;
   let v2Id: string | undefined;
@@ -374,7 +374,7 @@ export async function doVersioningCopyMetaStorm(): Promise<void> {
         Bucket: VERSIONED_BUCKET,
         Key: srcKey,
         Body: v1Buf,
-        Metadata: { gen: "v1", run: String(verUpcSeq) },
+        Metadata: { gen: "v1", run: String(versionedUploadPartCopySeq) },
         Tagging: "gen=v1",
       }),
       { abortSignal: abortSignal() }
@@ -385,7 +385,7 @@ export async function doVersioningCopyMetaStorm(): Promise<void> {
         Bucket: VERSIONED_BUCKET,
         Key: srcKey,
         Body: v2Buf,
-        Metadata: { gen: "v2", run: String(verUpcSeq) },
+        Metadata: { gen: "v2", run: String(versionedUploadPartCopySeq) },
         Tagging: "gen=v2",
       }),
       { abortSignal: abortSignal() }
@@ -548,7 +548,7 @@ export async function doVersioningCopyMetaStorm(): Promise<void> {
         Bucket: VERSIONED_BUCKET,
         Key: srcKey,
         Body: v3Buf,
-        Metadata: { gen: "v3", run: String(verUpcSeq) },
+        Metadata: { gen: "v3", run: String(versionedUploadPartCopySeq) },
         Tagging: "gen=v3",
       }),
       { abortSignal: abortSignal() }
@@ -595,7 +595,7 @@ async function ensureSuspendedBucket(node: NodeTarget): Promise<boolean> {
   return true;
 }
 
-export async function doSuspendedVersioningGauntlet(): Promise<void> {
+export async function checkSuspendedVersioning(): Promise<void> {
   const n1 = pickNode();
   const n2 = pickNode(n1.index);
   if (!(await ensureSuspendedBucket(n1))) return;

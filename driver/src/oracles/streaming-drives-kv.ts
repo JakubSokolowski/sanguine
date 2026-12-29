@@ -22,7 +22,7 @@ import { buildSigV4Headers } from "../sigv4";
 const STREAM_KV_BUCKET = "sanguine-stream-kv";
 let streamKvBucketReady = false;
 let streamSeq = 0;
-let jbodSeq = 0;
+let driveFaultSeq = 0;
 let kvSeq = 0;
 
 function makeDeterministicPayload(size: number, seed: number): Buffer {
@@ -408,10 +408,10 @@ function isValidAdminDrivesPayload(p: AdminDrivesPayload): boolean {
  * JBOD Fault Isolation Oracle: Multi-disk JBOD pool inspection, per-drive offline fault isolation,
  * failover reads/writes while degraded, and drive recovery via `/_admin/drives`.
  */
-export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
+export async function checkDriveFaultIsolation(): Promise<void> {
   const target = pickNode();
   const peer = pickNode(target.index);
-  jbodSeq += 1;
+  driveFaultSeq += 1;
 
   let current = await fetchAdminDrives(target);
   if (current === null) return;
@@ -478,8 +478,8 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
           });
         }
 
-        const key = `jbod-test/degraded-${jbodSeq}.bin`;
-        const body = makeDeterministicPayload(40_960, 0x12160000 + jbodSeq);
+        const key = `jbod-test/degraded-${driveFaultSeq}.bin`;
+        const body = makeDeterministicPayload(40_960, 0x12160000 + driveFaultSeq);
         const wantSha = sha256Hex(body);
         try {
           await target.client.send(

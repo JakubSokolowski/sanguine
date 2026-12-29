@@ -1,7 +1,7 @@
 namespace sanguine.server
 
 test "RaftGroupRuntime.process_step_output aborts discarded step immediately when rollback reopen succeeds" {
-    provide { std.sys.Host, savescum.Wire } {
+    provide { std.sys.Host, savescum.Wire.Noop } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-rollback-")?
         defer {
             let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
@@ -18,12 +18,13 @@ test "RaftGroupRuntime.process_step_output aborts discarded step immediately whe
         peers_out.push_linear(PeerOutbound { peer_id: 2u64, sink: peer_ch.sink() })
         let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
         let dynamic_out: std.sync.Sink<DynamicEnvelope> = dyn_ch.sink()
-        let node_cfg: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+        let node_cfg = sanguine.config.NodeConfig {
             node_id: "sanguine-1",
-            port_raw: "0",
-            peers_raw: "",
+            port: 9000,
+            peers: [],
             data_dir: tmp.path(),
-        })
+            data_dirs: [tmp.path()],
+        }
         let meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
             std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
                 config: node_cfg,
@@ -195,10 +196,10 @@ test "spawn_dynamic_group_with_pack publishes shard_epoch atomically and rolls b
 
         let node_cfg: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
             node_id: "sanguine-1",
-            port_raw: "0",
+            port_raw: "",
             peers_raw: "",
             data_dir: data_dir.clone(),
-        })
+        })?
         let metrics: Metrics = Metrics.new(1u64)?
         let meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
             std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
@@ -295,6 +296,292 @@ test "spawn_dynamic_group_with_pack publishes shard_epoch atomically and rolls b
     }
 }
 
+priv layer ToggleShardMapWriteFs(fail_flag: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fail_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if should_fail && to.to_str_lossy().contains("shard_map.") {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: to.to_str_lossy() }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "apply_synced_shard_map defers epoch publication until durable save, retries same epoch, and ignores staged higher epochs" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, savescum.Wire.Noop } {
+        let data_dir: str = "/shard-sync-durable"
+        let (store0, _) = sanguine.store.raft.LocalStore.open(data_dir)?
+        let blobs_dir: str = store0.blobs_dir.clone()
+        let sm1: sanguine.raft.ShardMap = sanguine.raft.ShardMap.single()
+        let .Ok(spec) = sm1.plan_split(0u64) else { assert false; return }
+        let .Ok(sm2) = sm1.apply_split_committed(spec) else { assert false; return }
+        let .Ok(spec2) = sm2.plan_split(0u64) else { assert false; return }
+        let .Ok(sm3) = sm2.apply_split_committed(spec2) else { assert false; return }
+
+        let cfg: sanguine.config.NodeConfig = sanguine.config.NodeConfig {
+            node_id: "sanguine-1",
+            port: 9000u16,
+            data_dir: data_dir.clone(),
+            data_dirs: [data_dir.clone()],
+            peers: [],
+        }
+        let metrics: Metrics = Metrics.new(10u64)?
+        defer { metrics.release() }
+        let (pidx, pwriter) = sanguine.store.blob.open_pack_store(blobs_dir)?
+        pwriter.close()
+        let meta_sh: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
+            std.sync.Shared.new_mutex<NodeInfo>(NodeInfo { config: cfg, raft_id: 1u64, blobs_dir: blobs_dir.clone(), peers: [] })
+        let static_sh: std.sync.Shared<StaticNodeInfo> = std.sync.Shared.new<StaticNodeInfo>(StaticNodeInfo {
+            node_id: "sanguine-1",
+            raft_id: 1u64,
+            blobs_dir: blobs_dir.clone(),
+            auth_enabled: false,
+        })
+        let has_peers_sh: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let sigv4_sh: std.sync.Shared<std.sync.Mutex<Option<sanguine.protocol.SigV4CachedKey>>> =
+            std.sync.Shared.new_mutex<Option<sanguine.protocol.SigV4CachedKey>>(.None)
+        let bg_sh: std.sync.Shared<std.sync.Mutex<MaintenanceStats>> =
+            std.sync.Shared.new_mutex<MaintenanceStats>(MaintenanceStats {})
+        let peer_pool_sh: std.sync.Shared<std.sync.Mutex<PeerConnPool>> =
+            std.sync.Shared.new_mutex<PeerConnPool>(PeerConnPool.new())
+        let pins: PinStripes = PinStripes.new()
+        let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let spawn_ch: std.sync.Channel<RaftEngineStart> = std.sync.Channel.new<RaftEngineStart>(8u64)
+        let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
+        let dyn_sh: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                sm1,
+                64u64,
+                .Some(spawn_ch.sink()),
+                Vec.new_linear<PeerOutbound>(),
+                .Some(dyn_ch.sink()),
+            ))
+        let fail_save: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        let pack_ch: std.sync.Channel<PackWriterMessage> = std.sync.Channel.new<PackWriterMessage>(4u64)
+        let pidx_sh: std.sync.Shared<std.sync.Mutex<sanguine.store.blob.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine.store.blob.PackIndex>(move pidx)
+        let g0_tx_ch: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(4u64)
+        let g0_st: std.sync.Shared<std.sync.Mutex<RaftStatus>> = std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+            raft_id: 1u64,
+            role: .Follower,
+            term: 0u64,
+            commit_index: 0u64,
+            applied_index: 0u64,
+            leader_id: .None,
+        })
+        let g0_v: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        let g0_me: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new(16u64, 16u64))
+        let g0_lr: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let h: RaftHandle = RaftHandle {
+            meta: meta_sh.share(),
+            static_meta: static_sh.share(),
+            has_peers: has_peers_sh.share(),
+            sigv4_key_cache: sigv4_sh.share(),
+            group0: GroupHandle {
+                group_id: 0u64,
+                tx: g0_tx_ch.sink(),
+                status: g0_st.share(),
+                active_voters_box: g0_v.share(),
+                meta_engine: g0_me.share(),
+                lease_read_until_ns: g0_lr.share(),
+            },
+            maintenance_stats_shared: bg_sh.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            request_seq: std.sync.Shared.new_atomic<u64>(1u64),
+            shutdown: shutdown.share(),
+            shard_epoch: shard_epoch.share(),
+            dynamic_shards: dyn_sh.share(),
+            direct_s3_inflight: std.sync.Shared.new_atomic<u64>(0u64),
+            max_direct_s3: 8u64,
+            total_s3_inflight: std.sync.Shared.new_atomic<u64>(0u64),
+            max_total_s3: 8u64,
+            forward_inflight: std.sync.Shared.new_atomic<u64>(0u64),
+            max_forwards: 2u64,
+            pack: PackHandle { index: pidx_sh.share(), tx: pack_ch.sink() },
+            peer_pool: peer_pool_sh.share(),
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+        }
+        defer {
+            h.release()
+            std.sync.Shared.release<StaticNodeInfo>(move static_sh)
+            std.sync.Shared.release_atomic<bool>(move has_peers_sh)
+            std.sync.Shared.release_mutex<Option<sanguine.protocol.SigV4CachedKey>>(move sigv4_sh)
+            std.sync.Shared.release_mutex<MaintenanceStats>(move bg_sh)
+            std.sync.Shared.release_mutex_with<PeerConnPool>(move peer_pool_sh, { move cp => cp.close() })
+            std.sync.Channel.close_drain<RaftEvent>(move g0_tx_ch, { move e => release_raft_event(move e) })
+            std.sync.Shared.release_mutex<RaftStatus>(move g0_st)
+            std.sync.Shared.release_mutex<Vec<u64>>(move g0_v)
+            std.sync.Shared.release_mutex<sanguine.meta.Engine>(move g0_me)
+            std.sync.Shared.release_atomic<u64>(move g0_lr)
+            std.sync.Channel.close_drain<PackWriterMessage>(move pack_ch, { move m => release_pack_writer_message(move m) })
+            std.sync.Shared.release_mutex_with<sanguine.store.blob.PackIndex>(move pidx_sh, { move i => i.close() })
+            std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move dyn_sh, { move reg => reg.release() })
+            std.sync.Channel.close_drain<RaftEngineStart>(move spawn_ch, { move s => release_raft_engine_start(move s) })
+            std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
+            std.sync.Shared.release_atomic<u64>(move shard_epoch)
+            std.sync.Shared.release_atomic<bool>(move shutdown)
+            std.sync.Shared.release_atomic<bool>(move fail_save)
+            pins.release()
+            std.sync.Shared.release_mutex<NodeInfo>(move meta_sh)
+        }
+
+        // 1. Save fails on epoch 2: child spawns, but BOTH shard_epoch AND published shard_map
+        // (used by routing and gossip) MUST stay at epoch 1!
+        let ok1: bool = provide { ToggleShardMapWriteFs(fail_save) } {
+            apply_synced_shard_map(h, sm2, [], [1u64])
+        }
+        assert !ok1
+        assert h.shard_map_epoch() == 1u64
+        assert h.shard_map() == sm1
+
+        // 2. Clear fault and retry SAME epoch 2: MUST re-attempt save_shard_map and advance BOTH
+        // shard_epoch and published shard_map to epoch 2.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_save, { a => a.store(false, std.sync.Ordering.Release) })
+        let ok2: bool = provide { ToggleShardMapWriteFs(fail_save) } {
+            apply_synced_shard_map(h, sm2, [], [1u64])
+        }
+        assert ok2
+        assert h.shard_map_epoch() == 2u64
+        assert h.shard_map() == sm2
+        assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm2.clone())
+
+        // 3. Re-enable write fault and attempt epoch 3 (when published epoch is already > 1):
+        // routing & gossip `h.shard_map()` AND `h.shard_map_epoch()` MUST retain durable `sm2`!
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_save, { a => a.store(true, std.sync.Ordering.Release) })
+        let ok3_fail: bool = provide { ToggleShardMapWriteFs(fail_save) } {
+            apply_synced_shard_map(h, sm3, [], [1u64])
+        }
+        assert !ok3_fail
+        assert h.shard_map_epoch() == 2u64
+        assert h.shard_map() == sm2
+        assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm2.clone())
+
+        // 4. Clear fault and retry epoch 3 -> persists & publishes sm3.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_save, { a => a.store(false, std.sync.Ordering.Release) })
+        let ok3: bool = provide { ToggleShardMapWriteFs(fail_save) } {
+            apply_synced_shard_map(h, sm3, [], [1u64])
+        }
+        assert ok3
+        assert h.shard_map_epoch() == 3u64
+        assert h.shard_map() == sm3
+        assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm3.clone())
+
+        // 5. Stale persist attempt for older epoch 2 MUST NOT overwrite newer durable epoch 3 on disk!
+        assert persist_and_publish_shard_map(dyn_sh, shard_epoch, data_dir, sm2)
+        assert h.shard_map_epoch() == 3u64
+        assert h.shard_map() == sm3
+        assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm3)
+        }
+    }
+}
+
+priv layer FailShardMapSlot1Fs(fail_flag: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fail_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        // Let slot2 succeed and fail slot1 so disk already contains the newer epoch in slot2!
+        if should_fail && to.to_str_lossy().contains("shard_map.slot1.bin") {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: to.to_str_lossy() }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "persist_and_publish_shard_map rejects conflicting equal-epoch maps and blocks stale overwrite after partial 3-slot save" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, savescum.Wire.Noop } {
+            let data_dir: str = "/shard-persist-interleave"
+            let (store0, _) = sanguine.store.raft.LocalStore.open(data_dir)?
+            let _ = store0
+            // Start from a 2-shard map at epoch 1 so two disjoint splits produce DISTINCT maps at epoch 2.
+            let sm1: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(2u64)
+            let .Ok(spec_a) = sm1.plan_split(0u64) else { assert false; return }
+            let .Ok(spec_b) = sm1.plan_split(1u64) else { assert false; return }
+            let .Ok(sm2_a) = sm1.apply_split_committed(spec_a) else { assert false; return }
+            let .Ok(sm2_b) = sm1.apply_split_committed(spec_b) else { assert false; return }
+            assert sm2_a.epoch() == 2u64 && sm2_b.epoch() == 2u64 && sm2_a != sm2_b
+
+            // Build epoch 3 and epoch 4 maps extending sm2_a.
+            let .Ok(spec3) = sm2_a.plan_split(0u64) else { assert false; return }
+            let .Ok(sm3) = sm2_a.apply_split_committed(spec3) else { assert false; return }
+            let .Ok(spec4) = sm3.plan_split(1u64) else { assert false; return }
+            let .Ok(sm4) = sm3.apply_split_committed(spec4) else { assert false; return }
+            let .Ok(spec4_alt) = sm3.plan_split(0u64) else { assert false; return }
+            let .Ok(sm4_alt) = sm3.apply_split_committed(spec4_alt) else { assert false; return }
+            assert sm3.epoch() == 3u64 && sm4.epoch() == 4u64 && sm4_alt.epoch() == 4u64 && sm4 != sm4_alt
+
+            let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+            let dyn_sh: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+                std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                    sm1,
+                    64u64,
+                    .None,
+                    Vec.new_linear<PeerOutbound>(),
+                    .None,
+                ))
+            let fail_slot1: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+            defer {
+                std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move dyn_sh, { move reg => reg.release() })
+                std.sync.Shared.release_atomic<u64>(move shard_epoch)
+                std.sync.Shared.release_atomic<bool>(move fail_slot1)
+            }
+
+            // 1. Persist sm2_a -> durable on disk and published.
+            assert persist_and_publish_shard_map(dyn_sh, shard_epoch, data_dir, sm2_a)
+            assert load_shard_epoch(shard_epoch) == 2u64
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm2_a.clone())
+
+            // 2. Conflicting equal-epoch map sm2_b MUST fail closed without replacing sm2_a!
+            assert !persist_and_publish_shard_map(dyn_sh, shard_epoch, data_dir, sm2_b)
+            let pub_after_conflict: sanguine.raft.ShardMap =
+                std.sync.Shared.with_mutex<DynamicShardRegistry, sanguine.raft.ShardMap>(dyn_sh, { mut reg => reg.shard_map.clone() })
+            assert pub_after_conflict == sm2_a
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm2_a.clone())
+
+            // Idempotent same-map retry at epoch 2 succeeds.
+            assert persist_and_publish_shard_map(dyn_sh, shard_epoch, data_dir, sm2_a)
+
+            // 3. Partial 3-slot save of sm4 (slot2 succeeds, slot1 fails with EIO):
+            // returns false, published map stays sm2_a, while disk slot2 ALREADY holds sm4!
+            let partial_ok: bool = provide { FailShardMapSlot1Fs(fail_slot1) } {
+                persist_and_publish_shard_map(dyn_sh, shard_epoch, data_dir, sm4)
+            }
+            assert !partial_ok
+            assert load_shard_epoch(shard_epoch) == 2u64
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm4.clone())
+
+            // 4. Clear fault and attempt delayed stale epoch 3 (sm3) AND conflicting incomplete epoch 4 (sm4_alt):
+            // BOTH MUST fail closed and MUST NOT overwrite partially persisted sm4 on disk!
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_slot1, { a => a.store(false, std.sync.Ordering.Release) })
+            assert !persist_and_publish_shard_map(dyn_sh, shard_epoch, data_dir, sm3)
+            assert !persist_and_publish_shard_map(dyn_sh, shard_epoch, data_dir, sm4_alt)
+            assert load_shard_epoch(shard_epoch) == 2u64
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm4.clone())
+
+            // 5. Retry incomplete sm4 -> completes all 3 slots, publishes epoch 4, and repairs every mirror!
+            assert persist_and_publish_shard_map(dyn_sh, shard_epoch, data_dir, sm4)
+            assert load_shard_epoch(shard_epoch) == 4u64
+            let pub_final: sanguine.raft.ShardMap =
+                std.sync.Shared.with_mutex<DynamicShardRegistry, sanguine.raft.ShardMap>(dyn_sh, { mut reg => reg.shard_map.clone() })
+            assert pub_final == sm4
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm4.clone())
+            let raft_dir: str = std.path.join(data_dir, "raft")
+            for fname in ["shard_map.bin", "shard_map.slot1.bin", "shard_map.slot2.bin"] {
+                let raw_slot: Vec<u8> = std.sys.Fs.read(std.path.join(raft_dir, fname))?
+                assert sanguine.raft.decode_shard_map(raw_slot.view_of())? == sm4
+            }
+        }
+    }
+}
+
 // Wave 1 (Defects 3 & 7): `apply_committed_entries` MUST fail closed on undecodable normal
 // entries without advancing `applied_index`, and `apply_shard_split_entry` MUST reject splits
 // whose `config_at(e_idx)` is a joint configuration.
@@ -324,29 +611,38 @@ test "Wave1: undecodable committed entry fails closed and joint-config split is 
         let initial_config: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64])
         let joint_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.joint([1u64], [1u64, 2u64])
         let raft_config: sanguine.raft.Config = make_raft_config(1u64)
-        let raft: sanguine.raft.Node = sanguine.raft.Node.recover_with_config(
-            raft_config,
-            initial_config,
-            sanguine.raft.HardState { current_term: 1u64, voted_for: .Some(1u64) },
-            .None,
-            [
-                sanguine.raft.LogEntry {
-                    index: 1u64,
-                    term: 1u64,
-                    kind: .ConfigChange,
-                    data: sanguine.raft.encode_cluster_config(joint_cfg),
-                },
-            ],
-            42u64,
-        )
+        let raft = try {
+            sanguine.raft.Node.recover_with_config(
+                raft_config,
+                initial_config,
+                sanguine.raft.HardState { current_term: 1u64, voted_for: .Some(1u64) },
+                .None,
+                [
+                    sanguine.raft.LogEntry {
+                        index: 1u64,
+                        term: 1u64,
+                        kind: .ConfigChange,
+                        data: sanguine.raft.encode_cluster_config(joint_cfg),
+                    },
+                ],
+                42u64,
+            )?
+        } catch {
+            sanguine.raft.RecoveryError.CorruptConfigEntry { .. }
+            | sanguine.raft.RecoveryError.LogIndexGap { .. } => {
+                assert false
+                sanguine.raft.Node.new_with_config(raft_config, initial_config, 42u64)
+            },
+        }
 
         let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
-        let node_cfg: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+        let node_cfg = sanguine.config.NodeConfig {
             node_id: "sanguine-1",
-            port_raw: "0",
-            peers_raw: "",
+            port: 9000,
+            peers: [],
             data_dir: tmp.path(),
-        })
+            data_dirs: [tmp.path()],
+        }
         let meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
             std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
                 config: node_cfg,
@@ -429,11 +725,11 @@ test "Wave1: undecodable committed entry fails closed and joint-config split is 
             split_hash: std.u64.MAX / 2u64,
             end_hash: std.u64.MAX,
         }
-        let split_out: Result<ProposeOutcome, bool> = rt.apply_shard_split_entry(split_spec, 2u64)
+        let split_out: Result<ProposeOutcome, GroupStepFault> = rt.apply_shard_split_entry(split_spec, 2u64)
         assert split_out is .Ok(.Applied(.Err(.InvalidRequest)))
         assert rt.owned_range == .Some(sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: std.u64.MAX })
 
-        // 2. An undecodable committed `.Normal` entry MUST latch poisoned state (`.Err(true)`),
+        // 2. An undecodable committed `.Normal` entry MUST latch poisoned state (`.Err(.NeedsReopen)`),
         //    refuse `reopen` (no wipe/rebuild loop), and MUST NOT advance `applied_index`.
         let bad_entries: Vec<sanguine.raft.LogEntry> = [
             sanguine.raft.LogEntry {
@@ -443,8 +739,8 @@ test "Wave1: undecodable committed entry fails closed and joint-config split is 
                 data: [0xFEu8, 0x01u8, 0x02u8, 0x03u8],
             },
         ]
-        let apply_res: Result<u64, bool> = rt.apply_committed_entries(bad_entries)
-        assert apply_res == .Err(true)
+        let apply_res: Result<u64, GroupStepFault> = rt.apply_committed_entries(bad_entries)
+        assert apply_res == .Err(.NeedsReopen)
         assert rt.decode_poisoned
         assert !rt.reopen("decode poisoned retry", true)
         assert rt.raft.applied_index == 0u64
@@ -568,12 +864,13 @@ test "Wave1: reopen carries resealed WAL floor across failed meta-store reopen" 
         let raft_config: sanguine.raft.Config = make_raft_config(1u64)
         let raft: sanguine.raft.Node = sanguine.raft.Node.new_with_config(raft_config, initial_config, 42u64)
         let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
-        let node_cfg: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+        let node_cfg = sanguine.config.NodeConfig {
             node_id: "sanguine-1",
-            port_raw: "0",
-            peers_raw: "",
+            port: 9000,
+            peers: [],
             data_dir: tmp.path(),
-        })
+            data_dirs: [tmp.path()],
+        }
         let meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
             std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
                 config: node_cfg,
@@ -713,7 +1010,7 @@ test "WAL boot recovery Pass 0 exercises 3rd mirror slot before Pass 1" {
         let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
         defer std.sync.Shared.release_atomic<bool>(move shutdown)
 
-        let outcome: GroupRecoverOutcome = provide { FailFirstSixWalReads(reads_box), SigtermGuard } {
+        let outcome: GroupRecoverOutcome = provide { FailFirstSixWalReads(reads_box), SigtermGuard.Fake(false) } {
             open_group_with_recovery(dir, 0u64, shutdown)
         }
         let total_reads: u64 = std.sync.Shared.with_mutex<u64, u64>(reads_box, { c => c })
@@ -730,12 +1027,13 @@ test "Wave2: spawn_dynamic_group_inner fails closed on dropped/rejected SeedSnap
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-w2-split-seed")?
         defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
 
-        let node_cfg: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+        let node_cfg = sanguine.config.NodeConfig {
             node_id: "sanguine-1",
-            port_raw: "0",
-            peers_raw: "",
+            port: 9000,
+            peers: [],
             data_dir: tmp.path(),
-        })
+            data_dirs: [tmp.path()],
+        }
         let meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
             std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
                 config: node_cfg,
@@ -1041,12 +1339,13 @@ test "Wave2 MF1: replaying old split 0->1 after child 1 already split to 2 succe
         assert sm3.apply_split_committed(bad_spec) == .Err(.GroupIdAlreadyExists)
 
         // 2. Exercise `spawn_dynamic_group_inner` when registry is already at `sm3` and child 1 is live.
-        let node_cfg: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+        let node_cfg = sanguine.config.NodeConfig {
             node_id: "sanguine-1",
-            port_raw: "0",
-            peers_raw: "",
+            port: 9000,
+            peers: [],
             data_dir: tmp.path(),
-        })
+            data_dirs: [tmp.path()],
+        }
         let meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
             std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
                 config: node_cfg,
@@ -1142,7 +1441,7 @@ test "Wave2 MF1: replaying old split 0->1 after child 1 already split to 2 succe
 }
 
 test "Wave2: fail-closed split flush/save_shard_map, open_primary_meta reset_dir EIO, and real child SeedSnapshot handler" {
-    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire } {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-w2-gaps-")?
         defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
 
@@ -1226,12 +1525,13 @@ test "Wave2: fail-closed split flush/save_shard_map, open_primary_meta reset_dir
             assert seeded_eng0
             let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
             let spawn_ch: std.sync.Channel<RaftEngineStart> = std.sync.Channel.new<RaftEngineStart>(4u64)
-            let node_cfg: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+            let node_cfg = sanguine.config.NodeConfig {
                 node_id: "sanguine-1",
-                port_raw: "0",
-                peers_raw: "",
+                port: 9000,
+                peers: [],
                 data_dir: sub.clone(),
-            })
+                data_dirs: [sub.clone()],
+            }
             let meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
                 std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
                     config: node_cfg,
@@ -1309,7 +1609,7 @@ test "Wave2: fail-closed split flush/save_shard_map, open_primary_meta reset_dir
                 end_hash: std.u64.MAX,
             }
             let sync_counter: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
-            let out: Result<ProposeOutcome, bool> = if fail_flush {
+            let out: Result<ProposeOutcome, GroupStepFault> = if fail_flush {
                 provide { FailSyncOnSplitFlushFs(sync_counter) } { rt.apply_shard_split_entry(split_spec, 3u64) }
             } else {
                 provide { FailShardMapWriteFs } { rt.apply_shard_split_entry(split_spec, 3u64) }
@@ -1356,12 +1656,13 @@ test "Wave2: fail-closed split flush/save_shard_map, open_primary_meta reset_dir
             let cshut: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
             let cpins: PinStripes = PinStripes.new()
             let cdyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
-            let cnode_cfg: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+            let cnode_cfg = sanguine.config.NodeConfig {
                 node_id: "sanguine-1",
-                port_raw: "0",
-                peers_raw: "",
+                port: 9000,
+                peers: [],
                 data_dir: cdir.clone(),
-            })
+                data_dirs: [cdir.clone()],
+            }
             let cmeta: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
                 std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
                     config: cnode_cfg,
@@ -1457,16 +1758,17 @@ test "Wave2: fail-closed split flush/save_shard_map, open_primary_meta reset_dir
 }
 
 test "Wave2: multi-shard authoritative config sync and delete rollback sync, prevent resurrection, and restore cleanly" {
-    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire } {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
         let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-w2-msync-")?
         defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
 
-        let node_cfg: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+        let node_cfg = sanguine.config.NodeConfig {
             node_id: "sanguine-1",
-            port_raw: "0",
-            peers_raw: "",
+            port: 9000,
+            peers: [],
             data_dir: tmp.path(),
-        })
+            data_dirs: [tmp.path()],
+        }
         let sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(2u64)
         let initial_config: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64])
         let (s0, r0): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) =

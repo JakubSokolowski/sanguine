@@ -22,9 +22,18 @@ Apps (`apps/`):
 Commands:
 - `blood check`
 - `blood test`
-- `blood lint libs/savescum && blood lint --dead libs/checksum libs/erasure libs/raft libs/protocol libs/engine libs/store libs/store/blob libs/store/raft libs/store/meta libs/store/recovery apps/server apps/sim apps/lint apps/bench`
+- `blood test --guard` and `blood test --guard=underflow`
+- `blood test --fuzz 3s libs/protocol libs/erasure libs/engine libs/raft`
+- `./scripts/ci/blood_lint_strict.sh` (fails on any `blood lint` error, warning, advice, or dead def)
 - `blood run sanguine.lint.main -- --check .`
 - `BLOOD_CPU=generic blood build sanguine.server.main -o ./sanguine`
+
+Blood Idioms & Enforcement:
+- Check `blood guide <topic>` and `blood map --sig <mod>` before hand-rolling helpers (`std.bytes.Bytes`, `std.text`, `std.json`, `std.enc`, `std.rand.splitmix_mix`, `cli.Command`).
+- Keep FFI `extern service` declarations `priv` behind a Blood `service` with `.Live` / `Live*` bundles and deterministic fake/in-memory test layers (no global `reset_for_test` hooks). Inject EIO/crash faults in unit tests with forwarding layers (`layer Wrap: std.sys.Fs needs { std.sys.Fs } { ... .. }`).
+- Rely on `str`/`Vec`/`Bytes` auto-borrowing to `[u8]`/`[T]` (no production `std.bytes.of_str(...).view_of()`), `Map.modify` / `ensure_str` + `with_value_mut`, `std.mem.take` + `move`, and `linear struct` + `defer` for resource handles/leases.
+- Model invariants with `where` refinements, sealed proof types (like `DurableStripProof`), typed fault enums (never `Result<..., bool>` or `catch { _ => () | false }`), and exhaustive matching on domain enums.
+- Guard zero-alloc hot paths with private `@budget(max_heap_allocs: 0)` test wrappers, add `@derive(Copy, std.Draw)` + `(seed: u64, mut t: std.Tape)` property tests for parsers/codecs, and share decision helpers with `apps/sim` so `verify.breaks` mutation gates test production code.
 
 Invariants (zero shortcuts):
 - Performance work preserves Raft linearizability (`ReadIndex`), crash-safe `F_FULLFSYNC`/`fdatasync` durability, full SHA-256 and per-64 KiB CRC32C bit-rot verification (including partial and EC range reads), fail-closed drive/I/O errors, and bounded `DiskMetaStore` RAM.

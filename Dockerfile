@@ -46,6 +46,7 @@ ENV BLOOD_TOOLCHAIN_AUTO=0
 
 WORKDIR /src
 COPY workspace.blood package.lock .blood-version ./
+COPY savescum-sdk ./savescum-sdk
 COPY sanguine-core ./sanguine-core
 COPY sanguine-raft ./sanguine-raft
 COPY sanguine-store ./sanguine-store

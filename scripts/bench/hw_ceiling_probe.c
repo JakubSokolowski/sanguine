@@ -146,7 +146,7 @@ static int cmp_u64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* GF(2^8) primitive polynomial 0x11D (matches sanguine-core/erasure.blood) */
+/* GF(2^8) primitive polynomial 0x11D (matches libs/erasure/erasure.blood) */
 static uint8_t gf256_mul_scalar(uint8_t a, uint8_t b) {
     uint8_t p = 0;
     for (int i = 0; i < 8; i++) {

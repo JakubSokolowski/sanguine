@@ -1,0 +1,1114 @@
+namespace sanguine.store.blob
+
+@derive(Copy, Eq, Show)
+pub struct DrivesBugs {
+    pub skip_failover_on_io_error: bool = false,
+    pub skip_fallback_read_on_corrupt: bool = false,
+    pub skip_offline_on_drive_fault: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum DriveState {
+    Healthy,
+    Offline { since_ns: u64, reason: str },
+}
+
+pub fn DriveState.is_healthy(s: DriveState) -> bool {
+    s is .Healthy
+}
+
+@derive(Eq, Show)
+pub struct DriveInfo {
+    pub index: u64,
+    pub root_dir: str,
+    pub blobs_dir: str,
+    pub status: DriveState = .Healthy,
+    pub error_count: u64 = 0u64,
+    pub admin_offline: bool = false,
+    pub admin_state_unknown: bool = false,
+    pub health_generation: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct DrivesHealth {
+    pub drives_total: u64,
+    pub drives_healthy: u64,
+    pub drives_offline: u64,
+    pub total_faults: u64,
+}
+
+@derive(std.Json, Eq, Show)
+priv struct PersistedAdminOfflineEntry {
+    pub root_dir: str,
+    pub since_ns: u64 = 0u64,
+    pub reason: str = "admin_offline",
+}
+
+@derive(std.Json, Eq, Show)
+priv struct PersistedAdminOfflineFile {
+    pub entries: Vec<PersistedAdminOfflineEntry> = [],
+    pub unknown_entries: Vec<PersistedAdminOfflineEntry> = [],
+}
+
+priv struct LoadedAdminOfflineMaps {
+    admin: Map<str, PersistedAdminOfflineEntry>,
+    unknown: Map<str, PersistedAdminOfflineEntry>,
+}
+
+priv fn admin_offline_state_path(state_dir: str) -> str {
+    std.path.join(state_dir, "jbod_admin_offline.json")
+}
+
+priv fn drive_admin_offline_marker_path(root_dir: str) -> str {
+    std.path.join(root_dir, ".sanguine_admin_offline.json")
+}
+
+priv fn load_json_control_file<T: std.Json>(path: str) -> sanguine.store.Loaded<T> needs { std.sys.Fs } {
+    let last_err: sanguine.store.Error = .CorruptLog
+    for _attempt in 0u8..2u8 {
+        let exists_res: Result<bool, sanguine.store.Error> = try {
+            .Ok(std.sys.Fs.exists(path)?)
+        } catch {
+            err => .Err(.Io(err)),
+        }
+        let exists: bool = match exists_res {
+            .Ok(b) => b,
+            .Err(err) => {
+                last_err = err
+                continue
+            },
+        }
+        if !exists {
+            return .Absent
+        }
+        let raw_res: Result<str, sanguine.store.Error> = try {
+            .Ok(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { kind, path: io_p } => .Err(.Io(std.sys.IoError { kind, path: io_p })),
+            std.Malformed { .. } => .Err(.CorruptLog),
+        }
+        let raw: str = match raw_res {
+            .Ok(s) => s,
+            .Err(err) => {
+                last_err = err
+                continue
+            },
+        }
+        let parsed_res: Result<T, sanguine.store.Error> = try {
+            .Ok(std.json.decode<T>(raw)?)
+        } catch {
+            std.json.Bad { .. } => .Err(.CorruptLog),
+        }
+        match move parsed_res {
+            .Ok(value) => return .Present(move value),
+            .Err(err) => {
+                last_err = err
+            },
+        }
+    }
+    .Unreadable(last_err)
+}
+
+priv fn load_persisted_admin_offline_map(
+    state_dir: Option<str>,
+) -> sanguine.store.Loaded<LoadedAdminOfflineMaps> needs { std.sys.Fs } {
+    let .Some(sdir) = state_dir else {
+        return .Absent
+    }
+    match load_json_control_file<PersistedAdminOfflineFile>(admin_offline_state_path(sdir)) {
+        .Absent => .Absent,
+        .Unreadable(err) => .Unreadable(err),
+        .Present(f) => {
+            let admin: Map<str, PersistedAdminOfflineEntry> = Map.new()
+            for ent in f.entries {
+                let norm: str = std.path.normalize(ent.root_dir)
+                admin.insert(norm, ent.clone())
+                admin.insert(ent.root_dir.clone(), ent.clone())
+            }
+            let unknown: Map<str, PersistedAdminOfflineEntry> = Map.new()
+            for ent in f.unknown_entries {
+                let norm: str = std.path.normalize(ent.root_dir)
+                unknown.insert(norm, ent.clone())
+                unknown.insert(ent.root_dir.clone(), ent.clone())
+            }
+            .Present(LoadedAdminOfflineMaps { admin: move admin, unknown: move unknown })
+        },
+    }
+}
+
+priv fn load_drive_admin_offline_marker(root_dir: str) -> sanguine.store.Loaded<PersistedAdminOfflineEntry> needs { std.sys.Fs } {
+    load_json_control_file<PersistedAdminOfflineEntry>(drive_admin_offline_marker_path(root_dir))
+}
+
+pub struct Drives {
+    pub drives: Vec<DriveInfo>,
+    pub total_faults: u64 = 0u64,
+    pub bugs: DrivesBugs = DrivesBugs {},
+    pub recovering_blobs_dirs: Set<str> = Set.new(),
+    pub state_dir: Option<str> = .None,
+}
+
+pub fn is_drive_fault_io(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .NotFound => false,
+        .WouldBlock => false,
+        .Exists => false,
+        .Other { .. } => true,
+        .Denied => true,
+        .NotPermitted => true,
+        .NotDir => true,
+        .IsDir => true,
+        .Invalid => true,
+        .NotEmpty => false,
+        .TimedOut => true,
+        .BrokenPipe => true,
+        .UnexpectedEof => true,
+    }
+}
+
+// Deterministic Rendezvous / HRW (Highest Random Weight) consistent-hash score
+// for placing `digest` across local JBOD drives with minimal key movement on drive loss/addition.
+pub fn rendezvous_drive_score(digest: str, drive_root: str) -> u64 {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(digest.len() + 1u64 + drive_root.len())
+    buf.push_str(digest)
+    buf.push_byte(0u8)
+    buf.push_str(drive_root)
+    std.hash.xxh64(buf.view_of(), 0x9e3779b97f4a7c15u64)
+}
+
+pub fn Drives.open(
+    data_dirs: Vec<str>,
+    now_ns: u64 = 0u64,
+    bugs: DrivesBugs = DrivesBugs {},
+    state_dir: Option<str> = .None,
+) -> Drives needs { std.sys.Fs } {
+    let (persisted_admin, persisted_unknown, central_admin_err): (
+        Map<str, PersistedAdminOfflineEntry>,
+        Map<str, PersistedAdminOfflineEntry>,
+        Option<str>,
+    ) = match move load_persisted_admin_offline_map(state_dir) {
+        .Present(maps) => (move maps.admin, move maps.unknown, .None),
+        .Absent => (Map.new(), Map.new(), .None),
+        .Unreadable(err) => (Map.new(), Map.new(), .Some("$err")),
+    }
+    let drives: Vec<DriveInfo> = Vec.with_capacity<DriveInfo>(data_dirs.len())
+    let seen_roots: Set<str> = Set.new()
+    let seen_blobs: Set<str> = Set.new()
+    let total_faults: u64 = 0u64
+    let idx: u64 = 0u64
+    for raw_dir in data_dirs {
+        let root: str = raw_dir.trim()
+        if root.is_empty() {
+            continue
+        }
+        // Resolve canonical root and storage (`blobs`) directory identity so neither
+        // symlinked roots nor distinct roots with symlinked `blobs` subdirs can alias one drive.
+        let pre_canon: Option<str> = try {
+            .Some(std.path.resolve(root)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if pre_canon is .Some(cr) {
+            if seen_roots.contains(cr) {
+                continue
+            }
+        }
+        let bdir: str = std.path.join(root, "blobs")
+        let pre_bcanon: Option<str> = try {
+            .Some(std.path.resolve(bdir)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if pre_bcanon is .Some(cb) {
+            if seen_blobs.contains(cb) {
+                continue
+            }
+        }
+        let init_res: Result<(), sanguine.store.Error> = try {
+            sanguine.store.make_dir_durable(bdir)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        let canon_id: str = match pre_canon {
+            .Some(cr) => cr,
+            .None => try {
+                std.path.resolve(root)?
+            } catch {
+                std.sys.IoError { .. } => std.path.normalize(root),
+            },
+        }
+        let blobs_canon_id: str = match pre_bcanon {
+            .Some(cb) => cb,
+            .None => try {
+                std.path.resolve(bdir)?
+            } catch {
+                std.sys.IoError { .. } => std.path.normalize(bdir),
+            },
+        }
+        if seen_roots.contains(canon_id) || seen_blobs.contains(blobs_canon_id) {
+            continue
+        }
+        let _ = seen_roots.insert(canon_id)
+        let _ = seen_blobs.insert(blobs_canon_id)
+        let norm_root: str = std.path.normalize(root)
+        let saved_admin: Option<PersistedAdminOfflineEntry> = match persisted_admin.lookup(root) {
+            .Some(e) => .Some(e),
+            .None => persisted_admin.lookup(norm_root),
+        }
+        let saved_unknown: Option<PersistedAdminOfflineEntry> = match persisted_unknown.lookup(root) {
+            .Some(e) => .Some(e),
+            .None => persisted_unknown.lookup(norm_root),
+        }
+        let marker_loaded: sanguine.store.Loaded<PersistedAdminOfflineEntry> = match move saved_admin {
+            .Some(e) => .Present(move e),
+            .None => load_drive_admin_offline_marker(root),
+        }
+        match move marker_loaded {
+            .Present(adm) => {
+                total_faults += 1u64
+                drives.push(DriveInfo {
+                    index: idx,
+                    root_dir: root,
+                    blobs_dir: bdir,
+                    status: .Offline { since_ns: adm.since_ns, reason: adm.reason },
+                    error_count: 1u64,
+                    admin_offline: true,
+                })
+            },
+            .Unreadable(err) => {
+                // Fail closed while keeping `admin_offline: false` so we never persist
+                // synthetic operator pins and background probes can re-read once I/O heals.
+                total_faults += 1u64
+                drives.push(DriveInfo {
+                    index: idx,
+                    root_dir: root,
+                    blobs_dir: bdir,
+                    status: .Offline { since_ns: now_ns, reason: "unreadable_admin_offline_marker: $err" },
+                    error_count: 1u64,
+                    admin_offline: false,
+                    admin_state_unknown: true,
+                })
+            },
+            .Absent => {
+                if saved_unknown is .Some(unk) {
+                    // Durably recorded unknown admin state from an earlier corrupt control file:
+                    // stay offline until an operator explicitly brings this drive online or offline.
+                    total_faults += 1u64
+                    drives.push(DriveInfo {
+                        index: idx,
+                        root_dir: root,
+                        blobs_dir: bdir,
+                        status: .Offline { since_ns: unk.since_ns, reason: unk.reason },
+                        error_count: 1u64,
+                        admin_offline: false,
+                        admin_state_unknown: true,
+                    })
+                } else if central_admin_err is .Some(cerr) {
+                    // Fail closed: central `jbod_admin_offline.json` is unreadable, so we
+                    // cannot prove this drive was NOT operator-offlined, yet we do NOT
+                    // mark `admin_offline: true` so synthetic pins are never persisted.
+                    total_faults += 1u64
+                    drives.push(DriveInfo {
+                        index: idx,
+                        root_dir: root,
+                        blobs_dir: bdir,
+                        status: .Offline { since_ns: now_ns, reason: "unreadable_admin_offline_state: $cerr" },
+                        error_count: 1u64,
+                        admin_offline: false,
+                        admin_state_unknown: true,
+                    })
+                } else {
+                    match init_res {
+                        .Ok(_) => {
+                            drives.push(DriveInfo {
+                                index: idx,
+                                root_dir: root,
+                                blobs_dir: bdir,
+                                status: .Healthy,
+                                error_count: 0u64,
+                            })
+                        },
+                        .Err(err) => {
+                            total_faults += 1u64
+                            drives.push(DriveInfo {
+                                index: idx,
+                                root_dir: root,
+                                blobs_dir: bdir,
+                                status: .Offline { since_ns: now_ns, reason: "$err" },
+                                error_count: 1u64,
+                            })
+                        },
+                    }
+                }
+            },
+        }
+        idx += 1u64
+    }
+    Drives { drives, total_faults, bugs, state_dir: state_dir.clone() }
+}
+
+// Durably persists the current set of `admin_offline` and `admin_state_unknown` drives using
+// atomic temp-file + `F_FULLFSYNC`/`fsync` + rename + directory `fsync`. Reconciles any still-
+// unknown drives against disk first so an admin action after a transient boot read failure never
+// overwrites valid pins, and records unresolved unknown drives durably in `unknown_entries` so
+// background probes never resurrect them after another drive is brought online.
+pub fn Drives.persist_admin_offline_state(
+    mut pool: Drives,
+    clear_marker_drive: Option<u64> = .None,
+) needs { std.sys.Fs } fails { sanguine.store.Error } {
+    // Reconcile unknown drives first; `marker_only` tracks drives whose only reason for
+    // `admin_state_unknown` is an unreadable per-drive marker while the central file was
+    // readable and did not list them (e.g. a transiently failing drive at boot). Do NOT
+    // record those in `unknown_entries` so they still self-heal once their I/O clears.
+    let marker_only: Set<str> = pool.reconcile_unknown_admin_state()
+    let entries: Vec<PersistedAdminOfflineEntry> = []
+    let unknown_entries: Vec<PersistedAdminOfflineEntry> = []
+    for d in pool.drives {
+        if d.admin_offline {
+            let (since_ns, reason): (u64, str) = match d.status {
+                .Offline { since_ns, reason } => (since_ns, reason.clone()),
+                .Healthy => (0u64, "admin_offline"),
+            }
+            entries.push(PersistedAdminOfflineEntry {
+                root_dir: d.root_dir.clone(),
+                since_ns,
+                reason,
+            })
+        } else if d.admin_state_unknown && !marker_only.contains(d.root_dir) {
+            let (since_ns, reason): (u64, str) = match d.status {
+                .Offline { since_ns, reason } => (since_ns, reason.clone()),
+                .Healthy => (0u64, "unreadable_admin_offline_state"),
+            }
+            unknown_entries.push(PersistedAdminOfflineEntry {
+                root_dir: d.root_dir.clone(),
+                since_ns,
+                reason,
+            })
+        }
+    }
+    if pool.state_dir is .Some(sdir) {
+        sanguine.store.make_dir_durable(sdir)?
+        let encoded: str = std.json.encode<PersistedAdminOfflineFile>(PersistedAdminOfflineFile {
+            entries,
+            unknown_entries,
+        })
+        sanguine.store.write_durable_stable(admin_offline_state_path(sdir), std.bytes.of_str(encoded).view_of())?
+        // Clean up any stale/corrupt per-drive `.sanguine_admin_offline.json` marker on healthy
+        // drives. Only propagate errors for `clear_marker_drive` (the specific drive being brought
+        // online); unrelated healthy drives are cleaned best-effort so an EIO on drive 2 cannot
+        // fail an offline request for drive 1.
+        for d in pool.drives {
+            if d.status.is_healthy() && !d.admin_offline && !d.admin_state_unknown {
+                let p: str = drive_admin_offline_marker_path(d.root_dir)
+                let strict_clear: bool = clear_marker_drive == .Some(d.index)
+                if strict_clear {
+                    let exists: bool = try { std.sys.Fs.exists(p)? } catch { err => fail .Io(err) }
+                    if exists {
+                        try { std.sys.Fs.remove(p)? } catch { err => fail .Io(err) }
+                        sanguine.store.sync_dir(d.root_dir)?
+                    }
+                } else {
+                    let _ = try {
+                        if std.sys.Fs.exists(p)? {
+                            std.sys.Fs.remove(p)?
+                            let _ = try {
+                                sanguine.store.sync_dir(d.root_dir)?
+                                true
+                            } catch {
+                                err => {
+                                    let _ = err
+                                    false
+                                },
+                            }
+                        }
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+            }
+        }
+        return
+    }
+    for d in pool.drives {
+        let p: str = drive_admin_offline_marker_path(d.root_dir)
+        if d.admin_offline {
+            let (since_ns, reason): (u64, str) = match d.status {
+                .Offline { since_ns, reason } => (since_ns, reason.clone()),
+                .Healthy => (0u64, "admin_offline"),
+            }
+            let encoded: str = std.json.encode<PersistedAdminOfflineEntry>(PersistedAdminOfflineEntry {
+                root_dir: d.root_dir.clone(),
+                since_ns,
+                reason,
+            })
+            sanguine.store.write_durable_stable(p, std.bytes.of_str(encoded).view_of())?
+        } else if d.status.is_healthy() && !d.admin_state_unknown {
+            let exists: bool = try { std.sys.Fs.exists(p)? } catch { err => fail .Io(err) }
+            if exists {
+                try { std.sys.Fs.remove(p)? } catch { err => fail .Io(err) }
+                sanguine.store.sync_dir(d.root_dir)?
+            }
+        }
+    }
+}
+
+pub fn Drives.has_unknown_admin_state(pool: Drives) -> bool {
+    for d in pool.drives {
+        if d.admin_state_unknown {
+            return true
+        }
+    }
+    false
+}
+
+// Re-reads persisted admin-offline control files for any drive currently in `admin_state_unknown`.
+// - If the control file is still unreadable, the drive remains fail-closed (`admin_state_unknown`).
+// - If the control file confirms the drive was operator-offlined, transitions to `admin_offline: true`.
+// - If the control file durably lists the drive in `unknown_entries`, it stays `admin_state_unknown`
+//   until an operator explicitly acts on it.
+// - If the control file is readable and does NOT list the drive (nor any corrupt per-drive marker),
+//   clears `admin_state_unknown` so ordinary background probing self-heals transient boot I/O errors.
+priv fn Drives.reconcile_unknown_admin_state(mut pool: Drives) -> Set<str> needs { std.sys.Fs } {
+    let marker_only: Set<str> = Set.new()
+    if !pool.has_unknown_admin_state() {
+        return marker_only
+    }
+    let (central_ok, persisted_admin, persisted_unknown): (
+        bool,
+        Map<str, PersistedAdminOfflineEntry>,
+        Map<str, PersistedAdminOfflineEntry>,
+    ) = match move load_persisted_admin_offline_map(pool.state_dir) {
+        .Present(maps) => (true, move maps.admin, move maps.unknown),
+        .Absent => (true, Map.new(), Map.new()),
+        .Unreadable(_) => (false, Map.new(), Map.new()),
+    }
+    if !central_ok {
+        return marker_only
+    }
+    for i in 0u64..pool.drives.len() {
+        if !pool.drives[i].admin_state_unknown {
+            continue
+        }
+        let root: str = pool.drives[i].root_dir.clone()
+        let norm_root: str = std.path.normalize(root)
+        let saved: Option<PersistedAdminOfflineEntry> = match persisted_admin.lookup(root) {
+            .Some(e) => .Some(e),
+            .None => persisted_admin.lookup(norm_root),
+        }
+        if saved is .Some(adm) {
+            pool.drives[i].admin_offline = true
+            pool.drives[i].admin_state_unknown = false
+            pool.drives[i].status = .Offline { since_ns: adm.since_ns, reason: adm.reason }
+            continue
+        }
+        let saved_unk: Option<PersistedAdminOfflineEntry> = match persisted_unknown.lookup(root) {
+            .Some(e) => .Some(e),
+            .None => persisted_unknown.lookup(norm_root),
+        }
+        if saved_unk is .Some(_) {
+            // Durably recorded unknown state: stay offline until operator explicitly acts.
+            continue
+        }
+        match load_drive_admin_offline_marker(root) {
+            .Present(adm) => {
+                pool.drives[i].admin_offline = true
+                pool.drives[i].admin_state_unknown = false
+                pool.drives[i].status = .Offline { since_ns: adm.since_ns, reason: adm.reason }
+            },
+            .Absent => {
+                pool.drives[i].admin_state_unknown = false
+            },
+            .Unreadable(_) => {
+                let _ = marker_only.insert(root.clone())
+            },
+        }
+    }
+    marker_only
+}
+
+pub fn Drives.is_multi_drive(pool: Drives) -> bool {
+    pool.drives.len() > 1u64
+}
+
+pub fn Drives.primary_blobs_dir(pool: Drives) -> str {
+    for d in pool.drives {
+        if d.status.is_healthy() {
+            return d.blobs_dir.clone()
+        }
+    }
+    if !pool.drives.is_empty() {
+        pool.drives[0u64].blobs_dir.clone()
+    } else {
+        "/data/blobs"
+    }
+}
+
+pub fn Drives.health(pool: Drives) -> DrivesHealth {
+    let healthy: u64 = 0u64
+    let offline: u64 = 0u64
+    for d in pool.drives {
+        if d.status.is_healthy() {
+            healthy += 1u64
+        } else {
+            offline += 1u64
+        }
+    }
+    DrivesHealth {
+        drives_total: pool.drives.len(),
+        drives_healthy: healthy,
+        drives_offline: offline,
+        total_faults: pool.total_faults,
+    }
+}
+
+pub fn Drives.ranked_drives(pool: Drives, digest: str, include_offline: bool = false) -> Vec<u64> {
+    let scored: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(pool.drives.len())
+    for i in 0u64..pool.drives.len() {
+        let d: DriveInfo = pool.drives[i].clone()
+        if !include_offline && !d.status.is_healthy() {
+            continue
+        }
+        let sc: u64 = rendezvous_drive_score(digest, d.root_dir)
+        scored.push((sc, i))
+    }
+    // Sort descending by HRW score, tie-breaking by drive index ascending.
+    let n: u64 = scored.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: (u64, u64) = scored[i]
+        let j: u64 = i
+        while j > 0u64 {
+            let prev: (u64, u64) = scored[j - 1u64]
+            let swap: bool = prev.0 < key.0 || (prev.0 == key.0 && prev.1 > key.1)
+            if !swap {
+                break
+            }
+            scored[j] = prev
+            j -= 1u64
+        }
+        scored[j] = key
+        i += 1u64
+    }
+    let out: Vec<u64> = Vec.with_capacity<u64>(scored.len())
+    for (_, idx) in scored {
+        out.push(idx)
+    }
+    out
+}
+
+pub fn Drives.preferred_drive_for(pool: Drives, digest: str) -> Option<u64> {
+    let ranked: Vec<u64> = pool.ranked_drives(digest, false)
+    if ranked.is_empty() { .None } else { .Some(ranked[0u64]) }
+}
+
+// Returns `(drive_index, blobs_dir)` for all currently healthy drives in ascending drive-index order.
+pub fn Drives.healthy_drives_ordered(pool: Drives) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.with_capacity<(u64, str)>(pool.drives.len())
+    for i in 0u64..pool.drives.len() {
+        if pool.drives[i].status.is_healthy() {
+            out.push((i, pool.drives[i].blobs_dir.clone()))
+        }
+    }
+    out
+}
+
+pub fn Drives.healthy_drive_blobs_dir(pool: Drives, drive_index: u64) -> Option<str> {
+    if drive_index >= pool.drives.len() {
+        return .None
+    }
+    if pool.drives[drive_index].status.is_healthy() {
+        .Some(pool.drives[drive_index].blobs_dir.clone())
+    } else {
+        .None
+    }
+}
+
+// Proof that a drive acknowledged a durable write: the drive and its `health_generation` at the time. Every
+// offline transition and every recovery bumps the epoch, so an unchanged epoch on a healthy drive
+// means the bytes were not lost to a fault, wipe or reopen since.
+@derive(Copy, Eq, Show)
+pub struct DriveAck {
+    pub drive_index: u64,
+    pub epoch: u64,
+}
+
+// The current epoch of a healthy drive, or `.None` when it is offline or unknown.
+pub fn Drives.healthy_generation(pool: Drives, drive_index: u64) -> Option<u64> {
+    if drive_index < pool.drives.len() && pool.drives[drive_index].status.is_healthy() {
+        .Some(pool.drives[drive_index].health_generation)
+    } else {
+        .None
+    }
+}
+
+// Counts the distinct drives in `acks` that are still healthy in the same epoch.
+pub fn Drives.count_live_acks(pool: Drives, acks: Vec<DriveAck>) -> u64 {
+    let live: Set<u64> = Set.new()
+    for a in acks {
+        if pool.healthy_generation(a.drive_index) == .Some(a.epoch) {
+            let _ = live.insert(a.drive_index)
+        }
+    }
+    live.len()
+}
+
+// Returns `(drive_index, blobs_dir)` for all currently healthy drives in HRW preference order,
+// allowing concurrent workers to execute disk I/O without holding the pool mutex.
+pub fn Drives.ranked_healthy_drives(pool: Drives, digest: str) -> Vec<(u64, str)> {
+    let ranked: Vec<u64> = pool.ranked_drives(digest, false)
+    let out: Vec<(u64, str)> = Vec.with_capacity<(u64, str)>(ranked.len())
+    for idx in ranked {
+        out.push((idx, pool.drives[idx].blobs_dir.clone()))
+    }
+    out
+}
+
+pub fn Drives.has_healthy_blobs_alias(pool: Drives, drive_index: u64) -> bool needs { std.sys.Fs } {
+    if drive_index >= pool.drives.len() {
+        return true
+    }
+    let cand_b: str = try {
+        std.path.resolve(pool.drives[drive_index].blobs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return true,
+    }
+    for i in 0u64..pool.drives.len() {
+        if i == drive_index || !pool.drives[i].status.is_healthy() {
+            continue
+        }
+        let other_b: str = try {
+            std.path.resolve(pool.drives[i].blobs_dir)?
+        } catch {
+            // Fail closed if another healthy drive's canonical identity cannot be resolved.
+            std.sys.IoError { .. } => return true,
+        }
+        if other_b == cand_b {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Drives.mark_drive_offline(
+    mut pool: Drives,
+    drive_index: u64,
+    now_ns: u64,
+    reason: str,
+    admin_pinned: bool = false,
+) -> bool {
+    if drive_index >= pool.drives.len() {
+        return false
+    }
+    pool.drives[drive_index].error_count += 1u64
+    pool.total_faults += 1u64
+    if !pool.bugs.skip_offline_on_drive_fault {
+        pool.drives[drive_index].status = .Offline { since_ns: now_ns, reason: reason.clone() }
+        pool.drives[drive_index].health_generation += 1u64
+        if admin_pinned {
+            pool.drives[drive_index].admin_offline = true
+            pool.drives[drive_index].admin_state_unknown = false
+        }
+    }
+    true
+}
+
+pub fn Drives.mark_drive_healthy(mut pool: Drives, drive_index: u64) -> bool needs { std.sys.Fs } {
+    if drive_index >= pool.drives.len() {
+        return false
+    }
+    if pool.has_healthy_blobs_alias(drive_index) {
+        return false
+    }
+    pool.drives[drive_index].status = .Healthy
+    pool.drives[drive_index].admin_offline = false
+    pool.drives[drive_index].admin_state_unknown = false
+    pool.drives[drive_index].health_generation += 1u64
+    true
+}
+
+// Atomically restores an offline drive ONLY if its `health_generation` still matches the epoch observed
+// before pack reopen (preventing stale recovery from overwriting a concurrent admin-offline or
+// newer fault) and its resolved `blobs_dir` does not alias any other healthy drive.
+pub fn Drives.mark_drive_healthy_if_generation(
+    mut pool: Drives,
+    drive_index: u64,
+    expected_epoch: u64,
+    include_admin_offline: bool = false,
+) -> bool needs { std.sys.Fs } {
+    if drive_index >= pool.drives.len() {
+        return false
+    }
+    if pool.drives[drive_index].status.is_healthy() {
+        return false
+    }
+    if pool.drives[drive_index].health_generation != expected_epoch {
+        return false
+    }
+    if !include_admin_offline && (pool.drives[drive_index].admin_offline || pool.drives[drive_index].admin_state_unknown) {
+        return false
+    }
+    if pool.has_healthy_blobs_alias(drive_index) {
+        return false
+    }
+    pool.drives[drive_index].status = .Healthy
+    pool.drives[drive_index].admin_offline = false
+    pool.drives[drive_index].admin_state_unknown = false
+    pool.drives[drive_index].health_generation += 1u64
+    true
+}
+
+// Atomically reserves a canonical `blobs_dir` identity across all concurrent recovery paths
+// (maintenance probes, inline recovery, and admin `/_admin/drives` online) before
+// calling `reopen_drive_pack`, preventing two aliased offline drives from reopening the same
+// physical directory concurrently or sequentially.
+pub fn Drives.try_begin_drive_recovery(
+    mut pool: Drives,
+    drive_index: u64,
+    expected_epoch: u64,
+    include_admin_offline: bool = false,
+) -> Option<str> needs { std.sys.Fs } {
+    if drive_index >= pool.drives.len() {
+        return .None
+    }
+    if pool.drives[drive_index].status.is_healthy() {
+        return .None
+    }
+    if pool.drives[drive_index].health_generation != expected_epoch {
+        return .None
+    }
+    if !include_admin_offline && (pool.drives[drive_index].admin_offline || pool.drives[drive_index].admin_state_unknown) {
+        return .None
+    }
+    if pool.has_healthy_blobs_alias(drive_index) {
+        return .None
+    }
+    let canon_b: str = try {
+        std.path.resolve(pool.drives[drive_index].blobs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if pool.recovering_blobs_dirs.contains(canon_b) {
+        return .None
+    }
+    let _ = pool.recovering_blobs_dirs.insert(canon_b.clone())
+    .Some(move canon_b)
+}
+
+pub fn Drives.end_drive_recovery(mut pool: Drives, canon_b: str) {
+    let _ = pool.recovering_blobs_dirs.remove(canon_b)
+}
+
+pub fn Drives.put_blob_prehashed(
+    mut pool: Drives,
+    digest: str,
+    etag: str,
+    data: [u8],
+    now_ns: u64 = 0u64,
+) -> BlobInfo needs { std.sys.Fs } fails { sanguine.store.Error } {
+    if !sanguine.checksum.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    let ranked: Vec<u64> = pool.ranked_drives(digest, false)
+    if ranked.is_empty() {
+        let _ = pool.probe_offline_drives(false)
+        ranked = pool.ranked_drives(digest, false)
+    }
+    if ranked.is_empty() {
+        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: pool.primary_blobs_dir() })
+    }
+    let last_err: Option<sanguine.store.Error> = .None
+    for drive_index in ranked {
+        let bdir: str = pool.drives[drive_index].blobs_dir.clone()
+        let res: Result<BlobInfo, sanguine.store.Error> = try {
+            .Ok(put_blob_prehashed_at(bdir, digest, etag, data)?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Ok(meta) => return meta.clone(),
+            .Err(.Io(ioe)) => {
+                if is_drive_fault_io(ioe) {
+                    let _ = pool.mark_drive_offline(drive_index, now_ns, "$ioe")
+                }
+                last_err = .Some(.Io(ioe.clone()))
+                if pool.bugs.skip_failover_on_io_error {
+                    break
+                }
+            },
+            .Err(other) => {
+                fail other.clone()
+            },
+        }
+    }
+    match last_err {
+        .Some(e) => fail e,
+        .None => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: pool.primary_blobs_dir() }),
+    }
+}
+
+pub fn Drives.put_blob_verified(
+    mut pool: Drives,
+    expected_digest: str,
+    data: [u8],
+    now_ns: u64 = 0u64,
+) -> BlobInfo needs { std.sys.Fs } fails { sanguine.store.Error } {
+    if !sanguine.checksum.is_valid_digest(expected_digest) {
+        fail .InvalidDigest
+    }
+    let actual: str = sanguine.checksum.sha256_hex(data)
+    if actual != expected_digest {
+        fail .DigestMismatch
+    }
+    let etag: str = sanguine.checksum.etag_from_bytes(data)
+    pool.put_blob_prehashed(actual, etag, data, now_ns)?
+}
+
+pub fn Drives.put_blob(
+    mut pool: Drives,
+    data: [u8],
+    now_ns: u64 = 0u64,
+) -> BlobInfo needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let digest: str = sanguine.checksum.sha256_hex(data)
+    let etag: str = sanguine.checksum.etag_from_bytes(data)
+    pool.put_blob_prehashed(digest, etag, data, now_ns)?
+}
+
+pub fn Drives.get_blob(
+    mut pool: Drives,
+    digest: str,
+    now_ns: u64 = 0u64,
+) -> Vec<u8> needs { std.sys.Fs } fails { sanguine.store.Error } {
+    if !sanguine.checksum.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    let ranked: Vec<u64> = pool.ranked_drives(digest, false)
+    if ranked.is_empty() {
+        let _ = pool.probe_offline_drives(false)
+        ranked = pool.ranked_drives(digest, false)
+    }
+    if ranked.is_empty() {
+        fail .BlobNotFound
+    }
+    let saw_corrupt: bool = false
+    for drive_index in ranked {
+        let bdir: str = pool.drives[drive_index].blobs_dir.clone()
+        let res: Result<Vec<u8>, sanguine.store.Error> = try {
+            .Ok(get_blob_at(bdir, digest)?)
+        } catch {
+            err => .Err(err),
+        }
+        match move res {
+            .Ok(bytes) => return move bytes,
+            .Err(.BlobNotFound) => (),
+            .Err(.CorruptBlob) => {
+                saw_corrupt = true
+                pool.drives[drive_index].error_count += 1u64
+                pool.total_faults += 1u64
+                if pool.bugs.skip_fallback_read_on_corrupt {
+                    fail .CorruptBlob
+                }
+            },
+            .Err(.Io(ioe)) => {
+                if is_drive_fault_io(ioe) {
+                    let _ = pool.mark_drive_offline(drive_index, now_ns, "$ioe")
+                }
+                if pool.bugs.skip_failover_on_io_error {
+                    fail .Io(ioe.clone())
+                }
+            },
+            .Err(other) => fail other.clone(),
+        }
+    }
+    if saw_corrupt {
+        fail .CorruptBlob
+    }
+    fail .BlobNotFound
+}
+
+pub fn Drives.has_blob(pool: Drives, digest: str) -> bool needs { std.sys.Fs } {
+    if !sanguine.checksum.is_valid_digest(digest) {
+        return false
+    }
+    let ranked: Vec<u64> = pool.ranked_drives(digest, false)
+    for drive_index in ranked {
+        if has_blob_at(pool.drives[drive_index].blobs_dir, digest) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Drives.healthy_blob_dirs(pool: Drives) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for d in pool.drives {
+        if d.status.is_healthy() {
+            dirs.push(d.blobs_dir.clone())
+        }
+    }
+    dirs
+}
+
+pub fn list_blobs_in_dirs(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for bdir in dirs {
+        let listed_opt: Option<Vec<str>> = try {
+            .Some(list_blobs_at(bdir)?)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+        if listed_opt is .Some(digs) {
+            for dg in digs {
+                if seen.insert(dg.clone()) {
+                    out.push(dg.clone())
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn Drives.delete_blob(
+    mut pool: Drives,
+    digest: str,
+    now_ns: u64 = 0u64,
+) -> bool needs { std.sys.Fs } fails { sanguine.store.Error } {
+    if !sanguine.checksum.is_valid_digest(digest) {
+        fail .InvalidDigest
+    }
+    let deleted_any: bool = false
+    for i in 0u64..pool.drives.len() {
+        if !pool.drives[i].status.is_healthy() {
+            continue
+        }
+        let bdir: str = pool.drives[i].blobs_dir.clone()
+        let res: Result<bool, sanguine.store.Error> = try {
+            .Ok(delete_blob_at(bdir, digest)?)
+        } catch {
+            err => .Err(err),
+        }
+        match res {
+            .Ok(removed) => {
+                if removed {
+                    deleted_any = true
+                }
+            },
+            .Err(.Io(ioe)) => {
+                if is_drive_fault_io(ioe) {
+                    let _ = pool.mark_drive_offline(i, now_ns, "$ioe")
+                }
+            },
+            .Err(_) => (),
+        }
+    }
+    deleted_any
+}
+
+pub fn Drives.sweep_orphans(pool: Drives) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0u64
+    for d in pool.drives {
+        if !d.status.is_healthy() {
+            continue
+        }
+        let cnt: u64 = try {
+            let c1: u64 = sanguine.store.sweep_tmp_in_dir(d.blobs_dir)?
+            let c2: u64 = sanguine.store.sweep_subdirs_tmp(d.blobs_dir)?
+            c1 + c2
+        } catch {
+            err => {
+                let _ = err
+                0u64
+            },
+        }
+        total += cnt
+    }
+    total
+}
+
+// Probes offline drives by writing, fsyncing, reading back, and deleting a canary file.
+// When `include_admin_offline` is `false` (background/auto recovery), drives explicitly pinned
+// offline by an operator via `/_admin/drives` are skipped.
+// Any probed drive that passes cleanly transitions back to `Healthy` and is ready to heal/serve.
+// Probes offline drives with a write+fsync+readback canary without marking them healthy yet,
+// returning `(drive_idx, observed_state_epoch)` only for drives whose resolved `blobs_dir` does not
+// alias any currently-healthy drive. Callers must rebuild pack state then call
+// `mark_drive_healthy_if_epoch`.
+pub fn Drives.probe_offline_candidates(
+    mut pool: Drives,
+    include_admin_offline: bool = true,
+) -> Vec<(u64, u64)> needs { std.sys.Fs } {
+    let _ = pool.reconcile_unknown_admin_state()
+    let candidates: Vec<(u64, u64)> = []
+    for i in 0u64..pool.drives.len() {
+        if pool.drives[i].status.is_healthy() {
+            continue
+        }
+        if !include_admin_offline && (pool.drives[i].admin_offline || pool.drives[i].admin_state_unknown) {
+            continue
+        }
+        let bdir: str = pool.drives[i].blobs_dir.clone()
+        let probe_path: str = std.path.join(bdir, ".sanguine_jbod_probe.tmp")
+        let canary: Vec<u8> = std.bytes.of_str("sanguine-jbod-canary-v1")
+        let ok: bool = try {
+            sanguine.store.make_dir_durable(bdir)?
+            sanguine.store.write_durable_stable(probe_path, canary.view_of())?
+            let readback: Vec<u8> = std.sys.Fs.read(probe_path)?
+            let matched: bool = readback == canary
+            let _ = try { std.sys.Fs.remove(probe_path)?; true } catch { std.sys.IoError { .. } => false }
+            matched
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+        if ok && !pool.has_healthy_blobs_alias(i) {
+            candidates.push((i, pool.drives[i].health_generation))
+        }
+    }
+    candidates
+}
+
+pub fn Drives.probe_offline_drives(
+    mut pool: Drives,
+    include_admin_offline: bool = true,
+) -> u64 needs { std.sys.Fs } {
+    let ready: Vec<(u64, u64)> = pool.probe_offline_candidates(include_admin_offline)
+    let cnt: u64 = 0u64
+    for (i, ep) in ready {
+        if pool.mark_drive_healthy_if_generation(i, ep, include_admin_offline) {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DriveStatusJson {
+    pub index: u64,
+    pub root_dir: str,
+    pub status: str,
+    pub error_count: u64,
+}
+
+pub fn Drives.drive_statuses(pool: Drives) -> Vec<DriveStatusJson> {
+    let out: Vec<DriveStatusJson> = Vec.with_capacity<DriveStatusJson>(pool.drives.len())
+    for d in pool.drives {
+        out.push(DriveStatusJson {
+            index: d.index,
+            root_dir: d.root_dir.clone(),
+            status: match d.status {
+                .Healthy => "healthy",
+                .Offline { .. } => "offline",
+            },
+            error_count: d.error_count,
+        })
+    }
+    out
+}

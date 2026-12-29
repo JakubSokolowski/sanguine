@@ -1,0 +1,1583 @@
+namespace sanguine.s3
+
+pub fn State.new() -> State {
+    State {
+        buckets: Map.new(),
+        credentials: Map.new(),
+        next_version_seq: 1u64,
+        next_event_seq: 1u64,
+        event_outbox: [],
+        bugs: S3Bugs.none(),
+    }
+}
+
+pub fn State.new_with_bugs(bugs: S3Bugs) -> State {
+    State {
+        buckets: Map.new(),
+        credentials: Map.new(),
+        next_version_seq: 1u64,
+        next_event_seq: 1u64,
+        event_outbox: [],
+        bugs,
+    }
+}
+
+pub fn object_meta_of(e: ObjectEntry) -> sanguine.protocol.ObjectHead {
+    let psizes: Vec<u64> = []
+    let pcks: Vec<sanguine.checksum.ObjectChecksums> = []
+    if e.storage is .Multipart(parts) {
+        for p in parts {
+            psizes.push(p.size)
+            pcks.push(p.checksums.clone())
+        }
+    }
+    sanguine.protocol.ObjectHead {
+        key: e.key.clone(),
+        version_id: e.version_id.clone(),
+        is_delete_marker: e.is_delete_marker(),
+        size: e.effective_size(),
+        etag: e.etag.clone(),
+        content_type: e.content_type.clone(),
+        last_modified_s: e.last_modified_s,
+        tag_count: e.tags.len(),
+        metadata: e.metadata.clone(),
+        part_sizes: move psizes,
+        checksums: e.checksums.clone(),
+        part_checksums: move pcks,
+        retention: e.retention,
+        legal_hold: e.legal_hold,
+    }
+}
+
+// Only Group 0 (which owns `start_hash == 0`, or `.None` in single-group/unsharded states)
+// is the catalog authority that assigns monotonic bucket `config_revision` numbers.
+// When applying a Raft entry (`entry_index > 0`), the revision is the Group 0 Raft log
+// index itself — identical across all replicas even when one replica upgraded in place
+// (legacy rev 0) and another replayed the WAL from index 1.
+priv fn State.is_catalog_authority(s: State) -> bool {
+    match s.owned_range {
+        .None => true,
+        .Some((sh, _)) => sh == 0u64,
+    }
+}
+
+priv fn State.alloc_config_revision(mut s: State, entry_index: u64) -> u64 {
+    if entry_index > 0u64 {
+        if entry_index >= s.next_config_revision {
+            s.next_config_revision = entry_index + 1u64
+        }
+        entry_index
+    } else {
+        let rev: u64 = s.next_config_revision
+        s.next_config_revision += 1u64
+        rev
+    }
+}
+
+priv fn State.bump_bucket_config_revision(mut s: State, bucket: str, entry_index: u64) {
+    if !s.is_catalog_authority() {
+        return
+    }
+    let rev: u64 = s.alloc_config_revision(entry_index)
+    if s.buckets.remove(bucket) is .Some(b) {
+        b.config_revision = rev
+        s.buckets.insert(bucket.clone(), move b)
+    }
+}
+
+pub fn State.create_bucket(
+    mut s: State,
+    bucket: str,
+    owner: str,
+    acl: sanguine.protocol.CannedAcl = .Private,
+    object_lock_enabled: bool = false,
+    entry_index: u64 = 0u64,
+) -> Result<(), sanguine.protocol.Error> {
+    if !sanguine.protocol.is_valid_bucket_name(bucket) {
+        return .Err(.InvalidBucketName)
+    }
+    if s.buckets.get_view(bucket) is .Some(existing) {
+        if existing.owner == owner {
+            return .Err(.BucketAlreadyOwnedByYou)
+        } else {
+            return .Err(.BucketAlreadyExists)
+        }
+    }
+    let init_ver: sanguine.protocol.VersioningStatus = if object_lock_enabled { .Enabled } else { .Unversioned }
+    let init_lock: sanguine.protocol.ObjectLockConfig = sanguine.protocol.ObjectLockConfig { enabled: object_lock_enabled, default_retention: .None }
+    let rev: u64 = if s.is_catalog_authority() { s.alloc_config_revision(entry_index) } else { 0u64 }
+    s.buckets.insert(
+        bucket.clone(),
+        BucketEntry {
+            name: bucket.clone(),
+            owner: owner.clone(),
+            versioning: init_ver,
+            lifecycle: [],
+            policy_json: .None,
+            acl,
+            tags: [],
+            object_lock: init_lock,
+            notification_rules: [],
+            config_revision: rev,
+            versions: Map.new(),
+            uploads: Map.new(),
+        },
+    )
+    .Ok(())
+}
+
+pub fn State.head_bucket(s: State, bucket: str) -> Result<(), sanguine.protocol.Error> {
+    if s.buckets.contains(bucket) {
+        .Ok(())
+    } else {
+        .Err(.NoSuchBucket)
+    }
+}
+
+pub fn State.is_bucket_empty(s: State, bucket: str) -> Result<bool, sanguine.protocol.Error> {
+    let .Some(entry) = s.buckets.get_view(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    .Ok(entry.versions.is_empty())
+}
+
+pub fn State.get_bucket_config(s: State, bucket: str) -> Result<BucketConfig, sanguine.protocol.Error> {
+    let .Some(entry) = s.buckets.get_view(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    .Ok(BucketConfig {
+        owner: entry.owner.clone(),
+        versioning: entry.versioning,
+        lifecycle: entry.lifecycle.clone(),
+        cors: entry.cors.clone(),
+        policy_json: entry.policy_json.clone(),
+        acl: entry.acl,
+        tags: entry.tags.clone(),
+        object_lock: entry.object_lock,
+        notification_rules: entry.notification_rules.clone(),
+        config_revision: entry.config_revision,
+    })
+}
+
+pub fn State.delete_bucket(mut s: State, bucket: str) -> Result<(), sanguine.protocol.Error> {
+    if s.buckets.get_view(bucket) is .Some(entry) {
+        if !s.bugs.allow_non_empty_bucket_delete && entry.versions.len() > 0u64 {
+            return .Err(.BucketNotEmpty)
+        }
+    } else {
+        return .Err(.NoSuchBucket)
+    }
+    let _ = s.buckets.remove(bucket)
+    .Ok(())
+}
+
+pub fn State.list_buckets(s: State) -> Vec<str> {
+    let names: Vec<str> = []
+    for k in s.buckets.keys_view() {
+        names.push(k.clone())
+    }
+    names.sort()
+    names
+}
+
+priv fn store_validated_object(
+    mut s: State,
+    bucket: str,
+    key: str,
+    preconditions: sanguine.protocol.WritePreconditions,
+    tags: Vec<sanguine.protocol.ObjectTag>,
+    metadata: sanguine.protocol.ObjectMetadata,
+    retention: Option<sanguine.protocol.ObjectRetention>,
+    legal_hold: Option<sanguine.protocol.LegalHoldStatus>,
+    is_copy: bool,
+    move entry_in: ObjectEntry,
+) -> Result<(str, Option<str>, sanguine.checksum.ObjectChecksums), sanguine.protocol.Error> {
+    if !tags.is_empty() {
+        if sanguine.protocol.validate_tags(tags) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    let clean_meta: sanguine.protocol.ObjectMetadata = match sanguine.protocol.normalize_and_validate_metadata(metadata) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(existing_bucket) = s.buckets.remove(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    let (eff_ret, eff_lh) = match sanguine.protocol.resolve_new_object_lock(
+        existing_bucket.object_lock,
+        retention,
+        legal_hold,
+        entry_in.last_modified_s,
+    ) {
+        .Ok(pair) => pair,
+        .Err(e) => {
+            s.buckets.insert(bucket.clone(), move existing_bucket)
+            return .Err(e)
+        },
+    }
+    let eff_cond: sanguine.protocol.WritePreconditions = if s.bugs.ignore_if_none_match {
+        sanguine.protocol.WritePreconditions {
+            if_match: preconditions.if_match.clone(),
+            if_none_match: .None,
+            if_unmodified_since_s: preconditions.if_unmodified_since_s,
+            if_match_last_modified_s: preconditions.if_match_last_modified_s,
+            if_match_size: preconditions.if_match_size,
+        }
+    } else {
+        preconditions.clone()
+    }
+    let existing_meta: Option<sanguine.protocol.ObjectHead> = if bucket_latest_live_entry(existing_bucket, key) is .Some(prev) {
+        .Some(object_meta_of(prev))
+    } else {
+        .None
+    }
+    if sanguine.protocol.check_write_preconditions(eff_cond, existing_meta) is .Err(e) {
+        s.buckets.insert(bucket.clone(), move existing_bucket)
+        return .Err(e)
+    }
+    let etag: str = entry_in.etag.clone()
+    let checksums: sanguine.checksum.ObjectChecksums = entry_in.checksums.clone()
+    let sz: u64 = entry_in.effective_size()
+    let lm: u64 = entry_in.last_modified_s
+    let entry: ObjectEntry = ObjectEntry {
+        metadata: move clean_meta,
+        tags: tags.clone(),
+        retention: eff_ret,
+        legal_hold: eff_lh,
+        ..move entry_in
+    }
+    let vid: Option<str> = bucket_store_new_version(mut s, mut existing_bucket, key, move entry)
+    s.enqueue_bucket_event(
+        existing_bucket,
+        sanguine.protocol.NotificationEmitInput {
+            event_name: if is_copy { "s3:ObjectCreated:Copy" } else { "s3:ObjectCreated:Put" },
+            key: key.clone(),
+            size: sz,
+            etag: etag.clone(),
+            version_id: vid.clone(),
+            event_time_s: lm,
+        },
+    )
+    s.buckets.insert(bucket.clone(), move existing_bucket)
+    .Ok((etag, vid, checksums))
+}
+
+pub fn State.put_object_full(
+    mut s: State,
+    bucket: str,
+    key: str,
+    move body: Vec<u8>,
+    content_type: str,
+    last_modified_s: u64,
+    preconditions: sanguine.protocol.WritePreconditions,
+    tags: Vec<sanguine.protocol.ObjectTag>,
+    metadata: sanguine.protocol.ObjectMetadata = sanguine.protocol.ObjectMetadata {},
+    checksums: sanguine.checksum.ObjectChecksums = sanguine.checksum.ObjectChecksums {},
+    acl: sanguine.protocol.CannedAcl = .Private,
+    retention: Option<sanguine.protocol.ObjectRetention> = .None,
+    legal_hold: Option<sanguine.protocol.LegalHoldStatus> = .None,
+) -> Result<(str, Option<str>, sanguine.checksum.ObjectChecksums), sanguine.protocol.Error> {
+    if key.is_empty() {
+        return .Err(.InvalidArgument)
+    }
+    let ck_req: sanguine.protocol.Request = match checksums.active_pair() {
+        .Some((algorithm, value)) => sanguine.protocol.Request { algorithm: .Some(algorithm), expected_value: .Some(value) },
+        .None => sanguine.protocol.Request { algorithm: checksums.algorithm, expected_value: .None },
+    }
+    let final_checksums: sanguine.checksum.ObjectChecksums = match sanguine.protocol.validate_and_compute_checksum(ck_req, body.view_of(), s.bugs.skip_checksum_validation) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    let etag: str = sanguine.checksum.etag_from_bytes(body.view_of())
+    let ct: str = if content_type.is_empty() { sanguine.protocol.DEFAULT_CONTENT_TYPE } else { content_type.clone() }
+    let sz: u64 = body.len()
+    let entry: ObjectEntry = ObjectEntry {
+        key: key.clone(),
+        storage: .Inline(move body),
+        size: sz,
+        etag,
+        content_type: ct,
+        last_modified_s,
+        checksums: move final_checksums,
+        acl,
+    }
+    store_validated_object(mut s, bucket, key, preconditions, tags, metadata, retention, legal_hold, false, move entry)
+}
+
+pub fn State.put_object_with_preconditions(
+    mut s: State,
+    bucket: str,
+    key: str,
+    move body: Vec<u8>,
+    content_type: str,
+    last_modified_s: u64,
+    preconditions: sanguine.protocol.WritePreconditions,
+) -> Result<str, sanguine.protocol.Error> {
+    match s.put_object_full(bucket, key, move body, content_type, last_modified_s, preconditions, []) {
+        .Ok((etag, _, _)) => .Ok(etag),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn State.put_object(
+    mut s: State,
+    bucket: str,
+    key: str,
+    move body: Vec<u8>,
+    content_type: str,
+) -> Result<str, sanguine.protocol.Error> {
+    s.put_object_with_preconditions(bucket, key, move body, content_type, sanguine.protocol.DEFAULT_LAST_MODIFIED_S, sanguine.protocol.WritePreconditions {})
+}
+
+pub fn State.put_object_ref_full(
+    mut s: State,
+    bucket: str,
+    key: str,
+    digest: str,
+    size: u64,
+    etag: str,
+    content_type: str,
+    last_modified_s: u64,
+    preconditions: sanguine.protocol.WritePreconditions,
+    tags: Vec<sanguine.protocol.ObjectTag>,
+    metadata: sanguine.protocol.ObjectMetadata = sanguine.protocol.ObjectMetadata {},
+    checksums: sanguine.checksum.ObjectChecksums = sanguine.checksum.ObjectChecksums {},
+    acl: sanguine.protocol.CannedAcl = .Private,
+    retention: Option<sanguine.protocol.ObjectRetention> = .None,
+    legal_hold: Option<sanguine.protocol.LegalHoldStatus> = .None,
+    is_copy: bool = false,
+) -> Result<(str, Option<str>, sanguine.checksum.ObjectChecksums), sanguine.protocol.Error> {
+    if key.is_empty() || !sanguine.checksum.is_valid_digest(digest) || etag.is_empty() {
+        return .Err(.InvalidArgument)
+    }
+    let ct: str = if content_type.is_empty() { "application/octet-stream" } else { content_type.clone() }
+    let entry: ObjectEntry = ObjectEntry {
+        key: key.clone(),
+        storage: .Blob(digest.clone()),
+        size,
+        etag: etag.clone(),
+        content_type: ct,
+        last_modified_s,
+        checksums: checksums.clone(),
+        acl,
+    }
+    store_validated_object(mut s, bucket, key, preconditions, tags, metadata, retention, legal_hold, is_copy, move entry)
+}
+
+pub fn State.put_object_ref_with_preconditions(
+    mut s: State,
+    bucket: str,
+    key: str,
+    digest: str,
+    size: u64,
+    etag: str,
+    content_type: str,
+    last_modified_s: u64,
+    preconditions: sanguine.protocol.WritePreconditions,
+) -> Result<str, sanguine.protocol.Error> {
+    match s.put_object_ref_full(bucket, key, digest, size, etag, content_type, last_modified_s, preconditions, []) {
+        .Ok((et, _, _)) => .Ok(et),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn State.put_object_ref(
+    mut s: State,
+    bucket: str,
+    key: str,
+    digest: str,
+    size: u64,
+    etag: str,
+    content_type: str,
+) -> Result<str, sanguine.protocol.Error> {
+    s.put_object_ref_with_preconditions(
+        bucket,
+        key,
+        digest,
+        size,
+        etag,
+        content_type,
+        sanguine.protocol.DEFAULT_LAST_MODIFIED_S,
+        sanguine.protocol.WritePreconditions {},
+    )
+}
+
+pub fn State.put_object_ec_full(
+    mut s: State,
+    bucket: str,
+    key: str,
+    move ec: sanguine.erasure.EcManifest,
+    etag: str,
+    content_type: str,
+    last_modified_s: u64,
+    preconditions: sanguine.protocol.WritePreconditions,
+    tags: Vec<sanguine.protocol.ObjectTag>,
+    metadata: sanguine.protocol.ObjectMetadata = sanguine.protocol.ObjectMetadata {},
+    checksums: sanguine.checksum.ObjectChecksums = sanguine.checksum.ObjectChecksums {},
+    acl: sanguine.protocol.CannedAcl = .Private,
+    retention: Option<sanguine.protocol.ObjectRetention> = .None,
+    legal_hold: Option<sanguine.protocol.LegalHoldStatus> = .None,
+    is_copy: bool = false,
+) -> Result<(str, Option<str>, sanguine.checksum.ObjectChecksums), sanguine.protocol.Error> {
+    if key.is_empty() || !ec.is_valid() || etag.is_empty() {
+        return .Err(.InvalidArgument)
+    }
+    let ct: str = if content_type.is_empty() { "application/octet-stream" } else { content_type.clone() }
+    let original_size: u64 = ec.original_size
+    let entry: ObjectEntry = ObjectEntry {
+        key: key.clone(),
+        storage: .Ec(move ec),
+        size: original_size,
+        etag: etag.clone(),
+        content_type: ct,
+        last_modified_s,
+        checksums: checksums.clone(),
+        acl,
+    }
+    store_validated_object(mut s, bucket, key, preconditions, tags, metadata, retention, legal_hold, is_copy, move entry)
+}
+
+pub fn State.put_object_chunked_full(
+    mut s: State,
+    bucket: str,
+    key: str,
+    move chunks: Vec<ChunkRef>,
+    size: u64,
+    etag: str,
+    content_type: str,
+    last_modified_s: u64,
+    preconditions: sanguine.protocol.WritePreconditions,
+    tags: Vec<sanguine.protocol.ObjectTag>,
+    metadata: sanguine.protocol.ObjectMetadata = sanguine.protocol.ObjectMetadata {},
+    checksums: sanguine.checksum.ObjectChecksums = sanguine.checksum.ObjectChecksums {},
+    acl: sanguine.protocol.CannedAcl = .Private,
+    retention: Option<sanguine.protocol.ObjectRetention> = .None,
+    legal_hold: Option<sanguine.protocol.LegalHoldStatus> = .None,
+    is_copy: bool = false,
+) -> Result<(str, Option<str>, sanguine.checksum.ObjectChecksums), sanguine.protocol.Error> {
+    if key.is_empty() || etag.is_empty() {
+        return .Err(.InvalidArgument)
+    }
+    let sum: u64 = 0u64
+    for c in chunks {
+        if !c.is_valid() {
+            return .Err(.InvalidArgument)
+        }
+        sum += c.size
+    }
+    if sum != size {
+        return .Err(.InvalidArgument)
+    }
+    let ct: str = if content_type.is_empty() { "application/octet-stream" } else { content_type.clone() }
+    let entry: ObjectEntry = ObjectEntry {
+        key: key.clone(),
+        storage: .Chunked(move chunks),
+        size,
+        etag: etag.clone(),
+        content_type: ct,
+        last_modified_s,
+        checksums: checksums.clone(),
+        acl,
+    }
+    store_validated_object(mut s, bucket, key, preconditions, tags, metadata, retention, legal_hold, is_copy, move entry)
+}
+
+pub fn State.get_object(s: State, bucket: str, key: str) -> Result<ObjectEntry, sanguine.protocol.Error> {
+    match s.get_object_version(bucket, key, .None) {
+        .Ok((entry, _)) => .Ok(move entry),
+        .Err(.S3(e)) => .Err(e),
+        .Err(.DeleteMarkerCurrent { .. }) => .Err(.NoSuchKey),
+        .Err(.DeleteMarkerVersion { .. }) => .Err(.MethodNotAllowed),
+    }
+}
+
+pub fn State.head_object(s: State, bucket: str, key: str) -> Result<sanguine.protocol.ObjectHead, sanguine.protocol.Error> {
+    match s.head_object_version(bucket, key, .None) {
+        .Ok((meta, _)) => .Ok(move meta),
+        .Err(.S3(e)) => .Err(e),
+        .Err(.DeleteMarkerCurrent { .. }) => .Err(.NoSuchKey),
+        .Err(.DeleteMarkerVersion { .. }) => .Err(.MethodNotAllowed),
+    }
+}
+
+pub fn State.delete_object_full(
+    mut s: State,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+    last_modified_s: u64,
+    preconditions: sanguine.protocol.WritePreconditions,
+    bypass_governance_retention: bool = false,
+) -> Result<(Option<str>, bool), sanguine.protocol.Error> {
+    if key.is_empty() {
+        return .Err(.InvalidArgument)
+    }
+    let .Some(existing_bucket) = s.buckets.remove(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    let existing_meta: Option<sanguine.protocol.ObjectHead> = match version_id {
+        .Some(target_vid) => {
+            let found: Option<sanguine.protocol.ObjectHead> = .None
+            if existing_bucket.versions.get_view(key) is .Some(stack) {
+                let i: u64 = stack.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    if stack[i].version_id == target_vid {
+                        if !stack[i].is_delete_marker() {
+                            found = .Some(object_meta_of(stack[i].clone()))
+                        }
+                        break
+                    }
+                }
+            }
+            found
+        },
+        .None => if bucket_latest_live_entry(existing_bucket, key) is .Some(prev) {
+            .Some(object_meta_of(prev))
+        } else {
+            .None
+        },
+    }
+    if sanguine.protocol.check_write_preconditions(preconditions, existing_meta) is .Err(e) {
+        s.buckets.insert(bucket.clone(), move existing_bucket)
+        return .Err(e)
+    }
+    let del_res: Result<(Option<str>, bool), sanguine.protocol.Error> = bucket_apply_delete(
+        mut s,
+        mut existing_bucket,
+        key,
+        version_id,
+        last_modified_s,
+        bypass_governance_retention,
+    )
+    s.buckets.insert(bucket.clone(), move existing_bucket)
+    del_res
+}
+
+pub fn State.delete_object_with_preconditions(
+    mut s: State,
+    bucket: str,
+    key: str,
+    preconditions: sanguine.protocol.WritePreconditions,
+) -> Result<(), sanguine.protocol.Error> {
+    match s.delete_object_full(bucket, key, .None, sanguine.protocol.DEFAULT_LAST_MODIFIED_S, preconditions) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn State.delete_object(mut s: State, bucket: str, key: str) -> Result<(), sanguine.protocol.Error> {
+    s.delete_object_with_preconditions(bucket, key, sanguine.protocol.WritePreconditions {})
+}
+
+pub fn State.delete_objects_versioned(
+    mut s: State,
+    bucket: str,
+    items: Vec<sanguine.protocol.DeleteObjectItem>,
+    last_modified_s: u64,
+    bypass_governance_retention: bool = false,
+) -> Result<sanguine.protocol.DeleteObjectsResult, sanguine.protocol.Error> {
+    let .Some(existing_bucket) = s.buckets.remove(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    let deleted_entries: Vec<sanguine.protocol.DeletedObjectEntry> = []
+    let errors: Vec<(str, str, str)> = []
+    for item in items {
+        if item.key.is_empty() {
+            errors.push((item.key.clone(), "InvalidArgument", "Key must not be empty"))
+        } else {
+            let req_vid: Option<str> = item.version_id.clone()
+            match bucket_apply_delete(
+                mut s,
+                mut existing_bucket,
+                item.key,
+                req_vid,
+                last_modified_s,
+                bypass_governance_retention,
+            ) {
+                .Ok((res_vid, is_delete_marker)) => {
+                    let dm_vid: Option<str> = if is_delete_marker { res_vid.clone() } else { .None }
+                    deleted_entries.push(sanguine.protocol.DeletedObjectEntry {
+                        key: item.key.clone(),
+                        version_id: req_vid,
+                        delete_marker: is_delete_marker,
+                        delete_marker_version_id: dm_vid,
+                    })
+                },
+                .Err(err) => {
+                    errors.push((item.key.clone(), err.code(), err.message()))
+                },
+            }
+        }
+    }
+    s.buckets.insert(bucket.clone(), move existing_bucket)
+    .Ok(sanguine.protocol.DeleteObjectsResult { deleted_entries, errors })
+}
+
+pub fn State.copy_object_full(
+    mut s: State,
+    src_bucket: str,
+    src_key: str,
+    src_version_id: Option<str>,
+    dst_bucket: str,
+    dst_key: str,
+    content_type_override: Option<str>,
+    last_modified_s: u64,
+    source_preconditions: sanguine.protocol.ReadPreconditions,
+    destination_preconditions: sanguine.protocol.WritePreconditions,
+    directives: sanguine.protocol.CopyDirectives,
+    tags: Vec<sanguine.protocol.ObjectTag>,
+    metadata: sanguine.protocol.ObjectMetadata = sanguine.protocol.ObjectMetadata {},
+    checksums_override: Option<sanguine.checksum.ObjectChecksums> = .None,
+    acl: sanguine.protocol.CannedAcl = .Private,
+    retention: Option<sanguine.protocol.ObjectRetention> = .None,
+    legal_hold: Option<sanguine.protocol.LegalHoldStatus> = .None,
+) -> Result<(str, u64, Option<str>, Option<str>, sanguine.checksum.ObjectChecksums), sanguine.protocol.Error> {
+    let replace_tagging: bool = directives.replace_tagging
+    let replace_metadata: bool = directives.replace_metadata
+    if src_key.is_empty() || dst_key.is_empty() {
+        return .Err(.InvalidArgument)
+    }
+    if replace_tagging && !tags.is_empty() {
+        if sanguine.protocol.validate_tags(tags) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    let clean_replace_meta: sanguine.protocol.ObjectMetadata = if replace_metadata {
+        match sanguine.protocol.normalize_and_validate_metadata(metadata) {
+            .Ok(m) => m,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        sanguine.protocol.ObjectMetadata {}
+    }
+    let (src_entry, src_is_ver): (ObjectEntry, bool) = match s.get_object_version(src_bucket, src_key, src_version_id) {
+        .Ok(pair) => pair,
+        .Err(.S3(err)) => return .Err(err),
+        .Err(.DeleteMarkerCurrent { .. }) => return .Err(.NoSuchKey),
+        .Err(.DeleteMarkerVersion { .. }) => return .Err(.MethodNotAllowed),
+    }
+    if sanguine.protocol.check_copy_source_preconditions(source_preconditions, src_entry.etag, src_entry.last_modified_s) is .Err(err) {
+        return .Err(err)
+    }
+    let .Some(dst_b) = s.buckets.remove(dst_bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    let (eff_ret, eff_lh) = match sanguine.protocol.resolve_new_object_lock(
+        dst_b.object_lock,
+        retention,
+        legal_hold,
+        last_modified_s,
+    ) {
+        .Ok(pair) => pair,
+        .Err(err) => {
+            s.buckets.insert(dst_bucket.clone(), move dst_b)
+            return .Err(err)
+        },
+    }
+    let existing_dst: Option<sanguine.protocol.ObjectHead> = if bucket_latest_live_entry(dst_b, dst_key) is .Some(prev) {
+        .Some(object_meta_of(prev))
+    } else {
+        .None
+    }
+    if sanguine.protocol.check_write_preconditions(destination_preconditions, existing_dst) is .Err(err) {
+        s.buckets.insert(dst_bucket.clone(), move dst_b)
+        return .Err(err)
+    }
+    let ct: str = match content_type_override {
+        .Some(ov) => if ov.is_empty() { src_entry.content_type.clone() } else { ov.clone() },
+        .None => if replace_metadata { "application/octet-stream" } else { src_entry.content_type.clone() },
+    }
+    let dst_tags: Vec<sanguine.protocol.ObjectTag> = if replace_tagging {
+        tags.clone()
+    } else {
+        src_entry.tags.clone()
+    }
+    let dst_meta: sanguine.protocol.ObjectMetadata = if replace_metadata {
+        move clean_replace_meta
+    } else if s.bugs.drop_user_metadata_on_copy {
+        sanguine.protocol.ObjectMetadata {
+            cache_control: src_entry.metadata.cache_control.clone(),
+            content_disposition: src_entry.metadata.content_disposition.clone(),
+            content_encoding: src_entry.metadata.content_encoding.clone(),
+            content_language: src_entry.metadata.content_language.clone(),
+            expires: src_entry.metadata.expires.clone(),
+            user_metadata: [],
+        }
+    } else {
+        src_entry.metadata.clone()
+    }
+    let dst_checksums: sanguine.checksum.ObjectChecksums = match checksums_override {
+        .Some(ov) => ov.clone(),
+        .None => src_entry.checksums.clone(),
+    }
+    let resolved_src_vid: Option<str> = if src_is_ver { .Some(src_entry.version_id.clone()) } else { .None }
+    let dst_size: u64 = src_entry.effective_size()
+    let new_entry: ObjectEntry = ObjectEntry {
+        key: dst_key.clone(),
+        storage: src_entry.storage.clone(),
+        size: src_entry.size,
+        etag: src_entry.etag.clone(),
+        content_type: ct,
+        last_modified_s,
+        tags: move dst_tags,
+        metadata: move dst_meta,
+        checksums: dst_checksums.clone(),
+        acl,
+        retention: eff_ret,
+        legal_hold: eff_lh,
+    }
+    let out_etag: str = new_entry.etag.clone()
+    let dst_vid: Option<str> = bucket_store_new_version(mut s, mut dst_b, dst_key, move new_entry)
+    s.enqueue_bucket_event(
+        dst_b,
+        sanguine.protocol.NotificationEmitInput {
+            event_name: "s3:ObjectCreated:Copy",
+            key: dst_key.clone(),
+            size: dst_size,
+            etag: out_etag.clone(),
+            version_id: dst_vid.clone(),
+            event_time_s: last_modified_s,
+        },
+    )
+    s.buckets.insert(dst_bucket.clone(), move dst_b)
+    .Ok((out_etag, last_modified_s, dst_vid, resolved_src_vid, dst_checksums))
+}
+
+pub fn State.copy_object(
+    mut s: State,
+    src: sanguine.protocol.ObjectRef,
+    dst: sanguine.protocol.ObjectRef,
+    content_type_override: Option<str>,
+    last_modified_s: u64,
+    source_preconditions: sanguine.protocol.ReadPreconditions,
+    destination_preconditions: sanguine.protocol.WritePreconditions,
+) -> Result<(str, u64), sanguine.protocol.Error> {
+    match s.copy_object_full(
+        src.bucket,
+        src.key,
+        .None,
+        dst.bucket,
+        dst.key,
+        content_type_override,
+        last_modified_s,
+        source_preconditions,
+        destination_preconditions,
+        sanguine.protocol.CopyDirectives {},
+        [],
+    ) {
+        .Ok((etag, lm, _, _, _)) => .Ok((etag, lm)),
+        .Err(e) => .Err(e),
+    }
+}
+
+pub fn State.apply(mut s: State, move command: Command, entry_index: u64 = 0u64) -> Result<ApplyResult, sanguine.protocol.Error> {
+    if command.granted_gc_fence() is .Some(token) {
+        if !gc_lease_holds(token, s.gc_fence) {
+            // The nodes that hold the blobs may have collected them by now.
+            return .Err(.ServiceUnavailable)
+        }
+    }
+    match command {
+        .AdvanceGcFence { expected } => {
+            if s.gc_fence == expected { s.gc_fence += 1u64 }
+            .Ok(.GcFence(s.gc_fence))
+        },
+        .CreateBucket { bucket, owner, acl, object_lock_enabled } => {
+            match s.create_bucket(bucket, owner, acl, object_lock_enabled, entry_index) {
+                .Ok(_) => .Ok(.Unit),
+                .Err(e) => .Err(e),
+            }
+        },
+        .DeleteBucket { bucket, .. } => {
+            match s.delete_bucket(bucket) {
+                .Ok(_) => .Ok(.Unit),
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutObject { bucket, key, body, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold } => {
+            match s.put_object_full(bucket, key, move body, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold) {
+                .Ok((etag, version_id, checksums)) => .Ok(.Put { etag, last_modified_s, version_id, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutObjectRef { bucket, key, digest, size, etag, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold, is_copy, .. } => {
+            match s.put_object_ref_full(bucket, key, digest, size, etag, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold, is_copy) {
+                .Ok((e_out, version_id, checksums)) => .Ok(.Put { etag: e_out, last_modified_s, version_id, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutObjectWalInline { bucket, key, digest, etag, body, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold, .. } => {
+            match s.put_object_ref_full(bucket, key, digest, body.len(), etag, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold, false) {
+                .Ok((e_out, version_id, checksums)) => .Ok(.Put { etag: e_out, last_modified_s, version_id, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutObjectEc { bucket, key, ec, etag, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold, is_copy, .. } => {
+            match s.put_object_ec_full(bucket, key, move ec, etag, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold, is_copy) {
+                .Ok((e_out, version_id, checksums)) => .Ok(.Put { etag: e_out, last_modified_s, version_id, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutObjectChunked { bucket, key, chunks, size, etag, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold, is_copy, .. } => {
+            match s.put_object_chunked_full(bucket, key, move chunks, size, etag, content_type, last_modified_s, preconditions, tags, metadata, checksums, acl, retention, legal_hold, is_copy) {
+                .Ok((e_out, version_id, checksums)) => .Ok(.Put { etag: e_out, last_modified_s, version_id, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .DeleteObject { bucket, key, version_id, last_modified_s, preconditions, bypass_governance_retention } => {
+            match s.delete_object_full(bucket, key, version_id, last_modified_s, preconditions, bypass_governance_retention) {
+                .Ok((res_vid, is_delete_marker)) => .Ok(.Delete { version_id: res_vid, is_delete_marker: is_delete_marker }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .DeleteObjects { bucket, items, last_modified_s, bypass_governance_retention } => {
+            match s.delete_objects_versioned(bucket, items, last_modified_s, bypass_governance_retention) {
+                .Ok(res) => .Ok(.DeleteBatch(move res)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .CopyObject {
+            src_bucket,
+            src_key,
+            src_version_id,
+            dst_bucket,
+            dst_key,
+            content_type_override,
+            last_modified_s,
+            source_preconditions,
+            destination_preconditions,
+            replace_tagging,
+            tags,
+            replace_metadata,
+            metadata,
+            checksums_override,
+            acl,
+            retention,
+            legal_hold,
+        } => {
+            match s.copy_object_full(
+                src_bucket,
+                src_key,
+                src_version_id,
+                dst_bucket,
+                dst_key,
+                content_type_override,
+                last_modified_s,
+                source_preconditions,
+                destination_preconditions,
+                sanguine.protocol.CopyDirectives {
+                    replace_tagging: replace_tagging,
+                    replace_metadata: replace_metadata,
+                },
+                tags,
+                metadata,
+                checksums_override,
+                acl,
+                retention,
+                legal_hold,
+            ) {
+                .Ok((etag, lm, vid, src_vid, checksums)) => .Ok(.Copy {
+                    etag,
+                    last_modified_s: lm,
+                    version_id: vid,
+                    src_version_id: src_vid,
+                    checksums: checksums,
+                }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .CreateMultipartUpload { bucket, key, upload_id, content_type, initiated_s, tags, metadata, checksum_algorithm, acl, retention, legal_hold } => {
+            match s.create_multipart_upload_with_tags(sanguine.protocol.ObjectRef { bucket, key }, upload_id, content_type, initiated_s, tags, metadata, checksum_algorithm, acl, retention, legal_hold) {
+                .Ok(uid) => .Ok(.CreateMultipart { upload_id: uid, checksum_algorithm }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .UploadPart { bucket, key, upload_id, part_number, body, last_modified_s, checksums } => {
+            match s.upload_part_full(bucket, key, upload_id, part_number, move body, last_modified_s, checksums) {
+                .Ok((etag, checksums)) => .Ok(.UploadPart { etag, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .UploadPartRef { bucket, key, upload_id, part_number, digest, size, etag, last_modified_s, checksums, .. } => {
+            match s.upload_part_ref_full(bucket, key, upload_id, part_number, digest, size, etag, last_modified_s, checksums) {
+                .Ok((e_out, checksums)) => .Ok(.UploadPart { etag: e_out, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .UploadPartEc { bucket, key, upload_id, part_number, ec, etag, last_modified_s, checksums, .. } => {
+            match s.upload_part_ec_full(bucket, key, upload_id, part_number, move ec, etag, last_modified_s, checksums) {
+                .Ok((e_out, checksums)) => .Ok(.UploadPart { etag: e_out, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .UploadPartChunked { bucket, key, upload_id, part_number, chunks, size, etag, last_modified_s, checksums, .. } => {
+            match s.upload_part_chunked_full(bucket, key, upload_id, part_number, move chunks, size, etag, last_modified_s, checksums) {
+                .Ok((e_out, checksums)) => .Ok(.UploadPart { etag: e_out, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .CompleteMultipartUpload { bucket, key, upload_id, parts, last_modified_s, preconditions, expected_checksums } => {
+            match s.complete_multipart_upload_versioned(bucket, key, upload_id, parts, last_modified_s, preconditions, expected_checksums) {
+                .Ok((etag, lm, version_id, checksums)) => .Ok(.CompleteMultipart { etag, last_modified_s: lm, version_id, checksums: checksums }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .AbortMultipartUpload { bucket, key, upload_id } => {
+            match s.abort_multipart_upload(bucket, key, upload_id) {
+                .Ok(_) => .Ok(.Unit),
+                .Err(e) => .Err(e),
+            }
+        },
+        .AbortStaleMultipartUploads { cutoff_s } => {
+            let _ = s.abort_stale_multipart_uploads(cutoff_s)
+            .Ok(.Unit)
+        },
+        .PutBucketVersioning { bucket, status, .. } => {
+            match s.put_bucket_versioning(bucket, status) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutBucketLifecycle { bucket, rules, .. } => {
+            match s.put_bucket_lifecycle(bucket, rules) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .DeleteBucketLifecycle { bucket, .. } => {
+            match s.delete_bucket_lifecycle(bucket) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutObjectTagging { bucket, key, version_id, tags } => {
+            match s.put_object_tagging(bucket, key, version_id, tags) {
+                .Ok(vid) => .Ok(.Tagging { version_id: vid }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .DeleteObjectTagging { bucket, key, version_id } => {
+            match s.delete_object_tagging(bucket, key, version_id) {
+                .Ok(vid) => .Ok(.Tagging { version_id: vid }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .ApplyLifecycleExpiration { now_ms, day_ms } => {
+            let lres: sanguine.protocol.LifecycleApplyResult = s.apply_lifecycle_expiration(now_ms, day_ms)
+            .Ok(.LifecycleApplied(lres))
+        },
+        .SplitShard { new_epoch, new_group_id, start_hash, split_hash, .. } => {
+            s.retain_hash_range(start_hash, split_hash)
+            .Ok(.SplitCommitted { new_group_id, new_epoch })
+        },
+        .UpsertCredential { credential } => {
+            match s.upsert_credential(credential) {
+                .Ok(c) => .Ok(.Credential(move c)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .RotateCredential {
+            access_key,
+            new_secret_key,
+            new_session_token,
+            update_session_token,
+            expires_at_s,
+            update_expires,
+        } => {
+            match s.rotate_credential(
+                access_key,
+                sanguine.auth.CredentialRotation {
+                    new_secret_key,
+                    new_session_token,
+                    update_session_token,
+                    expires_at_s,
+                    update_expires,
+                },
+            ) {
+                .Ok(c) => .Ok(.Credential(move c)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .UpdateCredential { access_key, role, allowed_buckets, allowed_prefixes, active, description } => {
+            match s.update_credential(access_key, role, allowed_buckets, allowed_prefixes, active, description) {
+                .Ok(c) => .Ok(.Credential(move c)),
+                .Err(e) => .Err(e),
+            }
+        },
+        .RevokeCredential { access_key } => {
+            match s.revoke_credential(access_key) {
+                .Ok(_) => .Ok(.Unit),
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutBucketPolicy { bucket, policy_json, .. } => {
+            match s.put_bucket_policy(bucket, policy_json) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .DeleteBucketPolicy { bucket, .. } => {
+            match s.delete_bucket_policy(bucket) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutBucketAcl { bucket, acl, .. } => {
+            match s.put_bucket_acl(bucket, acl) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutObjectAcl { bucket, key, version_id, acl } => {
+            match s.put_object_acl(bucket, key, version_id, acl) {
+                .Ok(vid) => .Ok(.Acl { version_id: vid }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutBucketTagging { bucket, tags, .. } => {
+            match s.put_bucket_tagging(bucket, tags) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .DeleteBucketTagging { bucket, .. } => {
+            match s.delete_bucket_tagging(bucket) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutBucketObjectLock { bucket, config, .. } => {
+            match s.put_bucket_object_lock(bucket, config) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutObjectRetention { bucket, key, version_id, retention, bypass_governance_retention, now_s } => {
+            match s.put_object_retention(bucket, key, version_id, retention, bypass_governance_retention, now_s) {
+                .Ok(vid) => .Ok(.ObjectLock { version_id: vid }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutObjectLegalHold { bucket, key, version_id, status } => {
+            match s.put_object_legal_hold(bucket, key, version_id, status) {
+                .Ok(vid) => .Ok(.ObjectLock { version_id: vid }),
+                .Err(e) => .Err(e),
+            }
+        },
+        .PutBucketNotification { bucket, rules, .. } => {
+            match s.put_bucket_notification(bucket, rules) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .AckNotificationEvents { acked_ids, failed_updates } => {
+            let removed: u64 = s.ack_notification_events(acked_ids, failed_updates)
+            .Ok(.NotificationsAcked(removed))
+        },
+        .PutBucketCors { bucket, rules, .. } => {
+            match s.put_bucket_cors(bucket, rules) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .DeleteBucketCors { bucket, .. } => {
+            match s.delete_bucket_cors(bucket) {
+                .Ok(_) => {
+                    s.bump_bucket_config_revision(bucket, entry_index)
+                    .Ok(.Unit)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+        .RestoreBucketConfig { bucket, config, create_if_missing, .. } => {
+            if !sanguine.protocol.is_valid_bucket_name(bucket) {
+                return .Err(.InvalidBucketName)
+            }
+            if s.buckets.remove(bucket) is .Some(existing) {
+                // Monotonic config revision guard: never let an out-of-order sync or stale
+                // rollback clobber a bucket that already has an equal or newer revision.
+                // Legacy buckets (rev 0) updated with rev 0 keep rev 0 (never minting a
+                // shard-local revision that could outrank Group 0's first real update).
+                if existing.config_revision > 0u64 && config.config_revision <= existing.config_revision {
+                    s.buckets.insert(bucket, move existing)
+                    return .Ok(.Unit)
+                }
+                let next_rev: u64 = config.config_revision
+                if next_rev >= s.next_config_revision {
+                    s.next_config_revision = next_rev + 1u64
+                }
+                existing.owner = config.owner
+                existing.versioning = config.versioning
+                existing.lifecycle = move config.lifecycle
+                existing.cors = move config.cors
+                existing.policy_json = config.policy_json
+                existing.acl = config.acl
+                existing.tags = move config.tags
+                existing.object_lock = config.object_lock
+                existing.notification_rules = move config.notification_rules
+                existing.config_revision = next_rev
+                s.buckets.insert(bucket, move existing)
+            } else {
+                if !create_if_missing {
+                    return .Err(.NoSuchBucket)
+                }
+                let init_rev: u64 = config.config_revision
+                if init_rev >= s.next_config_revision {
+                    s.next_config_revision = init_rev + 1u64
+                }
+                s.buckets.insert(
+                    bucket.clone(),
+                    BucketEntry {
+                        name: bucket,
+                        owner: config.owner,
+                        versioning: config.versioning,
+                        lifecycle: move config.lifecycle,
+                        cors: move config.cors,
+                        policy_json: config.policy_json,
+                        acl: config.acl,
+                        tags: move config.tags,
+                        object_lock: config.object_lock,
+                        notification_rules: move config.notification_rules,
+                        config_revision: init_rev,
+                        versions: Map.new(),
+                        uploads: Map.new(),
+                    },
+                )
+            }
+            .Ok(.Unit)
+        },
+    }
+}
+
+pub fn push_ec_digests(mut refs: Set<str>, m: sanguine.erasure.EcManifest) {
+    for sd in m.shard_digests {
+        if !sd.is_empty() {
+            let _ = refs.insert(sd.clone())
+        }
+    }
+}
+
+pub fn collect_chunk_digests(mut refs: Set<str>, chunks: Vec<ChunkRef>) {
+    for c in chunks {
+        if !c.digest.is_empty() {
+            let _ = refs.insert(c.digest.clone())
+        }
+        if c.ec is .Some(cm) {
+            push_ec_digests(mut refs, cm)
+        }
+    }
+}
+
+pub fn collect_entry_digests(mut refs: Set<str>, object: ObjectEntry) {
+    match object.storage {
+        .DeleteMarker => (),
+        .Inline(_) => (),
+        .Blob(digest) => {
+            if !digest.is_empty() {
+                let _ = refs.insert(digest.clone())
+            }
+        },
+        .Ec(m) => push_ec_digests(mut refs, m),
+        .Chunked(chunks) => collect_chunk_digests(mut refs, chunks),
+        .Multipart(parts) => {
+            for part in parts {
+                if !part.digest.is_empty() {
+                    let _ = refs.insert(part.digest.clone())
+                }
+                if part.ec is .Some(pm) {
+                    push_ec_digests(mut refs, pm)
+                }
+                collect_chunk_digests(mut refs, part.chunks)
+            }
+        },
+    }
+}
+
+pub fn State.referenced_blob_digests(s: State) -> Set<str> {
+    let refs: Set<str> = Set.new()
+    for bname in s.buckets.keys_view() {
+        if s.buckets.get_view(bname) is .Some(b) {
+            for k in b.versions.keys_view() {
+                if b.versions.get_view(k) is .Some(stack) {
+                    if stack.is_empty() {
+                        continue
+                    }
+                    if s.bugs.gc_ignore_noncurrent_versions {
+                        collect_entry_digests(mut refs, stack[stack.len() - 1u64].clone())
+                    } else {
+                        for si in 0u64..stack.len() {
+                            collect_entry_digests(mut refs, stack[si].clone())
+                        }
+                    }
+                }
+            }
+            for uid in b.uploads.keys_view() {
+                if b.uploads.get_view(uid) is .Some(up) {
+                    for pn in up.parts.keys_view() {
+                        if up.parts.get_view(pn) is .Some(part) {
+                            if !part.digest.is_empty() {
+                                let _ = refs.insert(part.digest.clone())
+                            }
+                            if part.ec is .Some(pm) {
+                                push_ec_digests(mut refs, pm)
+                            }
+                            collect_chunk_digests(mut refs, part.chunks)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    refs
+}
+
+pub fn ec_manifest_key(m: sanguine.erasure.EcManifest) -> str {
+    let out: str = std.text.with_capacity(m.shard_digests.len() * 65u64)
+    for d in m.shard_digests {
+        out.push(d)
+        out.push(":")
+    }
+    out
+}
+
+pub fn collect_chunk_ec_manifests(mut seen: Set<str>, mut out: Vec<sanguine.erasure.EcManifest>, chunks: Vec<ChunkRef>) {
+    for c in chunks {
+        if c.ec is .Some(cm) {
+            if !cm.shard_digests.is_empty() && seen.insert(ec_manifest_key(cm)) {
+                out.push(cm.clone())
+            }
+        }
+    }
+}
+
+pub fn collect_entry_ec_manifests(mut seen: Set<str>, mut out: Vec<sanguine.erasure.EcManifest>, object: ObjectEntry) {
+    match object.storage {
+        .DeleteMarker => (),
+        .Inline(_) => (),
+        .Blob(_) => (),
+        .Ec(m) => {
+            if !m.shard_digests.is_empty() && seen.insert(ec_manifest_key(m)) {
+                out.push(m.clone())
+            }
+        },
+        .Chunked(chunks) => collect_chunk_ec_manifests(mut seen, mut out, chunks),
+        .Multipart(parts) => {
+            for part in parts {
+                if part.ec is .Some(pm) {
+                    if !pm.shard_digests.is_empty() && seen.insert(ec_manifest_key(pm)) {
+                        out.push(pm.clone())
+                    }
+                }
+                collect_chunk_ec_manifests(mut seen, mut out, part.chunks)
+            }
+        },
+    }
+}
+
+pub fn State.referenced_ec_manifests(s: State) -> Vec<sanguine.erasure.EcManifest> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<sanguine.erasure.EcManifest> = []
+    let bnames: Vec<str> = s.list_buckets()
+    for bname in bnames {
+        if s.buckets.get_view(bname) is .Some(b) {
+            for k in b.versions.keys_view() {
+                if b.versions.get_view(k) is .Some(stack) {
+                    if stack.is_empty() {
+                        continue
+                    }
+                    if s.bugs.gc_ignore_noncurrent_versions {
+                        collect_entry_ec_manifests(mut seen, mut out, stack[stack.len() - 1u64].clone())
+                    } else {
+                        for si in 0u64..stack.len() {
+                            collect_entry_ec_manifests(mut seen, mut out, stack[si].clone())
+                        }
+                    }
+                }
+            }
+            for uid in b.uploads.keys_view() {
+                if b.uploads.get_view(uid) is .Some(up) {
+                    for pn in up.parts.keys_view() {
+                        if up.parts.get_view(pn) is .Some(part) {
+                            if part.ec is .Some(pm) {
+                                if !pm.shard_digests.is_empty() && seen.insert(ec_manifest_key(pm)) {
+                                    out.push(pm.clone())
+                                }
+                            }
+                            collect_chunk_ec_manifests(mut seen, mut out, part.chunks)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv enum ListItem {
+    Key(str),
+    CommonPrefix(str),
+}
+
+priv fn list_item_token(item: ListItem) -> str {
+    match item {
+        .Key(k) => k.clone(),
+        .CommonPrefix(p) => p.clone(),
+    }
+}
+
+pub fn State.list_objects(
+    s: State,
+    bucket: str,
+    options: sanguine.protocol.ListObjectsV2Options,
+) -> Result<sanguine.protocol.ListObjectsV2Result, sanguine.protocol.Error> {
+    let .Some(b) = s.buckets.get_view(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    let effective_max: u64 = if options.max_keys > 1000u64 { 1000u64 } else { options.max_keys }
+
+    let keys: Vec<str> = []
+    for k in b.versions.keys_view() {
+        if options.prefix.is_empty() || k.starts_with(options.prefix) {
+            if b.versions.get_view(k) is .Some(stack) {
+                if !stack.is_empty() && !stack[stack.len() - 1u64].is_delete_marker() {
+                    keys.push(k.clone())
+                }
+            }
+        }
+    }
+    keys.sort()
+
+    let stream: Vec<ListItem> = []
+    let last_cp: Option<str> = .None
+    for k in keys {
+        if !options.delimiter.is_empty() {
+            let suffix_start: u64 = options.prefix.len()
+            if (try k.find_from(options.delimiter, suffix_start)).ok() is .Some(pos) {
+                let cp_end: u64 = pos + options.delimiter.len()
+                let cp: str = k[0u64..cp_end].clone()
+                if last_cp != .Some(cp.clone()) {
+                    last_cp = .Some(cp.clone())
+                    stream.push(.CommonPrefix(cp))
+                }
+                continue
+            }
+        }
+        stream.push(.Key(k.clone()))
+    }
+
+    let cursor_tok: str = if !options.continuation_token.is_empty() {
+        options.continuation_token.clone()
+    } else {
+        options.start_after.clone()
+    }
+    let contents: Vec<sanguine.protocol.ListV2Entry> = []
+    let common_prefixes: Vec<str> = []
+    let is_truncated: bool = false
+    let last_emitted: Option<str> = .None
+    let emitted: u64 = 0u64
+
+    for item in stream {
+        let tok: str = list_item_token(item)
+        if !cursor_tok.is_empty() && tok <= cursor_tok {
+            continue
+        }
+        if effective_max == 0u64 {
+            // S3 spec: MaxKeys=0 returns empty result with IsTruncated=false.
+            break
+        }
+        if emitted >= effective_max {
+            is_truncated = true
+            break
+        }
+        match item {
+            .Key(k) => {
+                if b.versions.get_view(k) is .Some(stack) {
+                    if !stack.is_empty() {
+                        contents.push(sanguine.protocol.ListV2Entry.of(stack[stack.len() - 1u64]))
+                    }
+                }
+            },
+            .CommonPrefix(cp) => {
+                common_prefixes.push(cp.clone())
+            },
+        }
+        last_emitted = .Some(tok)
+        emitted += 1u64
+    }
+
+    let next_tok: Option<str> = if is_truncated { last_emitted } else { .None }
+
+    .Ok(sanguine.protocol.ListObjectsV2Result {
+        bucket: bucket.clone(),
+        prefix: options.prefix.clone(),
+        delimiter: options.delimiter.clone(),
+        max_keys: effective_max,
+        key_count: emitted,
+        is_truncated,
+        continuation_token: options.continuation_token.clone(),
+        start_after: options.start_after.clone(),
+        next_continuation_token: next_tok,
+        encoding_type_url: options.encoding_type_url,
+        fetch_owner: options.fetch_owner,
+        owner: b.owner.clone(),
+        contents: move contents,
+        common_prefixes: move common_prefixes,
+    })
+}
+
+pub fn State.check_invariants(s: State) -> bool {
+    if s.next_version_seq == 0u64 || s.next_event_seq == 0u64 || s.event_outbox.len() > sanguine.protocol.MAX_EVENT_OUTBOX_LEN {
+        return false
+    }
+    for bname in s.buckets.keys_view() {
+        if !sanguine.protocol.is_valid_bucket_name(bname) {
+            return false
+        }
+        if s.buckets.get_view(bname) is .Some(b) {
+            if b.name != bname {
+                return false
+            }
+            if b.object_lock.enabled && b.versioning != .Enabled {
+                return false
+            }
+            if b.object_lock.default_retention is .Some(dr) {
+                if !b.object_lock.enabled || sanguine.protocol.validate_default_retention(dr).is_err() {
+                    return false
+                }
+            }
+            for k in b.versions.keys_view() {
+                if k.is_empty() {
+                    return false
+                }
+                if b.versions.get_view(k) is .Some(stack) {
+                    if stack.is_empty() {
+                        return false
+                    }
+                    let seen_vids: Set<str> = Set.new()
+                    for si in 0u64..stack.len() {
+                        let object: ObjectEntry = stack[si].clone()
+                        if object.key != k || object.version_id.is_empty() {
+                            return false
+                        }
+                        if !seen_vids.insert(object.version_id.clone()) {
+                            return false
+                        }
+                        if sanguine.protocol.validate_tags(object.tags).is_err() {
+                            return false
+                        }
+                        if sanguine.protocol.user_metadata_byte_size(object.metadata.user_metadata) > sanguine.protocol.MAX_USER_METADATA_BYTES {
+                            return false
+                        }
+                        match object.storage {
+                            .DeleteMarker => {
+                                if object.size != 0u64 {
+                                    return false
+                                }
+                            },
+                            .Inline(body) => {
+                                if object.etag.is_empty() || object.size != body.len() {
+                                    return false
+                                }
+                            },
+                            .Blob(digest) => {
+                                if !sanguine.checksum.is_valid_digest(digest) || object.etag.is_empty() {
+                                    return false
+                                }
+                            },
+                            .Ec(m) => {
+                                if !m.is_valid() || object.size != m.original_size || object.etag.is_empty() {
+                                    return false
+                                }
+                            },
+                            .Chunked(chunks) => {
+                                if object.etag.is_empty() {
+                                    return false
+                                }
+                                let sum: u64 = 0u64
+                                for c in chunks {
+                                    if !c.is_valid() {
+                                        return false
+                                    }
+                                    sum += c.size
+                                }
+                                if sum != object.size {
+                                    return false
+                                }
+                            },
+                            .Multipart(parts) => {
+                                if parts.is_empty() || object.etag.is_empty() {
+                                    return false
+                                }
+                                let sum: u64 = 0u64
+                                for p in parts {
+                                    if !p.chunks.is_empty() {
+                                        let csum: u64 = 0u64
+                                        for c in p.chunks {
+                                            if !c.is_valid() {
+                                                return false
+                                            }
+                                            csum += c.size
+                                        }
+                                        if csum != p.size {
+                                            return false
+                                        }
+                                    } else if p.ec is .Some(pm) {
+                                        if !pm.is_valid() || p.size != pm.original_size {
+                                            return false
+                                        }
+                                    } else if !sanguine.checksum.is_valid_digest(p.digest) {
+                                        return false
+                                    }
+                                    sum += p.size
+                                }
+                                if sum != object.size {
+                                    return false
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    return false
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}

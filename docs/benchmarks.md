@@ -220,7 +220,7 @@ Measured via [`scripts/bench/degraded_bench.py`](../scripts/bench/degraded_bench
 
 ## 9. Kernel Micro-Benchmarks (`blood bench`)
 
-Pure compute kernel micro-benchmarks in [`sanguine-core/core_bench.blood`](../sanguine-core/core_bench.blood) (`blood bench --samples 7 --min-ms 150`, `-O3`, Apple M1 Pro):
+Pure compute kernel micro-benchmarks in [`apps/bench/core_bench.blood`](../apps/bench/core_bench.blood) (`blood bench --samples 7 --min-ms 150`, `-O3`, Apple M1 Pro):
 
 | Kernel (`1 MiB` payload) | Median (ns/iter) | p95 (ns/iter) | Throughput | Peak RSS | Implementation Notes |
 |---|---:|---:|---:|---:|---|
@@ -260,5 +260,5 @@ python3 scripts/bench/run_bench.py --targets sanguine-jbod4,rustfs-jbod4,minio-j
 python3 scripts/bench/run_bench.py --targets sanguine-3node,sanguine-3node-rep --suite put-4k,get-4k,put-1m,get-1m,stat-4k,list-1k,mixed-64k,put-16m,get-16m,put-64m,get-64m,range-64m --duration 10s
 python3 scripts/bench/cas_bench.py --targets sanguine,rustfs,minio,sanguine-3node --list-keys 10000
 python3 scripts/bench/degraded_bench.py
-blood bench sanguine-core/core_bench.blood --samples 7 --min-ms 150
+blood bench apps/bench/core_bench.blood --samples 7 --min-ms 150
 ```

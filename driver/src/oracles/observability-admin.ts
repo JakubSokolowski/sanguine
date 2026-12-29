@@ -7,14 +7,17 @@ import { buildSigV4Headers } from "../sigv4";
 
 export async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
   // 1. Scrape Prometheus text exposition on GET /metrics.
-  try {
-    const res = await fetch(`${node.endpoint}/metrics`, {
-      method: "GET",
-      headers: { connection: "close" },
-      signal: abortSignal(1200),
-    });
+  const res = await rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "GET",
+    target: "/metrics",
+    headers: { Host: node.hostHeader },
+    timeoutMs: 1200,
+  });
+  if (res !== null) {
     if (res.status === 200) {
-      const text = await res.text();
+      const text = res.body.toString("utf8");
       const valid =
         text.includes("# HELP") &&
         text.includes("# TYPE") &&
@@ -38,8 +41,6 @@ export async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
         status: res.status,
       });
     }
-  } catch {
-    // Transient network fault or node crash during scrape.
   }
 
   // 2. Verify W3C OTel traceparent propagation across S3 requests & leader forwarding.

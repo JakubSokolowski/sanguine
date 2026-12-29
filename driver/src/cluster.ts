@@ -1,7 +1,7 @@
-import { S3Client } from "@aws-sdk/client-s3";
+import { CreateBucketCommand, S3Client } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { ACCESS_KEY, REGION, SECRET_KEY, endpoints } from "./config";
-import { RawNetHttpHandler } from "./http-raw";
+import { abortSignal, assertAllowedHttpStatus, httpStatusOf, RawNetHttpHandler } from "./http-raw";
 
 export interface NodeTarget {
   index: number;
@@ -70,4 +70,21 @@ export function pickThreeNodes(): [NodeTarget, NodeTarget, NodeTarget] {
   const n2 = pickNode(n1.index);
   const n3 = activeNodes().find((n) => n.index !== n1.index && n.index !== n2.index) ?? n1;
   return [n1, n2, n3];
+}
+
+export async function ensureBucketCreated(
+  node: NodeTarget,
+  bucket: string,
+  label: string
+): Promise<boolean> {
+  try {
+    await node.client.send(new CreateBucketCommand({ Bucket: bucket }), {
+      abortSignal: abortSignal(),
+    });
+    return true;
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus(`CreateBucket(${label})`, node, st, err);
+    return st === 409;
+  }
 }

@@ -2,7 +2,7 @@ import { CreateBucketCommand, ListBucketsCommand, PutObjectCommand } from "@aws-
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "./config";
 import { nodes, type NodeTarget } from "./cluster";
-import { abortSignal, httpStatusOf } from "./http-raw";
+import { abortSignal, httpStatusOf, rawHttpRequest } from "./http-raw";
 
 export interface HealthzInfo {
   ok: boolean;
@@ -28,11 +28,17 @@ export interface HealthzInfo {
 
 export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true): Promise<HealthzInfo> {
   try {
-    const res = await fetch(`${node.endpoint}/healthz`, {
+    const res = await rawHttpRequest({
+      host: node.host,
+      port: node.port,
       method: "GET",
-      headers: { connection: "close" },
-      signal: abortSignal(800),
+      target: "/healthz",
+      headers: { Host: node.hostHeader },
+      timeoutMs: 800,
     });
+    if (res === null) {
+      return { ok: false };
+    }
     if (res.status !== 200) {
       if (recordPostSetupAssertions) {
         savescum.always("healthz_no_5xx", res.status < 500, {
@@ -49,7 +55,7 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
       }
       return { ok: false };
     }
-    const body = (await res.json()) as {
+    const body = JSON.parse(res.body.toString("utf8")) as {
       status?: unknown;
       node_id?: unknown;
       role?: unknown;

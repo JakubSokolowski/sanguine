@@ -1,5 +1,4 @@
 import {
-  CreateBucketCommand,
   CreateMultipartUploadCommand,
   GetBucketLifecycleConfigurationCommand,
   GetObjectCommand,
@@ -9,7 +8,7 @@ import {
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { LIFECYCLE_BUCKET } from "../config";
-import { pickNode, type NodeTarget } from "../cluster";
+import { ensureBucketCreated, pickNode, type NodeTarget } from "../cluster";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf } from "../http-raw";
 
 let lcSeq = 0;
@@ -25,15 +24,7 @@ let lcPending: {
 
 async function ensureLifecycleBucket(node: NodeTarget): Promise<boolean> {
   if (lcBucketReady) return true;
-  try {
-    await node.client.send(new CreateBucketCommand({ Bucket: LIFECYCLE_BUCKET }), {
-      abortSignal: abortSignal(),
-    });
-  } catch (err) {
-    const st = httpStatusOf(err);
-    assertAllowedHttpStatus("CreateBucket(lc)", node, st, err);
-    if (st !== 409) return false;
-  }
+  if (!(await ensureBucketCreated(node, LIFECYCLE_BUCKET, "lc"))) return false;
   try {
     await node.client.send(
       new PutBucketVersioningCommand({

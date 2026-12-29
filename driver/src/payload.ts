@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
+import { sha256Hex } from "./crypto";
 
 export function buildPayload(key: string, seq: number, repeat: number): string {
   const unit = `v${seq}:${key}`;
   const body = unit.repeat(repeat);
-  const checksum = createHash("sha256").update(body, "utf8").digest("hex").slice(0, 16);
+  const checksum = sha256Hex(body).slice(0, 16);
   return `SANG|${key}|${seq}|${body.length}|${checksum}|${body}|END`;
 }
 
@@ -20,6 +20,6 @@ export function verifyPayloadFraming(payload: string, expectedKey: string): bool
   const expectedLen = Number(lenRaw);
   if (!Number.isFinite(expectedLen) || body.length !== expectedLen) return false;
   if (!/^\d+$/.test(seqRaw ?? "")) return false;
-  const actualHash = createHash("sha256").update(body, "utf8").digest("hex").slice(0, 16);
+  const actualHash = sha256Hex(body).slice(0, 16);
   return actualHash === checksum;
 }

@@ -1,6 +1,5 @@
 import {
   CompleteMultipartUploadCommand,
-  CreateBucketCommand,
   CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
@@ -15,7 +14,7 @@ import {
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET } from "../config";
-import { pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
+import { ensureBucketCreated, pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
 import { compositeSha256Base64, md5Etag, sha256Base64, sha256Hex } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers } from "../sigv4";
@@ -43,15 +42,7 @@ function makeDeterministicPayload(size: number, seed: number): Buffer {
 
 async function ensureStreamKvBucket(node: NodeTarget): Promise<boolean> {
   if (streamKvBucketReady) return true;
-  try {
-    await node.client.send(new CreateBucketCommand({ Bucket: STREAM_KV_BUCKET }), {
-      abortSignal: abortSignal(),
-    });
-  } catch (err) {
-    const st = httpStatusOf(err);
-    assertAllowedHttpStatus("CreateBucket(stream-kv)", node, st, err);
-    if (st !== 409) return false;
-  }
+  if (!(await ensureBucketCreated(node, STREAM_KV_BUCKET, "stream-kv"))) return false;
   try {
     await node.client.send(
       new PutBucketVersioningCommand({
@@ -447,22 +438,21 @@ export async function doJbodDriveFaultIsolationOracle(): Promise<void> {
   if (shapeOk) savescum.reachable("jbod_drives_admin_ok");
 
   // Verify JBOD metrics are exposed on /metrics.
-  try {
-    const mRes = await fetch(`${target.endpoint}/metrics`, {
-      method: "GET",
-      headers: { connection: "close" },
-      signal: abortSignal(1500),
-    });
-    if (mRes.status === 200) {
-      const mText = await mRes.text();
-      const mOk =
-        mText.includes("sanguine_jbod_drives_total") &&
-        mText.includes("sanguine_jbod_drives_healthy") &&
-        mText.includes("sanguine_jbod_drives_offline");
-      savescum.always("jbod_metrics_exposed", mOk, { node: target.nodeId });
-    }
-  } catch {
-    // Transient network fault.
+  const mRes = await rawHttpRequest({
+    host: target.host,
+    port: target.port,
+    method: "GET",
+    target: "/metrics",
+    headers: { Host: target.hostHeader },
+    timeoutMs: 1500,
+  });
+  if (mRes !== null && mRes.status === 200) {
+    const mText = mRes.body.toString("utf8");
+    const mOk =
+      mText.includes("sanguine_jbod_drives_total") &&
+      mText.includes("sanguine_jbod_drives_healthy") &&
+      mText.includes("sanguine_jbod_drives_offline");
+    savescum.always("jbod_metrics_exposed", mOk, { node: target.nodeId });
   }
 
   // If multi-drive pool has >=2 healthy drives, isolate drive 1 offline, verify

@@ -3,6 +3,7 @@ import { Readable } from "node:stream";
 import * as savescum from "@savescum/sdk";
 import { REQUEST_TIMEOUT_MS } from "./config";
 import type { NodeTarget } from "./cluster";
+import { buildSigV4Headers } from "./sigv4";
 
 export function abortSignal(timeoutMs = REQUEST_TIMEOUT_MS): AbortSignal {
   return AbortSignal.timeout(timeoutMs);
@@ -441,6 +442,42 @@ export class RawNetHttpHandler {
       },
     };
   }
+}
+
+export function signedRawRequest(opts: {
+  node: NodeTarget;
+  method: string;
+  path: string;
+  query?: string;
+  body?: Buffer;
+  accessKey?: string;
+  secretKey?: string;
+  sessionToken?: string;
+  extraHeaders?: Record<string, string>;
+  timeoutMs?: number;
+}): Promise<RawHttpResult | null> {
+  const hdrs = buildSigV4Headers({
+    method: opts.method,
+    path: opts.path,
+    query: opts.query,
+    hostHeader: opts.node.hostHeader,
+    body: opts.body,
+    date: new Date(),
+    accessKey: opts.accessKey,
+    secretKey: opts.secretKey,
+    sessionToken: opts.sessionToken,
+    extraHeaders: opts.extraHeaders,
+  });
+  const target = opts.query ? `${opts.path}?${opts.query}` : opts.path;
+  return rawHttpRequest({
+    host: opts.node.host,
+    port: opts.node.port,
+    method: opts.method,
+    target,
+    headers: hdrs,
+    body: opts.body,
+    timeoutMs: opts.timeoutMs,
+  });
 }
 
 export function assertAllowedHttpStatus(op: string, node: NodeTarget, status: number | undefined, err: unknown): void {

@@ -312,20 +312,29 @@ priv fn confirm_drive_ack(pack: PackHandle, drive_idx: u64, before: Option<u64>)
 }
 
 // Takes `drive_idx` offline when `err` is an I/O fault of the drive. Returns whether it was.
-priv fn fence_faulty_drive(pack: PackHandle, drive_idx: u64, err: sanguine.store.Error) -> bool needs { std.sys.Clock } {
+priv fn fence_faulty_drive_direct(
+    jbod: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.Drives>>>,
+    drive0_healthy: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    drive_idx: u64,
+    err: sanguine.store.Error,
+) -> bool needs { std.sys.Clock } {
     let .Io(ioe) = err else { return false }
     if !sanguine.store.is_drive_fault_io(ioe) {
         return false
     }
-    if pack.jbod is .Some(j) {
+    if jbod is .Some(j) {
         let now_ns: u64 = std.sys.Clock.now()
         let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
             let marked: bool = pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
-            sync_drive0_health_atom(pack.drive0_healthy, pool)
+            sync_drive0_health_atom(drive0_healthy, pool)
             marked
         })
     }
     true
+}
+
+priv fn fence_faulty_drive(pack: PackHandle, drive_idx: u64, err: sanguine.store.Error) -> bool needs { std.sys.Clock } {
+    fence_faulty_drive_direct(pack.jbod, pack.drive0_healthy, drive_idx, err)
 }
 
 priv fn drive_lost_error(path: str) -> sanguine.store.Error {
@@ -393,6 +402,49 @@ priv fn release_pack_writer_start(move s: PackWriterStart) needs { std.sys.Fs } 
     }
 }
 
+// Atomically claims a cancellable `PackWriterMsg` (`PENDING -> COMMITTING`) and releases `state`.
+priv fn claim_cancellable_state(move state: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    let claimed: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
+        let (_, ok) = a.compare_exchange(
+            DEL_STATE_PENDING,
+            DEL_STATE_COMMITTING,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire,
+        )
+        ok
+    })
+    std.sync.Shared.release_atomic<u64>(move state)
+    claimed
+}
+
+// Waits for a cancellable `PackWriterMsg` reply; on timeout transitions `PENDING -> CANCELLED`
+// or waits for completion if the writer already claimed `COMMITTING`.
+priv fn wait_cancellable_pack_reply(
+    ch: std.sync.Channel<bool>,
+    state: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> bool {
+    match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
+        .Ok(v) => v,
+        .Err(.Closed) => false,
+        .Err(.Timeout) => {
+            let cancelled: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
+                let (_, ok) = a.compare_exchange(
+                    DEL_STATE_PENDING,
+                    DEL_STATE_CANCELLED,
+                    std.sync.Ordering.AcqRel,
+                    std.sync.Ordering.Acquire,
+                )
+                ok
+            })
+            if cancelled {
+                false
+            } else {
+                try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
+            }
+        },
+    }
+}
+
 priv fn pack_writer_enqueue_msg(
     move msg: PackWriterMsg,
     mut running: bool,
@@ -418,17 +470,7 @@ priv fn pack_writer_enqueue_msg(
             // Atomically claim the reopen (PENDING -> COMMITTING): if the caller already
             // timed out and cancelled it (CANCELLED), skip executing so an aliased drive cannot
             // begin reopening after the reservation is released.
-            let claimed: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
-                let (_, ok) = a.compare_exchange(
-                    DEL_STATE_PENDING,
-                    DEL_STATE_COMMITTING,
-                    std.sync.Ordering.AcqRel,
-                    std.sync.Ordering.Acquire,
-                )
-                ok
-            })
-            std.sync.Shared.release_atomic<u64>(move state)
-            if claimed {
+            if claim_cancellable_state(move state) {
                 reopen_replies.push_linear(move reply)
             } else {
                 let _ = reply.try_send(false)
@@ -445,17 +487,7 @@ priv fn pack_writer_enqueue_msg(
             // Atomically claim the delete (PENDING -> COMMITTING): if the caller already
             // timed out and cancelled it (CANCELLED), skip executing so a delayed delete can
             // never remove a subsequently acknowledged blob.
-            let claimed: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
-                let (_, ok) = a.compare_exchange(
-                    DEL_STATE_PENDING,
-                    DEL_STATE_COMMITTING,
-                    std.sync.Ordering.AcqRel,
-                    std.sync.Ordering.Acquire,
-                )
-                ok
-            })
-            std.sync.Shared.release_atomic<u64>(move state)
-            if claimed {
+            if claim_cancellable_state(move state) {
                 ops.push(sanguine.store.PackBatchOp { is_delete: true, digest, data: [] })
                 replies.push_linear(move reply)
             } else {
@@ -537,18 +569,7 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
                 .Ok(writer.commit_batch(index, ops)?)
             } catch {
                 err => {
-                    if err is .Io(ioe) {
-                        if sanguine.store.is_drive_fault_io(ioe) {
-                            if jbod is .Some(j) {
-                                let now_ns: u64 = std.sys.Clock.now()
-                                let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                    let marked: bool = pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
-                                    sync_drive0_health_atom(drive0_healthy, pool)
-                                    marked
-                                })
-                            }
-                        }
-                    }
+                    let _ = fence_faulty_drive_direct(jbod, drive0_healthy, drive_idx, err)
                     std.sys.Stdio.eprintln("sanguine: pack writer commit error: $err")
                     .Err(err)
                 },
@@ -599,18 +620,7 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
                     ok
                 } catch {
                     err => {
-                        if err is .Io(ioe) {
-                            if sanguine.store.is_drive_fault_io(ioe) {
-                                if jbod is .Some(j) {
-                                    let now_ns: u64 = std.sys.Clock.now()
-                                    let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                        let marked: bool = pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
-                                        sync_drive0_health_atom(drive0_healthy, pool)
-                                        marked
-                                    })
-                                }
-                            }
-                        }
+                        let _ = fence_faulty_drive_direct(jbod, drive0_healthy, drive_idx, err)
                         std.sys.Stdio.eprintln("sanguine: pack writer ordered commit error: $err")
                         false
                     },
@@ -632,18 +642,7 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
                 true
             } catch {
                 err => {
-                    if err is .Io(ioe) {
-                        if sanguine.store.is_drive_fault_io(ioe) {
-                            if jbod is .Some(j) {
-                                let now_ns: u64 = std.sys.Clock.now()
-                                let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                    let marked: bool = pool.mark_drive_offline(drive_idx, now_ns, "$ioe")
-                                    sync_drive0_health_atom(drive0_healthy, pool)
-                                    marked
-                                })
-                            }
-                        }
-                    }
+                    let _ = fence_faulty_drive_direct(jbod, drive0_healthy, drive_idx, err)
                     std.sys.Stdio.eprintln("sanguine: pack writer sync_all_ordered_segments error: $err")
                     false
                 },
@@ -684,28 +683,7 @@ priv fn send_reopen_pack(tx: std.sync.Sink<PackWriterMsg>) -> bool {
     let state: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(DEL_STATE_PENDING)
     defer { std.sync.Shared.release_atomic<u64>(move state) }
     match tx.try_send(.Reopen { state: state.share(), reply: ch.sink() }) {
-        .Ok(_) => match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
-            .Ok(v) => v,
-            .Err(.Closed) => false,
-            .Err(.Timeout) => {
-                let cancelled: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
-                    let (_, ok) = a.compare_exchange(
-                        DEL_STATE_PENDING,
-                        DEL_STATE_CANCELLED,
-                        std.sync.Ordering.AcqRel,
-                        std.sync.Ordering.Acquire,
-                    )
-                    ok
-                })
-                if cancelled {
-                    false
-                } else {
-                    // Writer already claimed this reopen (`DEL_STATE_COMMITTING`); wait for completion
-                    // before returning so the caller holds its recovery reservation until reopen ends.
-                    try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
-                }
-            },
-        },
+        .Ok(_) => wait_cancellable_pack_reply(ch, state),
         .Err(.Full { item }) => {
             release_pack_writer_msg(move item)
             false
@@ -1343,15 +1321,53 @@ pub fn pack_materialize_stable_item(
     }
 }
 
-priv fn pack_get_blob(
+priv fn read_packed_handle_slice(
+    digest: str,
+    loc: sanguine.store.PackLoc,
+    move fd_sh: std.sync.Shared<std.os.Fd>,
+    range_opt: Option<(u64, u64)>,
+) -> Result<sanguine.store.BlobSlice, sanguine.store.Error> needs { std.sys.Fs } {
+    try {
+        match range_opt {
+            .Some((offset, len)) => .Ok(sanguine.store.read_packed_blob_range_with_handle(digest, loc, move fd_sh, offset, len)?),
+            .None => .Ok(sanguine.store.BlobSlice.whole(sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?)),
+        }
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn read_loose_blob_slice(
+    bdir: str,
+    digest: str,
+    range_opt: Option<(u64, u64)>,
+) -> Result<sanguine.store.BlobSlice, sanguine.store.Error> needs { std.sys.Fs } {
+    try {
+        match range_opt {
+            .Some((offset, len)) => .Ok(sanguine.store.BlobSlice.whole(sanguine.store.get_blob_range_at(bdir, digest, offset, len)?)),
+            .None => .Ok(sanguine.store.BlobSlice.whole(sanguine.store.get_blob_at(bdir, digest)?)),
+        }
+    } catch {
+        err => .Err(err),
+    }
+}
+
+priv fn pack_read_blob_slice(
     pack: PackHandle,
     blobs_dir: str,
     digest: str,
-) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+    range_opt: Option<(u64, u64)>,
+) -> sanguine.store.BlobSlice needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
     if !sanguine.checksum.is_valid_digest(digest) {
         fail .InvalidDigest
     }
+    if range_opt is .Some((_, 0u64)) {
+        return sanguine.store.BlobSlice.whole([])
+    }
     let checked_single_pack: bool = false
+    let saw_corrupt: bool = false
+    let last_io: Option<std.sys.IoError> = .None
+    let faulted_drives: Set<u64> = Set.new()
     if !pack.is_multi_drive() && is_single_drive_healthy(pack) {
         checked_single_pack = true
         let handle_opt: Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> =
@@ -1360,13 +1376,16 @@ priv fn pack_get_blob(
                 Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
             >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
         if move handle_opt is .Some((loc, fd_sh)) {
-            let p_res: Result<Vec<u8>, sanguine.store.Error> = try {
-                .Ok(sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?)
-            } catch {
-                err => .Err(err),
-            }
-            if move p_res is .Ok(bytes) {
-                return move bytes
+            match read_packed_handle_slice(digest, loc, move fd_sh, range_opt) {
+                .Ok(bytes) => return move bytes,
+                .Err(.CorruptBlob) => { saw_corrupt = true },
+                .Err(.Io(ioe)) => {
+                    if fence_faulty_drive(pack, 0u64, .Io(ioe.clone())) {
+                        fail .Io(move ioe)
+                    }
+                    last_io = .Some(move ioe)
+                },
+                .Err(_) => (),
             }
         }
     }
@@ -1374,11 +1393,14 @@ priv fn pack_get_blob(
         .Some(j) => {
             let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
             if candidates.is_empty() {
+                if saw_corrupt {
+                    fail .CorruptBlob
+                }
+                if move last_io is .Some(ioe) {
+                    fail .Io(move ioe)
+                }
                 fail .BlobNotFound
             }
-            let saw_corrupt: bool = false
-            let last_io: Option<std.sys.IoError> = .None
-            let faulted_drives: Set<u64> = Set.new()
             // If single-drive auto-recovery just brought the primary drive back online, check the
             // rebuilt single-drive `pack.index` before falling back to loose blobs.
             if !checked_single_pack && !pack.is_multi_drive() && pack.drive_packs.is_none() {
@@ -1388,26 +1410,15 @@ priv fn pack_get_blob(
                         Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
                     >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
                 if move handle_opt is .Some((loc, fd_sh)) {
-                    let p_res: Result<Vec<u8>, sanguine.store.Error> = try {
-                        .Ok(sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?)
-                    } catch {
-                        err => .Err(err),
-                    }
-                    match move p_res {
+                    match read_packed_handle_slice(digest, loc, move fd_sh, range_opt) {
                         .Ok(bytes) => return move bytes,
                         .Err(.CorruptBlob) => { saw_corrupt = true },
                         .Err(.Io(ioe)) => {
-                            if sanguine.store.is_drive_fault_io(ioe) {
-                                let (didx, _) = candidates[0]
-                                let now_ns: u64 = std.sys.Clock.now()
-                                let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                    let marked: bool = pool.mark_drive_offline(didx, now_ns, "$ioe")
-                                    sync_drive0_health_atom(pack.drive0_healthy, pool)
-                                    marked
-                                })
+                            let (didx, _) = candidates[0]
+                            if fence_faulty_drive(pack, didx, .Io(ioe.clone())) {
                                 let _ = faulted_drives.insert(didx)
-                                last_io = .Some(ioe.clone())
                             }
+                            last_io = .Some(move ioe)
                         },
                         .Err(_) => (),
                     }
@@ -1424,27 +1435,14 @@ priv fn pack_get_blob(
                                 Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
                             >(dps[pos].index, { mut p_idx => p_idx.lookup_read_handle(digest) })
                         if move handle_opt is .Some((loc, fd_sh)) {
-                            let p_res: Result<Vec<u8>, sanguine.store.Error> = try {
-                                .Ok(sanguine.store.read_packed_blob_with_handle(digest, loc, move fd_sh)?)
-                            } catch {
-                                err => .Err(err),
-                            }
-                            match move p_res {
+                            match read_packed_handle_slice(digest, loc, move fd_sh, range_opt) {
                                 .Ok(bytes) => return move bytes,
-                                .Err(.CorruptBlob) => {
-                                    saw_corrupt = true
-                                },
+                                .Err(.CorruptBlob) => { saw_corrupt = true },
                                 .Err(.Io(ioe)) => {
-                                    if sanguine.store.is_drive_fault_io(ioe) {
-                                        let now_ns: u64 = std.sys.Clock.now()
-                                        let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                            let marked: bool = pool.mark_drive_offline(idx, now_ns, "$ioe")
-                                            sync_drive0_health_atom(pack.drive0_healthy, pool)
-                                            marked
-                                        })
+                                    if fence_faulty_drive(pack, idx, .Io(ioe.clone())) {
                                         let _ = faulted_drives.insert(idx)
-                                        last_io = .Some(ioe.clone())
                                     }
+                                    last_io = .Some(move ioe)
                                 },
                                 .Err(_) => (),
                             }
@@ -1457,27 +1455,13 @@ priv fn pack_get_blob(
                 if faulted_drives.contains(idx) {
                     continue
                 }
-                let res: Result<Vec<u8>, sanguine.store.Error> = try {
-                    .Ok(sanguine.store.get_blob_at(bdir, digest)?)
-                } catch {
-                    err => .Err(err),
-                }
-                match move res {
+                match read_loose_blob_slice(bdir, digest, range_opt) {
                     .Ok(bytes) => return move bytes,
                     .Err(.BlobNotFound) => (),
-                    .Err(.CorruptBlob) => {
-                        saw_corrupt = true
-                    },
+                    .Err(.CorruptBlob) => { saw_corrupt = true },
                     .Err(.Io(ioe)) => {
-                        if sanguine.store.is_drive_fault_io(ioe) {
-                            let now_ns: u64 = std.sys.Clock.now()
-                            let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                let marked: bool = pool.mark_drive_offline(idx, now_ns, "$ioe")
-                                sync_drive0_health_atom(pack.drive0_healthy, pool)
-                                marked
-                            })
-                        }
-                        last_io = .Some(ioe.clone())
+                        let _ = fence_faulty_drive(pack, idx, .Io(ioe.clone()))
+                        last_io = .Some(move ioe)
                     },
                     .Err(other) => fail other.clone(),
                 }
@@ -1490,8 +1474,34 @@ priv fn pack_get_blob(
             }
             fail .BlobNotFound
         },
-        .None => sanguine.store.get_blob_at(blobs_dir, digest)?,
+        .None => {
+            try {
+                match range_opt {
+                    .Some((offset, len)) => return sanguine.store.BlobSlice.whole(sanguine.store.get_blob_range_at(blobs_dir, digest, offset, len)?),
+                    .None => return sanguine.store.BlobSlice.whole(sanguine.store.get_blob_at(blobs_dir, digest)?),
+                }
+            } catch {
+                sanguine.store.Error.BlobNotFound => {
+                    if saw_corrupt {
+                        fail .CorruptBlob
+                    }
+                    if move last_io is .Some(ioe) {
+                        fail .Io(move ioe)
+                    }
+                    fail .BlobNotFound
+                },
+                other => fail other.clone(),
+            }
+        },
     }
+}
+
+priv fn pack_get_blob(
+    pack: PackHandle,
+    blobs_dir: str,
+    digest: str,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
+    pack_read_blob_slice(pack, blobs_dir, digest, .None)?.into_vec()
 }
 
 // Reads an exact sub-range `[offset..offset+len)` of a stored blob via `pread` (cached PackStore FD
@@ -1503,152 +1513,7 @@ priv fn pack_get_blob_range(
     offset: u64,
     len: u64,
 ) -> sanguine.store.BlobSlice needs { std.sys.Fs, std.sys.Clock } fails { sanguine.store.Error } {
-    if !sanguine.checksum.is_valid_digest(digest) {
-        fail .InvalidDigest
-    }
-    if len == 0u64 {
-        return sanguine.store.BlobSlice.whole([])
-    }
-    let checked_single_pack: bool = false
-    if !pack.is_multi_drive() && is_single_drive_healthy(pack) {
-        checked_single_pack = true
-        let handle_opt: Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> =
-            std.sync.Shared.with_mutex<
-                sanguine.store.PackIndex,
-                Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
-            >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
-        if move handle_opt is .Some((loc, fd_sh)) {
-            let p_res: Result<sanguine.store.BlobSlice, sanguine.store.Error> = try {
-                .Ok(sanguine.store.read_packed_blob_range_with_handle(digest, loc, move fd_sh, offset, len)?)
-            } catch {
-                err => .Err(err),
-            }
-            if move p_res is .Ok(bytes) {
-                return move bytes
-            }
-        }
-    }
-    match pack.jbod {
-        .Some(j) => {
-            let candidates: Vec<(u64, str)> = pack_ranked_healthy_drives_or_recover(pack, j, digest)
-            if candidates.is_empty() {
-                fail .BlobNotFound
-            }
-            let saw_corrupt: bool = false
-            let last_io: Option<std.sys.IoError> = .None
-            let faulted_drives: Set<u64> = Set.new()
-            // If single-drive auto-recovery just brought the primary drive back online, check the
-            // rebuilt single-drive `pack.index` before falling back to loose blobs.
-            if !checked_single_pack && !pack.is_multi_drive() && pack.drive_packs.is_none() {
-                let handle_opt: Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> =
-                    std.sync.Shared.with_mutex<
-                        sanguine.store.PackIndex,
-                        Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
-                    >(pack.index, { mut idx => idx.lookup_read_handle(digest) })
-                if move handle_opt is .Some((loc, fd_sh)) {
-                    let p_res: Result<sanguine.store.BlobSlice, sanguine.store.Error> = try {
-                        .Ok(sanguine.store.read_packed_blob_range_with_handle(digest, loc, move fd_sh, offset, len)?)
-                    } catch {
-                        err => .Err(err),
-                    }
-                    match move p_res {
-                        .Ok(bytes) => return move bytes,
-                        .Err(.CorruptBlob) => { saw_corrupt = true },
-                        .Err(.Io(ioe)) => {
-                            if sanguine.store.is_drive_fault_io(ioe) {
-                                let (didx, _) = candidates[0]
-                                let now_ns: u64 = std.sys.Clock.now()
-                                let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                    let marked: bool = pool.mark_drive_offline(didx, now_ns, "$ioe")
-                                    sync_drive0_health_atom(pack.drive0_healthy, pool)
-                                    marked
-                                })
-                                let _ = faulted_drives.insert(didx)
-                                last_io = .Some(ioe.clone())
-                            }
-                        },
-                        .Err(_) => (),
-                    }
-                }
-            }
-            // Pass 1: check all healthy drives' in-memory PackIndex first (zero syscalls on miss).
-            if pack.drive_packs is .Some(dps) {
-                for (idx, _) in candidates {
-                    if find_drive_pack_pos(dps, idx) is .Some(pos) {
-                        let handle_opt: Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)> =
-                            std.sync.Shared.with_mutex<
-                                sanguine.store.PackIndex,
-                                Option<(sanguine.store.PackLoc, std.sync.Shared<std.os.Fd>)>,
-                            >(dps[pos].index, { mut p_idx => p_idx.lookup_read_handle(digest) })
-                        if move handle_opt is .Some((loc, fd_sh)) {
-                            let p_res: Result<sanguine.store.BlobSlice, sanguine.store.Error> = try {
-                                .Ok(sanguine.store.read_packed_blob_range_with_handle(digest, loc, move fd_sh, offset, len)?)
-                            } catch {
-                                err => .Err(err),
-                            }
-                            match move p_res {
-                                .Ok(bytes) => return move bytes,
-                                .Err(.CorruptBlob) => {
-                                    saw_corrupt = true
-                                },
-                                .Err(.Io(ioe)) => {
-                                    if sanguine.store.is_drive_fault_io(ioe) {
-                                        let now_ns: u64 = std.sys.Clock.now()
-                                        let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                            let marked: bool = pool.mark_drive_offline(idx, now_ns, "$ioe")
-                                            sync_drive0_health_atom(pack.drive0_healthy, pool)
-                                            marked
-                                        })
-                                        let _ = faulted_drives.insert(idx)
-                                        last_io = .Some(ioe.clone())
-                                    }
-                                },
-                                .Err(_) => (),
-                            }
-                        }
-                    }
-                }
-            }
-            // Pass 2: loose blob range fallback across remaining healthy drives.
-            for (idx, bdir) in candidates {
-                if faulted_drives.contains(idx) {
-                    continue
-                }
-                let res: Result<sanguine.store.BlobSlice, sanguine.store.Error> = try {
-                    .Ok(sanguine.store.BlobSlice.whole(sanguine.store.get_blob_range_at(bdir, digest, offset, len)?))
-                } catch {
-                    err => .Err(err),
-                }
-                match move res {
-                    .Ok(bytes) => return move bytes,
-                    .Err(.BlobNotFound) => (),
-                    .Err(.CorruptBlob) => {
-                        saw_corrupt = true
-                    },
-                    .Err(.Io(ioe)) => {
-                        if sanguine.store.is_drive_fault_io(ioe) {
-                            let now_ns: u64 = std.sys.Clock.now()
-                            let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                let marked: bool = pool.mark_drive_offline(idx, now_ns, "$ioe")
-                                sync_drive0_health_atom(pack.drive0_healthy, pool)
-                                marked
-                            })
-                        }
-                        last_io = .Some(ioe.clone())
-                    },
-                    .Err(other) => fail other.clone(),
-                }
-            }
-            if saw_corrupt {
-                fail .CorruptBlob
-            }
-            if move last_io is .Some(ioe) {
-                fail .Io(move ioe)
-            }
-            fail .BlobNotFound
-        },
-        .None => sanguine.store.BlobSlice.whole(sanguine.store.get_blob_range_at(blobs_dir, digest, offset, len)?),
-    }
+    pack_read_blob_slice(pack, blobs_dir, digest, .Some((offset, len)))?
 }
 
 priv fn pack_has_blob(
@@ -1765,9 +1630,12 @@ priv fn pack_list_blobs(
     blobs_dir: str,
 ) -> Vec<str> needs { std.sys.Fs } fails { sanguine.store.Error } {
     let loose: Vec<str> = match pack.jbod {
-        .Some(j) => std.sync.Shared.with_mutex<sanguine.store.Drives, Vec<str>>(j, { mut pool =>
-            pool.list_blobs()
-        }),
+        .Some(j) => {
+            let dirs: Vec<str> = std.sync.Shared.with_mutex<sanguine.store.Drives, Vec<str>>(j, { mut pool =>
+                pool.healthy_blob_dirs()
+            })
+            sanguine.store.list_blobs_in_dirs(dirs)
+        },
         .None => sanguine.store.list_blobs_at(blobs_dir)?,
     }
     let packed: Vec<str> = if pack.is_multi_drive() {
@@ -1828,27 +1696,7 @@ priv fn send_cancellable_pack_delete(tx: std.sync.Sink<PackWriterMsg>, digest: s
     let state: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(DEL_STATE_PENDING)
     defer { std.sync.Shared.release_atomic<u64>(move state) }
     match tx.try_send(.Delete { digest: digest.clone(), state: state.share(), reply: ch.sink() }) {
-        .Ok(_) => match ch.recv_timeout(PACK_OP_TIMEOUT_NS) {
-            .Ok(ok) => ok,
-            .Err(.Closed) => false,
-            .Err(.Timeout) => {
-                let cancelled: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(state, { a =>
-                    let (_, ok) = a.compare_exchange(
-                        DEL_STATE_PENDING,
-                        DEL_STATE_CANCELLED,
-                        std.sync.Ordering.AcqRel,
-                        std.sync.Ordering.Acquire,
-                    )
-                    ok
-                })
-                if cancelled {
-                    false
-                } else {
-                    // Writer already claimed this delete (`DEL_STATE_COMMITTING`); wait for completion.
-                    try { ch.recv()? } catch { std.sync.ChannelClosed { .. } => false }
-                }
-            },
-        },
+        .Ok(_) => wait_cancellable_pack_reply(ch, state),
         .Err(.Full { item }) => {
             release_pack_writer_msg(move item)
             false
@@ -1915,14 +1763,7 @@ priv fn pack_delete_blob(
                         }
                     },
                     .Err(.Io(ioe)) => {
-                        if sanguine.store.is_drive_fault_io(ioe) {
-                            let now_ns: u64 = std.sys.Clock.now()
-                            let _ = std.sync.Shared.with_mutex<sanguine.store.Drives, bool>(j, { mut pool =>
-                                let marked: bool = pool.mark_drive_offline(idx, now_ns, "$ioe")
-                                sync_drive0_health_atom(pack.drive0_healthy, pool)
-                                marked
-                            })
-                        }
+                        let _ = fence_faulty_drive(pack, idx, .Io(ioe))
                     },
                     .Err(_) => (),
                 }

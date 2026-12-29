@@ -4,10 +4,10 @@ import {
   HeadObjectCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
-import { createHash } from "node:crypto";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET } from "../config";
 import { pickNode, pickThreeNodes } from "../cluster";
+import { md5Base64 } from "../crypto";
 import { buildSigV4Headers } from "../sigv4";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 
@@ -21,7 +21,7 @@ export async function doObjectMetadataCheck(): Promise<void> {
   const copyReplKey = `m7meta/repl-${metaSeq}.txt`;
   const body = `m7-metadata-payload-${metaSeq}`;
   const mtimeVal = `${1767225600 + metaSeq}.25`;
-  const md5B64 = createHash("md5").update(body, "utf8").digest("base64");
+  const md5B64 = md5Base64(body);
 
   const [n1, n2, n3] = pickThreeNodes();
 

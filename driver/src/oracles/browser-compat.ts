@@ -1,6 +1,4 @@
-import { createHmac } from "node:crypto";
 import {
-  CreateBucketCommand,
   DeleteBucketCorsCommand,
   GetBucketCorsCommand,
   GetObjectCommand,
@@ -9,8 +7,8 @@ import {
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { ACCESS_KEY, CORS_BUCKET, DATA_BUCKET, REGION, SECRET_KEY } from "../config";
-import { pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
-import { md5Etag } from "../crypto";
+import { ensureBucketCreated, pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
+import { hmacSha256Hex, md5Etag } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers, deriveSigningKey, formatAmzDate } from "../sigv4";
 
@@ -19,21 +17,9 @@ let browserSeq = 0;
 
 async function ensureCorsBucket(node: NodeTarget): Promise<boolean> {
   if (corsBucketReady) return true;
-  try {
-    await node.client.send(new CreateBucketCommand({ Bucket: CORS_BUCKET }), {
-      abortSignal: abortSignal(),
-    });
-    corsBucketReady = true;
-    return true;
-  } catch (err) {
-    const st = httpStatusOf(err);
-    assertAllowedHttpStatus("CreateBucket(cors)", node, st, err);
-    if (st === 409) {
-      corsBucketReady = true;
-      return true;
-    }
-    return false;
-  }
+  if (!(await ensureBucketCreated(node, CORS_BUCKET, "cors"))) return false;
+  corsBucketReady = true;
+  return true;
 }
 
 export async function doBucketCorsCheck(): Promise<void> {
@@ -210,7 +196,7 @@ function buildPresignedPostMultipart(opts: {
   const policyJson = JSON.stringify({ expiration: opts.expiration, conditions });
   const policyB64 = Buffer.from(policyJson, "utf8").toString("base64");
   const kSigning = deriveSigningKey(SECRET_KEY, dateStamp, REGION);
-  let sig = createHmac("sha256", kSigning).update(policyB64, "utf8").digest("hex");
+  let sig = hmacSha256Hex(kSigning, policyB64);
   if (opts.tamperSig) {
     sig = (sig.startsWith("0") ? "1" : "0") + sig.slice(1);
   }

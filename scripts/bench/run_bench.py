@@ -32,6 +32,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+
+from s3_client import parse_prometheus_metrics
+
 ACCESS_KEY = "benchadmin"
 SECRET_KEY = "benchsecret"
 
@@ -682,14 +688,22 @@ def count_server_errors(hosts: list[str]) -> dict[str, int] | None:
                 text = resp.read().decode("utf-8", errors="replace")
         except (OSError, ValueError):
             return None
-        found = re.findall(r'^sanguine_http_requests_total\{[^}]*status="(\d{3})"[^}]*\} ([0-9.e+]+)', text, re.M)
+        metrics = parse_prometheus_metrics(text)
+        found = False
+        for metric_key, value in metrics.items():
+            if not metric_key.startswith("sanguine_http_requests_total{"):
+                continue
+            m = re.search(r'status="(\d{3})"', metric_key)
+            if not m:
+                continue
+            found = True
+            status = m.group(1)
+            if status.startswith("5"):
+                total["http_5xx"] += int(value)
+            if status == "503":
+                total["http_503"] += int(value)
         if not found:
             return None
-        for status, value in found:
-            if status.startswith("5"):
-                total["http_5xx"] += int(float(value))
-            if status == "503":
-                total["http_503"] += int(float(value))
     return total
 
 

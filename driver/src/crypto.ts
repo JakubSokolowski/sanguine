@@ -4,6 +4,11 @@ export function md5HexBuf(buf: Buffer): string {
   return createHash("md5").update(buf).digest("hex");
 }
 
+export function md5Base64(data: string | Buffer): string {
+  const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+  return createHash("md5").update(buf).digest("base64");
+}
+
 export function md5Etag(payload: string | Buffer): string {
   const buf = typeof payload === "string" ? Buffer.from(payload, "utf8") : payload;
   return `"${md5HexBuf(buf)}"`;
@@ -62,4 +67,8 @@ export function compositeSha256Base64(parts: Buffer[]): string {
 
 export function hmacSha256(key: string | Buffer, data: string): Buffer {
   return createHmac("sha256", key).update(data, "utf8").digest();
+}
+
+export function hmacSha256Hex(key: string | Buffer, data: string): string {
+  return hmacSha256(key, data).toString("hex");
 }

@@ -1,6 +1,5 @@
-import { createHmac } from "node:crypto";
 import { ACCESS_KEY, REGION, SECRET_KEY } from "./config";
-import { hmacSha256, sha256Hex } from "./crypto";
+import { hmacSha256, hmacSha256Hex, sha256Hex } from "./crypto";
 
 export function deriveSigningKey(secretKey: string, dateStamp: string, region = REGION): Buffer {
   const kDate = hmacSha256(`AWS4${secretKey}`, dateStamp);
@@ -75,7 +74,7 @@ export function buildSigV4Headers(opts: {
   const scope = `${dateStamp}/${REGION}/s3/aws4_request`;
   const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonReq)}`;
   const kSigning = deriveSigningKey(sk, dateStamp);
-  const sig = createHmac("sha256", kSigning).update(sts, "utf8").digest("hex");
+  const sig = hmacSha256Hex(kSigning, sts);
   const out: Record<string, string> = {
     ...(opts.extraHeaders ?? {}),
     Host: opts.hostHeader,
@@ -121,6 +120,6 @@ export function buildPresignedQuery(opts: {
   const canonReq = `${opts.method}\n${canonUri}\n${canonQuery}\nhost:${opts.hostHeader}\n\nhost\nUNSIGNED-PAYLOAD`;
   const sts = `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonReq)}`;
   const kSigning = deriveSigningKey(sk, dateStamp);
-  const sig = createHmac("sha256", kSigning).update(sts, "utf8").digest("hex");
+  const sig = hmacSha256Hex(kSigning, sts);
   return `${canonQuery}&X-Amz-Signature=${sig}`;
 }

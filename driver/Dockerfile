@@ -1,4 +1,4 @@
-FROM oven/bun:1.2.9-slim
+FROM oven/bun:1.5.0-slim
 
 WORKDIR /app
 

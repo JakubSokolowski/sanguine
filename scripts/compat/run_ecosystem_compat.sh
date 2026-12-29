@@ -22,6 +22,7 @@ SANGUINE_BIN="${SANGUINE_BIN:-/tmp/sanguine}"
 AK="${SANGUINE_ACCESS_KEY:-sanguine-dev}"
 SK="${SANGUINE_SECRET_KEY:-sanguine-dev-secret}"
 STRICT_ECOSYSTEM="${STRICT_ECOSYSTEM:-0}"
+MINT_IMAGE="${MINT_IMAGE:-minio/mint@sha256:f80ec8f981a5b54d98c1bbbbe7a191e5a2c696c5f45f4d18f712c418cec6e61d}"
 SUITE="all"
 RUN_ID="$(date +%s)-$$"
 
@@ -37,6 +38,14 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+case "$SUITE" in
+  all|conformance|boto3|ceph-s3-tests|mint|restic|duckdb|litestream) ;;
+  *)
+    echo "ERROR: unknown --suite '${SUITE}' (expected: all|conformance|boto3|ceph-s3-tests|mint|restic|duckdb|litestream)" >&2
+    exit 2
+    ;;
+esac
 
 # shellcheck source=../lib/cluster_3node.sh
 source "$ROOT_DIR/scripts/lib/cluster_3node.sh"
@@ -67,8 +76,8 @@ if [[ -z "${SANGUINE_ENDPOINT:-}" ]]; then
   sanguine_cluster_start "$SANGUINE_BIN" "$TMPDIR_WORK" "$AK" "$SK" "$PORT1" "$PORT2" "$PORT3"
   SANGUINE_ENDPOINT="http://127.0.0.1:$PORT1"
   SANGUINE_ENDPOINTS="http://127.0.0.1:$PORT1,http://127.0.0.1:$PORT2,http://127.0.0.1:$PORT3"
-  if ! sanguine_cluster_wait_ready "$PORT1" 80; then
-    echo "ERROR: Sanguine cluster failed to elect a leader" >&2
+  if ! sanguine_cluster_wait_all_ready "$PORT1" "$PORT2" "$PORT3" 80; then
+    echo "ERROR: Sanguine cluster failed to reach healthy 3-node quorum" >&2
     exit 1
   fi
 else
@@ -108,7 +117,7 @@ if should_run "conformance"; then
   echo "==> [ecosystem:conformance] Running scripts/compat/s3_conformance.py..."
   if SANGUINE_ENDPOINTS="$SANGUINE_ENDPOINTS" SANGUINE_ACCESS_KEY="$AK" SANGUINE_SECRET_KEY="$SK" \
       python3 "$ROOT_DIR/scripts/compat/s3_conformance.py"; then
-    record_result "s3_conformance" "PASS" "All 8 S3 wire/XML/WORM/Notification sections"
+    record_result "s3_conformance" "PASS" "All 9 S3 wire/XML/WORM/Notification/Streaming sections"
   else
     record_result "s3_conformance" "FAIL" "s3_conformance.py exited non-zero"
   fi
@@ -173,14 +182,20 @@ fi
 if should_run "mint"; then
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     echo "==> [ecosystem:mint] Running MinIO mint (aws-sdk-go / minio-go / awscli)..."
-    MINT_EP="${EP_HOSTPORT/127.0.0.1/host.docker.internal}"
-    MINT_EP="${MINT_EP/localhost/host.docker.internal}"
-    if docker run --rm \
+    MINT_NET_FLAGS=()
+    if [[ "$(uname -s)" == "Linux" ]]; then
+      MINT_EP="$EP_HOSTPORT"
+      MINT_NET_FLAGS+=(--network host)
+    else
+      MINT_EP="${EP_HOSTPORT/127.0.0.1/host.docker.internal}"
+      MINT_EP="${MINT_EP/localhost/host.docker.internal}"
+    fi
+    if docker run --rm "${MINT_NET_FLAGS[@]}" \
       -e "SERVER_ENDPOINT=$MINT_EP" \
       -e "ACCESS_KEY=$AK" \
       -e "SECRET_KEY=$SK" \
       -e "ENABLE_HTTPS=0" \
-      minio/mint:latest aws-sdk-go; then
+      "$MINT_IMAGE" aws-sdk-go; then
       record_result "minio-mint" "PASS" "MinIO mint aws-sdk-go suite passed"
     else
       record_result "minio-mint" "FAIL" "MinIO mint exited non-zero"
@@ -204,11 +219,11 @@ if should_run "restic"; then
       export AWS_SECRET_ACCESS_KEY="$SK"
       export RESTIC_PASSWORD="sanguine-compat-password"
       export RESTIC_REPOSITORY="s3:${SANGUINE_ENDPOINT}/${RESTIC_BKT}"
-      restic init
-      restic backup "$TMPDIR_WORK/restic-src"
-      restic check --read-data
-      restic restore latest --target "$TMPDIR_WORK/restic-restore"
-      diff -r "$TMPDIR_WORK/restic-src" "$TMPDIR_WORK/restic-restore/$TMPDIR_WORK/restic-src"
+      restic init \
+        && restic backup "$TMPDIR_WORK/restic-src" \
+        && restic check --read-data \
+        && restic restore latest --target "$TMPDIR_WORK/restic-restore" \
+        && diff -r "$TMPDIR_WORK/restic-src" "$TMPDIR_WORK/restic-restore/$TMPDIR_WORK/restic-src"
     ); then
       record_result "restic" "PASS" "Encrypted init + backup + check --read-data + restore diff"
     else
@@ -284,16 +299,17 @@ dbs:
         sync-interval: 200ms
 EOF
     if (
+      LS_PID=""
+      trap 'if [[ -n "${LS_PID:-}" ]]; then kill -TERM "$LS_PID" 2>/dev/null || true; wait "$LS_PID" 2>/dev/null || true; fi' EXIT
       litestream replicate -config "$TMPDIR_WORK/litestream.yml" >"$TMPDIR_WORK/litestream.log" 2>&1 &
       LS_PID=$!
-      sleep 2
-      sqlite3 "$TMPDIR_WORK/app.db" "INSERT INTO kv VALUES ('after','wal-sync');"
-      sleep 2
-      kill -TERM "$LS_PID" 2>/dev/null || true
-      wait "$LS_PID" 2>/dev/null || true
-      litestream restore -config "$TMPDIR_WORK/litestream.yml" -o "$TMPDIR_WORK/restored.db" "$TMPDIR_WORK/app.db"
-      RESTORED_CNT="$(sqlite3 "$TMPDIR_WORK/restored.db" "SELECT COUNT(*) FROM kv;")"
-      test "$RESTORED_CNT" -eq 2
+      sleep 2 \
+        && sqlite3 "$TMPDIR_WORK/app.db" "INSERT INTO kv VALUES ('after','wal-sync');" \
+        && sleep 2 \
+        && { kill -TERM "$LS_PID" 2>/dev/null || true; wait "$LS_PID" 2>/dev/null || true; LS_PID=""; } \
+        && litestream restore -config "$TMPDIR_WORK/litestream.yml" -o "$TMPDIR_WORK/restored.db" "$TMPDIR_WORK/app.db" \
+        && RESTORED_CNT="$(sqlite3 "$TMPDIR_WORK/restored.db" "SELECT COUNT(*) FROM kv;")" \
+        && test "$RESTORED_CNT" -eq 2
     ); then
       record_result "litestream" "PASS" "SQLite WAL replication + restore verified (2/2 rows)"
     else

@@ -1017,7 +1017,7 @@ def test_checksums_and_attributes(c0: S3Client, c_alt: S3Client) -> None:
 
 
 def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> None:
-    print("[7/7] Multi-tenant credentials, STS tokens, bucket policies, ACLs & bucket tagging...")
+    print("  [6/9] Multi-tenant credentials, STS tokens, bucket policies, ACLs & bucket tagging...")
     mt_bkt = "compat-multi-tenant-auth"
     st, _, _ = c0.request("PUT", f"/{mt_bkt}")
     assert_eq(st, 200, "Create multi-tenant auth bucket")
@@ -1225,7 +1225,7 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
 
 
 def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
-    print("  [8/8] Object Lock (WORM Compliance, Governance, Legal Hold) & Bucket Event Notifications...")
+    print("  [7/9] Object Lock (WORM Compliance, Governance, Legal Hold) & Bucket Event Notifications...")
     suffix = f"{int(time.time())}-{os.getpid()}"
     ol_bkt = f"s3-worm-{suffix}"
 
@@ -1493,7 +1493,7 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
 
 
 def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None:
-    print("  [9/9] Browser & App Compat (CORS/OPTIONS, Presigned POST, Multi-Range, 100-continue, Conditional Delete)...")
+    print("  [8/9] Browser & App Compat (CORS/OPTIONS, Presigned POST, Multi-Range, 100-continue, Conditional Delete)...")
     import socket as _socket
 
     b_bkt = f"compat-cors-{int(time.time())}-{os.getpid()}"
@@ -1841,8 +1841,8 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
     purge_versioned_bucket(c0, b_bkt)
 
 
-def test_streaming_jbod_kv(c0: S3Client, c_alt: S3Client) -> None:
-    print("  [10/10] Streaming chunked I/O, JBOD fault isolation & pkg/kv listing...")
+def test_streaming_drives_kv(c0: S3Client, c_alt: S3Client) -> None:
+    print("  [9/9] Streaming chunked I/O, drive fault isolation & pkg/kv listing...")
     bkt = f"compat-stream-{int(time.time())}"
     assert_eq(c0.request("PUT", f"/{bkt}")[0], 200, "Create streaming bucket")
     ver_xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
@@ -1895,11 +1895,16 @@ def test_streaming_jbod_kv(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "GET streaming chunked MPU")
     assert got_mpu == p1 + p2, "Streaming chunked MPU bytes exact"
 
-    # 10c. JBOD /_admin/drives fault isolation & recovery
+    # 9c. Drive pool /_admin/drives fault isolation & recovery
     st, _, b_drv = c0.request("GET", "/_admin/drives")
     assert_eq(st, 200, "GET /_admin/drives")
     drv_info = json.loads(b_drv.decode("utf-8"))
+    expect_drives = int(os.environ.get("SANGUINE_EXPECT_DRIVES", "0"))
     assert drv_info["drives_total"] >= 1 and drv_info["drives_healthy"] >= 1, f"Unexpected drives payload: {drv_info}"
+    if expect_drives >= 2:
+        assert drv_info["drives_total"] >= expect_drives and drv_info["drives_healthy"] >= expect_drives, (
+            f"Expected at least {expect_drives} healthy drives (SANGUINE_EXPECT_DRIVES={expect_drives}), got: {drv_info}"
+        )
     if drv_info["drives_total"] >= 2 and drv_info["drives_healthy"] >= 2:
         st, _, _ = c0.request("POST", "/_admin/drives", body=b'{"action":"offline","drive_index":1,"reason":"e2e-test"}', headers={"Content-Type": "application/json"})
         assert_eq(st, 200, "POST /_admin/drives offline drive 1")
@@ -1907,13 +1912,19 @@ def test_streaming_jbod_kv(c0: S3Client, c_alt: S3Client) -> None:
         assert_eq(st, 200, "GET /_admin/drives degraded")
         deg = json.loads(b_deg.decode("utf-8"))
         assert deg["drives_offline"] >= 1 and deg["drives_healthy"] >= 1, f"Expected degraded drive: {deg}"
-        deg_payload = b"jbod-degraded-write-payload-" * 200
-        assert_eq(c0.request("PUT", f"/{bkt}/jbod/degraded.bin", body=deg_payload)[0], 200, "PUT while drive 1 offline")
-        st, _, got_deg = c_alt.request("GET", f"/{bkt}/jbod/degraded.bin")
+        deg_payload = b"drive-degraded-write-payload-" * 200
+        assert_eq(c0.request("PUT", f"/{bkt}/drives/degraded.bin", body=deg_payload)[0], 200, "PUT while drive 1 offline")
+        st, _, got_deg = c_alt.request("GET", f"/{bkt}/drives/degraded.bin")
         assert_eq(st, 200, "GET while drive 1 offline")
-        assert_eq(got_deg, deg_payload, "Degraded JBOD payload exact")
+        assert_eq(got_deg, deg_payload, "Degraded drive payload exact")
         assert_eq(c0.request("POST", "/_admin/drives", body=b'{"action":"online","drive_index":1}', headers={"Content-Type": "application/json"})[0], 200, "POST /_admin/drives online drive 1")
         assert_eq(c0.request("POST", "/_admin/drives", body=b'{"action":"probe"}', headers={"Content-Type": "application/json"})[0], 200, "POST /_admin/drives probe")
+        st, _, b_rec = c0.request("GET", "/_admin/drives")
+        assert_eq(st, 200, "GET /_admin/drives after probe")
+        rec = json.loads(b_rec.decode("utf-8"))
+        assert rec["drives_offline"] == 0 and rec["drives_healthy"] == drv_info["drives_total"], (
+            f"Expected all drives healthy after online+probe, got: {rec}"
+        )
 
     # 10d. On-disk pkg/kv paginated ListObjectsV2 (with delimiter) & ListObjectVersions across snapshot burst
     for i in range(12):
@@ -1967,9 +1978,58 @@ def test_streaming_jbod_kv(c0: S3Client, c_alt: S3Client) -> None:
     purge_versioned_bucket(c0, bkt)
 
 
+def discover_roles(clients: list[S3Client]) -> tuple[S3Client, S3Client, list[S3Client]]:
+    """Query /healthz on every endpoint to verify cluster health and real leader/follower roles."""
+    if len(clients) == 1:
+        st, _, _ = clients[0].request("GET", "/healthz", sign=False)
+        assert_eq(st, 200, f"GET /healthz on {clients[0].host_port}")
+        return clients[0], clients[0], []
+
+    leader: S3Client | None = None
+    followers: list[S3Client] = []
+    leader_ids: set[int] = set()
+    for cli in clients:
+        st, _, body = cli.request("GET", "/healthz", sign=False)
+        assert_eq(st, 200, f"GET /healthz on {cli.host_port}")
+        info = json.loads(body.decode("utf-8"))
+        assert_eq(info.get("status"), "ok", f"/healthz status on {cli.host_port}")
+        lid = info.get("leader_id")
+        assert lid is not None and lid > 0, f"No leader_id on {cli.host_port}: {info}"
+        leader_ids.add(int(lid))
+        if (info.get("role") or "").lower() == "leader":
+            leader = cli
+        else:
+            followers.append(cli)
+
+    assert len(leader_ids) == 1, f"Nodes disagree on leader_id: {leader_ids}"
+    assert leader is not None, "Expected one leader among provided endpoints"
+    assert len(followers) >= 1, "Expected at least one follower among provided endpoints"
+    return leader, followers[0], followers[1:]
+
+
+def verify_extra_followers(leader: S3Client, extra_followers: list[S3Client]) -> None:
+    if not extra_followers:
+        return
+    bkt = f"compat-allnodes-{int(time.time())}"
+    assert_eq(leader.request("PUT", f"/{bkt}")[0], 200, "Create all-nodes bucket")
+    for idx, follower in enumerate(extra_followers, start=2):
+        key = f"node-check-{idx}.txt"
+        payload = f"written-via-extra-follower-{idx}".encode("utf-8")
+        assert_eq(follower.request("PUT", f"/{bkt}/{key}", body=payload)[0], 200, f"PUT via follower {follower.host_port}")
+        st, _, got = leader.request("GET", f"/{bkt}/{key}")
+        assert_eq(st, 200, "GET extra follower object on leader")
+        assert_eq(got, payload, "Extra follower write visible on leader")
+        st, _, got_f = follower.request("GET", f"/{bkt}/{key}")
+        assert_eq(st, 200, f"GET extra follower object on {follower.host_port}")
+        assert_eq(got_f, payload, "Extra follower readback exact")
+        assert_eq(follower.request("DELETE", f"/{bkt}/{key}")[0], 204, f"DELETE via follower {follower.host_port}")
+    assert_eq(leader.request("DELETE", f"/{bkt}")[0], 204, "Cleanup all-nodes bucket")
+
+
 def run_all(endpoints: list[str], ak: str, sk: str) -> None:
-    c0 = S3Client(endpoints[0], ak, sk)
-    c_alt = S3Client(endpoints[1] if len(endpoints) > 1 else endpoints[0], ak, sk)
+    clients = [S3Client(ep, ak, sk) for ep in endpoints]
+    c0, c_alt, extra_followers = discover_roles(clients)
+    verify_extra_followers(c0, extra_followers)
     test_core_buckets_and_sigv4(c0, c_alt)
     test_versioning_and_tagging(c0, c_alt)
     test_lifecycle(c0, c_alt)
@@ -1978,7 +2038,7 @@ def run_all(endpoints: list[str], ak: str, sk: str) -> None:
     test_multi_tenant_auth_policy_acl_tagging(c0, c_alt)
     test_object_lock_and_notifications(c0, c_alt)
     test_browser_compat(c0, c_alt, ak, sk)
-    test_streaming_jbod_kv(c0, c_alt)
+    test_streaming_drives_kv(c0, c_alt)
     print("PASS: s3_conformance.py")
 
 

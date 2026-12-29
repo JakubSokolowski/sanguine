@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Lint GitHub Actions workflows with pinned, SHA-256-verified actionlint
-# and validate CI shell scripts with shellcheck.
+# Lint GitHub Actions workflows with pinned, SHA-256-verified actionlint,
+# validate all repo shell scripts with shellcheck, and check Python syntax.
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 ACTIONLINT_VERSION="1.7.12"
+ACTIONLINT_CACHE_DIR="${ACTIONLINT_CACHE_DIR:-$HOME/.cache/sanguine-ci/actionlint-${ACTIONLINT_VERSION}}"
 
 verify_sha256() {
   local expected="$1"
@@ -42,25 +43,49 @@ case "${os}:${arch}" in
     ;;
 esac
 
-tmp="$(mktemp -d)"
-cleanup() {
-  rm -rf "$tmp"
-}
-trap cleanup EXIT
+actionlint_bin="${ACTIONLINT_CACHE_DIR}/${target}/actionlint"
+if [ ! -x "$actionlint_bin" ]; then
+  tmp="$(mktemp -d)"
+  cleanup() {
+    rm -rf "$tmp"
+  }
+  trap cleanup EXIT
 
-archive="actionlint_${ACTIONLINT_VERSION}_${target}.tar.gz"
-url="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+  archive="actionlint_${ACTIONLINT_VERSION}_${target}.tar.gz"
+  url="https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
 
-curl -fsSL "$url" -o "$tmp/$archive"
-verify_sha256 "$sha256" "$tmp/$archive"
-tar -xzf "$tmp/$archive" -C "$tmp" actionlint
+  curl --retry 3 --retry-all-errors -fsSL "$url" -o "$tmp/$archive"
+  verify_sha256 "$sha256" "$tmp/$archive"
+  mkdir -p "${ACTIONLINT_CACHE_DIR}/${target}"
+  tar -xzf "$tmp/$archive" -C "${ACTIONLINT_CACHE_DIR}/${target}" actionlint
+fi
 
 cd "$ROOT_DIR"
-"$tmp/actionlint" -color
+"$actionlint_bin" -color
+
+sh_files=()
+while IFS= read -r f; do
+  sh_files+=("$f")
+done < <(find scripts -type f -name '*.sh' | sort)
+if [ "${#sh_files[@]}" -eq 0 ]; then
+  echo "ERROR: no shell scripts discovered under scripts/" >&2
+  exit 1
+fi
 
 if command -v shellcheck >/dev/null 2>&1; then
-  shellcheck -x -P SCRIPTDIR scripts/ci/*.sh scripts/compat/*.sh scripts/lib/*.sh
+  shellcheck -x -P SCRIPTDIR "${sh_files[@]}"
 else
   echo "ERROR: shellcheck is required" >&2
   exit 1
 fi
+
+py_files=()
+while IFS= read -r f; do
+  py_files+=("$f")
+done < <(find scripts -type f -name '*.py' | sort)
+if [ "${#py_files[@]}" -eq 0 ]; then
+  echo "ERROR: no Python scripts discovered under scripts/" >&2
+  exit 1
+fi
+
+python3 -B -c 'import sys; [compile(open(p, "rb").read(), p, "exec") for p in sys.argv[1:]]' "${py_files[@]}"

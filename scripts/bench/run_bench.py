@@ -1512,15 +1512,25 @@ def evaluate_compare_and_ratchet(
     )
     lines.append("|---|---|---:|---:|---:|---:|---:|---|")
 
+    compared_rows = 0
     for target in targets:
         for bench in suite:
             cur = results.get(target, {}).get(bench)
             prev = base_results.get(target, {}).get(bench)
-            if not cur or not prev:
+            if not cur:
+                if ratchet_pct is not None:
+                    failures.append(f"{target}/{bench}: missing current benchmark result")
                 continue
-            op = cur["primary_op"]
-            co = cur["ops"].get(op, {})
-            po = prev["ops"].get(op, {})
+            if not prev:
+                if ratchet_pct is not None:
+                    if cur.get("errors", 0) > 0:
+                        failures.append(f"{target}/{bench}: errors={cur['errors']}")
+                    failures.append(f"{target}/{bench}: missing baseline row")
+                continue
+            compared_rows += 1
+            op = cur.get("primary_op", "")
+            co = cur.get("ops", {}).get(op, {})
+            po = prev.get("ops", {}).get(op, {})
             c_obj, p_obj = co.get("obj_s"), po.get("obj_s")
             c_mib, p_mib = co.get("mib_s"), po.get("mib_s")
 
@@ -1535,11 +1545,15 @@ def evaluate_compare_and_ratchet(
             if ratchet_pct is not None:
                 if cur.get("errors", 0) > 0:
                     row_fails.append(f"errors={cur['errors']}")
-                if tp_delta_pct is not None and tp_delta_pct < -ratchet_pct:
+                if tp_delta_pct is None:
+                    row_fails.append("missing throughput metric")
+                elif tp_delta_pct < -ratchet_pct:
                     row_fails.append(f"throughput {tp_delta_pct:+.1f}% < -{ratchet_pct:.1f}%")
                 for lat_k, lat_lbl in (("p50_ms", "p50"), ("p99_ms", "p99")):
                     cl, pl = co.get(lat_k), po.get(lat_k)
-                    if cl is not None and pl is not None:
+                    if pl is not None and cl is None:
+                        row_fails.append(f"{lat_lbl} missing in current run")
+                    elif cl is not None and pl is not None:
                         denom = max(pl, latency_floor_ms)
                         lat_inc_pct = ((cl - pl) / denom) * 100.0
                         if (cl - pl) > latency_floor_ms and lat_inc_pct > ratchet_pct:
@@ -1556,6 +1570,9 @@ def evaluate_compare_and_ratchet(
                 f"| `{target}` | `{bench}` | {fmt_num(p_obj)} | {fmt_num(c_obj)} | **{delta_str}** | "
                 f"{base_lat} | {cur_lat} | **{gate}** |"
             )
+
+    if ratchet_pct is not None and compared_rows == 0:
+        failures.append("no benchmark rows were compared against baseline")
 
     lines.append("")
     if ratchet_pct is not None:

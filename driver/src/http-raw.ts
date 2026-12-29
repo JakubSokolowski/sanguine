@@ -449,10 +449,19 @@ export function assertAllowedHttpStatus(op: string, node: NodeTarget, status: nu
     savescum.reachable("s3_sigv4_clock_skew_403");
     return;
   }
-  savescum.always("s3_no_unexpected_5xx", status < 500 || status === 503, {
-    op,
-    node: node.nodeId,
-    status,
-    error: errorNameOf(err),
+  const ok = status < 500 || status === 503;
+  savescum.always("s3_no_unexpected_5xx", ok, {
+    title: "S3 operations never return unexpected 5xx",
+    description: "Every S3 HTTP response must be < 500 or transient 503 ServiceUnavailable.",
+    tags: ["s3", "http"],
+    message: ok ? undefined : `unexpected HTTP ${status} on ${op} (${node.nodeId})`,
+    expected: "HTTP < 500 or 503",
+    actual: `HTTP ${status}`,
+    details: {
+      op,
+      node: node.nodeId,
+      status,
+      error: errorNameOf(err),
+    },
   });
 }

@@ -36,8 +36,15 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
     if (res.status !== 200) {
       if (recordPostSetupAssertions) {
         savescum.always("healthz_no_5xx", res.status < 500, {
-          node: node.nodeId,
-          status: res.status,
+          title: "/healthz never returns 5xx",
+          description: "The local liveness probe endpoint must not fail with a 5xx server error.",
+          tags: ["healthz", "http"],
+          expected: "HTTP < 500",
+          actual: `HTTP ${res.status}`,
+          details: {
+            node: node.nodeId,
+            status: res.status,
+          },
         });
       }
       return { ok: false };
@@ -70,8 +77,15 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
       body.node_id.length > 0;
     if (recordPostSetupAssertions) {
       savescum.always("healthz_response_valid", valid, {
-        node: node.nodeId,
-        body,
+        title: "/healthz returns valid JSON status and node_id",
+        description: "A 200 OK /healthz response must report status='ok' with a non-empty node_id.",
+        tags: ["healthz", "http"],
+        expected: "status='ok' and non-empty node_id",
+        actual: `status=${String(body.status)} node_id=${String(body.node_id)}`,
+        details: {
+          node: node.nodeId,
+          body,
+        },
       });
     }
     const info: HealthzInfo = {
@@ -117,15 +131,27 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
         savescum.always(
           "raft_voter_count_valid",
           (info.voterCount ?? 0) >= 1 && (info.voterCount ?? 0) <= 5,
-          { node: node.nodeId, voterCount: info.voterCount }
+          {
+            title: "Raft voter count stays within cluster bounds",
+            description: "Reported Raft voting configuration must stay between 1 and 5 nodes.",
+            tags: ["raft", "membership"],
+            expected: "1 <= voterCount <= 5",
+            actual: `voterCount=${info.voterCount}`,
+            details: { node: node.nodeId, voterCount: info.voterCount },
+          }
         );
       }
       if ((info.snapshotIndex ?? 0) > 0 || (info.snapshotsTaken ?? 0) > 0) {
         savescum.reachable("raft_snapshot_compacted");
-        savescum.always("raft_log_bounded_after_compaction", (info.logLen ?? 0) <= 512, {
-          node: node.nodeId,
-          snapshotIndex: info.snapshotIndex,
-          logLen: info.logLen,
+        savescum.alwaysLte("raft_log_bounded_after_compaction", info.logLen ?? 0, 512, {
+          title: "Raft in-memory log stays bounded after compaction",
+          description: "After snapshot compaction runs, the trailing in-memory Raft log must stay <= 512 entries.",
+          tags: ["raft", "snapshot"],
+          details: {
+            node: node.nodeId,
+            snapshotIndex: info.snapshotIndex,
+            logLen: info.logLen,
+          },
         });
       }
       if ((info.snapshotsInstalled ?? 0) > 0) {
@@ -138,11 +164,16 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
         savescum.reachable("blob_gc_reclaimed");
       }
       if (info.blobCount !== undefined && info.liveBlobCount !== undefined) {
-        savescum.always("blob_count_bounded", info.blobCount <= info.liveBlobCount + 256, {
-          node: node.nodeId,
-          blobCount: info.blobCount,
-          liveBlobCount: info.liveBlobCount,
-          gcReclaimed: info.gcReclaimed,
+        savescum.alwaysLte("blob_count_bounded", info.blobCount, info.liveBlobCount + 256, {
+          title: "Total stored blobs stay bounded relative to live blobs",
+          description: "Uncollected garbage blobs must not exceed liveBlobCount + 256.",
+          tags: ["storage", "gc"],
+          details: {
+            node: node.nodeId,
+            blobCount: info.blobCount,
+            liveBlobCount: info.liveBlobCount,
+            gcReclaimed: info.gcReclaimed,
+          },
         });
       }
     }

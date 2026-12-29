@@ -28,6 +28,12 @@ priv struct UpRules {
     // Off: a holder grants the value it has applied, however far behind it is.
     writer_sends_fence: bool = true,
     check_drive_epochs: bool = true,
+    // Off: a lagging node records its own stale local fence as restart base (MF1).
+    linearizable_base: bool = true,
+    // Off: do not age unreferenced blobs while the restart gate is closed.
+    overlap_mark_while_gated: bool = true,
+    // Off: do not observe the newly committed fence immediately after AdvanceGcFence.
+    observe_after_advance: bool = true,
 }
 
 @derive(Eq, Show)
@@ -42,6 +48,8 @@ priv struct UpStats {
     restarts: u64 = 0u64,
     out_of_order: u64 = 0u64,
     drive_losses: u64 = 0u64,
+    orphan_gc_samples: u64 = 0u64,
+    max_quiet_clean_tick: u64 = 0u64,
 }
 
 // One node: a holder of every chunk and a replica of the group's state. Node 0 also coordinates.
@@ -182,21 +190,29 @@ priv fn UpWorld.gc_cycle(mut w: UpWorld, i: u64) {
     let orphans: bool = false
     for d in w.nodes[i].disk.keys_view() {
         disk.push(d.clone())
-        if !live.contains(d) { orphans = true }
+        if !live.contains(d) {
+            orphans = true
+            w.stats.orphan_gc_samples += 1u64
+        }
         if now_ns - (w.nodes[i].disk.lookup(d) ?? 0u64) < UP_GRACE_NS { let _ = recent.insert(d.clone()) }
     }
     for d in w.nodes[i].leases.settle(fences) { let _ = recent.insert(d.clone()) }
 
     let open: bool = !w.rules.leases || !w.rules.restart_gate || w.nodes[i].gate.is_open([0u64])
-    if open {
-        let must_stay: Set<str> = w.committed.referenced_blob_digests()
-        for d in w.nodes[i].gc.plan_sweep(1u64, now_ns, disk, live, Set.new(), recent) {
-            if must_stay.contains(d) {
-                w.violation = .Some("node $i collected $d, which a committed object references")
+    // Mirror `run_local_blob_gc`: age unreferenced candidates in parallel while the restart
+    // gate waits for pre-restart leases to expire, and gate deletion strictly on `open`.
+    if w.rules.overlap_mark_while_gated || open {
+        let to_sweep: Vec<str> = w.nodes[i].gc.plan_sweep(1u64, now_ns, disk, live, Set.new(), recent)
+        if open {
+            let must_stay: Set<str> = w.committed.referenced_blob_digests()
+            for d in to_sweep {
+                if must_stay.contains(d) {
+                    w.violation = .Some("node $i collected $d, which a committed object references")
+                }
+                let _ = w.nodes[i].disk.remove(d)
+                w.nodes[i].gc.record_swept(d)
+                w.stats.swept += 1u64
             }
-            let _ = w.nodes[i].disk.remove(d)
-            w.nodes[i].gc.record_swept(d)
-            w.stats.swept += 1u64
         }
     }
     let waiting: bool = w.nodes[i].leases.len() > 0u64 || (orphans && !open)
@@ -204,10 +220,17 @@ priv fn UpWorld.gc_cycle(mut w: UpWorld, i: u64) {
         return
     }
     if w.nodes[i].gate.needs_base(0u64) {
-        let _ = w.commit(.AdvanceGcFence { expected: sanguine.s3.GC_FENCE_READ })
-        w.nodes[i].gate.set_base(0u64, w.committed.gc_fence)
+        if !w.rules.linearizable_base || w.nodes[i].applied == w.log.len() {
+            w.nodes[i].gate.set_base(0u64, fence)
+        } else {
+            let _ = w.commit(.AdvanceGcFence { expected: sanguine.s3.GC_FENCE_READ })
+            w.nodes[i].gate.set_base(0u64, w.committed.gc_fence)
+        }
     } else if w.nodes[i].gate.due_advance(0u64, now_ns, UP_GRACE_NS) is .Some(expected) {
         let _ = w.commit(.AdvanceGcFence { expected })
+        if w.rules.observe_after_advance {
+            w.nodes[i].gate.observe(0u64, w.committed.gc_fence, now_ns)
+        }
     }
 }
 
@@ -427,14 +450,26 @@ priv fn up_run_leases(seed: u64, rules: UpRules) -> UpWorld {
         return w
     }
     // Quiet time: orphans of refused uploads go, and no lease record stays behind.
+    let live: Set<str> = w.committed.referenced_blob_digests()
+    let clean_tick: u64 = 2_000u64
     for tick in 0u64..2_000u64 {
         w.now_ns += UP_TICK_NS
         for i in 0u64..UP_NODES {
             w.apply_on(i)
             if tick % 10u64 == i { w.gc_cycle(i) }
         }
+        if clean_tick == 2_000u64 {
+            let all_clean: bool = true
+            for i in 0u64..UP_NODES {
+                if w.nodes[i].leases.len() > 0u64 { all_clean = false }
+                for d in w.nodes[i].disk.keys_view() {
+                    if !live.contains(d) { all_clean = false }
+                }
+            }
+            if all_clean { clean_tick = tick }
+        }
     }
-    let live: Set<str> = w.committed.referenced_blob_digests()
+    w.stats.max_quiet_clean_tick = clean_tick
     for i in 0u64..UP_NODES {
         for d in w.nodes[i].disk.keys_view() {
             if !live.contains(d) && w.violation.is_none() { w.violation = .Some("node $i never collected the orphan $d") }
@@ -462,6 +497,8 @@ priv fn up_lease_campaign(first: u64, seeds: u64, rules: UpRules) -> (Option<str
         sum.swept += w.stats.swept
         sum.restarts += w.stats.restarts
         sum.out_of_order += w.stats.out_of_order
+        sum.orphan_gc_samples += w.stats.orphan_gc_samples
+        sum.max_quiet_clean_tick = std.num.max<u64>(sum.max_quiet_clean_tick, w.stats.max_quiet_clean_tick)
     }
     (.None, sum)
 }
@@ -479,6 +516,84 @@ test "DST: no peer ever collects a chunk that a stalled, slow or late commit ref
     assert st.restarts > 60u64
     assert st.swept > 200u64
     assert st.out_of_order > 20u64
+    // Time bound on orphan reclamation during quiet recovery (<= 400 ticks = 20 s).
+    assert st.max_quiet_clean_tick < 400u64
+}
+
+priv fn up_run_directed_stale_base(linearizable_base: bool) -> UpWorld {
+    let w: UpWorld = up_new_world(1u64, UpRules { linearizable_base })
+    // Move committed fence 0 -> 1 -> 2.
+    let _ = w.commit(.AdvanceGcFence { expected: 0u64 })
+    let _ = w.commit(.AdvanceGcFence { expected: 1u64 })
+    assert w.committed.gc_fence == 2u64
+    // Nodes 0 and 2 apply through fence 2; node 1 lags at fence 1.
+    w.apply_on(0u64)
+    w.apply_on(2u64)
+    while w.nodes[1u64].applied < w.log.len() - 1u64 {
+        let _ = w.nodes[1u64].state.apply(w.log[w.nodes[1u64].applied].clone())
+        w.nodes[1u64].applied += 1u64
+    }
+    assert w.nodes[1u64].state.gc_fence == 1u64
+    // Writer writes a chunk with known fence 2: node 1 grants a lease at fence 2 despite lagging at 1.
+    let digest: str = sanguine.checksum.sha256_hex(b"directed-stale-base-chunk")
+    for i in 0u64..UP_NODES {
+        let _ = w.lease_on(i, digest, 2u64)
+    }
+    // Node 1 restarts (forgets leases, gate, gc) while still lagging at local fence 1.
+    w.nodes[1u64].leases = sanguine.s3.BlobLeases.new()
+    w.nodes[1u64].gate = sanguine.s3.GcReadiness.new()
+    w.nodes[1u64].gc = sanguine.s3.BlobGcTracker.new(sanguine.s3.GcConfig { grace_ns: UP_GRACE_NS })
+    // First GC cycle latches base (2 if linearizable, stale 1 if non-linearizable).
+    w.gc_cycle(1u64)
+    // Fence moves 2 -> 3, node 1 catches up to fence 3, and time advances past grace + mark cycles.
+    let _ = w.commit(.AdvanceGcFence { expected: 2u64 })
+    assert w.committed.gc_fence == 3u64
+    w.apply_on(1u64)
+    assert w.nodes[1u64].state.gc_fence == 3u64
+    for _ in 0u64..4u64 {
+        w.now_ns += UP_GRACE_NS
+        w.gc_cycle(1u64)
+    }
+    // A late commit with `granted_gc_fence = 2` is STILL accepted at fence 3 (`gc_lease_holds(2, 3)`).
+    // With a linearizable base (2), node 1 keeps the gate closed until the fence advances past 3
+    // (refusing the late commit cleanly with zero data loss). With a stale base (1), the gate opens
+    // at fence 3, node 1 deletes `digest` without advancing the fence, and the commit succeeds on a
+    // deleted chunk!
+    let _ = w.commit(.PutObjectChunked {
+        bucket: "uploads",
+        key: "directed-key",
+        chunks: [sanguine.s3.ChunkRef { digest: digest.clone(), size: 1u64, ec: .None }],
+        size: 1u64,
+        etag: "e",
+        content_type: "t",
+        granted_gc_fence: .Some(2u64),
+    })
+    w
+}
+
+test "directed scenario: stale non-linearizable restart base deletes a leased chunk before commit" {
+    let safe_world: UpWorld = up_run_directed_stale_base(true)
+    assert safe_world.violation == .None
+
+    let stale_world: UpWorld = up_run_directed_stale_base(false)
+    assert stale_world.results[stale_world.results.len() - 1u64].is_ok()
+    assert (stale_world.violation ?? "").contains("collected")
+}
+
+test "mutation test detects a stale non-linearizable restart base collecting leased chunks" {
+    let (violation, _) = up_lease_campaign(1550u64, 100u64, UpRules { linearizable_base: false })
+    assert (violation ?? "").contains("collected")
+}
+
+test "overlapped marking while gated and immediate observe after advance reclaim orphans faster" {
+    let (safe, fast) = up_lease_campaign(1u64, 120u64, UpRules {})
+    let (safe_no_mark, no_mark) = up_lease_campaign(1u64, 120u64, UpRules { overlap_mark_while_gated: false })
+    let (safe_no_obs, no_obs) = up_lease_campaign(1u64, 120u64, UpRules { observe_after_advance: false })
+    assert safe == .None
+    assert safe_no_mark == .None
+    assert safe_no_obs == .None
+    assert no_mark.orphan_gc_samples > fast.orphan_gc_samples
+    assert no_obs.orphan_gc_samples > fast.orphan_gc_samples
 }
 
 test "mutation test detects a stall after the final check without leases losing committed chunks" {
@@ -807,4 +922,397 @@ test "byte budget never overcommits, and chunk sizes are fitted to it" {
     assert sanguine.s3.ChunkFootprint { data_shards: 2u64, parity_shards: 2u64 }.bytes(4u64 * mib) == 12u64 * mib + 4u64
     assert sanguine.s3.ChunkFootprint { frame_overhead: 100u64 }.bytes(4u64 * mib) == 8u64 * mib + 100u64
     assert sanguine.s3.ChunkFootprint { frame_overhead: 100u64, framed_in_place: true }.bytes(4u64 * mib) == 4u64 * mib + 100u64
+}
+
+// ---- multi-group GC (remote fallback + partial-shard fence advance) --------------------------------
+
+priv const MULTI_GROUP_COUNT: u64 = 2u64
+
+@derive(Copy, Eq, Show)
+priv struct MultiGroupRules {
+    // Pass-2 linearizable remote fallback when a follower's local MetaKv replica is fail-closed.
+    remote_fallback: bool = true,
+    // Advance fences for healthy shards even when another shard has no snapshot this cycle.
+    partial_shard_advance: bool = true,
+    // Require linearizable coverage across every shard group before sweeping any local blob.
+    require_all_groups: bool = true,
+}
+
+@derive(Copy, Eq, Show)
+priv struct MultiGroupStats {
+    committed: u64 = 0u64,
+    refused: u64 = 0u64,
+    swept: u64 = 0u64,
+    restarts: u64 = 0u64,
+    remote_fallbacks: u64 = 0u64,
+    partial_advances: u64 = 0u64,
+    orphan_gc_samples: u64 = 0u64,
+    gate_closed_cycles: u64 = 0u64,
+}
+
+priv struct MultiGroupNode {
+    states: Vec<sanguine.s3.State>,
+    applied: Vec<u64>,
+    meta_fail_closed_until_ns: Vec<u64>,
+    disk: Map<str, u64>,
+    leases: sanguine.s3.BlobLeases,
+    gate: sanguine.s3.GcReadiness,
+    gc: sanguine.s3.BlobGcTracker,
+}
+
+priv struct MultiGroupPendingUpload {
+    group_id: u64,
+    key: str,
+    digest: str,
+    granted_gc_fence: u64,
+    commit_at_ns: u64,
+    abandoned: bool,
+}
+
+priv struct MultiGroupWorld {
+    rules: MultiGroupRules,
+    rng: u64,
+    now_ns: u64,
+    nodes: Vec<MultiGroupNode>,
+    logs: Vec<Vec<sanguine.s3.Command>>,
+    committed: Vec<sanguine.s3.State>,
+    unavailable_until_ns: Vec<u64>,
+    stats: MultiGroupStats,
+    violation: Option<str>,
+}
+
+priv fn MultiGroupWorld.roll(mut w: MultiGroupWorld, below: u64) -> u64 {
+    xorshift64_next(mut w.rng) % below
+}
+
+priv fn multi_group_new_world(seed: u64, rules: MultiGroupRules) -> MultiGroupWorld {
+    let nodes: Vec<MultiGroupNode> = []
+    for _ in 0u64..UP_NODES {
+        nodes.push(MultiGroupNode {
+            states: [sanguine.s3.State.new(), sanguine.s3.State.new()],
+            applied: [0u64, 0u64],
+            meta_fail_closed_until_ns: [0u64, 0u64],
+            disk: Map.new(),
+            leases: sanguine.s3.BlobLeases.new(),
+            gate: sanguine.s3.GcReadiness.new(),
+            gc: sanguine.s3.BlobGcTracker.new(sanguine.s3.GcConfig { grace_ns: UP_GRACE_NS }),
+        })
+    }
+    let w: MultiGroupWorld = MultiGroupWorld {
+        rules,
+        rng: seed * 2u64 + 1u64,
+        now_ns: 10_000_000_000u64,
+        nodes: move nodes,
+        logs: [[], []],
+        committed: [sanguine.s3.State.new(), sanguine.s3.State.new()],
+        unavailable_until_ns: [0u64, 0u64],
+        stats: MultiGroupStats {},
+        violation: .None,
+    }
+    for group_id in 0u64..MULTI_GROUP_COUNT {
+        let _ = w.commit_on(group_id, .CreateBucket { bucket: "uploads", owner: "o" })
+    }
+    w
+}
+
+priv fn MultiGroupWorld.commit_on(
+    mut w: MultiGroupWorld,
+    group_id: u64,
+    move command: sanguine.s3.Command,
+) -> Result<sanguine.s3.ApplyResult, sanguine.protocol.Error> {
+    let res: Result<sanguine.s3.ApplyResult, sanguine.protocol.Error> = w.committed[group_id].apply(command.clone())
+    if res is .Ok(.Put { .. }) {
+        if command is .PutObjectChunked { chunks, key, .. } {
+            for c in chunks {
+                for i in 0u64..UP_NODES {
+                    if !w.nodes[i].disk.contains(c.digest) && w.violation.is_none() {
+                        w.violation = .Some("node $i had collected ${c.digest} before group $group_id $key committed")
+                    }
+                }
+            }
+        }
+    }
+    w.logs[group_id].push(move command)
+    res
+}
+
+priv fn MultiGroupWorld.apply_on(mut w: MultiGroupWorld, i: u64, group_id: u64) {
+    while w.nodes[i].applied[group_id] < w.logs[group_id].len() {
+        let entry: sanguine.s3.Command = w.logs[group_id][w.nodes[i].applied[group_id]].clone()
+        let _ = w.nodes[i].states[group_id].apply(move entry)
+        w.nodes[i].applied[group_id] += 1u64
+    }
+}
+
+priv fn MultiGroupWorld.all_committed_live(w: MultiGroupWorld) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for group_id in 0u64..MULTI_GROUP_COUNT {
+        for d in w.committed[group_id].referenced_blob_digests().items_view() {
+            let _ = out.insert(d.clone())
+        }
+    }
+    out
+}
+
+priv fn MultiGroupWorld.gc_cycle(mut w: MultiGroupWorld, i: u64) {
+    let now_ns: u64 = w.now_ns
+    let all_covered: bool = true
+    let fences: Map<u64, u64> = Map.new()
+    let live: Set<str> = Set.new()
+
+    for group_id in 0u64..MULTI_GROUP_COUNT {
+        let group_up: bool = w.unavailable_until_ns[group_id] <= now_ns
+        let local_ok: bool = w.nodes[i].meta_fail_closed_until_ns[group_id] <= now_ns
+            && w.nodes[i].applied[group_id] == w.logs[group_id].len()
+        if local_ok && group_up {
+            fences.insert(group_id, w.nodes[i].states[group_id].gc_fence)
+            for d in w.nodes[i].states[group_id].referenced_blob_digests().items_view() {
+                let _ = live.insert(d.clone())
+            }
+        } else if w.rules.remote_fallback && group_up && i != group_id {
+            // Pass-2 linearizable remote ReadIndex against the shard's leader (`group_id`).
+            fences.insert(group_id, w.committed[group_id].gc_fence)
+            for d in w.committed[group_id].referenced_blob_digests().items_view() {
+                let _ = live.insert(d.clone())
+            }
+            w.stats.remote_fallbacks += 1u64
+        } else {
+            all_covered = false
+        }
+    }
+
+    let observed_groups: Vec<u64> = []
+    for group_id in fences.keys_view() {
+        let fence: u64 = fences.lookup(group_id) ?? 0u64
+        w.nodes[i].gate.observe(group_id, fence, now_ns)
+        if w.nodes[i].gate.needs_base(group_id) {
+            w.nodes[i].gate.set_base(group_id, fence)
+        }
+        observed_groups.push(group_id)
+    }
+
+    let true_live: Set<str> = w.all_committed_live()
+    for d in w.nodes[i].disk.keys_view() {
+        if !true_live.contains(d) {
+            w.stats.orphan_gc_samples += 1u64
+        }
+    }
+    if !w.nodes[i].gate.is_open([0u64, 1u64]) {
+        w.stats.gate_closed_cycles += 1u64
+    }
+
+    if !all_covered && w.rules.require_all_groups {
+        if w.rules.partial_shard_advance && !observed_groups.is_empty() {
+            let waiting_partial: bool = (!w.nodes[i].disk.is_empty() && !w.nodes[i].gate.is_open(observed_groups))
+                || w.nodes[i].leases.len() > 0u64
+            if waiting_partial {
+                for group_id in observed_groups {
+                    if w.nodes[i].gate.due_advance(group_id, now_ns, UP_GRACE_NS) is .Some(expected) {
+                        let _ = w.commit_on(group_id, .AdvanceGcFence { expected })
+                        w.nodes[i].gate.observe(group_id, w.committed[group_id].gc_fence, now_ns)
+                        w.stats.partial_advances += 1u64
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    let recent: Set<str> = Set.new()
+    let disk: Vec<str> = []
+    let orphans: bool = false
+    for d in w.nodes[i].disk.keys_view() {
+        disk.push(d.clone())
+        if !live.contains(d) { orphans = true }
+        if now_ns - (w.nodes[i].disk.lookup(d) ?? 0u64) < UP_GRACE_NS { let _ = recent.insert(d.clone()) }
+    }
+    for d in w.nodes[i].leases.settle(fences) { let _ = recent.insert(d.clone()) }
+
+    let open: bool = !observed_groups.is_empty() && w.nodes[i].gate.is_open(observed_groups)
+    let to_sweep: Vec<str> = w.nodes[i].gc.plan_sweep(1u64, now_ns, disk, live, Set.new(), recent)
+    if open {
+        for d in to_sweep {
+            if true_live.contains(d) && w.violation.is_none() {
+                w.violation = .Some("node $i collected $d, which a committed object references")
+            }
+            let _ = w.nodes[i].disk.remove(d)
+            w.nodes[i].gc.record_swept(d)
+            w.stats.swept += 1u64
+        }
+    }
+
+    let waiting: bool = w.nodes[i].leases.len() > 0u64 || (orphans && !open)
+    if waiting {
+        for group_id in observed_groups {
+            if w.nodes[i].gate.due_advance(group_id, now_ns, UP_GRACE_NS) is .Some(expected) {
+                let _ = w.commit_on(group_id, .AdvanceGcFence { expected })
+                w.nodes[i].gate.observe(group_id, w.committed[group_id].gc_fence, now_ns)
+            }
+        }
+    }
+}
+
+priv fn multi_group_run(seed: u64, rules: MultiGroupRules) -> MultiGroupWorld {
+    let w: MultiGroupWorld = multi_group_new_world(seed, rules)
+    let pending: Vec<MultiGroupPendingUpload> = []
+    let started: u64 = 0u64
+    let total_uploads: u64 = 16u64
+
+    for tick in 0u64..8_000u64 {
+        w.now_ns += UP_TICK_NS
+        // Inject follower local DiskMetaStore fail-closed faults, single-shard outages, and restarts.
+        for i in 0u64..UP_NODES {
+            for group_id in 0u64..MULTI_GROUP_COUNT {
+                if i != group_id && w.roll(120u64) == 0u64 {
+                    w.nodes[i].meta_fail_closed_until_ns[group_id] = w.now_ns + (20u64 + w.roll(80u64)) * UP_TICK_NS
+                }
+            }
+            if w.roll(350u64) == 0u64 {
+                w.nodes[i].leases = sanguine.s3.BlobLeases.new()
+                w.nodes[i].gate = sanguine.s3.GcReadiness.new()
+                w.nodes[i].gc = sanguine.s3.BlobGcTracker.new(sanguine.s3.GcConfig { grace_ns: UP_GRACE_NS })
+                w.stats.restarts += 1u64
+            }
+        }
+        if w.roll(200u64) == 0u64 {
+            let down_group: u64 = w.roll(MULTI_GROUP_COUNT)
+            let other_group: u64 = 1u64 - down_group
+            if w.unavailable_until_ns[other_group] <= w.now_ns {
+                w.unavailable_until_ns[down_group] = w.now_ns + (40u64 + w.roll(100u64)) * UP_TICK_NS
+            }
+        }
+
+        for i in 0u64..UP_NODES {
+            for group_id in 0u64..MULTI_GROUP_COUNT {
+                if w.unavailable_until_ns[group_id] <= w.now_ns && w.nodes[i].meta_fail_closed_until_ns[group_id] <= w.now_ns {
+                    w.apply_on(i, group_id)
+                }
+            }
+            if tick % 10u64 == i { w.gc_cycle(i) }
+        }
+
+        if started < total_uploads && tick % 30u64 == 0u64 {
+            let group_id: u64 = w.roll(MULTI_GROUP_COUNT)
+            let key: str = "mg-$seed-$started"
+            let digest: str = sanguine.checksum.sha256_hex(std.bytes.of_str(key).view_of())
+            let fence: u64 = w.committed[group_id].gc_fence
+            for i in 0u64..UP_NODES {
+                w.nodes[i].disk.insert(digest.clone(), w.now_ns)
+                w.nodes[i].leases.grant(digest, sanguine.s3.BlobLease { group_id, fence })
+            }
+            let abandoned: bool = w.roll(3u64) == 0u64
+            let delay_ns: u64 = (5u64 + w.roll(160u64)) * UP_TICK_NS
+            pending.push(MultiGroupPendingUpload {
+                group_id,
+                key: move key,
+                digest: move digest,
+                granted_gc_fence: fence,
+                commit_at_ns: w.now_ns + delay_ns,
+                abandoned,
+            })
+            started += 1u64
+        }
+
+        let kept: Vec<MultiGroupPendingUpload> = []
+        for up in std.mem.replace<Vec<MultiGroupPendingUpload>>(mut pending, []) {
+            if w.now_ns < up.commit_at_ns {
+                kept.push(up.clone())
+                continue
+            }
+            if up.abandoned {
+                w.stats.refused += 1u64
+                continue
+            }
+            let res: Result<sanguine.s3.ApplyResult, sanguine.protocol.Error> = w.commit_on(up.group_id, .PutObjectChunked {
+                bucket: "uploads",
+                key: up.key.clone(),
+                chunks: [sanguine.s3.ChunkRef { digest: up.digest.clone(), size: 1u64, ec: .None }],
+                size: 1u64,
+                etag: "e",
+                content_type: "t",
+                granted_gc_fence: .Some(up.granted_gc_fence),
+            })
+            if res.is_ok() {
+                w.stats.committed += 1u64
+            } else {
+                w.stats.refused += 1u64
+            }
+        }
+        pending = move kept
+        if w.violation.is_some() || (started == total_uploads && pending.is_empty() && tick > 1_200u64) {
+            break
+        }
+    }
+    if w.violation.is_some() {
+        return w
+    }
+    // Quiet recovery: clear faults and ensure every orphan across both groups is collected.
+    w.unavailable_until_ns[0u64] = 0u64
+    w.unavailable_until_ns[1u64] = 0u64
+    for i in 0u64..UP_NODES {
+        w.nodes[i].meta_fail_closed_until_ns[0u64] = 0u64
+        w.nodes[i].meta_fail_closed_until_ns[1u64] = 0u64
+    }
+    for tick in 0u64..1_000u64 {
+        w.now_ns += UP_TICK_NS
+        for i in 0u64..UP_NODES {
+            for group_id in 0u64..MULTI_GROUP_COUNT {
+                w.apply_on(i, group_id)
+            }
+            if tick % 10u64 == i { w.gc_cycle(i) }
+        }
+    }
+    let live: Set<str> = w.all_committed_live()
+    for i in 0u64..UP_NODES {
+        for d in w.nodes[i].disk.keys_view() {
+            if !live.contains(d) && w.violation.is_none() {
+                w.violation = .Some("node $i never collected multi-group orphan $d")
+            }
+        }
+    }
+    w
+}
+
+priv fn multi_group_campaign(first: u64, seeds: u64, rules: MultiGroupRules) -> (Option<str>, MultiGroupStats) {
+    let sum: MultiGroupStats = MultiGroupStats {}
+    for seed in first..first + seeds {
+        let w: MultiGroupWorld = multi_group_run(seed, rules)
+        if w.violation is .Some(why) {
+            return (.Some("seed $seed: $why"), sum)
+        }
+        sum.committed += w.stats.committed
+        sum.refused += w.stats.refused
+        sum.swept += w.stats.swept
+        sum.restarts += w.stats.restarts
+        sum.remote_fallbacks += w.stats.remote_fallbacks
+        sum.partial_advances += w.stats.partial_advances
+        sum.orphan_gc_samples += w.stats.orphan_gc_samples
+        sum.gate_closed_cycles += w.stats.gate_closed_cycles
+    }
+    (.None, sum)
+}
+
+test "DST: multi-group GC with remote fallback and partial-shard advance preserves committed blobs and reclaims orphans" {
+    let (violation, st) = multi_group_campaign(1u64, 120u64, MultiGroupRules {})
+    if violation is .Some(why) { dbg(why.clone()) }
+    assert violation == .None
+    assert st.committed > 400u64
+    assert st.swept > 400u64
+    assert st.restarts > 40u64
+    assert st.remote_fallbacks > 200u64
+    assert st.partial_advances > 10u64
+
+    // Safety mutant: sweeping without full multi-group coverage deletes live blobs from the missing shard!
+    let (unsafe_violation, _) = multi_group_campaign(1u64, 120u64, MultiGroupRules { require_all_groups: false })
+    assert (unsafe_violation ?? "").contains("collected")
+
+    // Liveness mutant: disabling Pass-2 remote fallback stalls reclamation under local fail-closed faults.
+    let (safe_no_fb, no_fb) = multi_group_campaign(1u64, 120u64, MultiGroupRules { remote_fallback: false })
+    assert safe_no_fb == .None
+    assert no_fb.orphan_gc_samples > st.orphan_gc_samples
+
+    // Liveness mutant: disabling partial-shard fence advance keeps restart gates closed longer during single-shard outages.
+    let (safe_no_part, no_part) = multi_group_campaign(1u64, 120u64, MultiGroupRules { partial_shard_advance: false })
+    assert safe_no_part == .None
+    assert no_part.gate_closed_cycles > st.gate_closed_cycles
 }

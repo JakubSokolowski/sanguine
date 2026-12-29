@@ -59,7 +59,7 @@ RUN blood pkg fetch \
 
 FROM builder AS build-off
 
-RUN BLOOD_CPU=generic blood build sanguine.server.main -o /out/sanguine
+RUN BLOOD_CPU=generic blood build --symbols sanguine.server.main -o /out/sanguine
 
 FROM builder AS build-sancov
 
@@ -89,7 +89,7 @@ RUN clang-18 -O2 -fPIC -c /opt/savescum-cov/libsavescum_cov.c -o /opt/savescum-c
         'fi' \
         > /opt/savescum-cov/blood-sancov-cc \
     && chmod +x /opt/savescum-cov/blood-sancov-cc \
-    && BLOOD_CC=/opt/savescum-cov/blood-sancov-cc BLOOD_CPU=generic blood build sanguine.server.main -o /out/sanguine
+    && BLOOD_CC=/opt/savescum-cov/blood-sancov-cc BLOOD_CPU=generic blood build --symbols sanguine.server.main -o /out/sanguine
 
 FROM build-${SAVESCUM_COV_MODE} AS built
 

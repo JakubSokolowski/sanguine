@@ -37,12 +37,16 @@ pub fn EncodedPackFrame.payload_len(f: EncodedPackFrame) -> u64 {
     f.payload_len
 }
 
-pub struct PackBatchOp {
-    pub is_delete: bool,
-    pub digest: str,
-    pub data: Vec<u8>,
-    pub encoded_frame: Option<EncodedPackFrame> = .None,
-    pub force_overwrite: bool = false,
+@derive(Copy, Eq, Show)
+pub enum PutMode {
+    Deduplicate,
+    ReplaceCorrupt,
+}
+
+pub enum PackBatchOp {
+    PutRaw { digest: str, data: Vec<u8>, mode: PutMode },
+    PutFrame { frame: EncodedPackFrame, mode: PutMode },
+    Delete { digest: str },
 }
 
 priv linear struct PackReaderEntry {
@@ -59,18 +63,170 @@ pub linear struct PackIndex {
     readers: Vec<PackReaderEntry>,
 }
 
+pub linear enum SegmentCursor {
+    Open { id: u64, offset: u64, fd: std.os.Fd },
+    NeedsRotation { last_id: u64 },
+    Offline,
+}
+
+pub fn SegmentCursor.close(move c: SegmentCursor) needs { std.sys.Fs } {
+    match move c {
+        .Open { id: _, offset: _, fd } => std.sys.Fs.close_quiet(move fd),
+        .NeedsRotation { last_id: _ } => (),
+        .Offline => (),
+    }
+}
+
+pub enum SyncDebt {
+    Stable,
+    OrderedPending(Set<u64>),
+    Faulted { failed_segment: u64, pending: Set<u64> },
+}
+
+pub fn SyncDebt.is_stable(d: SyncDebt) -> bool {
+    d is .Stable
+}
+
+pub fn SyncDebt.is_faulted(d: SyncDebt) -> bool {
+    d is .Faulted { .. }
+}
+
+priv fn SyncDebt.mark_ordered(move d: SyncDebt, segment_id: u64) -> SyncDebt {
+    match move d {
+        .Stable => {
+            let s: Set<u64> = Set.new()
+            let _ = s.insert(segment_id)
+            .OrderedPending(move s)
+        },
+        .OrderedPending(s) => {
+            let _ = s.insert(segment_id)
+            .OrderedPending(move s)
+        },
+        .Faulted { failed_segment, pending } => {
+            let _ = pending.insert(segment_id)
+            .Faulted { failed_segment, pending: move pending }
+        },
+    }
+}
+
+priv fn SyncDebt.clear_segment(move d: SyncDebt, segment_id: u64) -> SyncDebt {
+    match move d {
+        .Stable => .Stable,
+        .OrderedPending(s) => {
+            let _ = s.remove(segment_id)
+            if s.len() == 0u64 { .Stable } else { .OrderedPending(move s) }
+        },
+        .Faulted { failed_segment, pending } => {
+            let _ = pending.remove(segment_id)
+            .Faulted { failed_segment, pending: move pending }
+        },
+    }
+}
+
+priv fn SyncDebt.mark_faulted(move d: SyncDebt, failed_segment: u64) -> SyncDebt {
+    match move d {
+        .Stable => .Faulted { failed_segment, pending: Set.new() },
+        .OrderedPending(s) => .Faulted { failed_segment, pending: move s },
+        .Faulted { failed_segment: prev_failed, pending } => {
+            .Faulted { failed_segment: prev_failed, pending: move pending }
+        },
+    }
+}
+
+// Sealed permit proving a closed segment is strictly above `sealed_up_to`, the previous active
+// segment was open (no skipped write fault), and `SyncDebt` is completely `Stable`.
+@derive(Copy)
+pub struct SealPermit {
+    priv segment_id: u64,
+}
+
+pub fn SealPermit.try_issue(
+    prev_segment_id: u64,
+    sealed_up_to: u64,
+    sync_debt: SyncDebt,
+    was_open: bool,
+) -> Option<SealPermit> {
+    if was_open && prev_segment_id > sealed_up_to && sync_debt.is_stable() {
+        .Some(SealPermit { segment_id: prev_segment_id })
+    } else {
+        .None
+    }
+}
+
+// Sealed permit proving a closed pack segment is not active, not quarantined, and has zero live entries.
+@derive(Copy)
+pub struct ReclaimableSegment {
+    priv segment_id: u64,
+}
+
+pub fn ReclaimableSegment.try_issue(
+    segment_id: u64,
+    active_id: Option<u64>,
+    quarantined: Set<u64>,
+    live_count: u64,
+) -> Option<ReclaimableSegment> {
+    if active_id != .Some(segment_id) && !quarantined.contains(segment_id) && live_count == 0u64 {
+        .Some(ReclaimableSegment { segment_id })
+    } else {
+        .None
+    }
+}
+
+priv fn apply_seal_permit(packs_dir: str, permit: SealPermit) -> Option<u64> needs { std.sys.Fs } {
+    if write_pack_sealed_up_to(packs_dir, permit.segment_id) {
+        .Some(permit.segment_id)
+    } else {
+        .None
+    }
+}
+
+priv fn reclaim_segment(packs_dir: str, segment: ReclaimableSegment) -> bool needs { std.sys.Fs } {
+    let path: str = pack_segment_path(packs_dir, segment.segment_id)
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 pub linear struct PackWriterState {
     pub packs_dir: str,
-    pub active_segment_id: u64,
-    pub active_offset: u64,
     pub max_segment_bytes: u64,
-    active_fd: Option<std.os.Fd>,
+    cursor: SegmentCursor,
     sealed_up_to: u64,
-    dirty_sync_seen: bool,
-    // Segments written via `SyncMode.Ordered` (WAL-journaled small-object materialization) that
-    // have not yet received a `SyncMode.Stable` barrier. Includes rotated segments whose write
-    // FDs were closed so `sync_all_ordered_segments` always flushes every segment before WAL compaction.
-    ordered_unsynced_segments: Set<u64>,
+    sync_debt: SyncDebt,
+}
+
+pub fn PackWriterState.active_segment_id(w: PackWriterState) -> u64 {
+    match w.cursor {
+        .Open { id, .. } => id,
+        .NeedsRotation { last_id } => last_id,
+        .Offline => 0u64,
+    }
+}
+
+pub fn PackWriterState.active_offset(w: PackWriterState) -> u64 {
+    match w.cursor {
+        .Open { offset, .. } => offset,
+        .NeedsRotation { .. } => w.max_segment_bytes,
+        .Offline => 0u64,
+    }
+}
+
+pub fn PackWriterState.is_sync_faulted(w: PackWriterState) -> bool {
+    w.sync_debt.is_faulted()
+}
+
+pub fn PackWriterState.has_pending_ordered_segment(w: PackWriterState, segment_id: u64) -> bool {
+    match w.sync_debt {
+        .Stable => false,
+        .OrderedPending(s) => s.contains(segment_id),
+        .Faulted { pending, .. } => pending.contains(segment_id),
+    }
+}
+
+pub fn PackWriterState.pending_ordered_count(w: PackWriterState) -> u64 {
+    match w.sync_debt {
+        .Stable => 0u64,
+        .OrderedPending(s) => s.len(),
+        .Faulted { pending, .. } => pending.len(),
+    }
 }
 
 priv fn pack_dir_path(blobs_dir: str) -> str {
@@ -242,10 +398,10 @@ priv fn inc_segment_live(
 }
 
 @derive(Copy, Eq, Show)
-priv enum PackReplayStatus {
-    Clean,
-    TornTail,
-    CorruptFrame,
+priv enum PackReplay {
+    Clean { valid_end: u64 },
+    TornTail { valid_end: u64 },
+    CorruptFrame { valid_end: u64 },
 }
 
 priv fn replay_pack_segment(
@@ -255,40 +411,38 @@ priv fn replay_pack_segment(
     mut entries: Map<str, PackLocation>,
     mut segment_live: Map<u64, u64>,
     mut segment_live_bytes: Map<u64, u64>,
-) -> (PackReplayStatus, u64) {
+) -> PackReplay {
     if raw.len() < sanguine.store.SEGMENT_HEADER_LEN {
-        let st: PackReplayStatus = if is_active_segment { .TornTail } else { .Clean }
-        return (st, 0u64)
+        return if is_active_segment { .TornTail { valid_end: 0u64 } } else { .Clean { valid_end: 0u64 } }
     }
     if !sanguine.store.validate_segment_header(raw, MAGIC_PACK_HEADER, expected_segment_id) {
-        let st: PackReplayStatus = if is_active_segment { .TornTail } else { .Clean }
-        return (st, 0u64)
+        return if is_active_segment { .TornTail { valid_end: 0u64 } } else { .Clean { valid_end: 0u64 } }
     }
 
     let pos: u64 = sanguine.store.SEGMENT_HEADER_LEN
     while pos < raw.len() {
         if pos + PACK_REC_OVERHEAD > raw.len() {
-            return (if is_active_segment { .TornTail } else { .CorruptFrame }, pos)
+            return if is_active_segment { .TornTail { valid_end: pos } } else { .CorruptFrame { valid_end: pos } }
         }
         let rec_magic: u32 = std.bytes.load_u32_le(raw, pos)
         if rec_magic != MAGIC_PACK_REC {
-            return (if is_active_segment { .TornTail } else { .CorruptFrame }, pos)
+            return if is_active_segment { .TornTail { valid_end: pos } } else { .CorruptFrame { valid_end: pos } }
         }
         let kind: u8 = raw[pos + 4u64]
         let dlen: u64 = std.bytes.load_u32_le(raw, pos + 5u64).to_u64()
         let is_put_crc: bool = kind == PACK_RECORD_PUT_CRC32C_64K
         let is_del: bool = kind == PACK_REC_DEL_XXH
         if !is_put_crc && !is_del {
-            return (.CorruptFrame, pos)
+            return .CorruptFrame { valid_end: pos }
         }
         if dlen > PACK_MAX_BLOB_BYTES || (is_del && dlen != 0u64) {
-            return (.CorruptFrame, pos)
+            return .CorruptFrame { valid_end: pos }
         }
         let crc_tbl_bytes: u64 = if is_put_crc { pack_block_count(dlen) * 4u64 } else { 0u64 }
         let body_end: u64 = pos + PACK_RECORD_HEADER_LEN + dlen + crc_tbl_bytes
         let rec_end: u64 = body_end + 8u64
         if rec_end > raw.len() {
-            return (if is_active_segment { .TornTail } else { .CorruptFrame }, pos)
+            return if is_active_segment { .TornTail { valid_end: pos } } else { .CorruptFrame { valid_end: pos } }
         }
 
         // Distinguish mid-segment bit-rot from a trailing crash-torn record at EOF:
@@ -304,7 +458,7 @@ priv fn replay_pack_segment(
                 pos = rec_end
                 continue
             }
-            return (if is_active_segment { .TornTail } else { .Clean }, pos)
+            return if is_active_segment { .TornTail { valid_end: pos } } else { .Clean { valid_end: pos } }
         }
         let dig_opt: Option<str> = try {
             .Some(std.text.from_utf8_slice(raw[pos + 9u64..pos + PACK_RECORD_HEADER_LEN])?)
@@ -316,14 +470,14 @@ priv fn replay_pack_segment(
                 pos = rec_end
                 continue
             }
-            return (if is_active_segment { .TornTail } else { .Clean }, pos)
+            return if is_active_segment { .TornTail { valid_end: pos } } else { .Clean { valid_end: pos } }
         }
         if !sanguine.checksum.is_valid_digest(digest) {
             if has_next_rec {
                 pos = rec_end
                 continue
             }
-            return (if is_active_segment { .TornTail } else { .Clean }, pos)
+            return if is_active_segment { .TornTail { valid_end: pos } } else { .Clean { valid_end: pos } }
         }
 
         if is_put_crc {
@@ -334,7 +488,7 @@ priv fn replay_pack_segment(
                     pos = rec_end
                     continue
                 }
-                return (if is_active_segment { .TornTail } else { .Clean }, pos)
+                return if is_active_segment { .TornTail { valid_end: pos } } else { .Clean { valid_end: pos } }
             }
             if entries.lookup(digest) is .Some(prev_location) {
                 dec_segment_live(mut segment_live, mut segment_live_bytes, prev_location)
@@ -353,7 +507,7 @@ priv fn replay_pack_segment(
         }
         pos = rec_end
     }
-    (.Clean, pos)
+    .Clean { valid_end: pos }
 }
 
 priv fn close_shared_fd(move shared_fd: std.sync.Shared<std.os.Fd>) needs { std.sys.Fs } {
@@ -378,17 +532,12 @@ pub fn PackIndex.close(move index: PackIndex) needs { std.sys.Fs } {
 pub fn PackWriterState.close(move w: PackWriterState) needs { std.sys.Fs } {
     let PackWriterState {
         packs_dir: _,
-        active_segment_id: _,
-        active_offset: _,
         max_segment_bytes: _,
-        active_fd,
+        cursor,
         sealed_up_to: _,
-        dirty_sync_seen: _,
-        ordered_unsynced_segments: _,
+        sync_debt: _,
     } = move w
-    if move active_fd is .Some(fd) {
-        std.sys.Fs.close_quiet(move fd)
-    }
+    cursor.close()
 }
 
 priv fn PackIndex.set_reader(mut index: PackIndex, segment_id: u64, move fd_opt: Option<std.os.Fd>) needs { std.sys.Fs } {
@@ -626,18 +775,22 @@ priv fn PackIndex.publish_segment(
 
 // Rotates to a fresh active segment. Readers keep the index lock available for the whole header
 // `F_FULLFSYNC`; the lock is held only to publish the ready handles. On failure the index is
-// untouched and the writer keeps its position in the old segment.
+// untouched and the cursor transitions to `NeedsRotation` so the next write retries rotation.
 priv fn PackWriterState.rotate_segment(
     mut w: PackWriterState,
     index_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
 ) needs { std.sys.Fs } fails { sanguine.store.Error } {
-    let prev_seg_id: u64 = w.active_segment_id
-    let can_seal_prev: bool = !w.dirty_sync_seen
-        && w.active_fd.is_some()
-        && prev_seg_id > w.sealed_up_to
-        && w.ordered_unsynced_segments.is_empty()
+    let old_cursor: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .Offline)
+    let (prev_seg_id, was_open): (u64, bool) = match move old_cursor {
+        .Open { id, offset: _, fd } => {
+            std.sys.Fs.close_quiet(move fd)
+            (id, true)
+        },
+        .NeedsRotation { last_id } => (last_id, false),
+        .Offline => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() }),
+    }
+    let seal_permit: Option<SealPermit> = SealPermit.try_issue(prev_seg_id, w.sealed_up_to, w.sync_debt, was_open)
     let next_seg: u64 = prev_seg_id + 1u64
-    sanguine.store.replace_opt_fd(mut w.active_fd, .None)
     let prepared: Result<PreparedPackSegment, sanguine.store.Error> = try {
         .Ok(prepare_pack_segment(w.packs_dir, next_seg)?)
     } catch {
@@ -648,14 +801,22 @@ priv fn PackWriterState.rotate_segment(
             let (new_fd, new_off) = std.sync.Shared.with_mutex<PackIndex, (std.os.Fd, u64)>(index_shared, { mut index =>
                 index.publish_segment(move segment)
             })
-            w.active_segment_id = next_seg
-            w.active_offset = new_off
-            sanguine.store.replace_opt_fd(mut w.active_fd, .Some(move new_fd))
-            if can_seal_prev && write_pack_sealed_up_to(w.packs_dir, prev_seg_id) {
-                w.sealed_up_to = prev_seg_id
+            let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(
+                mut w.cursor,
+                .Open { id: next_seg, offset: new_off, fd: move new_fd },
+            )
+            prev_c.close()
+            if seal_permit is .Some(permit) {
+                if apply_seal_permit(w.packs_dir, permit) is .Some(new_sealed) {
+                    w.sealed_up_to = new_sealed
+                }
             }
         },
-        .Err(err) => fail err,
+        .Err(err) => {
+            let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .NeedsRotation { last_id: prev_seg_id })
+            prev_c.close()
+            fail err
+        },
     }
 }
 
@@ -671,7 +832,7 @@ priv fn confirm_pack_segment_read(
     let prev_raw: Option<Vec<u8>> = .None
     let last_raw: Vec<u8> = []
     let last_header_ok: bool = false
-    let last_status: PackReplayStatus = .Clean
+    let last_replay: PackReplay = .Clean { valid_end: 0u64 }
     let confirmed_identical: bool = false
 
     for _attempt in 0u8..4u8 {
@@ -685,7 +846,7 @@ priv fn confirm_pack_segment_read(
         let tmp_entries: Map<str, PackLocation> = Map.new()
         let tmp_live: Map<u64, u64> = Map.new()
         let tmp_live_bytes: Map<u64, u64> = Map.new()
-        let (status, _valid_end) = replay_pack_segment(
+        let replay: PackReplay = replay_pack_segment(
             raw.view_of(),
             sid,
             is_active_segment,
@@ -693,7 +854,7 @@ priv fn confirm_pack_segment_read(
             mut tmp_live,
             mut tmp_live_bytes,
         )
-        if header_ok && status == .Clean {
+        if header_ok && (replay is .Clean { .. }) {
             return (move raw, true, false)
         }
         if policy != .BootConfirmed {
@@ -707,7 +868,7 @@ priv fn confirm_pack_segment_read(
         prev_raw = .Some(raw.clone())
         last_raw = move raw
         last_header_ok = header_ok
-        last_status = status
+        last_replay = replay
         if confirmed_identical {
             break
         }
@@ -716,10 +877,10 @@ priv fn confirm_pack_segment_read(
     // Unsupported or corrupt record framing (unknown record kind, impossible length, or closed-
     // segment truncation) MUST ALWAYS fail closed — never truncate an active segment and never
     // stop-and-reclaim a closed segment!
-    if policy != .BootConfirmed || !confirmed_identical || last_status == .CorruptFrame {
+    if policy != .BootConfirmed || !confirmed_identical || (last_replay is .CorruptFrame { .. }) {
         fail .CorruptLog
     }
-    (move last_raw, last_header_ok, last_status == .TornTail)
+    (move last_raw, last_header_ok, last_replay is .TornTail { .. })
 }
 
 pub fn open_pack_store(
@@ -792,7 +953,7 @@ pub fn open_pack_store(
             active_offset = raw.len()
             continue
         }
-        let (replay_status, valid_end) = replay_pack_segment(
+        let replay: PackReplay = replay_pack_segment(
             raw.view_of(),
             sid,
             is_active_segment,
@@ -800,10 +961,11 @@ pub fn open_pack_store(
             mut index.segment_live,
             mut index.segment_live_bytes,
         )
-        if replay_status == .CorruptFrame {
-            fail .CorruptLog
+        let (had_torn, valid_end): (bool, u64) = match replay {
+            .Clean { valid_end } => (false, valid_end),
+            .TornTail { valid_end } => (true, valid_end),
+            .CorruptFrame { .. } => fail .CorruptLog,
         }
-        let had_torn: bool = replay_status == .TornTail
         if had_torn && is_active_segment {
             let (_, repaired_end): (bool, u64) =
                 sanguine.store.repair_torn_segment(path, raw.view_of(), valid_end, MAGIC_PACK_HEADER, sid, policy)?
@@ -837,16 +999,14 @@ pub fn open_pack_store(
     // Reclaim any closed segments that have zero live entries after replay (only under
     // `.BootConfirmed`, never under strict `.Never` opens, and never quarantined segments).
     if policy == .BootConfirmed {
+        let active_id_opt: Option<u64> = if active_segment_id > 0u64 { .Some(active_segment_id) } else { .None }
         for sid in surviving_segs {
-            if sid != active_segment_id
-                && !quarantined_segs.contains(sid)
-                && (index.segment_live.lookup(sid) ?? 0u64) == 0u64
-            {
+            let live_cnt: u64 = index.segment_live.lookup(sid) ?? 0u64
+            if ReclaimableSegment.try_issue(sid, active_id_opt, quarantined_segs, live_cnt) is .Some(recl) {
                 index.remove_reader(sid)
                 let _ = index.segment_total_bytes.remove(sid)
                 let _ = index.segment_live_bytes.remove(sid)
-                let path: str = pack_segment_path(packs_dir, sid)
-                let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+                let _ = reclaim_segment(packs_dir, recl)
             }
         }
     }
@@ -867,26 +1027,25 @@ pub fn open_pack_store(
         }
     }
 
-    if quarantined_segs.is_empty() && max_clean_closed_sid > sealed_up_to {
-        if write_pack_sealed_up_to(packs_dir, max_clean_closed_sid) {
-            sealed_up_to = max_clean_closed_sid
+    if quarantined_segs.is_empty() {
+        if SealPermit.try_issue(max_clean_closed_sid, sealed_up_to, .Stable, true) is .Some(permit) {
+            if apply_seal_permit(packs_dir, permit) is .Some(new_sealed) {
+                sealed_up_to = new_sealed
+            }
         }
     }
 
     let writer: PackWriterState = PackWriterState {
         packs_dir: move packs_dir,
-        active_segment_id,
-        active_offset,
         max_segment_bytes: eff_max,
-        active_fd: .Some(move active_fd),
+        cursor: .Open { id: active_segment_id, offset: active_offset, fd: move active_fd },
         sealed_up_to,
-        dirty_sync_seen: false,
-        ordered_unsynced_segments: Set.new(),
+        sync_debt: .Stable,
     }
     (move index, move writer)
 }
 
-// Creates a dormant (unopened) PackIndex + PackWriterState pair for a JBOD drive that is
+// Creates a dormant (offline) PackIndex + PackWriterState pair for a JBOD drive that is
 // offline at startup, so its PackWriter actor exists and can later execute `.Reopen`
 // cleanly if the drive comes online.
 pub fn open_offline_pack_store(
@@ -905,13 +1064,10 @@ pub fn open_offline_pack_store(
     }
     let writer: PackWriterState = PackWriterState {
         packs_dir,
-        active_segment_id: 0u64,
-        active_offset: eff_max,
         max_segment_bytes: eff_max,
-        active_fd: .None,
+        cursor: .Offline,
         sealed_up_to: 0u64,
-        dirty_sync_seen: false,
-        ordered_unsynced_segments: Set.new(),
+        sync_debt: .Stable,
     }
     (move index, move writer)
 }
@@ -927,7 +1083,8 @@ pub fn PackWriterState.reopen_from_disk(
     } catch {
         NotFound { .. } => return false,
     }
-    sanguine.store.replace_opt_fd(mut w.active_fd, .None)
+    let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .Offline)
+    prev_c.close()
     let reopen_res: Result<(PackIndex, PackWriterState), sanguine.store.Error> = try {
         // Live server reopen must never perform destructive segment truncation/quarantine
         // during a deterministic read-path bitrot window (`TruncationPolicy.Never`).
@@ -982,44 +1139,54 @@ pub fn PackWriterState.commit_batch_with_sync(
         let seen_put: Set<str> = Set.new()
         let seen_del: Set<str> = Set.new()
         for i in 0u64..ops.len() {
-            let op: PackBatchOp = ops[i]
-            if !sanguine.checksum.is_valid_digest(op.digest) {
-                continue
-            }
-            if op.is_delete {
-                if (index.entries.contains(op.digest) || seen_put.contains(op.digest)) && !seen_del.contains(op.digest) {
-                    let _ = seen_del.insert(op.digest.clone())
-                    plan.push((i, true))
-                    est_bytes += PACK_REC_OVERHEAD
-                }
-                results[i] = index.entries.contains(op.digest)
-            } else {
-                let p_len: u64 = match op.encoded_frame {
-                    .Some(f) => {
-                        if f.digest != op.digest || f.payload_len > PACK_MAX_BLOB_BYTES {
-                            continue
-                        }
-                        f.payload_len
-                    },
-                    .None => {
-                        if op.data.len() > PACK_MAX_BLOB_BYTES {
-                            continue
-                        }
-                        op.data.len()
-                    },
-                }
-                if !op.force_overwrite && index.entries.contains(op.digest) && !seen_del.contains(op.digest) {
-                    results[i] = true
-                    continue
-                }
-                if !op.force_overwrite && seen_put.contains(op.digest) && !seen_del.contains(op.digest) {
-                    results[i] = true
-                    continue
-                }
-                let _ = seen_put.insert(op.digest.clone())
-                let _ = seen_del.remove(op.digest)
-                plan.push((i, false))
-                est_bytes += pack_put_frame_bytes(p_len)
+            match ops[i] {
+                .Delete { digest } => {
+                    if !sanguine.checksum.is_valid_digest(digest) {
+                        continue
+                    }
+                    if (index.entries.contains(digest) || seen_put.contains(digest)) && !seen_del.contains(digest) {
+                        let _ = seen_del.insert(digest.clone())
+                        plan.push((i, true))
+                        est_bytes += PACK_REC_OVERHEAD
+                    }
+                    results[i] = index.entries.contains(digest)
+                },
+                .PutFrame { frame, mode } => {
+                    if !sanguine.checksum.is_valid_digest(frame.digest) || frame.payload_len > PACK_MAX_BLOB_BYTES {
+                        continue
+                    }
+                    let force_overwrite: bool = mode == .ReplaceCorrupt
+                    if !force_overwrite && index.entries.contains(frame.digest) && !seen_del.contains(frame.digest) {
+                        results[i] = true
+                        continue
+                    }
+                    if !force_overwrite && seen_put.contains(frame.digest) && !seen_del.contains(frame.digest) {
+                        results[i] = true
+                        continue
+                    }
+                    let _ = seen_put.insert(frame.digest.clone())
+                    let _ = seen_del.remove(frame.digest)
+                    plan.push((i, false))
+                    est_bytes += pack_put_frame_bytes(frame.payload_len)
+                },
+                .PutRaw { digest, data, mode } => {
+                    if !sanguine.checksum.is_valid_digest(digest) || data.len() > PACK_MAX_BLOB_BYTES {
+                        continue
+                    }
+                    let force_overwrite: bool = mode == .ReplaceCorrupt
+                    if !force_overwrite && index.entries.contains(digest) && !seen_del.contains(digest) {
+                        results[i] = true
+                        continue
+                    }
+                    if !force_overwrite && seen_put.contains(digest) && !seen_del.contains(digest) {
+                        results[i] = true
+                        continue
+                    }
+                    let _ = seen_put.insert(digest.clone())
+                    let _ = seen_del.remove(digest)
+                    plan.push((i, false))
+                    est_bytes += pack_put_frame_bytes(data.len())
+                },
             }
         }
     })
@@ -1035,128 +1202,142 @@ pub fn PackWriterState.commit_batch_with_sync(
     } else {
         false
     }
-    let had_force_overwrite: bool = for (op_idx, is_del) in plan {
-        if !is_del && ops[op_idx].force_overwrite {
-            break true
+    let had_force_overwrite: bool = for (op_idx, _) in plan {
+        match ops[op_idx] {
+            .PutRaw { mode: .ReplaceCorrupt, .. } => break true,
+            .PutFrame { mode: .ReplaceCorrupt, .. } => break true,
+            _ => (),
         }
     } else {
         false
     }
 
-    // Rotate active segment if this batch would exceed max_segment_bytes OR if any op requested
-    // `force_overwrite` (guarantees a truncated/damaged active segment cannot misalign
-    // `active_offset` with EOF when replacing a corrupt shard).
-    if had_force_overwrite || (w.active_offset > sanguine.store.SEGMENT_HEADER_LEN && w.active_offset + est_bytes > w.max_segment_bytes) {
+    // Rotate active segment if this batch needs rotation, would exceed max_segment_bytes, OR if
+    // any op requested `ReplaceCorrupt` (guarantees a truncated/damaged active segment cannot
+    // misalign `offset` with EOF when replacing a corrupt shard).
+    let need_rotate: bool = match w.cursor {
+        .NeedsRotation { .. } => true,
+        .Open { offset, .. } => had_force_overwrite || (offset > sanguine.store.SEGMENT_HEADER_LEN && offset + est_bytes > w.max_segment_bytes),
+        .Offline => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() }),
+    }
+    if need_rotate {
         w.rotate_segment(index_shared)?
     }
 
-    if w.active_fd.is_none() {
-        let apath: str = pack_segment_path(w.packs_dir, w.active_segment_id)
-        let reopened: std.os.Fd = try {
-            std.sys.Fs.open(apath, .Append)?
-        } catch {
-            err => fail .Io(err),
-        }
-        sanguine.store.replace_opt_fd(mut w.active_fd, .Some(move reopened))
+    let cur_cursor: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .Offline)
+    let (active_id, active_off, active_fd): (u64, u64, std.os.Fd) = match move cur_cursor {
+        .Open { id, offset, fd } => (id, offset, move fd),
+        .NeedsRotation { last_id } => {
+            let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .NeedsRotation { last_id })
+            prev_c.close()
+            fail .CorruptLog
+        },
+        .Offline => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() }),
     }
 
     let all_preframed_large: bool = est_bytes > 262_144u64
     if all_preframed_large {
-        for (op_idx, is_del) in plan {
-            if is_del || ops[op_idx].encoded_frame.is_none() {
-                all_preframed_large = false
-                break
+        for (op_idx, _) in plan {
+            match ops[op_idx] {
+                .PutFrame { .. } => (),
+                _ => {
+                    all_preframed_large = false
+                    break
+                },
             }
         }
     }
 
     let planned_locs: Vec<(u64, bool, str, PackLocation)> = Vec.with_capacity<(u64, bool, str, PackLocation)>(plan.len())
-    let cur_off: u64 = w.active_offset
+    let cur_off: u64 = active_off
     let write_res: Result<(), sanguine.store.Error> = if all_preframed_large {
         // Zero-copy large-batch path: write each opaque pre-framed buffer directly to the active
         // segment fd without allocating or copying up to 32 MiB into an intermediate frame_buf.
-        match w.active_fd {
-            .Some(fd) => try {
-                for (op_idx, _) in plan {
-                    let op: PackBatchOp = ops[op_idx]
-                    if op.encoded_frame is .Some(f) {
-                        let data_off: u64 = cur_off + PACK_RECORD_HEADER_LEN
-                        let dlen: u64 = f.payload_len
-                        std.sys.Fs.write_all(fd, f.bytes.view_of())?
-                        planned_locs.push((op_idx, false, op.digest.clone(), PackLocation { segment_id: w.active_segment_id, data_offset: data_off, data_len: dlen }))
-                        cur_off += f.bytes.len()
-                    }
+        try {
+            for (op_idx, _) in plan {
+                if ops[op_idx] is .PutFrame { frame, .. } {
+                    let data_off: u64 = cur_off + PACK_RECORD_HEADER_LEN
+                    let dlen: u64 = frame.payload_len
+                    std.sys.Fs.write_all(active_fd, frame.bytes.view_of())?
+                    planned_locs.push((op_idx, false, frame.digest.clone(), PackLocation { segment_id: active_id, data_offset: data_off, data_len: dlen }))
+                    cur_off += frame.bytes.len()
                 }
-                std.sys.Fs.sync(fd, sync_mode)?
-                .Ok(())
-            } catch {
-                err => .Err(.Io(err)),
-            },
-            .None => .Err(.CorruptLog),
+            }
+            std.sys.Fs.sync(active_fd, sync_mode)?
+            .Ok(())
+        } catch {
+            err => .Err(.Io(err)),
         }
     } else {
         let frame_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est_bytes)
-        for (op_idx, is_del) in plan {
-            let op: PackBatchOp = ops[op_idx]
-            if is_del {
-                push_pack_del_frame(mut frame_buf, op.digest)
-                planned_locs.push((op_idx, true, op.digest.clone(), PackLocation { segment_id: w.active_segment_id, data_offset: 0u64, data_len: 0u64 }))
-                cur_off += PACK_REC_OVERHEAD
-            } else if op.encoded_frame is .Some(f) {
-                let data_off: u64 = cur_off + PACK_RECORD_HEADER_LEN
-                let dlen: u64 = f.payload_len
-                frame_buf.push_bytes(f.bytes.view_of())
-                planned_locs.push((op_idx, false, op.digest.clone(), PackLocation { segment_id: w.active_segment_id, data_offset: data_off, data_len: dlen }))
-                cur_off += f.bytes.len()
-            } else {
-                let data_off: u64 = cur_off + PACK_RECORD_HEADER_LEN
-                let dlen: u64 = op.data.len()
-                push_pack_put_frame(mut frame_buf, op.digest, op.data.view_of())
-                planned_locs.push((op_idx, false, op.digest.clone(), PackLocation { segment_id: w.active_segment_id, data_offset: data_off, data_len: dlen }))
-                cur_off += pack_put_frame_bytes(dlen)
+        for (op_idx, _) in plan {
+            match ops[op_idx] {
+                .Delete { digest } => {
+                    push_pack_del_frame(mut frame_buf, digest)
+                    planned_locs.push((op_idx, true, digest.clone(), PackLocation { segment_id: active_id, data_offset: 0u64, data_len: 0u64 }))
+                    cur_off += PACK_REC_OVERHEAD
+                },
+                .PutFrame { frame, .. } => {
+                    let data_off: u64 = cur_off + PACK_RECORD_HEADER_LEN
+                    let dlen: u64 = frame.payload_len
+                    frame_buf.push_bytes(frame.bytes.view_of())
+                    planned_locs.push((op_idx, false, frame.digest.clone(), PackLocation { segment_id: active_id, data_offset: data_off, data_len: dlen }))
+                    cur_off += frame.bytes.len()
+                },
+                .PutRaw { digest, data, .. } => {
+                    let data_off: u64 = cur_off + PACK_RECORD_HEADER_LEN
+                    let dlen: u64 = data.len()
+                    push_pack_put_frame(mut frame_buf, digest, data.view_of())
+                    planned_locs.push((op_idx, false, digest.clone(), PackLocation { segment_id: active_id, data_offset: data_off, data_len: dlen }))
+                    cur_off += pack_put_frame_bytes(dlen)
+                },
             }
         }
-        match w.active_fd {
-            .Some(fd) => try {
-                std.sys.Fs.write_all(fd, frame_buf.view_of())?
-                std.sys.Fs.sync(fd, sync_mode)?
-                .Ok(())
-            } catch {
-                err => .Err(.Io(err)),
-            },
-            .None => .Err(.CorruptLog),
+        try {
+            std.sys.Fs.write_all(active_fd, frame_buf.view_of())?
+            std.sys.Fs.sync(active_fd, sync_mode)?
+            .Ok(())
+        } catch {
+            err => .Err(.Io(err)),
         }
     }
     if write_res is .Err(err) {
         // Close fd and force rotation to a fresh segment on next write so a partial write
-        // cannot leave `active_offset` out of sync with EOF; fail-closed without mutating index.
-        // Mark `dirty_sync_seen` so `sealed_up_to` never advances past this failed-sync segment
+        // cannot leave `offset` out of sync with EOF; fail-closed without mutating index.
+        // Mark `SyncDebt.Faulted` so `SealPermit` never advances past this failed-sync segment
         // until reopen reseals it durably.
-        w.dirty_sync_seen = true
-        sanguine.store.replace_opt_fd(mut w.active_fd, .None)
-        w.active_offset = w.max_segment_bytes
+        std.sys.Fs.close_quiet(move active_fd)
+        let prev_debt: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+        w.sync_debt = prev_debt.mark_faulted(active_id)
+        let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .NeedsRotation { last_id: active_id })
+        prev_c.close()
         fail err
     }
 
-    w.active_offset = cur_off
-    if sync_mode is .Stable {
-        let _ = w.ordered_unsynced_segments.remove(w.active_segment_id)
+    let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(
+        mut w.cursor,
+        .Open { id: active_id, offset: cur_off, fd: move active_fd },
+    )
+    prev_c.close()
+    let prev_debt: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+    w.sync_debt = if sync_mode is .Stable {
+        prev_debt.clear_segment(active_id)
     } else {
-        let _ = w.ordered_unsynced_segments.insert(w.active_segment_id)
+        prev_debt.mark_ordered(active_id)
     }
 
     let dead_segments: Vec<u64> = []
     std.sync.Shared.with_mutex<PackIndex, ()>(index_shared, { mut index =>
-        index.segment_total_bytes.insert(w.active_segment_id, cur_off)
+        index.segment_total_bytes.insert(active_id, cur_off)
         for (op_idx, is_del, digest, location) in move planned_locs {
             if is_del {
                 if index.entries.remove(digest) is .Some(prev_location) {
-                    note_dead_if_empty(mut index.segment_live, mut index.segment_live_bytes, w.active_segment_id, prev_location, mut dead_segments)
+                    note_dead_if_empty(mut index.segment_live, mut index.segment_live_bytes, active_id, prev_location, mut dead_segments)
                     results[op_idx] = true
                 }
             } else {
                 if index.entries.lookup(digest) is .Some(prev_location) {
-                    note_dead_if_empty(mut index.segment_live, mut index.segment_live_bytes, w.active_segment_id, prev_location, mut dead_segments)
+                    note_dead_if_empty(mut index.segment_live, mut index.segment_live_bytes, active_id, prev_location, mut dead_segments)
                 }
                 index.entries.insert(move digest, location)
                 inc_segment_live(mut index.segment_live, mut index.segment_live_bytes, location)
@@ -1170,10 +1351,13 @@ pub fn PackWriterState.commit_batch_with_sync(
         }
     })
 
+    let no_quarantined: Set<u64> = Set.new()
     for dsid in dead_segments {
-        let dpath: str = pack_segment_path(w.packs_dir, dsid)
-        let _ = try { std.sys.Fs.remove(dpath)?; true } catch { std.sys.IoError { .. } => false }
-        let _ = w.ordered_unsynced_segments.remove(dsid)
+        if ReclaimableSegment.try_issue(dsid, .Some(active_id), no_quarantined, 0u64) is .Some(recl) {
+            let _ = reclaim_segment(w.packs_dir, recl)
+            let d: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+            w.sync_debt = d.clear_segment(dsid)
+        }
     }
     if !dead_segments.is_empty() {
         let _ = try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(w.packs_dir))?; true } catch { std.sys.IoError { .. } => false }
@@ -1206,14 +1390,20 @@ pub fn PackWriterState.compact_underutilized(
     mut w: PackWriterState,
     index_shared: std.sync.Shared<std.sync.Mutex<PackIndex>>,
 ) -> u64 needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let cur_active_id: u64 = w.active_segment_id()
+    let cur_active_off: u64 = w.active_offset()
+    if cur_active_id == 0u64 {
+        return 0u64
+    }
     let should_rotate_active: bool = std.sync.Shared.with_mutex<PackIndex, bool>(index_shared, { mut index =>
-        let tot: u64 = index.segment_total_bytes.lookup(w.active_segment_id) ?? w.active_offset
-        let live_b: u64 = index.segment_live_bytes.lookup(w.active_segment_id) ?? 0u64
+        let tot: u64 = index.segment_total_bytes.lookup(cur_active_id) ?? cur_active_off
+        let live_b: u64 = index.segment_live_bytes.lookup(cur_active_id) ?? 0u64
         tot >= PACK_COMPACT_MIN_BYTES && live_b * 2u64 < tot
     })
 
     if should_rotate_active {
         w.rotate_segment(index_shared)?
+        cur_active_id = w.active_segment_id()
     }
 
     let victim_segs: Vec<u64> = []
@@ -1221,7 +1411,7 @@ pub fn PackWriterState.compact_underutilized(
     let live_to_move: Vec<(str, PackLocation)> = []
     std.sync.Shared.with_mutex<PackIndex, ()>(index_shared, { mut index =>
         for sid in index.segment_total_bytes.keys_view() {
-            if sid == w.active_segment_id {
+            if sid == cur_active_id {
                 continue
             }
             let cnt: u64 = index.segment_live.lookup(sid) ?? 0u64
@@ -1249,12 +1439,15 @@ pub fn PackWriterState.compact_underutilized(
         }
     })
 
+    let no_quarantined: Set<u64> = Set.new()
     let reclaimed_segs: u64 = 0u64
     for esid in empty_segs {
-        let ep: str = pack_segment_path(w.packs_dir, esid)
-        if (try { std.sys.Fs.remove(ep)?; true } catch { std.sys.IoError { .. } => false }) {
-            reclaimed_segs += 1u64
-            let _ = w.ordered_unsynced_segments.remove(esid)
+        if ReclaimableSegment.try_issue(esid, .Some(cur_active_id), no_quarantined, 0u64) is .Some(recl) {
+            if reclaim_segment(w.packs_dir, recl) {
+                reclaimed_segs += 1u64
+                let d: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+                w.sync_debt = d.clear_segment(esid)
+            }
         }
     }
 
@@ -1284,41 +1477,52 @@ pub fn PackWriterState.compact_underutilized(
         let moved_locs: Vec<(str, PackLocation, PackLocation)> = []
         for (dg, old_loc, bytes) in move payloads {
             let need_bytes: u64 = pack_put_frame_bytes(bytes.len())
-            if w.active_offset > sanguine.store.SEGMENT_HEADER_LEN && w.active_offset + need_bytes > w.max_segment_bytes {
+            let need_rot: bool = match w.cursor {
+                .NeedsRotation { .. } => true,
+                .Open { offset, .. } => offset > sanguine.store.SEGMENT_HEADER_LEN && offset + need_bytes > w.max_segment_bytes,
+                .Offline => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() }),
+            }
+            if need_rot {
                 w.rotate_segment(index_shared)?
             }
-            if w.active_fd.is_none() {
-                let apath: str = pack_segment_path(w.packs_dir, w.active_segment_id)
-                let reopened: std.os.Fd = try {
-                    std.sys.Fs.open(apath, .Append)?
-                } catch {
-                    err => fail .Io(err),
-                }
-                sanguine.store.replace_opt_fd(mut w.active_fd, .Some(move reopened))
+            let c_now: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .Offline)
+            let (aid, aoff, afd): (u64, u64, std.os.Fd) = match move c_now {
+                .Open { id, offset, fd } => (id, offset, move fd),
+                .NeedsRotation { last_id } => {
+                    let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .NeedsRotation { last_id })
+                    prev_c.close()
+                    fail .CorruptLog
+                },
+                .Offline => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() }),
             }
             let frame_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(need_bytes)
-            let data_off: u64 = w.active_offset + PACK_RECORD_HEADER_LEN
+            let data_off: u64 = aoff + PACK_RECORD_HEADER_LEN
             let dlen: u64 = bytes.len()
             push_pack_put_frame(mut frame_buf, dg, bytes.view_of())
-            let wr: Result<(), sanguine.store.Error> = match w.active_fd {
-                .Some(fd) => try {
-                    std.sys.Fs.write_all(fd, frame_buf.view_of())?
-                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-                    .Ok(())
-                } catch {
-                    err => .Err(.Io(err)),
-                },
-                .None => .Err(.CorruptLog),
+            let wr: Result<(), sanguine.store.Error> = try {
+                std.sys.Fs.write_all(afd, frame_buf.view_of())?
+                std.sys.Fs.sync(afd, std.os.SyncMode.Stable)?
+                .Ok(())
+            } catch {
+                err => .Err(.Io(err)),
             }
             if wr is .Err(err) {
-                w.dirty_sync_seen = true
-                sanguine.store.replace_opt_fd(mut w.active_fd, .None)
-                w.active_offset = w.max_segment_bytes
+                std.sys.Fs.close_quiet(move afd)
+                let prev_debt: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+                w.sync_debt = prev_debt.mark_faulted(aid)
+                let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .NeedsRotation { last_id: aid })
+                prev_c.close()
                 fail err
             }
-            w.active_offset += need_bytes
+            let new_off: u64 = aoff + need_bytes
+            cur_active_id = aid
+            let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(
+                mut w.cursor,
+                .Open { id: aid, offset: new_off, fd: move afd },
+            )
+            prev_c.close()
             let new_loc: PackLocation = PackLocation {
-                segment_id: w.active_segment_id,
+                segment_id: aid,
                 data_offset: data_off,
                 data_len: dlen,
             }
@@ -1326,8 +1530,10 @@ pub fn PackWriterState.compact_underutilized(
         }
 
         let to_unlink: Vec<u64> = []
+        let final_active_id: u64 = w.active_segment_id()
+        let final_active_off: u64 = w.active_offset()
         std.sync.Shared.with_mutex<PackIndex, ()>(index_shared, { mut index =>
-            index.segment_total_bytes.insert(w.active_segment_id, w.active_offset)
+            index.segment_total_bytes.insert(final_active_id, final_active_off)
             for (dg, old_loc, new_loc) in move moved_locs {
                 if index.entries.lookup(dg) == .Some(old_loc) {
                     dec_segment_live(mut index.segment_live, mut index.segment_live_bytes, old_loc)
@@ -1336,7 +1542,7 @@ pub fn PackWriterState.compact_underutilized(
                 }
             }
             for vsid in victim_segs {
-                if vsid != w.active_segment_id && (index.segment_live.lookup(vsid) ?? 0u64) == 0u64 {
+                if vsid != final_active_id && (index.segment_live.lookup(vsid) ?? 0u64) == 0u64 {
                     index.remove_reader(vsid)
                     let _ = index.segment_total_bytes.remove(vsid)
                     let _ = index.segment_live_bytes.remove(vsid)
@@ -1346,10 +1552,12 @@ pub fn PackWriterState.compact_underutilized(
         })
 
         for usid in to_unlink {
-            let up: str = pack_segment_path(w.packs_dir, usid)
-            if (try { std.sys.Fs.remove(up)?; true } catch { std.sys.IoError { .. } => false }) {
-                reclaimed_segs += 1u64
-                let _ = w.ordered_unsynced_segments.remove(usid)
+            if ReclaimableSegment.try_issue(usid, .Some(final_active_id), no_quarantined, 0u64) is .Some(recl) {
+                if reclaim_segment(w.packs_dir, recl) {
+                    reclaimed_segs += 1u64
+                    let d: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+                    w.sync_debt = d.clear_segment(usid)
+                }
             }
         }
     }
@@ -1366,31 +1574,55 @@ pub fn PackWriterState.compact_underutilized(
 // Fails closed on any I/O error so callers never advance `pack_durable_applied_index` or
 // truncate authoritative WAL entries before every blob is power-loss durable.
 pub fn PackWriterState.sync_all_ordered_segments(mut w: PackWriterState) needs { std.sys.Fs } fails { sanguine.store.Error } {
-    if w.dirty_sync_seen {
-        fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() })
-    }
-    if w.ordered_unsynced_segments.is_empty() {
-        return
-    }
-    let sids: Vec<u64> = []
-    for sid in w.ordered_unsynced_segments.items_view() {
-        sids.push(sid)
+    let debt: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+    let sids: Vec<u64> = match move debt {
+        .Stable => return,
+        .Faulted { failed_segment, pending } => {
+            w.sync_debt = .Faulted { failed_segment, pending: move pending }
+            fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() })
+        },
+        .OrderedPending(pending) => {
+            let out: Vec<u64> = []
+            for sid in pending.items_view() {
+                out.push(sid)
+            }
+            w.sync_debt = .OrderedPending(move pending)
+            out
+        },
     }
     sids.sort()
+    let active_id: u64 = w.active_segment_id()
     let max_closed_synced: u64 = 0u64
     for sid in sids {
-        if sid == w.active_segment_id {
-            if w.active_fd is .Some(fd) {
-                let res: Result<(), sanguine.store.Error> = try {
-                    std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
-                    .Ok(())
-                } catch {
-                    err => .Err(.Io(err)),
-                }
-                if res is .Err(err) {
-                    w.dirty_sync_seen = true
-                    fail err
-                }
+        if sid == active_id {
+            let c_now: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, .Offline)
+            let synced_active: bool = match move c_now {
+                .Open { id, offset, fd } => {
+                    let res: Result<(), sanguine.store.Error> = try {
+                        std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                        .Ok(())
+                    } catch {
+                        err => .Err(.Io(err)),
+                    }
+                    let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(
+                        mut w.cursor,
+                        .Open { id, offset, fd: move fd },
+                    )
+                    prev_c.close()
+                    if res is .Err(err) {
+                        let d: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+                        w.sync_debt = d.mark_faulted(sid)
+                        fail err
+                    }
+                    true
+                },
+                other => {
+                    let prev_c: SegmentCursor = std.mem.replace<SegmentCursor>(mut w.cursor, move other)
+                    prev_c.close()
+                    false
+                },
+            }
+            if synced_active {
                 continue
             }
         }
@@ -1403,7 +1635,8 @@ pub fn PackWriterState.sync_all_ordered_segments(mut w: PackWriterState) needs {
         let fd: std.os.Fd = match move open_res {
             .Ok(f) => move f,
             .Err(err) => {
-                w.dirty_sync_seen = true
+                let d: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+                w.sync_debt = d.mark_faulted(sid)
                 fail err
             },
         }
@@ -1415,10 +1648,11 @@ pub fn PackWriterState.sync_all_ordered_segments(mut w: PackWriterState) needs {
         }
         std.sys.Fs.close_quiet(move fd)
         if sync_res is .Err(err) {
-            w.dirty_sync_seen = true
+            let d: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+            w.sync_debt = d.mark_faulted(sid)
             fail err
         }
-        if sid < w.active_segment_id && sid > max_closed_synced {
+        if sid < active_id && sid > max_closed_synced {
             max_closed_synced = sid
         }
     }
@@ -1429,13 +1663,14 @@ pub fn PackWriterState.sync_all_ordered_segments(mut w: PackWriterState) needs {
         err => .Err(.Io(err)),
     }
     if dir_res is .Err(err) {
-        w.dirty_sync_seen = true
+        let d: SyncDebt = std.mem.replace<SyncDebt>(mut w.sync_debt, .Stable)
+        w.sync_debt = d.mark_faulted(active_id)
         fail err
     }
-    w.ordered_unsynced_segments = Set.new()
-    if !w.dirty_sync_seen && max_closed_synced > w.sealed_up_to {
-        if write_pack_sealed_up_to(w.packs_dir, max_closed_synced) {
-            w.sealed_up_to = max_closed_synced
+    w.sync_debt = .Stable
+    if SealPermit.try_issue(max_closed_synced, w.sealed_up_to, w.sync_debt, true) is .Some(permit) {
+        if apply_seal_permit(w.packs_dir, permit) is .Some(new_sealed) {
+            w.sealed_up_to = new_sealed
         }
     }
 }

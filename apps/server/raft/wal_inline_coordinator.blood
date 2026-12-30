@@ -17,6 +17,86 @@ priv fn set_wal_inline_ready(
     }
 }
 
+// Linear reservation token guaranteeing reserved inline bytes are ALWAYS returned on drop/refusal.
+pub linear struct InlineReservation {
+    priv bytes: u64,
+    priv atom: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+}
+
+pub fn InlineReservation.bytes(r: InlineReservation) -> u64 {
+    r.bytes
+}
+
+pub fn InlineReservation.try_reserve(
+    atom_opt: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+    delta: u64,
+    limit: u64,
+) -> Option<InlineReservation> {
+    if delta == 0u64 {
+        return .Some(InlineReservation { bytes: 0u64, atom: .None })
+    }
+    match atom_opt {
+        .None => .Some(InlineReservation { bytes: delta, atom: .None }),
+        .Some(atom) => {
+            let ok: bool = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(atom, { a =>
+                loop {
+                    let cur: u64 = a.load(std.sync.Ordering.Acquire)
+                    if cur > limit || delta > limit - cur {
+                        return false
+                    }
+                    let (_, swapped) = a.compare_exchange(
+                        cur,
+                        cur + delta,
+                        std.sync.Ordering.AcqRel,
+                        std.sync.Ordering.Acquire,
+                    )
+                    if swapped {
+                        return true
+                    }
+                }
+            })
+            if ok {
+                .Some(InlineReservation { bytes: delta, atom: .Some(atom.share()) })
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+// Transfers ownership of the reserved byte count into the group's durable backlog accounting.
+pub fn InlineReservation.commit_to_log(move r: InlineReservation) -> u64 {
+    let InlineReservation { bytes, atom } = move r
+    if move atom is .Some(a) {
+        std.sync.Shared.release_atomic<u64>(move a)
+    }
+    bytes
+}
+
+pub fn InlineReservation.release(move r: InlineReservation) {
+    let InlineReservation { bytes, atom } = move r
+    if move atom is .Some(a) {
+        if bytes > 0u64 {
+            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(a, { at =>
+                loop {
+                    let cur: u64 = at.load(std.sync.Ordering.Acquire)
+                    let next: u64 = if cur >= bytes { cur - bytes } else { 0u64 }
+                    let (_, ok) = at.compare_exchange(
+                        cur,
+                        next,
+                        std.sync.Ordering.AcqRel,
+                        std.sync.Ordering.Acquire,
+                    )
+                    if ok {
+                        break
+                    }
+                }
+            })
+        }
+        std.sync.Shared.release_atomic<u64>(move a)
+    }
+}
+
 priv fn wal_inline_try_reserve(
     atom_opt: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
     delta: u64,
@@ -101,17 +181,16 @@ priv fn wal_inline_add_bytes(
 priv fn sum_log_wal_inline_bytes(log: Vec<sanguine.raft.LogEntry>) -> u64 {
     let total: u64 = 0u64
     for e in log {
-        if e.kind == .Normal && sanguine.codec.is_wal_inline_command_bytes(e.data.view_of()) {
-            total += e.data.len()
+        if e.payload is .App(data) {
+            if sanguine.codec.is_wal_inline_command_bytes(data.view_of()) {
+                total += data.len()
+            }
         }
     }
     total
 }
 
 // Independent, idempotent recovery pass for WAL-inlined blobs (`PutObjectWalInline`).
-// Delegates scanning & watermark persistence to shared `sanguine.store.recovery` / `sanguine.store.raft`
-// production helpers (tested directly by Tier-1 DSTs in `apps/sim`). Runs on BOTH startup and every runtime
-// `reopen` BEFORE serving reads, enabling lease, or running GC.
 priv fn recover_wal_inline_blobs_for_group(
     group_id: u64,
     pack_opt: Option<PackHandle>,
@@ -120,8 +199,6 @@ priv fn recover_wal_inline_blobs_for_group(
     kv_applied_index: u64,
     had_unsynced_in_process: bool,
 ) -> Option<u64> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    // M1: Lenient watermark load — if `pack_durable_idx.bin` is corrupted, log a warning and
-    // rescan from 0 rather than bricking the group (safe because WAL never drops entries pre-barrier).
     let (pack_dur_idx, was_corrupt) = sanguine.store.raft.load_pack_durable_index_lenient(store)
     if was_corrupt {
         std.sys.Stdio.eprintln("sanguine: warning: corrupt pack_durable_idx.bin (group=$group_id); rescanning retained WAL from index 0")
@@ -171,178 +248,170 @@ priv fn recover_wal_inline_blobs_for_group(
     .Some(pack_dur_idx)
 }
 
-pub fn RaftGroupRuntime.sync_inline_log_bytes(mut rt: RaftGroupRuntime) {
-    let next_bytes: u64 = sum_log_wal_inline_bytes(rt.raft.log)
-    if next_bytes > rt.inline_log_bytes {
-        wal_inline_add_bytes(rt.wal_inline_bytes, next_bytes - rt.inline_log_bytes)
-    } else if rt.inline_log_bytes > next_bytes {
-        wal_inline_release_bytes(rt.wal_inline_bytes, rt.inline_log_bytes - next_bytes)
+pub fn ServingGroup.sync_inline_log_bytes(
+    mut sg: ServingGroup,
+    wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) {
+    let prev_bytes: u64 = sg.backlog.log_bytes()
+    let next_bytes: u64 = sum_log_wal_inline_bytes(sg.raft.log)
+    if next_bytes > prev_bytes {
+        wal_inline_add_bytes(wal_inline_bytes, next_bytes - prev_bytes)
+    } else if prev_bytes > next_bytes {
+        wal_inline_release_bytes(wal_inline_bytes, prev_bytes - next_bytes)
     }
-    rt.inline_log_bytes = next_bytes
+    sg.backlog = sg.backlog.with_log_bytes(next_bytes)
 }
 
-pub fn RaftGroupRuntime.is_wal_inline_active(rt: RaftGroupRuntime, needs_reopen: bool) -> bool {
-    if needs_reopen
-        || !rt.wal_inline_enabled
-        || rt.decode_poisoned
-        || rt.raft.role != .Leader
-        || !rt.raft.config.is_single_voter(rt.raft.node_config.id)
-        || rt.raft.config.is_joint()
-        || rt.raft.is_transferring_leader()
-        || rt.raft.leader_noop_index() == 0u64
-        || rt.raft.applied_index < rt.raft.leader_noop_index()
+pub fn ServingGroup.is_wal_inline_active(
+    sg: ServingGroup,
+    wal_inline_enabled: bool,
+    pack_opt: Option<PackHandle>,
+) -> bool {
+    if !wal_inline_enabled
+        || !sg.raft.is_leader()
+        || !sg.raft.config.is_single_voter(sg.raft.node_config.id)
+        || sg.raft.config.is_joint()
+        || sg.raft.is_transferring_leader()
+        || sg.raft.leader_noop_index() == 0u64
+        || sg.raft.applied_index < sg.raft.leader_noop_index()
     {
         return false
     }
-    match rt.pack {
+    match pack_opt {
         .Some(pack) => !pack.is_multi_drive() && is_single_drive_healthy(pack),
         .None => false,
     }
 }
 
-// Sealed proof that all ordered pack segments up through `durable_index` have been F_FULLFSYNC'd
-// and `pack_durable_applied_index` persisted for `group_id`. Only `flush_pack_durable_barrier`
-// or verified boot recovery can construct this proof.
-@derive(Copy, Eq, Show)
-pub struct DurableStripProof {
-    priv group_id: u64,
-    priv durable_index: u64,
-}
-
-// Validates that boot recovery already established pack durability through `boot_applied_index`.
-pub fn RaftGroupRuntime.boot_durable_strip_proof(
-    rt: RaftGroupRuntime,
+pub fn ServingGroup.boot_durable_strip_proof(
+    sg: ServingGroup,
+    group_id: u64,
     boot_applied_index: u64,
-) -> Option<DurableStripProof> {
-    if !rt.has_unsynced_inline_blobs && rt.pack_durable_applied_index >= boot_applied_index {
-        .Some(DurableStripProof { group_id: rt.group_id, durable_index: boot_applied_index })
-    } else {
-        .None
-    }
+) -> Option<sanguine.store.recovery.DurableInlinePrefix> {
+    sanguine.store.recovery.mint_boot_durable_prefix(
+        group_id,
+        sg.incarnation,
+        sg.backlog,
+        boot_applied_index,
+    )
 }
 
-// Outcome of `flush_pack_durable_barrier`: distinguishes the empty-inline fast path
-// (no inline payloads exist to strip) from a persisted durability barrier covering `durable_index`.
-@derive(Copy, Eq, Show)
-pub enum PackBarrierResult {
-    NoInlineWork,
-    Durable(DurableStripProof),
-}
-
-// Mandatory P2 Rule 4 barrier: F_FULLFSYNC every ordered-synced pack segment (including rotated
-// closed segments) + `packs/` dir and persist `pack_durable_applied_index` BEFORE any WAL
-// truncation/compaction, log-body strip, shard split snapshot export, or membership expansion.
-pub fn RaftGroupRuntime.flush_pack_durable_barrier(
-    mut rt: RaftGroupRuntime,
+pub fn ServingGroup.flush_pack_durable_barrier(
+    mut sg: ServingGroup,
+    group_id: u64,
+    pack_opt: Option<PackHandle>,
     up_to_index: u64,
-) -> Option<PackBarrierResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if !rt.has_unsynced_inline_blobs && rt.inline_log_bytes == 0u64 {
-        return .Some(.NoInlineWork)
-    }
-    if rt.has_unsynced_inline_blobs {
-        let .Some(pack) = rt.pack else {
-            return .None
-        }
-        if !pack_sync_all_ordered_segments(pack) {
-            std.sys.Stdio.eprintln("sanguine: fail-closed pack_sync_all_ordered_segments barrier error (group=${rt.group_id})")
-            return .None
-        }
-    }
-    if up_to_index > rt.pack_durable_applied_index {
-        let saved: bool = try {
-            rt.store.save_pack_durable_index(up_to_index)?
-            true
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("sanguine: fail-closed save_pack_durable_index barrier error (group=${rt.group_id}): $err")
-                false
+) -> Option<sanguine.store.recovery.InlineBarrierResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let res_opt: Option<(sanguine.store.recovery.InlineBarrierResult, sanguine.store.recovery.InlineBacklog)> =
+        sanguine.store.recovery.establish_durable_inline_prefix(
+            group_id,
+            sg.incarnation,
+            sg.store,
+            sg.backlog,
+            up_to_index,
+            { =>
+                match pack_opt {
+                    .Some(pack) => {
+                        if !pack_sync_all_ordered_segments(pack) {
+                            std.sys.Stdio.eprintln("sanguine: fail-closed pack_sync_all_ordered_segments barrier error (group=$group_id)")
+                            false
+                        } else {
+                            true
+                        }
+                    },
+                    .None => false,
+                }
             },
-        }
-        if !saved {
-            return .None
-        }
-        rt.pack_durable_applied_index = up_to_index
+        )
+    let .Some((result, next_backlog)) = move res_opt else {
+        return .None
     }
-    rt.has_unsynced_inline_blobs = false
-    .Some(.Durable(DurableStripProof { group_id: rt.group_id, durable_index: up_to_index }))
+    sg.backlog = next_backlog
+    sg.pack_durable_applied_index = std.num.max<u64>(sg.pack_durable_applied_index, next_backlog.durable_through())
+    .Some(move result)
 }
 
-// Strips applied `PutObjectWalInline` payloads up to `proof.durable_index` and rewrites only the
-// WAL file. Requiring `DurableStripProof` encodes the pack-durability precondition in the type.
-pub fn RaftGroupRuntime.rewrite_stripped_inline_wal(
-    mut rt: RaftGroupRuntime,
-    proof: DurableStripProof,
+pub fn ServingGroup.rewrite_stripped_inline_wal(
+    mut sg: ServingGroup,
+    group_id: u64,
+    wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+    proof: sanguine.store.recovery.DurableInlinePrefix,
     label: str,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    if proof.group_id != rt.group_id {
-        return false
-    }
-    let stripped: u64 = sanguine.store.recovery.strip_applied_wal_inline_entries(mut rt.raft.log, proof.durable_index)
+    let stripped: u64 = sanguine.store.recovery.strip_applied_wal_inline_entries(
+        mut sg.raft.log,
+        proof,
+        group_id,
+        sg.incarnation,
+    )
     if stripped == 0u64 {
         return true
     }
     let ok: bool = try {
-        rt.store.rewrite_wal_only_with_fd(mut rt.wal_fd, rt.raft.log)?
+        sg.store.rewrite_wal_only(sg.raft.log)?
         true
     } catch {
         err => {
-            std.sys.Stdio.eprintln("sanguine: fail-closed $label error (group=${rt.group_id}): $err")
+            std.sys.Stdio.eprintln("sanguine: fail-closed $label error (group=$group_id): $err")
             false
         },
     }
     if ok {
-        rt.sync_inline_log_bytes()
+        sg.sync_inline_log_bytes(wal_inline_bytes)
     }
     ok
 }
 
-// H2 + C2 + M2: Promotes all ordered pack segments to `SyncMode.Stable`, persists
-// `pack_durable_applied_index`, then rewrites applied `PutObjectWalInline` entries in `rt.raft.log`
-// into equivalent `PutObjectRef` records via `Local.rewrite_wal_only_with_fd` — ZERO full metadata
-// snapshot export and ZERO checkpoint-mirror rewrites (O(wal_log) disk I/O only)!
 pub fn RaftGroupRuntime.drop_inlined_payloads(
     mut rt: RaftGroupRuntime,
 ) -> Result<(), GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if !rt.has_unsynced_inline_blobs && rt.inline_log_bytes == 0u64 {
+    let .Some(sg) = rt.take_serving() else {
+            return .Err(.NeedsReopen)
+    }
+    if sg.backlog.is_clean() {
+        rt.put_phase(.Some(.Serving(move sg)))
         return .Ok(())
     }
-    let up_to: u64 = rt.raft.applied_index
-    let proof: DurableStripProof = match rt.flush_pack_durable_barrier(up_to) {
-        .Some(.NoInlineWork) => return .Ok(()),
-        .Some(.Durable(p)) => p,
-        .None => return .Err(rt.fail_closed_meta_kv("strip inline pack barrier", false)),
+    let up_to: u64 = sg.raft.applied_index
+    let barrier_opt: Option<sanguine.store.recovery.InlineBarrierResult> =
+        sg.flush_pack_durable_barrier(rt.group_id, rt.pack, up_to)
+    let .Some(barrier) = move barrier_opt else {
+        rt.put_phase(.Some(.Serving(move sg)))
+        return .Err(rt.fail_closed_meta_kv("strip inline pack barrier", .FastPath))
     }
-    if !rt.rewrite_stripped_inline_wal(proof, "strip_inline_wal rewrite_wal_only") {
-        rt.invalidate_lease()
-        close_wal_fd(mut rt.wal_fd)
-        abort_all_pending_writes(mut rt.pending_writes)
-        abort_all_pending_configs(mut rt.pending_configs)
-        abort_all_pending_reads(mut rt.pending_reads)
-        if rt.reopen("strip inline reopen", false) {
-            return .Err(.Reopened)
-        }
-        return .Err(.NeedsReopen)
+    let .Some(proof) = barrier.into_proof() else {
+        rt.put_phase(.Some(.Serving(move sg)))
+        return .Ok(())
     }
-    rt.sync_inline_log_bytes()
+    let rewrite_ok: bool = sg.rewrite_stripped_inline_wal(
+        rt.group_id,
+        rt.wal_inline_bytes,
+        proof,
+        "strip_inline_wal rewrite_wal_only",
+    )
+    proof.release()
+    rt.put_phase(.Some(.Serving(move sg)))
+    if !rewrite_ok {
+        return .Err(rt.fail_closed_meta_kv("strip inline reopen", .FastPath))
+    }
     .Ok(())
 }
 
-// Dynamically scales the per-group strip threshold by active group count (`min(4 MiB, 64 MiB / (2 * groups))`)
-// and also drains when aggregate node usage >= 75% (48 MiB) so 9..16+ groups on one node can NEVER wedge (C2).
-// When `SANGUINE_WAL_INLINE=0` (`!rt.wal_inline_enabled`), drains immediately as soon as applied_index advances (M2).
 pub fn RaftGroupRuntime.maybe_strip_inline_wal(
     mut rt: RaftGroupRuntime,
 ) -> Result<(), GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if !rt.has_unsynced_inline_blobs && rt.inline_log_bytes == 0u64 {
-        return .Ok(())
+    let (backlog, applied_idx): (sanguine.store.recovery.InlineBacklog, u64) = match rt.phase {
+        .Some(.Serving(sg)) => (sg.backlog, sg.raft.applied_index),
+        _ => return .Ok(()),
     }
-    if rt.raft.applied_index == 0u64 {
+    if backlog.is_clean() || applied_idx == 0u64 {
         return .Ok(())
     }
     if !rt.wal_inline_enabled {
         return rt.drop_inlined_payloads()
     }
-    if rt.inline_log_bytes == 0u64 {
+    let log_bytes: u64 = backlog.log_bytes()
+    if log_bytes == 0u64 {
         return .Ok(())
     }
     let group_count: u64 = std.sync.Shared.with_mutex<DynamicShardRegistry, u64>(rt.dynamic_shards, { mut reg =>
@@ -352,10 +421,10 @@ pub fn RaftGroupRuntime.maybe_strip_inline_wal(
     let group_trigger: u64 = std.num.min<u64>(WAL_INLINE_STRIP_BYTES, per_group_share)
     let node_used: u64 = match rt.wal_inline_bytes {
         .Some(b) => std.sync.Shared.with<std.sync.Atomic<u64>, u64>(b, { a => a.load(std.sync.Ordering.Acquire) }),
-        .None => rt.inline_log_bytes,
+        .None => log_bytes,
     }
     let node_pressure: bool = node_used >= (WAL_INLINE_NODE_MAX_BYTES * 3u64) / 4u64
-    if rt.inline_log_bytes < group_trigger && !node_pressure {
+    if log_bytes < group_trigger && !node_pressure {
         return .Ok(())
     }
     rt.drop_inlined_payloads()

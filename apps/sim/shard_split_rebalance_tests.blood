@@ -12,7 +12,6 @@ priv struct ShardSimNode {
     base_config: sanguine.raft.Config,
     data_dir: str,
     mr: sanguine.raft.MultiNode,
-    stores: Map<u64, sanguine.store.raft.LocalStore>,
     s3_groups: Map<u64, sanguine.meta.MemEngine>,
     snapshots_taken: u64,
     snapshots_installed: u64,
@@ -42,7 +41,7 @@ priv fn ShardNetPolicy.allows(p: ShardNetPolicy, from: u64, to: u64) -> bool {
 priv fn shard_sim_open_node(
     id: u64,
     data_dir: str,
-    init_cfg: sanguine.raft.ClusterConfig,
+    init_cfg: sanguine.raft.Membership,
     default_sm: sanguine.raft.ShardMap,
     seed: u64,
 ) -> ShardSimNode needs { std.sys.Fs } fails { sanguine.store.Error } {
@@ -60,12 +59,12 @@ priv fn shard_sim_open_node(
         .Unreadable(err) => fail err,
     }
     let groups: Map<u64, sanguine.raft.Node> = Map.new()
-    let stores: Map<u64, sanguine.store.raft.LocalStore> = Map.new()
     let s3_groups: Map<u64, sanguine.meta.MemEngine> = Map.new()
     let voters: Vec<u64> = init_cfg.all_voters()
 
     for gid in sm.group_ids() {
         let (st, rec) = sanguine.store.raft.LocalStore.open_group(data_dir, gid)?
+        st.close_quiet()
         let s3_init: sanguine.meta.MemEngine = match rec.snapshot {
             .Some(sn) => match sanguine.meta.MemEngine.from_snapshot(sn.data.view_of(), sanguine.s3.StateBugs.none(), .Some(sn.last_included_index)) {
                 .Some(s) => move s,
@@ -84,14 +83,12 @@ priv fn shard_sim_open_node(
                 seed + gid * 37u64,
             )?
         } catch {
-            sanguine.raft.RecoveryError.CorruptConfigEntry { .. }
-            | sanguine.raft.RecoveryError.LogIndexGap { .. } => {
+            sanguine.raft.RecoveryError.LogIndexGap { .. } => {
                 assert false
                 sanguine.raft.Node.new_with_config(gcfg, init_cfg, seed + gid * 37u64)
             },
         }
         groups.insert(gid, move rn)
-        stores.insert(gid, move st)
         s3_groups.insert(gid, move s3_init)
     }
 
@@ -105,47 +102,90 @@ priv fn shard_sim_open_node(
             shard_map: move sm,
             groups: move groups,
         },
-        stores: move stores,
         s3_groups: move s3_groups,
         snapshots_taken: 0u64,
         snapshots_installed: 0u64,
     }
 }
 
-// Applies a single group's `StepOutput` durably to `SimDisk` + `State`, executing deterministic
+// Applies a single group's `PendingStep` durably to `SimDisk` + `State`, executing deterministic
 // `SplitShard` markers atomically and rejecting stale-epoch out-of-range key commands.
 priv fn shard_sim_persist_and_apply(
     mut node: ShardSimNode,
     gid: u64,
-    out: sanguine.raft.StepOutput,
+    move step: sanguine.raft.PendingStep,
     mut net: Vec<sanguine.raft.Envelope>,
     snapshot_threshold: u64,
     mut rejected_stale_count: u64,
 ) needs { std.sys.Fs } fails { sanguine.store.Error } {
-    if node.stores.remove(gid) is .Some(st) {
-        if out.persist_hard_state is .Some(hs) {
-            st.save_hard_state(hs)?
+    let cur: sanguine.raft.PendingStep = move step
+    let out: sanguine.raft.ReadyWork = loop {
+        let point_opt: Option<sanguine.raft.PersistPoint> = match node.mr.groups.get_view(gid) {
+            .Some(rn) => .Some(rn.persist_point()),
+            .None => .None,
         }
-        if out.install_snapshot is .Some(snap) {
-            let .Some(new_s3) = sanguine.meta.MemEngine.from_snapshot(
-                snap.data.view_of(),
-                sanguine.s3.StateBugs.none(),
-                .Some(snap.last_included_index),
-            ) else {
-                node.stores.insert(gid, move st)
-                fail .CorruptLog
-            }
-            if node.mr.groups.get_view(gid) is .Some(rn) {
-                st.save_snapshot_and_compact(snap, rn.log)?
-            }
-            node.s3_groups.insert(gid, move new_s3)
-            node.snapshots_installed += 1u64
-        } else if out.persist_log_from is .Some(from_index) {
-            if node.mr.groups.get_view(gid) is .Some(rn) {
-                st.persist_log(rn.log, from_index)?
-            }
+        let .Some(point) = point_opt else {
+            cur.abandon()
+            return
         }
-        node.stores.insert(gid, move st)
+        let needs_disk: bool = cur.persist_hard_state.is_some() || cur.install_snapshot.is_some() || cur.persist_log_from.is_some()
+        if needs_disk {
+            let st_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
+                .Ok(sanguine.store.raft.LocalStore.open_group(node.data_dir, gid)?)
+            } catch {
+                err => .Err(err),
+            }
+            let st: sanguine.store.raft.LocalStore = match move st_res {
+                .Ok((s, _)) => move s,
+                .Err(err) => {
+                    cur.abandon()
+                    fail err
+                },
+            }
+            if cur.persist_hard_state is .Some(hs) {
+                let r: Result<(), sanguine.store.Error> = try { st.save_hard_state(hs)?; .Ok(()) } catch { e => .Err(e) }
+                if move r is .Err(e) { st.close_quiet(); cur.abandon(); fail e }
+            }
+            if cur.install_snapshot is .Some(snap) {
+                let .Some(new_s3) = sanguine.meta.MemEngine.from_snapshot(
+                    snap.data.view_of(),
+                    sanguine.s3.StateBugs.none(),
+                    .Some(snap.last_included_index),
+                ) else {
+                    st.close_quiet()
+                    cur.abandon()
+                    fail .CorruptLog
+                }
+                if node.mr.groups.get_view(gid) is .Some(rn) {
+                    let r: Result<(), sanguine.store.Error> = try { st.save_snapshot_and_compact(snap, rn.log)?; .Ok(()) } catch { e => .Err(e) }
+                    if move r is .Err(e) { st.close_quiet(); cur.abandon(); fail e }
+                }
+                node.s3_groups.insert(gid, move new_s3)
+                node.snapshots_installed += 1u64
+            } else if cur.persist_log_from is .Some(from_index) {
+                if node.mr.groups.get_view(gid) is .Some(rn) {
+                    let r: Result<(), sanguine.store.Error> = try { st.persist_log(rn.log, from_index)?; .Ok(()) } catch { e => .Err(e) }
+                    if move r is .Err(e) { st.close_quiet(); cur.abandon(); fail e }
+                }
+            }
+            st.close_quiet()
+        }
+        let proof: sanguine.raft.DurableWalProof = sanguine.raft.DurableWalProof.from_durable_sync(point)
+        if node.mr.groups.remove(gid) is .Some(rn) {
+            let (again_opt, ready_opt) = cur.confirm(mut rn, proof).into_parts()
+            node.mr.groups.insert(gid, move rn)
+            if move again_opt is .Some(next) {
+                if move ready_opt is .Some(d) { let _ = d.into_work() }
+                cur = move next
+            } else if move ready_opt is .Some(ds) {
+                break ds.into_work()
+            } else {
+                return
+            }
+        } else {
+            cur.abandon()
+            return
+        }
     }
 
     if !out.committed_entries.is_empty() {
@@ -154,15 +194,22 @@ priv fn shard_sim_persist_and_apply(
             if e.index > max_idx {
                 max_idx = e.index
             }
-            if e.kind != .Normal || e.data.is_empty() {
+            let cmd_opt: Option<sanguine.s3.Command> = match e.payload {
+                .NoOp | .Config(_) => .None,
+                .App(data) if data.is_empty() => .None,
+                .App(data) => {
+                    let .Some(c) = decode_s3_command_opt(data.view_of()) else {
+                        fail .CorruptLog
+                    }
+                    .Some(move c)
+                },
+            }
+            let .Some(cmd) = move cmd_opt else {
                 if node.s3_groups.remove(gid) is .Some(s3) {
                     s3.advance_applied_index(e.index)
                     node.s3_groups.insert(gid, move s3)
                 }
                 continue
-            }
-            let .Some(cmd) = decode_s3_command_opt(e.data.view_of()) else {
-                fail .CorruptLog
             }
             match move cmd {
                 .SplitShard {
@@ -190,13 +237,14 @@ priv fn shard_sim_persist_and_apply(
                             node.s3_groups.insert(gid, move left_s3)
                             fail .CorruptLog
                         }
-                        let src_cfg: sanguine.raft.ClusterConfig = match node.mr.groups.get_view(gid) {
+                        let src_cfg: sanguine.raft.Membership = match node.mr.groups.get_view(gid) {
                             .Some(rn) => rn.committed_config.clone(),
-                            .None => sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64]),
+                            .None => sanguine.raft.Membership.single([1u64, 2u64, 3u64]),
                         }
 
                         if !node.mr.groups.contains(new_group_id) {
                             let (child_store, child_rec) = sanguine.store.raft.LocalStore.open_group(node.data_dir, new_group_id)?
+                            defer { child_store.close_quiet() }
                             let child_snap_opt: Option<sanguine.raft.Snapshot> =
                                 if child_rec.snapshot.is_none() && child_rec.log.is_empty() {
                                     let init_hs: sanguine.raft.HardState = sanguine.raft.HardState {
@@ -207,7 +255,7 @@ priv fn shard_sim_persist_and_apply(
                                         last_included_index: 1u64,
                                         last_included_term: 1u64,
                                         data: move right_snap_bytes,
-                                        config: .Some(src_cfg.clone()),
+                                        config: src_cfg.clone(),
                                     }
                                     child_store.save_hard_state(init_hs)?
                                     child_store.save_snapshot_and_compact(init_snap, [])?
@@ -241,7 +289,6 @@ priv fn shard_sim_persist_and_apply(
                                     node.id * 997u64 + new_group_id,
                                 )
                             }
-                            node.stores.insert(new_group_id, move child_store)
                             node.s3_groups.insert(new_group_id, move right_s3)
                             sanguine.store.raft.save_shard_map(node.data_dir, node.mr.shard_map)?
                         }
@@ -275,8 +322,8 @@ priv fn shard_sim_persist_and_apply(
     if snapshot_threshold > 0u64 {
         let should_compact: bool = match node.mr.groups.get_view(gid) {
             .Some(rn) => rn.log.len() >= snapshot_threshold
-                && rn.applied_index > rn.snapshot_index
-                && (rn.applied_index - rn.snapshot_index) >= snapshot_threshold,
+                && rn.applied_index > rn.snapshot_index()
+                && (rn.applied_index - rn.snapshot_index()) >= snapshot_threshold,
             .None => false,
         }
         if should_compact {
@@ -288,10 +335,9 @@ priv fn shard_sim_persist_and_apply(
                 if node.mr.groups.remove(gid) is .Some(rn) {
                     let target_idx: u64 = rn.applied_index
                     if rn.compact_to(target_idx, move sbytes) is .Some(snap) {
-                        if node.stores.remove(gid) is .Some(st) {
-                            st.save_snapshot_and_compact(snap, rn.log)?
-                            node.stores.insert(gid, move st)
-                        }
+                        let (st, _) = sanguine.store.raft.LocalStore.open_group(node.data_dir, gid)?
+                        defer { st.close_quiet() }
+                        st.save_snapshot_and_compact(snap, rn.log)?
                         node.snapshots_taken += 1u64
                     }
                     node.mr.groups.insert(gid, move rn)
@@ -334,8 +380,8 @@ priv fn shard_sim_drain_net(
             let target: u64 = env.to
             if nodes.remove(target) is .Some(node) {
                 if node.alive {
-                    let (gid, out) = node.mr.step(move env)
-                    shard_sim_persist_and_apply(mut node, gid, out, mut net, snapshot_threshold, mut rejected_stale)?
+                    let (gid, pstep) = node.mr.step(move env)
+                    shard_sim_persist_and_apply(mut node, gid, move pstep, mut net, snapshot_threshold, mut rejected_stale)?
                 }
                 nodes.insert(target, move node)
             }
@@ -356,13 +402,29 @@ priv fn shard_sim_tick_cluster(
     for t in 0u64..ticks {
         for id in 1u64..=node_count {
             if nodes.remove(id) is .Some(node) {
+                let first_err: Option<sanguine.store.Error> = .None
                 if node.alive {
-                    let outs: Vec<(u64, sanguine.raft.StepOutput)> = node.mr.tick_all(seed_base + t * 29u64 + id)
-                    for (gid, out) in move outs {
-                        shard_sim_persist_and_apply(mut node, gid, out, mut net, snapshot_threshold, mut rejected_stale)?
+                    let outs: Vec<(u64, sanguine.raft.PendingStep)> = node.mr.tick_all(seed_base + t * 29u64 + id)
+                    for (gid, pstep) in move outs {
+                        if first_err.is_some() {
+                            pstep.abandon()
+                        } else {
+                            let r: Result<(), sanguine.store.Error> = try {
+                                shard_sim_persist_and_apply(mut node, gid, move pstep, mut net, snapshot_threshold, mut rejected_stale)?
+                                .Ok(())
+                            } catch {
+                                err => .Err(err),
+                            }
+                            if move r is .Err(err) {
+                                first_err = .Some(move err)
+                            }
+                        }
                     }
                 }
                 nodes.insert(id, move node)
+                if move first_err is .Some(err) {
+                    fail err
+                }
             }
         }
         shard_sim_drain_net(mut nodes, mut net, policy, snapshot_threshold, mut rejected_stale)?
@@ -442,7 +504,7 @@ priv fn shard_sim_sync_shard_map_to_non_voters(
     sm: sanguine.raft.ShardMap,
     voters_hint: Vec<u64>,
 ) needs { std.sys.Fs } fails { sanguine.store.Error } {
-    let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single(voters_hint)
+    let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single(voters_hint)
     for id in 1u64..=node_count {
         if nodes.remove(id) is .Some(n) {
             if n.alive && n.mr.shard_map.epoch() < sm.epoch() {
@@ -450,8 +512,8 @@ priv fn shard_sim_sync_shard_map_to_non_voters(
                 for gid in sm.group_ids() {
                     if !n.mr.groups.contains(gid) {
                         let (st, rec) = sanguine.store.raft.LocalStore.open_group(n.data_dir, gid)?
+                        st.close_quiet()
                         let _ = n.mr.spawn_group(n.base_config, init_cfg, gid, move rec.snapshot, n.id * 401u64 + gid)
-                        n.stores.insert(gid, move st)
                         n.s3_groups.insert(gid, sanguine.meta.MemEngine.new())
                     }
                 }
@@ -637,7 +699,7 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
         std.sys.SimFs,
         std.sys.Clock.Fixed,
     } {
-        let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
         let sm0: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
         let nodes: Map<u64, ShardSimNode> = Map.new()
         let net: Vec<sanguine.raft.Envelope> = []
@@ -913,7 +975,7 @@ test "multi-raft: TimeoutNow leader transfer handles caught-up, lagging, and cra
         std.sys.SimFs,
         std.sys.Clock.Fixed,
     } {
-        let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
         let sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
         let nodes: Map<u64, ShardSimNode> = Map.new()
         let net: Vec<sanguine.raft.Envelope> = []
@@ -1004,7 +1066,10 @@ test "multi-raft: TimeoutNow leader transfer handles caught-up, lagging, and cra
                 .Err(_) => assert false,
             }
             // While transfer is in-flight, new proposals are paused.
-            assert nl.mr.propose(2u64, [1u8]) is .Err(.NotLeader { .. })
+            match nl.mr.propose(2u64, [1u8]) {
+                .Err(.NotLeader { .. }) => (),
+                .Ok((_, bad_step)) => { bad_step.abandon(); assert false },
+            }
             nodes.insert(g2_lid, move nl)
         }
         shard_sim_tick_cluster(mut nodes, mut net, policy, 3u64, 20u64, 900u64, 0u64, mut rejected_stale)?
@@ -1030,7 +1095,7 @@ test "multi-raft: shard replica-set rebalancing via Raft §6 Joint Consensus wit
         std.sys.SimFs,
         std.sys.Clock.Fixed,
     } {
-        let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
         let sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
         let nodes: Map<u64, ShardSimNode> = Map.new()
         let net: Vec<sanguine.raft.Envelope> = []
@@ -1130,7 +1195,7 @@ test "multi-raft: shard replica-set rebalancing via Raft §6 Joint Consensus wit
 
 priv fn run_shard_chaos_seed(seed: u64) needs { std.sys.Fs } fails { sanguine.store.Error } {
     let prng: u64 = seed | 1u64
-    let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64])
+    let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
     let sm_init: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
     let nodes: Map<u64, ShardSimNode> = Map.new()
     let net: Vec<sanguine.raft.Envelope> = []

@@ -1,36 +1,30 @@
 namespace sanguine.server
 
 priv const MAX_PROPOSE_BATCH: u64 = 64u64
-// Kept far below a tick, because the actor handles nothing else while it waits, and far below the blob
-// writer's wait: two long waits can each hold half the writers, waiting for the other half.
 priv const PROPOSE_GROUP_COMMIT_MAX_WAIT_NS: u64 = 1_000_000u64
-// Single-stage WAL-inline batches have no preceding `PackWriter` wait, so they can coalesce slightly longer.
 priv const PROPOSE_INLINE_GROUP_COMMIT_MAX_WAIT_NS: u64 = 3_000_000u64
 priv const MAX_READ_BATCH: u64 = 64u64
-// Limits on collecting one proposal batch, however busy the inbox is; see `BatchScan`.
 priv const PROPOSE_COLLECT_LIMIT_NS: u64 = 4_000_000u64
 priv const PROPOSE_COLLECT_MAX_EVENTS: u64 = 512u64
-// 100 ms conservative monotonic quorum lease (3x safety margin under election_timeout_min = 300 ms).
 priv const LEADER_LEASE_NS: u64 = 100_000_000u64
 priv const LEASE_MAX_TICK_STALL_NS: u64 = 150_000_000u64
 
 priv fn make_raft_config(raft_id: u64) -> sanguine.raft.Config {
-    sanguine.raft.Config {
-        id: raft_id,
-        election_timeout_min: 6u64,
-        election_timeout_max: 12u64,
-        heartbeat_interval: 1u64,
-        max_entries_per_append: 256u64,
-        max_snapshot_chunk_bytes: 262_144u64,
-        report_persist: true,
-        bugs: sanguine.raft.NodeBugs.none(),
-    }
+    sanguine.raft.ProductionConfig.new(
+        raft_id,
+        6u64,
+        12u64,
+        1u64,
+        256u64,
+        262_144u64,
+        true,
+    ).config()
 }
 
 priv fn init_raft_status_from_recovered(
     raft_id: u64,
     recovered: sanguine.store.raft.RecoveredRaftState,
-    initial_config: sanguine.raft.ClusterConfig,
+    initial_config: sanguine.raft.Membership,
 ) -> RaftStatus {
     let snapshot_index: u64 = match recovered.snapshot {
         .Some(sn) => sn.last_included_index,
@@ -47,7 +41,7 @@ priv fn init_raft_status_from_recovered(
         commit_index: snapshot_index,
         applied_index: snapshot_index,
         leader_id: .None,
-        snapshot_index: snapshot_index,
+        snapshot_index,
         snapshot_term: snap_term,
         snapshots_taken: 0u64,
         snapshots_installed: 0u64,
@@ -60,10 +54,11 @@ priv fn init_raft_status_from_recovered(
 
 priv fn set_lease_read_until(
     lease_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
-    value: u64,
+    value: sanguine.raft.LeaseValidity,
 ) {
+    let raw: u64 = value.to_atomic_u64()
     std.sync.Shared.with<std.sync.Atomic<u64>, ()>(lease_read_until_ns, { a =>
-        a.store(value, std.sync.Ordering.Release)
+        a.store(raw, std.sync.Ordering.Release)
     })
 }
 
@@ -103,10 +98,6 @@ priv fn xorshift64(mut state: u64) -> u64 {
     x
 }
 
-// Post-append writes and config changes have an ambiguous Raft outcome if the leader
-// steps down or hits a storage error (the appended entry may still commit on a new leader).
-// Always emit `.Unavailable` — never `.NotLeader`, which callers interpret as proven
-// non-submission safe to retry on another peer.
 priv fn abort_all_pending_writes(mut pending: Vec<PendingWrite>) {
     let old: Vec<PendingWrite> = std.mem.replace<Vec<PendingWrite>>(mut pending, Vec.new_linear<PendingWrite>())
     for w in move old {
@@ -189,21 +180,91 @@ priv fn replace_pending_reads(mut dst: Vec<PendingRead>, move src: Vec<PendingRe
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum KvRecovery {
+    FastPath,
+    ResetFromSnapshot,
+}
+
+@derive(Copy, Eq, Show)
+pub enum FenceCause {
+    RecoveryFailed(sanguine.raft.RecoveryError),
+    DecodePoisoned { index: u64, term: u64 },
+}
+
+// Active serving state: owns a non-Option `meta_kv` and a live linear `LocalStore` (which owns `wal_fd`).
+pub linear struct ServingGroup {
+    pub owned_range: Option<sanguine.raft.ShardRange>,
+    pub raft: sanguine.raft.Node,
+    pub lease: sanguine.raft.LeaderLease,
+    pub store: sanguine.store.raft.LocalStore,
+    pub meta_kv: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
+    pub backlog: sanguine.store.recovery.InlineBacklog,
+    pub pack_durable_applied_index: u64,
+    pub incarnation: u64,
+}
+
+// Linear group lifecycle:
+// - `Serving(ServingGroup)`: the ONLY phase that owns `raft` and `meta_kv`.
+// - `Recovering { store, kv_mode, ... }`: awaiting live reopen; no serving/election methods.
+// - `Fenced { store, cause }`: permanently halted after boot recovery failure or undecodable entry;
+//   has NO `step`/`tick`/`propose`/`vote` methods (fixes D1 structurally).
+pub linear enum GroupPhase {
+    Serving(ServingGroup),
+    Recovering {
+        store: sanguine.store.raft.LocalStore,
+        kv_mode: KvRecovery,
+        incarnation: u64,
+        backlog: sanguine.store.recovery.InlineBacklog,
+    },
+    Fenced {
+        store: sanguine.store.raft.LocalStore,
+        cause: FenceCause,
+    },
+}
+
+priv fn close_group_phase(
+    move phase: GroupPhase,
+    wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) needs { std.sys.Fs } {
+    match move phase {
+        .Serving(sg) => {
+            let ServingGroup {
+                owned_range: _,
+                raft: _,
+                lease: _,
+                store,
+                meta_kv,
+                backlog,
+                pack_durable_applied_index: _,
+                incarnation: _,
+            } = move sg
+            wal_inline_release_bytes(wal_inline_bytes, backlog.log_bytes())
+            store.close_quiet()
+            std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move meta_kv, { move ds =>
+                ds.flush_and_close_quiet()
+            })
+        },
+        .Recovering { store, kv_mode: _, incarnation: _, backlog } => {
+            wal_inline_release_bytes(wal_inline_bytes, backlog.log_bytes())
+            store.close_quiet()
+        },
+        .Fenced { store, cause: _ } => {
+            store.close_quiet()
+        },
+    }
+}
+
 pub linear struct RaftGroupRuntime {
     group_id: u64,
-    owned_range: Option<sanguine.raft.ShardRange>,
-    raft: sanguine.raft.Node,
+    phase: Option<GroupPhase>,
     meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>>,
     lease_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>>,
     shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
     dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
-    lease: sanguine.raft.LeaderLease,
     propose_window: sanguine.s3.GroupCommitWindow,
-    store: sanguine.store.raft.LocalStore,
-    wal_fd: Option<std.os.Fd>,
-    meta_kv: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>>,
-    initial_config: sanguine.raft.ClusterConfig,
+    initial_config: sanguine.raft.Membership,
     peers_out: Vec<PeerOutbound>,
     meta: std.sync.Shared<std.sync.Mutex<NodeInfo>>,
     dynamic_out: std.sync.Sink<DynamicEnvelope>,
@@ -221,34 +282,108 @@ pub linear struct RaftGroupRuntime {
     rng_state: u64,
     last_published_status: Option<RaftStatus>,
     last_published_voters: Vec<u64>,
-    decode_poisoned: bool = false,
-    reopen_force_reset_kv: bool = false,
     wal_inline_enabled: bool = true,
     pack: Option<PackHandle> = .None,
     wal_inline_ready: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
     wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>> = .None,
-    pack_durable_applied_index: u64 = 0u64,
-    has_unsynced_inline_blobs: bool = false,
-    inline_log_bytes: u64 = 0u64,
     inv_prev_term: u64 = 0u64,
     inv_prev_commit_index: u64 = 0u64,
     inv_prev_applied_index: u64 = 0u64,
     inv_prev_meta_applied_index: u64 = 0u64,
 }
 
-pub fn RaftGroupRuntime.invalidate_lease(mut rt: RaftGroupRuntime) {
-    rt.lease.invalidate()
-    set_lease_read_until(rt.lease_read_until_ns, 0u64)
+pub fn RaftGroupRuntime.is_fenced(rt: RaftGroupRuntime) -> bool {
+    rt.phase is .Some(.Fenced { .. })
+}
+
+pub fn RaftGroupRuntime.is_recovering(rt: RaftGroupRuntime) -> bool {
+    rt.phase is .Some(.Recovering { .. })
+}
+
+pub fn RaftGroupRuntime.is_serving(rt: RaftGroupRuntime) -> bool {
+    rt.phase is .Some(.Serving(_))
+}
+
+pub fn RaftGroupRuntime.backlog(rt: RaftGroupRuntime) -> sanguine.store.recovery.InlineBacklog {
+    match rt.phase {
+        .Some(.Serving(sg)) => sg.backlog,
+        .Some(.Recovering { backlog, .. }) => backlog,
+        _ => .Clean,
+    }
+}
+
+pub fn RaftGroupRuntime.put_phase(mut rt: RaftGroupRuntime, move p: Option<GroupPhase>) needs { std.sys.Fs } {
+    let old: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, move p)
+    if move old is .Some(prev) {
+        close_group_phase(move prev, rt.wal_inline_bytes)
+    }
+}
+
+pub fn RaftGroupRuntime.take_serving(mut rt: RaftGroupRuntime) -> Option<ServingGroup> needs { std.sys.Fs } {
+    let p_opt: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .None)
+    match move p_opt {
+        .Some(ph) => match move ph {
+            .Serving(s) => .Some(move s),
+            other => {
+                rt.put_phase(.Some(move other))
+                .None
+            },
+        },
+        .None => .None,
+    }
+}
+
+pub fn RaftGroupRuntime.invalidate_lease(mut rt: RaftGroupRuntime) needs { std.sys.Fs } {
+    if rt.take_serving() is .Some(sg) {
+        sg.lease.invalidate()
+        rt.put_phase(.Some(.Serving(move sg)))
+    }
+    set_lease_read_until(rt.lease_read_until_ns, .None)
     set_wal_inline_ready(rt.wal_inline_ready, false)
 }
 
-// Permanently fences the Raft group when an undecodable committed `.Normal` entry is encountered,
-// preventing silent divergence AND preventing an infinite DiskMetaStore wipe-and-rebuild loop.
-pub fn RaftGroupRuntime.latch_decode_poisoned(mut rt: RaftGroupRuntime) needs { std.sys.Fs } {
-    rt.decode_poisoned = true
-    rt.invalidate_lease()
-    close_wal_fd(mut rt.wal_fd)
-    close_meta_kv(mut rt.meta_kv, false)
+// Permanently fences the Raft group when an undecodable committed entry is encountered,
+// dropping `meta_kv` and `raft` so it can NEVER serve, campaign, or loop rebuilding DiskMetaStore.
+pub fn RaftGroupRuntime.latch_decode_poisoned(
+    mut rt: RaftGroupRuntime,
+    index: u64 = 0u64,
+    term: u64 = 0u64,
+) needs { std.sys.Fs } {
+    set_lease_read_until(rt.lease_read_until_ns, .None)
+    set_wal_inline_ready(rt.wal_inline_ready, false)
+    let old_p: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .None)
+    match move old_p {
+        .Some(.Serving(sg)) => {
+            let ServingGroup {
+                owned_range: _,
+                raft: _,
+                lease: _,
+                store,
+                meta_kv,
+                backlog,
+                pack_durable_applied_index: _,
+                incarnation: _,
+            } = move sg
+            store.reset_wal_fd()
+            wal_inline_release_bytes(rt.wal_inline_bytes, backlog.log_bytes())
+            std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move meta_kv, { move ds =>
+                ds.close_quiet()
+            })
+            let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Fenced { store: move store, cause: .DecodePoisoned { index, term } }))
+            if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+        },
+        .Some(.Recovering { store, kv_mode: _, incarnation: _, backlog }) => {
+            store.reset_wal_fd()
+            wal_inline_release_bytes(rt.wal_inline_bytes, backlog.log_bytes())
+            let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Fenced { store: move store, cause: .DecodePoisoned { index, term } }))
+            if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+        },
+        .Some(.Fenced { store, cause }) => {
+            let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Fenced { store: move store, cause }))
+            if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+        },
+        .None => (),
+    }
     std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(rt.meta_engine, { mut eng =>
         eng.mark_poisoned()
     })
@@ -261,84 +396,167 @@ pub fn RaftGroupRuntime.latch_decode_poisoned(mut rt: RaftGroupRuntime) needs { 
 pub enum GroupStepFault {
     Reopened,
     NeedsReopen,
+    Fenced,
 }
 
 pub fn GroupStepFault.needs_reopen(f: GroupStepFault) -> bool {
     match f {
         .Reopened => false,
-        .NeedsReopen => true,
+        .NeedsReopen | .Fenced => true,
     }
 }
 
 pub fn RaftGroupRuntime.fail_closed_meta_kv(
     mut rt: RaftGroupRuntime,
     context: str,
-    force_reset_kv: bool = true,
+    kv_mode: KvRecovery = .ResetFromSnapshot,
 ) -> GroupStepFault needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if force_reset_kv {
-        rt.reopen_force_reset_kv = true
+    set_lease_read_until(rt.lease_read_until_ns, .None)
+    set_wal_inline_ready(rt.wal_inline_ready, false)
+    let old_p: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .None)
+    match move old_p {
+        .Some(.Serving(sg)) => {
+            let ServingGroup {
+                owned_range: _,
+                raft: _,
+                lease: _,
+                store,
+                meta_kv,
+                backlog,
+                pack_durable_applied_index: _,
+                incarnation,
+            } = move sg
+            store.reset_wal_fd()
+            std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move meta_kv, { move ds =>
+                ds.close_quiet()
+            })
+            let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Recovering {
+                store: move store,
+                kv_mode,
+                incarnation,
+                backlog,
+            }))
+            if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+        },
+        .Some(.Recovering { store, kv_mode: prev_mode, incarnation, backlog }) => {
+            store.reset_wal_fd()
+            let next_mode: KvRecovery = match (prev_mode, kv_mode) {
+                (.ResetFromSnapshot, _) | (_, .ResetFromSnapshot) => .ResetFromSnapshot,
+                (.FastPath, .FastPath) => .FastPath,
+            }
+            let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Recovering {
+                store: move store,
+                kv_mode: next_mode,
+                incarnation,
+                backlog,
+            }))
+            if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+        },
+        .Some(.Fenced { store, cause }) => {
+            let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Fenced { store: move store, cause }))
+            if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+            abort_all_pending_writes(mut rt.pending_writes)
+            abort_all_pending_configs(mut rt.pending_configs)
+            abort_all_pending_reads(mut rt.pending_reads)
+            return .Fenced
+        },
+        .None => return .NeedsReopen,
     }
-    rt.invalidate_lease()
-    close_wal_fd(mut rt.wal_fd)
-    close_meta_kv(mut rt.meta_kv, false)
     abort_all_pending_writes(mut rt.pending_writes)
     abort_all_pending_configs(mut rt.pending_configs)
     abort_all_pending_reads(mut rt.pending_reads)
-    if rt.reopen(context, force_reset_kv) {
-        rt.reopen_force_reset_kv = false
+    if rt.reopen(context) {
         .Reopened
+    } else if rt.is_fenced() {
+        .Fenced
     } else {
         .NeedsReopen
     }
 }
 
-// Lets writers and peers lease blobs at the fence this group has applied.
 pub fn RaftGroupRuntime.publish_gc_fence(rt: RaftGroupRuntime) {
     let fence: u64 = std.sync.Shared.with_mutex<sanguine.meta.Engine, u64>(rt.meta_engine, { mut eng => eng.state.gc_fence })
     rt.pins.publish_fence(rt.group_id, fence)
 }
 
-pub fn RaftGroupRuntime.sync_fast_read_until(mut rt: RaftGroupRuntime, needs_reopen: bool) {
-    let eligible: bool = !needs_reopen
-        && rt.raft.role == .Leader
-        && !rt.raft.config.is_joint()
-        && !rt.raft.is_transferring_leader()
-        && rt.raft.leader_noop_index() > 0u64
-        && rt.raft.applied_index >= rt.raft.leader_noop_index()
-    if !eligible {
-        rt.invalidate_lease()
+pub fn RaftGroupRuntime.sync_fast_read_until(mut rt: RaftGroupRuntime) needs { std.sys.Fs } {
+    let p_opt: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .None)
+    let sg_opt: Option<ServingGroup> = match move p_opt {
+        .Some(ph) => match move ph {
+            .Serving(s) => .Some(move s),
+            other => {
+                let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(move other))
+                if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+                .None
+            },
+        },
+        .None => .None,
+    }
+    let .Some(sg) = move sg_opt else {
+        set_lease_read_until(rt.lease_read_until_ns, .None)
+        set_wal_inline_ready(rt.wal_inline_ready, false)
         return
     }
-    if rt.raft.config.is_single_voter(rt.raft.node_config.id) {
-        set_lease_read_until(rt.lease_read_until_ns, std.u64.MAX)
+    let eligible: bool = sg.raft.is_leader()
+        && !sg.raft.config.is_joint()
+        && !sg.raft.is_transferring_leader()
+        && sg.raft.leader_noop_index() > 0u64
+        && sg.raft.applied_index >= sg.raft.leader_noop_index()
+    if !eligible {
+        sg.lease.invalidate()
+        set_lease_read_until(rt.lease_read_until_ns, .None)
+        set_wal_inline_ready(rt.wal_inline_ready, false)
     } else {
-        set_lease_read_until(rt.lease_read_until_ns, rt.lease.valid_until_ns())
+        let validity: sanguine.raft.LeaseValidity = if sg.raft.config.is_single_voter(sg.raft.node_config.id) {
+            .SingleVoter
+        } else {
+            sg.lease.validity()
+        }
+        set_lease_read_until(rt.lease_read_until_ns, validity)
+        set_wal_inline_ready(rt.wal_inline_ready, sg.is_wal_inline_active(rt.wal_inline_enabled, rt.pack))
     }
-    set_wal_inline_ready(rt.wal_inline_ready, rt.is_wal_inline_active(needs_reopen))
+    let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Serving(move sg)))
+    if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
 }
 
 pub fn RaftGroupRuntime.update_status_snapshot(mut rt: RaftGroupRuntime) {
-    let all_v: Vec<u64> = rt.raft.config.all_voters()
-    let snap: RaftStatus = RaftStatus {
-        raft_id: rt.raft.node_config.id,
-        role: rt.raft.role,
-        term: rt.raft.current_term,
-        commit_index: rt.raft.commit_index,
-        applied_index: rt.raft.applied_index,
-        leader_id: rt.raft.leader_id,
-        snapshot_index: rt.raft.snapshot_index,
-        snapshot_term: rt.raft.snapshot_term,
-        snapshots_taken: rt.snapshots_taken,
-        snapshots_installed: rt.snapshots_installed,
-        log_len: rt.raft.log.len(),
-        voter_count: all_v.len(),
-        // Require membership in BOTH `committed_config` AND active `config`: a removed
-        // voter that received `C_new` before stopping replication keeps the joint config
-        // in `committed_config` forever, while `config` already excludes it.
-        is_committed_voter: rt.raft.committed_config.contains_voter(rt.raft.node_config.id)
-            && rt.raft.config.contains_voter(rt.raft.node_config.id),
-        is_joint: rt.raft.config.is_joint(),
-        joint_configs_committed: rt.raft.joint_configs_committed,
+    let snap: RaftStatus = match rt.phase {
+        .Some(.Serving(sg)) => {
+            let all_v: Vec<u64> = sg.raft.config.all_voters()
+            let s: RaftStatus = RaftStatus {
+                raft_id: sg.raft.node_config.id,
+                role: sg.raft.role(),
+                term: sg.raft.current_term,
+                commit_index: sg.raft.commit_index,
+                applied_index: sg.raft.applied_index,
+                leader_id: sg.raft.leader_id(),
+                snapshot_index: sg.raft.snapshot_index(),
+                snapshot_term: sg.raft.snapshot_term(),
+                snapshots_taken: rt.snapshots_taken,
+                snapshots_installed: rt.snapshots_installed,
+                log_len: sg.raft.log.len(),
+                voter_count: all_v.len(),
+                is_committed_voter: sg.raft.committed_config.contains_voter(sg.raft.node_config.id)
+                    && sg.raft.config.contains_voter(sg.raft.node_config.id),
+                is_joint: sg.raft.config.is_joint(),
+                joint_configs_committed: sg.raft.joint_configs_committed,
+            }
+            if rt.last_published_voters != all_v {
+                std.sync.Shared.with_mutex<Vec<u64>, ()>(rt.active_voters_box, { mut vs =>
+                    vs = all_v.clone()
+                })
+                rt.last_published_voters = move all_v
+            }
+            s
+        },
+        _ => {
+            rt.last_published_status = .None
+            std.sync.Shared.with_mutex<RaftStatus, ()>(rt.status, { mut st =>
+                st.role = .Follower
+                st.leader_id = .None
+            })
+            return
+        },
     }
     let status_changed: bool = match rt.last_published_status {
         .Some(prev) => prev != snap,
@@ -350,138 +568,199 @@ pub fn RaftGroupRuntime.update_status_snapshot(mut rt: RaftGroupRuntime) {
         })
         rt.last_published_status = .Some(snap)
     }
-    if rt.last_published_voters != all_v {
-        std.sync.Shared.with_mutex<Vec<u64>, ()>(rt.active_voters_box, { mut vs =>
-            vs = all_v.clone()
-        })
-        rt.last_published_voters = move all_v
-    }
 }
 
 pub fn RaftGroupRuntime.reopen(
     mut rt: RaftGroupRuntime,
     context: str,
-    force_reset_kv: bool = false,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if rt.decode_poisoned {
-        return false
-    }
-    set_lease_read_until(rt.lease_read_until_ns, 0u64)
+    set_lease_read_until(rt.lease_read_until_ns, .None)
     set_wal_inline_ready(rt.wal_inline_ready, false)
-    close_meta_kv(mut rt.meta_kv, false)
-    let wal_floor: u64 = rt.store.synced_wal_len()
+
+    let old_p: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .None)
+    let (prev_store, kv_mode, prev_incarnation, prev_backlog, prev_jcc): (
+        sanguine.store.raft.LocalStore,
+        KvRecovery,
+        u64,
+        sanguine.store.recovery.InlineBacklog,
+        u64,
+    ) = match move old_p {
+        .Some(.Fenced { store, cause }) => {
+            let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Fenced { store: move store, cause }))
+            if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+            return false
+        },
+        .Some(.Recovering { store, kv_mode, incarnation, backlog }) => {
+            (move store, kv_mode, incarnation, backlog, rt.prev_joint_committed)
+        },
+        .Some(.Serving(sg)) => {
+            let ServingGroup {
+                owned_range: _,
+                raft,
+                lease: _,
+                store,
+                meta_kv,
+                backlog,
+                pack_durable_applied_index: _,
+                incarnation,
+            } = move sg
+            std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move meta_kv, { move ds =>
+                ds.close_quiet()
+            })
+            (move store, .FastPath, incarnation, backlog, raft.joint_configs_committed)
+        },
+        .None => return false,
+    }
+
+    let wal_floor: u64 = prev_store.synced_wal_len()
+    let data_dir: str = prev_store.data_dir.clone()
     let reopened: Option<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState)> = try {
-        .Some(sanguine.store.raft.LocalStore.open_group_live(rt.store.data_dir, rt.group_id, mut wal_floor)?)
+        .Some(sanguine.store.raft.LocalStore.open_group_live(data_dir, rt.group_id, mut wal_floor)?)
     } catch {
         err => {
             std.sys.Stdio.eprintln("sanguine: fail-closed $context error (group=${rt.group_id}): $err")
             .None
         },
     }
-    rt.store.raise_synced_wal_len(wal_floor)
-    if move reopened is .Some((fresh_store, rec)) {
-        let (def_groups, cur_sm): (u64, sanguine.raft.ShardMap) =
-            std.sync.Shared.with_mutex<DynamicShardRegistry, (u64, sanguine.raft.ShardMap)>(rt.dynamic_shards, { mut reg =>
-                (reg.default_groups, reg.shard_map.clone())
-            })
-        let opened_meta: Option<(
-            std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
-            sanguine.meta.Engine,
-            Option<sanguine.raft.ShardRange>,
-        )> = open_primary_meta_for_group(
-            fresh_store.data_dir,
-            rt.group_id,
-            rec.snapshot,
-            rec.log,
-            def_groups,
-            cur_sm,
-            rt.dynamic_shards,
-            force_reset_kv,
-        )
-        if move opened_meta is .Some((next_kv, fresh_eng, resolved_rng)) {
-            let recovered_pack_dur: Option<u64> = recover_wal_inline_blobs_for_group(
-                rt.group_id,
-                rt.pack,
-                fresh_store,
-                rec.log,
-                fresh_eng.state.applied_index,
-                rt.has_unsynced_inline_blobs,
-            )
-            let .Some(next_pack_dur) = recovered_pack_dur else {
-                std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move next_kv, { move ds =>
-                    ds.close_quiet()
-                })
-                return false
-            }
-            rt.pack_durable_applied_index = next_pack_dur
-            rt.has_unsynced_inline_blobs = false
-            rt.owned_range = resolved_rng
-            rt.store = move fresh_store
-            let rand_seed: u64 = xorshift64(mut rt.rng_state)
-            let gcfg: sanguine.raft.Config = sanguine.raft.group_config(
-                make_raft_config(rt.raft.node_config.id),
-                rt.initial_config.all_voters(),
-                rt.group_id,
-            )
-            let prev_jcc: u64 = rt.raft.joint_configs_committed
-            let recovered_raft = try {
-                sanguine.raft.Node.recover_with_config(
-                    gcfg,
-                    rt.initial_config,
-                    rec.hard_state,
-                    move rec.snapshot,
-                    move rec.log,
-                    rand_seed,
-                )?
-            } catch {
-                sanguine.raft.RecoveryError.CorruptConfigEntry { .. }
-                | sanguine.raft.RecoveryError.LogIndexGap { .. } => {
-                    std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move next_kv, { move ds =>
-                        ds.close_quiet()
-                    })
-                    return false
-                },
-            }
-            rt.raft = move recovered_raft
-            rt.raft.joint_configs_committed = prev_jcc
-            rt.prev_joint_committed = prev_jcc
-            rt.sync_inline_log_bytes()
-            let reopened_meta_applied: u64 = fresh_eng.state.applied_index
-            std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(rt.meta_engine, { mut eng_slot =>
-                eng_slot = move fresh_eng
-            })
-            rt.inv_prev_term = rt.raft.current_term
-            rt.inv_prev_commit_index = rt.raft.commit_index
-            rt.inv_prev_applied_index = rt.raft.applied_index
-            rt.inv_prev_meta_applied_index = reopened_meta_applied
-            let prev_kv: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>> =
-                std.mem.replace<Option<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>>>(mut rt.meta_kv, .Some(move next_kv))
-            if move prev_kv is .Some(kv_box) {
-                std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move ds =>
-                    ds.close_quiet()
-                })
-            }
-            return true
-        }
+    prev_store.raise_synced_wal_len(wal_floor)
+    let .Some((fresh_store, rec)) = move reopened else {
+        let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Recovering {
+            store: move prev_store,
+            kv_mode,
+            incarnation: prev_incarnation,
+            backlog: prev_backlog,
+        }))
+        if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+        return false
     }
-    false
+
+    let (def_groups, cur_sm): (u64, sanguine.raft.ShardMap) =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, (u64, sanguine.raft.ShardMap)>(rt.dynamic_shards, { mut reg =>
+            (reg.default_groups, reg.shard_map.clone())
+        })
+    let force_reset: bool = kv_mode is .ResetFromSnapshot
+    let opened_meta: Option<(
+        std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
+        sanguine.meta.Engine,
+        Option<sanguine.raft.ShardRange>,
+    )> = open_primary_meta_for_group(
+        fresh_store.data_dir,
+        rt.group_id,
+        rec.snapshot,
+        rec.log,
+        def_groups,
+        cur_sm,
+        rt.dynamic_shards,
+        force_reset,
+    )
+    let .Some((next_kv, fresh_eng, resolved_rng)) = move opened_meta else {
+        fresh_store.close_quiet()
+        let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Recovering {
+            store: move prev_store,
+            kv_mode,
+            incarnation: prev_incarnation,
+            backlog: prev_backlog,
+        }))
+        if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+        return false
+    }
+    let recovered_pack_dur: Option<u64> = recover_wal_inline_blobs_for_group(
+        rt.group_id,
+        rt.pack,
+        fresh_store,
+        rec.log,
+        fresh_eng.state.applied_index,
+        prev_backlog.has_unsynced(),
+    )
+    let .Some(next_pack_dur) = recovered_pack_dur else {
+        std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move next_kv, { move ds =>
+            ds.close_quiet()
+        })
+        fresh_store.close_quiet()
+        let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Recovering {
+            store: move prev_store,
+            kv_mode,
+            incarnation: prev_incarnation,
+            backlog: prev_backlog,
+        }))
+        if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+        return false
+    }
+
+    let rand_seed: u64 = xorshift64(mut rt.rng_state)
+    let self_id: u64 = std.sync.Shared.with_mutex<NodeInfo, u64>(rt.meta, { mut m => m.raft_id })
+    let gcfg: sanguine.raft.Config = sanguine.raft.group_config(
+        make_raft_config(self_id),
+        rt.initial_config.all_voters(),
+        rt.group_id,
+    )
+    let raft_res: Result<sanguine.raft.Node, sanguine.raft.RecoveryError> = try {
+        .Ok(sanguine.raft.Node.recover_with_config(
+            gcfg,
+            rt.initial_config,
+            rec.hard_state,
+            move rec.snapshot,
+            move rec.log,
+            rand_seed,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    let recovered_raft: sanguine.raft.Node = match move raft_res {
+        .Ok(rn) => move rn,
+        .Err(err) => {
+            std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move next_kv, { move ds =>
+                ds.close_quiet()
+            })
+            prev_store.close_quiet()
+            let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Fenced { store: move fresh_store, cause: .RecoveryFailed(err) }))
+            if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+            return false
+        },
+    }
+    prev_store.close_quiet()
+    recovered_raft.joint_configs_committed = prev_jcc
+    rt.prev_joint_committed = prev_jcc
+    let next_inline_bytes: u64 = sum_log_wal_inline_bytes(recovered_raft.log)
+    let prev_inline_bytes: u64 = prev_backlog.log_bytes()
+    if next_inline_bytes > prev_inline_bytes {
+        wal_inline_add_bytes(rt.wal_inline_bytes, next_inline_bytes - prev_inline_bytes)
+    } else if prev_inline_bytes > next_inline_bytes {
+        wal_inline_release_bytes(rt.wal_inline_bytes, prev_inline_bytes - next_inline_bytes)
+    }
+    let reopened_meta_applied: u64 = fresh_eng.state.applied_index
+    std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(rt.meta_engine, { mut eng_slot =>
+        eng_slot = move fresh_eng
+    })
+    rt.inv_prev_term = recovered_raft.current_term
+    rt.inv_prev_commit_index = recovered_raft.commit_index
+    rt.inv_prev_applied_index = recovered_raft.applied_index
+    rt.inv_prev_meta_applied_index = reopened_meta_applied
+    let next_sg: ServingGroup = ServingGroup {
+        owned_range: resolved_rng,
+        raft: move recovered_raft,
+        lease: sanguine.raft.LeaderLease.new(),
+        store: move fresh_store,
+        meta_kv: move next_kv,
+        backlog: sanguine.store.recovery.InlineBacklog.from_boot(next_inline_bytes, next_pack_dur),
+        pack_durable_applied_index: next_pack_dur,
+        incarnation: prev_incarnation + 1u64,
+    }
+    let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Serving(move next_sg)))
+    if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+    true
 }
 
 pub fn RaftGroupRuntime.release(move rt: RaftGroupRuntime) needs { std.sys.Fs } {
     let RaftGroupRuntime {
         group_id: _,
-        owned_range: _,
-        raft: _,
+        phase,
         meta_engine,
         lease_read_until_ns,
         shard_epoch,
         dynamic_shards,
         shutdown,
-        lease: _,
         propose_window: _,
-        store: _,
-        wal_fd,
-        meta_kv,
         initial_config: _,
         peers_out,
         meta,
@@ -500,22 +779,19 @@ pub fn RaftGroupRuntime.release(move rt: RaftGroupRuntime) needs { std.sys.Fs } 
         rng_state: _,
         last_published_status: _,
         last_published_voters: _,
-        decode_poisoned: _,
-        reopen_force_reset_kv: _,
         wal_inline_enabled: _,
         pack,
         wal_inline_ready,
         wal_inline_bytes,
-        pack_durable_applied_index: _,
-        has_unsynced_inline_blobs: _,
-        inline_log_bytes,
         inv_prev_term: _,
         inv_prev_commit_index: _,
         inv_prev_applied_index: _,
         inv_prev_meta_applied_index: _,
     } = move rt
     set_wal_inline_ready(wal_inline_ready, false)
-    wal_inline_release_bytes(wal_inline_bytes, inline_log_bytes)
+    if move phase is .Some(p) {
+        close_group_phase(move p, wal_inline_bytes)
+    }
     if move pack is .Some(p) {
         p.release()
     }
@@ -525,15 +801,7 @@ pub fn RaftGroupRuntime.release(move rt: RaftGroupRuntime) needs { std.sys.Fs } 
     if move wal_inline_bytes is .Some(b) {
         std.sync.Shared.release_atomic<u64>(move b)
     }
-    if move wal_fd is .Some(f) {
-        std.sys.Fs.close_quiet(move f)
-    }
-    if move meta_kv is .Some(kv_box) {
-        std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move ds =>
-            ds.flush_and_close_quiet()
-        })
-    }
-    set_lease_read_until(lease_read_until_ns, 0u64)
+    set_lease_read_until(lease_read_until_ns, .None)
     abort_all_pending_writes(mut pending_writes)
     abort_all_pending_configs(mut pending_configs)
     abort_all_pending_reads(mut pending_reads)
@@ -578,91 +846,107 @@ priv fn RaftGroupRuntime.send_group_envelopes(rt: RaftGroupRuntime, move msgs: V
     send_envelopes_to_peers(rt.peers_out, rt.meta, rt.dynamic_out, move msgs)
 }
 
-// Makes the `HardState`, then the installed snapshot or the log suffix of `out` durable with
-// `SyncMode.Stable`. Returns `false` on the first failure (the caller must reopen from disk).
-priv fn RaftGroupRuntime.write_step_durable(
-    mut rt: RaftGroupRuntime,
-    out: sanguine.raft.StepOutput,
-    mut installed_snapshot_opt: Option<(u64, Vec<u8>)>,
-) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    if out.persist_hard_state is .Some(hs) {
-        let hs_ok: bool = try {
-            rt.store.save_hard_state(hs)?
-            true
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("sanguine: fail-closed HardState persist error: $err")
-                false
-            },
-        }
-        if !hs_ok {
-            return false
-        }
-    }
-    if out.install_snapshot is .Some(snap) {
-        rt.invalidate_lease()
-        close_wal_fd(mut rt.wal_fd)
-        if !validate_snapshot_payload(snap.data.view_of()) {
-            std.sys.Stdio.eprintln("sanguine: rejecting corrupt InstallSnapshot payload")
-            return false
-        }
-        let snap_ok: bool = try {
-            rt.store.save_snapshot_and_compact_with_fd(mut rt.wal_fd, snap, rt.raft.log)?
-            true
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("sanguine: fail-closed InstallSnapshot persist error: $err")
-                false
-            },
-        }
-        if snap_ok {
-            installed_snapshot_opt = .Some((snap.last_included_index, snap.data.clone()))
-            rt.snapshots_installed += 1u64
-        }
-        return snap_ok
-    }
-    if out.persist_log_from is .Some(from_idx) {
-        return try {
-            rt.store.persist_log_with_fd(mut rt.wal_fd, rt.raft.log, from_idx)?
-            true
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("sanguine: fail-closed WAL persist error: $err")
-                false
-            },
-        }
-    }
-    true
+priv linear enum PersistStepOutcome {
+    Ok {
+        durable_step: sanguine.raft.DurableStep,
+        installed_snapshot: Option<(u64, Vec<u8>)>,
+    },
+    Err(GroupStepFault),
 }
 
-// Phase 1 of `process_step_output`: persist HardState, incoming InstallSnapshot, or WAL fail-closed.
-// Returns `.Ok(installed_snap_opt)` on success, or `.Err(needs_reopen)` after rollback.
-//
-// Leader WAL pipelining: followers start replicating while this node syncs its own WAL. Their acks
-// wait in this actor's inbox until the write has succeeded, and commit additionally requires
-// `on_persisted`. If the write fails, the reopen discards this incarnation (follower role, no lease,
-// pending requests failed), so late acks are ignored.
-priv fn RaftGroupRuntime.persist_step_durable(
+// Phase 1 of `process_pending_step`: persists HardState / InstallSnapshot / WAL with `SyncMode.Stable`,
+// loops on `PendingStep.confirm(...)` while `PersistNext.Again(next)` (e.g. joint consensus `C_new`),
+// and returns `DurableStep` only once every required write is durable.
+priv fn RaftGroupRuntime.persist_pending_step(
     mut rt: RaftGroupRuntime,
-    mut out: sanguine.raft.StepOutput,
-) -> Result<Option<(u64, Vec<u8>)>, GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    move step: sanguine.raft.PendingStep,
+) -> PersistStepOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let installed_snapshot_opt: Option<(u64, Vec<u8>)> = .None
+    let cur: sanguine.raft.PendingStep = move step
     loop {
-        let early: Vec<sanguine.raft.Envelope> =
-            rt.lease.dispatch_before_persist(rt.raft, mut out, std.sys.Clock.now())
+        let .Some(sg_e) = rt.take_serving() else {
+            cur.abandon()
+            return .Err(.NeedsReopen)
+        }
+        let early: Vec<sanguine.raft.Envelope> = cur.early_appends(mut sg_e.lease, sg_e.raft, std.sys.Clock.now())
+        rt.put_phase(.Some(.Serving(move sg_e)))
         rt.send_group_envelopes(move early)
 
-        let point: sanguine.raft.PersistPoint = rt.raft.persist_point()
-        if !rt.write_step_durable(out, mut installed_snapshot_opt) {
-            rt.invalidate_lease()
-            close_wal_fd(mut rt.wal_fd)
-            abort_all_pending_writes(mut rt.pending_writes)
-            abort_all_pending_configs(mut rt.pending_configs)
-            abort_all_pending_reads(mut rt.pending_reads)
-            return .Err(if rt.reopen("reopen") { .Reopened } else { .NeedsReopen })
+        let .Some(sg) = rt.take_serving() else {
+                cur.abandon()
+                return .Err(.NeedsReopen)
         }
-        if !rt.raft.on_persisted(point, mut out) {
-            return .Ok(move installed_snapshot_opt)
+        let point: sanguine.raft.PersistPoint = sg.raft.persist_point()
+        let write_ok: bool = true
+        if cur.persist_hard_state is .Some(hs) {
+            let hs_ok: bool = try {
+                sg.store.save_hard_state(hs)?
+                true
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: fail-closed HardState persist error: $err")
+                    false
+                },
+            }
+            if !hs_ok {
+                write_ok = false
+            }
+        }
+        if write_ok && cur.install_snapshot is .Some(snap) {
+            sg.lease.invalidate()
+            set_lease_read_until(rt.lease_read_until_ns, .None)
+            set_wal_inline_ready(rt.wal_inline_ready, false)
+            sg.store.reset_wal_fd()
+            if !validate_snapshot_payload(snap.data.view_of()) {
+                std.sys.Stdio.eprintln("sanguine: rejecting corrupt InstallSnapshot payload")
+                write_ok = false
+            } else {
+                let snap_ok: bool = try {
+                    sg.store.save_snapshot_and_compact(snap, sg.raft.log)?
+                    true
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("sanguine: fail-closed InstallSnapshot persist error: $err")
+                        false
+                    },
+                }
+                if snap_ok {
+                    installed_snapshot_opt = .Some((snap.last_included_index, snap.data.clone()))
+                    rt.snapshots_installed += 1u64
+                } else {
+                    write_ok = false
+                }
+            }
+        } else if write_ok && cur.persist_log_from is .Some(from_idx) {
+            let wal_ok: bool = try {
+                sg.store.persist_log(sg.raft.log, from_idx)?
+                true
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: fail-closed WAL persist error: $err")
+                    false
+                },
+            }
+            if !wal_ok {
+                write_ok = false
+            }
+        }
+        if !write_ok {
+            rt.put_phase(.Some(.Serving(move sg)))
+            cur.abandon()
+            return .Err(rt.fail_closed_meta_kv("reopen", .FastPath))
+        }
+        let proof: sanguine.raft.DurableWalProof = sanguine.raft.DurableWalProof.from_durable_sync(point)
+        let (again_opt, ready_opt): (Option<sanguine.raft.PendingStep>, Option<sanguine.raft.DurableStep>) =
+            cur.confirm(mut sg.raft, proof).into_parts()
+        rt.put_phase(.Some(.Serving(move sg)))
+        if move again_opt is .Some(next_step) {
+            if move ready_opt is .Some(d) { let _ = d.into_work() }
+            cur = move next_step
+        } else if move ready_opt is .Some(ds) {
+            return .Ok { durable_step: move ds, installed_snapshot: move installed_snapshot_opt }
+        } else {
+            return .Err(.NeedsReopen)
         }
     }
 }
@@ -672,18 +956,23 @@ pub fn RaftGroupRuntime.install_snapshot_into_meta(
     snapshot_index: u64,
     move raw_snapshot_data: Vec<u8>,
 ) -> Result<(), GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let .Some(new_eng) = install_snapshot_and_load_engine(
-        rt.meta_kv,
+    let .Some(sg) = rt.take_serving() else {
+            return .Err(.NeedsReopen)
+    }
+    let eng_opt: Option<sanguine.meta.Engine> = install_snapshot_and_load_engine(
+        sg.meta_kv,
         rt.group_id,
-        rt.owned_range,
+        sg.owned_range,
         raw_snapshot_data.view_of(),
         snapshot_index,
         "install",
-    ) else {
+    )
+    let .Some(new_eng) = move eng_opt else {
+        rt.put_phase(.Some(.Serving(move sg)))
         return .Err(rt.fail_closed_meta_kv("install snapshot meta_kv reopen"))
     }
     if new_eng.state.owned_range is .Some((sh, eh)) {
-        rt.owned_range = .Some(sanguine.raft.ShardRange {
+        sg.owned_range = .Some(sanguine.raft.ShardRange {
             group_id: rt.group_id,
             start_hash: sh,
             end_hash: eh,
@@ -692,8 +981,9 @@ pub fn RaftGroupRuntime.install_snapshot_into_meta(
     std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(rt.meta_engine, { mut eng_slot =>
         eng_slot = move new_eng
     })
+    sg.sync_inline_log_bytes(rt.wal_inline_bytes)
+    rt.put_phase(.Some(.Serving(move sg)))
     rt.publish_gc_fence()
-    rt.sync_inline_log_bytes()
     .Ok(())
 }
 
@@ -707,16 +997,14 @@ pub fn RaftGroupRuntime.flush_meta_apply_batch(
     if batch_cmds.is_empty() {
         return .None
     }
-    let .Some(kv_box) = rt.meta_kv else {
-        return .Some(rt.fail_closed_meta_kv(reason))
+    let .Some(sg) = rt.take_serving() else {
+            return .Some(.NeedsReopen)
     }
     let run_cmds: Vec<(u64, sanguine.s3.Command)> =
         std.mem.replace<Vec<(u64, sanguine.s3.Command)>>(mut batch_cmds, [])
     let run_meta: Vec<(u64, u64)> =
         std.mem.replace<Vec<(u64, u64)>>(mut batch_meta, [])
 
-    // P2 Rule 2: Materialize every WAL-inlined payload into `PackStore` (`SyncMode.Ordered`)
-    // and make it visible in `PackIndex` BEFORE touching `DiskMetaStore` or advancing `m/aidx`.
     let inline_items: Vec<(str, Vec<u8>)> = []
     for (_, command) in run_cmds {
         if command is .PutObjectWalInline { digest, body, .. } {
@@ -725,16 +1013,18 @@ pub fn RaftGroupRuntime.flush_meta_apply_batch(
     }
     if !inline_items.is_empty() {
         let mat_ok: bool = match rt.pack {
-            .Some(pack) => pack_materialize_ordered_batch(pack, rt.store.blobs_dir, inline_items),
+            .Some(pack) => pack_materialize_ordered_batch(pack, sg.store.blobs_dir, inline_items),
             .None => false,
         }
         if !mat_ok {
+            rt.put_phase(.Some(.Serving(move sg)))
             std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline batch materialization error (group=${rt.group_id})")
-            return .Some(rt.fail_closed_meta_kv("wal inline pack materialize", false))
+            return .Some(rt.fail_closed_meta_kv("wal inline pack materialize", .FastPath))
         }
-        rt.has_unsynced_inline_blobs = true
+        sg.backlog = sg.backlog.mark_ordered_pending()
     }
 
+    let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> = sg.meta_kv
     let batch_res_opt: Option<Vec<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>>> =
         std.sync.Shared.with_mutex<
             sanguine.meta.Engine,
@@ -746,13 +1036,14 @@ pub fn RaftGroupRuntime.flush_meta_apply_batch(
                 } catch {
                     err => {
                         eng.mark_poisoned()
-                        set_lease_read_until(rt.lease_read_until_ns, 0u64)
+                        set_lease_read_until(rt.lease_read_until_ns, .None)
                         std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply_batch error (group=${rt.group_id}): $err")
                         .None
                     },
                 }
             }
         })
+    rt.put_phase(.Some(.Serving(move sg)))
     let .Some(batch_res) = move batch_res_opt else {
         return .Some(rt.fail_closed_meta_kv(reason))
     }
@@ -770,82 +1061,91 @@ pub fn RaftGroupRuntime.apply_shard_split_entry(
     spec: sanguine.raft.ShardSplitSpec,
     entry_index: u64,
 ) -> Result<ProposeOutcome, GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    // Determinism invariant: Raft state-machine apply MUST depend solely on this group's
-    // replicated `owned_range` (never on out-of-band gossiped/booted `rt.shard_epoch`), so
-    // replicas restarting with a newer `shard_map.bin` or receiving concurrent gossip from
-    // another shard's split never skip replaying a committed `SplitShard`.
-    let range_matches: bool = match rt.owned_range {
+    let valid: sanguine.raft.ValidSplit = match sanguine.raft.ValidSplit.validate(spec) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(.Applied(.Err(.InvalidRequest))),
+    }
+    let .Some(sg) = rt.take_serving() else {
+            return .Err(.NeedsReopen)
+    }
+    let range_matches: bool = match sg.owned_range {
         .Some(rng) => rng.start_hash == spec.start_hash && rng.end_hash == spec.end_hash,
         .None => true,
     }
     if !range_matches {
+        rt.put_phase(.Some(.Serving(move sg)))
         return .Ok(.ShardOwnershipMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
     }
-    if spec.source_group_id != rt.group_id || spec.start_hash > spec.split_hash || spec.split_hash >= spec.end_hash {
+    if spec.source_group_id != rt.group_id {
+        rt.put_phase(.Some(.Serving(move sg)))
         return .Ok(.Applied(.Err(.InvalidRequest)))
     }
-    // Derive child voters deterministically from the Raft config committed at `e_idx`
-    // (never from end-of-batch `rt.raft.committed_config`, which varies with apply batching),
-    // and reject splits committed during a joint configuration so children cannot wedge in joint state.
-    let split_cfg: sanguine.raft.ClusterConfig = rt.raft.config_at(entry_index)
+    let split_cfg: sanguine.raft.Membership = sg.raft.config_at(entry_index)
     if split_cfg.is_joint() {
+        rt.put_phase(.Some(.Serving(move sg)))
         return .Ok(.Applied(.Err(.InvalidRequest)))
     }
-    // Invalidate leader lease and atomically stream-split `DiskMetaStore` + `Engine`
-    // BEFORE spawning the child shard or bumping `shard_epoch`.
-    rt.invalidate_lease()
-    if rt.flush_pack_durable_barrier(entry_index).is_none() {
-        return .Err(rt.fail_closed_meta_kv("split pack barrier", false))
+    sg.lease.invalidate()
+    set_lease_read_until(rt.lease_read_until_ns, .None)
+    set_wal_inline_ready(rt.wal_inline_ready, false)
+
+    let barrier_opt: Option<sanguine.store.recovery.InlineBarrierResult> =
+        sg.flush_pack_durable_barrier(rt.group_id, rt.pack, entry_index)
+    let .Some(barrier) = move barrier_opt else {
+        rt.put_phase(.Some(.Serving(move sg)))
+        return .Err(rt.fail_closed_meta_kv("split pack barrier", .FastPath))
     }
-    let split_res: Option<Vec<u8>> = if rt.meta_kv is .Some(kv_box) {
-        let sr: Option<Vec<u8>> = std.sync.Shared.with_mutex<sanguine.meta.Engine, Option<Vec<u8>>>(rt.meta_engine, { mut eng =>
-            provide { sanguine.store.meta.MetaKv(kv_box) } {
-                try {
-                    .Some(eng.split_by_hash_range(spec.start_hash, spec.split_hash, spec.end_hash, entry_index)?)
-                } catch {
-                    err => {
-                        eng.mark_poisoned()
-                        set_lease_read_until(rt.lease_read_until_ns, 0u64)
-                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore split error (group=${rt.group_id}): $err")
-                        .None
-                    },
-                }
-            }
-        })
-        if sr.is_some() {
-            let flushed_ok: bool = std.sync.Shared.with_mutex<sanguine.store.meta.DiskMetaStore, bool>(kv_box, { mut ds =>
-                try {
-                    ds.flush()?
-                    true
-                } catch {
-                    err => {
-                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore split flush error (group=${rt.group_id}): $err")
-                        false
-                    },
-                }
-            })
-            if !flushed_ok {
-                std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(rt.meta_engine, { mut eng =>
+    barrier.release()
+
+    let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> = sg.meta_kv
+    let sr: Option<Vec<u8>> = std.sync.Shared.with_mutex<sanguine.meta.Engine, Option<Vec<u8>>>(rt.meta_engine, { mut eng =>
+        provide { sanguine.store.meta.MetaKv(kv_box) } {
+            try {
+                .Some(eng.split_by_hash_range(spec.start_hash, spec.split_hash, spec.end_hash, entry_index)?)
+            } catch {
+                err => {
                     eng.mark_poisoned()
-                })
-                set_lease_read_until(rt.lease_read_until_ns, 0u64)
-                return .Err(rt.fail_closed_meta_kv("split meta_kv flush"))
+                    set_lease_read_until(rt.lease_read_until_ns, .None)
+                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore split error (group=${rt.group_id}): $err")
+                    .None
+                },
             }
         }
-        move sr
-    } else {
-        .None
+    })
+    if sr.is_some() {
+        let flushed_ok: bool = std.sync.Shared.with_mutex<sanguine.store.meta.DiskMetaStore, bool>(kv_box, { mut ds =>
+            try {
+                ds.flush()?
+                true
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore split flush error (group=${rt.group_id}): $err")
+                    false
+                },
+            }
+        })
+        if !flushed_ok {
+            std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(rt.meta_engine, { mut eng =>
+                eng.mark_poisoned()
+            })
+            set_lease_read_until(rt.lease_read_until_ns, .None)
+            rt.put_phase(.Some(.Serving(move sg)))
+            return .Err(rt.fail_closed_meta_kv("split meta_kv flush"))
+        }
     }
-    let .Some(right_snap_bytes) = move split_res else {
+    let .Some(right_snap_bytes) = move sr else {
+        rt.put_phase(.Some(.Serving(move sg)))
         return .Err(rt.fail_closed_meta_kv("split meta_kv reopen"))
     }
-    let updated_sm_opt: Option<sanguine.raft.ShardMap> = spawn_dynamic_group_with_pack(
-        rt.store.data_dir,
-        rt.raft.node_config.id,
-        spec.new_group_id,
+    let data_dir: str = sg.store.data_dir.clone()
+    let self_id: u64 = sg.raft.node_config.id
+    let flushed_split: sanguine.server.shard_map.FlushedSplit =
+        sanguine.server.shard_map.FlushedSplit.from_flushed(valid, move right_snap_bytes)
+    let seeded_opt: Option<sanguine.server.shard_map.SeededSplit> = spawn_split_child(
+        data_dir,
+        self_id,
         split_cfg,
-        .Some(move right_snap_bytes),
-        .Some(spec),
+        move flushed_split,
         rt.meta,
         rt.pins,
         rt.metrics,
@@ -854,53 +1154,55 @@ pub fn RaftGroupRuntime.apply_shard_split_entry(
         rt.shutdown,
         rt.pack,
         rt.wal_inline_bytes,
-        false,
     )
-    let .Some(new_sm) = move updated_sm_opt else {
+    let .Some(seeded) = move seeded_opt else {
+        rt.put_phase(.Some(.Serving(move sg)))
         std.sys.Stdio.eprintln("sanguine: failed to spawn child shard group ${spec.new_group_id} during split (group=${rt.group_id}); failing closed")
         return .Err(rt.fail_closed_meta_kv("split child group spawn"))
     }
-    if !persist_and_publish_shard_map(rt.dynamic_shards, rt.shard_epoch, rt.store.data_dir, new_sm) {
+    let new_sm: sanguine.raft.ShardMap = seeded.into_map()
+    if !persist_and_publish_shard_map(rt.dynamic_shards, rt.shard_epoch, data_dir, new_sm) {
+        rt.put_phase(.Some(.Serving(move sg)))
         std.sys.Stdio.eprintln("sanguine: failed to persist shard_map after split (group=${rt.group_id})")
         return .Err(rt.fail_closed_meta_kv("split save_shard_map"))
     }
-    rt.owned_range = .Some(sanguine.raft.ShardRange {
+    sg.owned_range = .Some(sanguine.raft.ShardRange {
         group_id: rt.group_id,
         start_hash: spec.start_hash,
         end_hash: spec.split_hash,
     })
+    rt.put_phase(.Some(.Serving(move sg)))
     .Ok(.Applied(.Ok(.SplitCommitted { new_group_id: spec.new_group_id, new_epoch: spec.new_epoch })))
 }
 
-// Phase 3: decode, coalesce, and apply committed Raft entries, then resolve pending writes.
-// Returns `.Ok(max_applied)` or `.Err(needs_reopen)` on fail-closed metadata error.
 pub fn RaftGroupRuntime.apply_committed_entries(
     mut rt: RaftGroupRuntime,
     entries: Vec<sanguine.raft.LogEntry>,
 ) -> Result<u64, GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let max_applied: u64 = rt.raft.applied_index
+    let cur_raft_applied: u64 = match rt.phase {
+        .Some(.Serving(sg)) => sg.raft.applied_index,
+        _ => return .Err(.NeedsReopen),
+    }
+    let max_applied: u64 = cur_raft_applied
     if entries.is_empty() {
         return .Ok(max_applied)
     }
     let decoded_batch: Vec<(u64, u64, u64, Option<sanguine.s3.Command>)> =
         Vec.with_capacity<(u64, u64, u64, Option<sanguine.s3.Command>)>(entries.len())
     for entry in entries {
-        if entry.index <= rt.raft.applied_index {
+        if entry.index <= cur_raft_applied {
             continue
         }
-        let cmd_len: u64 = entry.data.len()
+        let cmd_len: u64 = entry.payload.app_len()
         let cmd_opt: Option<sanguine.s3.Command> = match decode_raft_entry(entry) {
             .NoOp => .None,
             .Command(command) => .Some(move command),
             .Undecodable(err) => {
-                // Fail closed and latch poisoned state: an undecodable committed normal entry
-                // must NEVER become a no-op, advance `applied_index`, or trigger an endless
-                // DiskMetaStore wipe/rebuild loop.
                 std.sys.Stdio.eprintln(
-                    "sanguine: fatal decode failure on committed raft entry group=${rt.group_id} index=${entry.index} term=${entry.term}: $err; latching poisoned state"
+                    "sanguine: fatal decode failure on committed raft entry group=${rt.group_id} index=${entry.index} term=${entry.term}: $err; fencing group"
                 )
-                rt.latch_decode_poisoned()
-                return .Err(.NeedsReopen)
+                rt.latch_decode_poisoned(entry.index, entry.term)
+                return .Err(.Fenced)
             },
         }
         if entry.index > max_applied {
@@ -926,21 +1228,19 @@ pub fn RaftGroupRuntime.apply_committed_entries(
     let batch_bytes: u64 = 0u64
 
     for (entry_index, e_term, e_bytes, cmd_opt) in move decoded_batch {
-        // Idempotency guard after restart: entries already persisted in `DiskMetaStore`
-        // (`e_idx <= m/aidx`) must NOT be re-applied.
         if entry_index <= cur_applied_idx {
             applied_results.push((entry_index, e_term, .None))
             continue
         }
-        if rt.meta_kv.is_none() {
-            return .Err(rt.fail_closed_meta_kv("missing meta_kv on apply"))
+        let owned_rng: Option<sanguine.raft.ShardRange> = match rt.phase {
+            .Some(.Serving(sg)) => sg.owned_range,
+            _ => return .Err(.NeedsReopen),
         }
 
-        // Coalesce contiguous runs of batchable in-range S3 commands into ONE atomic `apply_batch`.
         let handled_by_batch: bool = false
         let rem_cmd_opt: Option<sanguine.s3.Command> = match move cmd_opt {
             .Some(command) => {
-                let in_range: bool = match rt.owned_range {
+                let in_range: bool = match owned_rng {
                     .Some(rng) => sanguine.shard.s3_command_in_hash_range(command, rng.start_hash, rng.end_hash),
                     .None => true,
                 }
@@ -983,7 +1283,6 @@ pub fn RaftGroupRuntime.apply_committed_entries(
             continue
         }
 
-        // Flush any accumulated batchable run BEFORE executing a non-batchable / out-of-range entry.
         if !batch_cmds.is_empty() {
             batch_keys = 0u64
             batch_bytes = 0u64
@@ -1022,25 +1321,30 @@ pub fn RaftGroupRuntime.apply_committed_entries(
                 }
             },
             .Some(command) => {
-                let in_range: bool = match rt.owned_range {
+                let in_range: bool = match owned_rng {
                     .Some(rng) => sanguine.shard.s3_command_in_hash_range(command, rng.start_hash, rng.end_hash),
                     .None => true,
                 }
                 if !in_range {
                     .Some(.ShardOwnershipMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
                 } else {
+                    let .Some(sg) = rt.take_serving() else {
+                            return .Err(.NeedsReopen)
+                    }
                     if command is .PutObjectWalInline { digest, body, .. } {
                         let mat_ok: bool = match rt.pack {
-                            .Some(pack) => pack_materialize_ordered_batch(pack, rt.store.blobs_dir, [(digest.clone(), body.clone())]),
+                            .Some(pack) => pack_materialize_ordered_batch(pack, sg.store.blobs_dir, [(digest.clone(), body.clone())]),
                             .None => false,
                         }
                         if !mat_ok {
+                            rt.put_phase(.Some(.Serving(move sg)))
                             std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline single materialization error (group=${rt.group_id})")
-                            return .Err(rt.fail_closed_meta_kv("wal inline pack materialize", false))
+                            return .Err(rt.fail_closed_meta_kv("wal inline pack materialize", .FastPath))
                         }
-                        rt.has_unsynced_inline_blobs = true
+                        sg.backlog = sg.backlog.mark_ordered_pending()
                     }
-                    let apply_res: Option<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>> = if rt.meta_kv is .Some(kv_box) {
+                    let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> = sg.meta_kv
+                    let apply_res: Option<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>> =
                         std.sync.Shared.with_mutex<
                             sanguine.meta.Engine,
                             Option<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>>,
@@ -1051,16 +1355,14 @@ pub fn RaftGroupRuntime.apply_committed_entries(
                                 } catch {
                                     err => {
                                         eng.mark_poisoned()
-                                        set_lease_read_until(rt.lease_read_until_ns, 0u64)
+                                        set_lease_read_until(rt.lease_read_until_ns, .None)
                                         std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore apply error (group=${rt.group_id}): $err")
                                         .None
                                     },
                                 }
                             }
                         })
-                    } else {
-                        .None
-                    }
+                    rt.put_phase(.Some(.Serving(move sg)))
                     let .Some(ares) = move apply_res else {
                         return .Err(rt.fail_closed_meta_kv("apply meta_kv reopen"))
                     }
@@ -1117,15 +1419,23 @@ pub fn RaftGroupRuntime.resolve_pending_configs(mut rt: RaftGroupRuntime) {
     if rt.pending_configs.is_empty() {
         return
     }
+    let (committed_cfg, committed_cfg_idx, is_ldr, cur_term): (sanguine.raft.Membership, u64, bool, u64) =
+        match rt.phase {
+            .Some(.Serving(sg)) => (sg.raft.committed_config.clone(), sg.raft.committed_config_index, sg.raft.is_leader(), sg.raft.current_term),
+            _ => {
+                abort_all_pending_configs(mut rt.pending_configs)
+                return
+            },
+        }
     let kept_c: Vec<PendingConfigChange> = Vec.new_linear<PendingConfigChange>()
     let old_c: Vec<PendingConfigChange> =
         std.mem.replace<Vec<PendingConfigChange>>(mut rt.pending_configs, Vec.new_linear<PendingConfigChange>())
     for c in move old_c {
         let PendingConfigChange { joint_index, term, reply } = move c
-        if !rt.raft.committed_config.is_joint() && rt.raft.committed_config_index > joint_index {
-            let _ = reply.try_send(.Committed(rt.raft.committed_config.clone()))
+        if !committed_cfg.is_joint() && committed_cfg_idx > joint_index {
+            let _ = reply.try_send(.Committed(committed_cfg.clone()))
             std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-        } else if rt.raft.role != .Leader || rt.raft.current_term != term {
+        } else if !is_ldr || cur_term != term {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release<ConfigChangeOutcome>(move reply)
         } else {
@@ -1141,18 +1451,53 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
     aborted_reads: Vec<u64>,
 ) -> Result<(), GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let read_kv_failed: bool = false
+    let serving_snap: Option<(Option<sanguine.raft.ShardRange>, u64, u64, u64)> = match rt.phase {
+        .Some(.Serving(sg)) => .Some((
+            sg.owned_range,
+            sg.raft.leader_id() ?? sg.raft.node_config.id,
+            sg.raft.applied_index,
+            sg.raft.commit_index,
+        )),
+        _ => .None,
+    }
+    if !all_ready.is_empty() && serving_snap.is_none() {
+        let old_r: Vec<PendingRead> =
+            std.mem.replace<Vec<PendingRead>>(mut rt.pending_reads, Vec.new_linear<PendingRead>())
+        old_r.drain_with { move pr =>
+            let PendingRead { read_id: _, op: _, reply: rp } = move pr
+            let _ = rp.try_send(.Unavailable)
+            std.sync.Sink.release<S3ReadOutcome>(move rp)
+        }
+        return .Err(.NeedsReopen)
+    }
     for rs in all_ready {
+        let _permit: sanguine.raft.ReadPermit = sanguine.raft.ReadPermit.from_read_state(rs)
         let kept_r: Vec<PendingRead> = Vec.new_linear<PendingRead>()
         let old_r: Vec<PendingRead> =
             std.mem.replace<Vec<PendingRead>>(mut rt.pending_reads, Vec.new_linear<PendingRead>())
         for pr in move old_r {
             let PendingRead { read_id, op, reply } = move pr
             if read_id == rs.read_id {
-                let in_range: bool = match rt.owned_range {
+                let .Some((owned_rng, leader_id, applied_idx, commit_idx)) = serving_snap else {
+                    let _ = reply.try_send(.Unavailable)
+                    std.sync.Sink.release<S3ReadOutcome>(move reply)
+                    continue
+                }
+                let kv_box_opt: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>> = match rt.phase {
+                    .Some(.Serving(sg)) => .Some(sg.meta_kv.share()),
+                    _ => .None,
+                }
+                let .Some(kv_box) = move kv_box_opt else {
+                    let _ = reply.try_send(.Unavailable)
+                    std.sync.Sink.release<S3ReadOutcome>(move reply)
+                    continue
+                }
+                let in_range: bool = match owned_rng {
                     .Some(rng) => read_op_in_hash_range(op, rng.start_hash, rng.end_hash),
                     .None => true,
                 }
                 if !in_range {
+                    std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move ds => ds.flush_and_close_quiet() })
                     let _ = reply.try_send(.ShardOwnershipMismatch { current_epoch: load_shard_epoch(rt.shard_epoch) })
                     std.sync.Sink.release<S3ReadOutcome>(move reply)
                 } else {
@@ -1160,7 +1505,7 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                         std.sync.Shared.with_mutex<sanguine.meta.Engine, (S3ReadOutcome, Vec<str>, bool)>(rt.meta_engine, { mut eng =>
                             let r_opt: Option<S3ReadOutcome> = if eval_read_op_cached(mut eng, op.clone()) is .Some(cached) {
                                 .Some(move cached)
-                            } else if rt.meta_kv is .Some(kv_box) {
+                            } else {
                                 provide { sanguine.store.meta.MetaKvRead(kv_box) } {
                                     try {
                                         .Some(eval_read_op_primary(mut eng, op)?)
@@ -1171,23 +1516,21 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                                         },
                                     }
                                 }
-                            } else {
-                                .None
                             }
                             let .Some(r_out) = move r_opt else {
                                 return (.Unavailable, [], true)
                             }
                             let final_out: S3ReadOutcome = match move r_out {
                                 .MaintenanceDigest(m) => {
-                                    let eff_rng: Option<(u64, u64)> = match rt.owned_range {
+                                    let eff_rng: Option<(u64, u64)> = match owned_rng {
                                         .Some(r) => .Some((r.start_hash, r.end_hash)),
                                         .None => m.owned_range,
                                     }
                                     .MaintenanceDigest(sanguine.shard.MaintenanceDigestState {
-                                        leader_id: rt.raft.leader_id ?? rt.raft.node_config.id,
+                                        leader_id,
                                         owned_range: eff_rng,
-                                        applied_index: rt.raft.applied_index,
-                                        commit_index: rt.raft.commit_index,
+                                        applied_index: applied_idx,
+                                        commit_index: commit_idx,
                                         gc_fence: m.gc_fence,
                                         live_digests: move m.live_digests,
                                     })
@@ -1209,6 +1552,7 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                             }
                             (move final_out, move digs, false)
                         })
+                    std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move ds => ds.flush_and_close_quiet() })
                     if kv_err {
                         read_kv_failed = true
                     }
@@ -1231,13 +1575,17 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
         return .Err(rt.fail_closed_meta_kv("read meta_kv reopen"))
     }
     if !aborted_reads.is_empty() {
+        let leader_hint: Option<u64> = match rt.phase {
+            .Some(.Serving(sg)) => sg.raft.leader_id(),
+            _ => .None,
+        }
         let kept_r: Vec<PendingRead> = Vec.new_linear<PendingRead>()
         let old_r: Vec<PendingRead> =
             std.mem.replace<Vec<PendingRead>>(mut rt.pending_reads, Vec.new_linear<PendingRead>())
         for pr in move old_r {
             let PendingRead { read_id, op, reply } = move pr
             if aborted_reads.contains(read_id) {
-                let _ = reply.try_send(.NotLeader { leader_hint: rt.raft.leader_id })
+                let _ = reply.try_send(.NotLeader { leader_hint })
                 std.sync.Sink.release<S3ReadOutcome>(move reply)
             } else {
                 kept_r.push_linear(PendingRead { read_id, op: move op, reply: move reply })
@@ -1252,69 +1600,83 @@ pub fn RaftGroupRuntime.maybe_compact_snapshot(
     mut rt: RaftGroupRuntime,
     force: bool = false,
 ) -> Result<(), GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, savescum.Wire } {
-    if rt.raft.applied_index <= rt.raft.snapshot_index {
+    let .Some(sg) = rt.take_serving() else {
+            return .Ok(())
+    }
+    let cur_snap_idx: u64 = sg.raft.snapshot_index()
+    if sg.raft.applied_index <= cur_snap_idx {
+        rt.put_phase(.Some(.Serving(move sg)))
         return .Ok(())
     }
     let count_trigger: bool = rt.snapshot_threshold > 0u64
-        && rt.raft.log.len() >= rt.snapshot_threshold
-        && (rt.raft.applied_index - rt.raft.snapshot_index) >= rt.snapshot_threshold
+        && sg.raft.log.len() >= rt.snapshot_threshold
+        && (sg.raft.applied_index - cur_snap_idx) >= rt.snapshot_threshold
     if !force && !count_trigger {
+        rt.put_phase(.Some(.Serving(move sg)))
         return .Ok(())
     }
-    let snapshot_index: u64 = rt.raft.applied_index
-    // P2 Rule 4: All-segment F_FULLFSYNC compaction barrier BEFORE WAL truncation.
-    if rt.flush_pack_durable_barrier(snapshot_index).is_none() {
-        return .Err(rt.fail_closed_meta_kv("compaction pack barrier", false))
+    let snapshot_index: u64 = sg.raft.applied_index
+    let barrier_opt: Option<sanguine.store.recovery.InlineBarrierResult> =
+        sg.flush_pack_durable_barrier(rt.group_id, rt.pack, snapshot_index)
+    let .Some(barrier) = move barrier_opt else {
+        rt.put_phase(.Some(.Serving(move sg)))
+        return .Err(rt.fail_closed_meta_kv("compaction pack barrier", .FastPath))
     }
-    let kv_snap_opt: Option<Vec<u8>> = if rt.meta_kv is .Some(kv_box) {
-        let exported: Option<Vec<u8>> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+    barrier.release()
+
+    let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> = sg.meta_kv
+    let exported: Option<Vec<u8>> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+        try {
+            .Some(sanguine.meta.export_full_snapshot()?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore snapshot export error (group=${rt.group_id}): $err")
+                .None
+            },
+        }
+    }
+    let flush_ok: bool = if exported.is_some() {
+        std.sync.Shared.with_mutex<sanguine.store.meta.DiskMetaStore, bool>(kv_box, { mut ds =>
             try {
-                .Some(sanguine.meta.export_full_snapshot()?)
+                ds.flush()?
+                true
             } catch {
                 err => {
-                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore snapshot export error (group=${rt.group_id}): $err")
-                    .None
+                    std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore flush error (group=${rt.group_id}): $err")
+                    false
                 },
             }
-        }
-        let flush_ok: bool = if exported.is_some() {
-            std.sync.Shared.with_mutex<sanguine.store.meta.DiskMetaStore, bool>(kv_box, { mut ds =>
-                try {
-                    ds.flush()?
-                    true
-                } catch {
-                    err => {
-                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore flush error (group=${rt.group_id}): $err")
-                        false
-                    },
-                }
-            })
-        } else {
-            false
-        }
-        if exported.is_some() && flush_ok { move exported } else { .None }
+        })
     } else {
-        .None
+        false
     }
-    let .Some(snap_bytes) = move kv_snap_opt else {
+    if !(exported.is_some() && flush_ok) {
+        rt.put_phase(.Some(.Serving(move sg)))
         return .Err(rt.fail_closed_meta_kv("compaction meta_kv reopen"))
     }
-    let snap_term: u64 = rt.raft.term_at(snapshot_index)
-    let tail_start: u64 = snapshot_index - rt.raft.snapshot_index
-    let next_tail: Vec<sanguine.raft.LogEntry> = if tail_start < rt.raft.log.len() {
-        rt.raft.log.slice(tail_start, rt.raft.log.len())
+    let .Some(snap_bytes) = move exported else {
+        rt.put_phase(.Some(.Serving(move sg)))
+        return .Err(rt.fail_closed_meta_kv("compaction meta_kv reopen"))
+    }
+    let snap_term: u64 = match sg.raft.term_at(snapshot_index) {
+        .At(t) => t,
+        .Genesis | .Compacted | .BeyondLog => 0u64,
+    }
+    let tail_start: u64 = snapshot_index - cur_snap_idx
+    let next_tail: Vec<sanguine.raft.LogEntry> = if tail_start < sg.raft.log.len() {
+        sg.raft.log.slice(tail_start, sg.raft.log.len())
     } else {
         []
     }
-    let snap_cfg: sanguine.raft.ClusterConfig = rt.raft.config_at(snapshot_index)
+    let snap_cfg: sanguine.raft.Membership = sg.raft.config_at(snapshot_index)
     let candidate_snap: sanguine.raft.Snapshot = sanguine.raft.Snapshot {
         last_included_index: snapshot_index,
         last_included_term: snap_term,
         data: snap_bytes.clone(),
-        config: .Some(snap_cfg),
+        config: move snap_cfg,
     }
     let compact_persisted: bool = try {
-        rt.store.save_snapshot_and_compact_with_fd(mut rt.wal_fd, candidate_snap, next_tail)?
+        sg.store.save_snapshot_and_compact(candidate_snap, next_tail)?
         true
     } catch {
         err => {
@@ -1323,107 +1685,126 @@ pub fn RaftGroupRuntime.maybe_compact_snapshot(
         },
     }
     if compact_persisted {
-        let _ = rt.raft.compact_to(snapshot_index, move snap_bytes)
-        rt.sync_inline_log_bytes()
+        let _ = sg.raft.compact_to(snapshot_index, move snap_bytes)
+        sg.sync_inline_log_bytes(rt.wal_inline_bytes)
         rt.snapshots_taken += 1u64
         observe_snapshot_compaction_invariant(
             rt.group_id,
             snapshot_index,
-            rt.raft.snapshot_index,
-            rt.raft.applied_index,
-            rt.raft.commit_index,
-            .Some(savescum.SourceLoc.new("apps/server/raft/raft_engine.blood", 2858u32, "RaftGroupRuntime.maybe_compact_snapshot")),
+            sg.raft.snapshot_index(),
+            sg.raft.applied_index,
+            sg.raft.commit_index,
+            .Some(savescum.SourceLoc.new("apps/server/raft/raft_engine.blood", 1700u32, "RaftGroupRuntime.maybe_compact_snapshot")),
         )
+        rt.put_phase(.Some(.Serving(move sg)))
         .Ok(())
     } else {
-        // Fail closed on partial compaction error so subsequent WAL appends can never
-        // write to a stale-seq `wal.bin` behind an updated checkpoint mirror slot.
-        rt.invalidate_lease()
-        close_wal_fd(mut rt.wal_fd)
-        abort_all_pending_writes(mut rt.pending_writes)
-        abort_all_pending_configs(mut rt.pending_configs)
-        abort_all_pending_reads(mut rt.pending_reads)
-        if rt.reopen("compaction reopen") {
-            return .Err(.Reopened)
-        }
-        .Err(.NeedsReopen)
+        rt.put_phase(.Some(.Serving(move sg)))
+        .Err(rt.fail_closed_meta_kv("compaction reopen", .FastPath))
     }
 }
 
-// Processes a `StepOutput` fail-closed:
-// Persists `HardState`, incoming `InstallSnapshot`, and WAL with `SyncMode.Stable` BEFORE applying
-// state or sending any RPC other than the leader `AppendEntries` that `LeaderLease` clears for
-// pipelining. Returns `true` (`needs_reopen`) if rollback reopen fails.
-pub fn RaftGroupRuntime.process_step_output(
+pub fn RaftGroupRuntime.process_pending_step(
     mut rt: RaftGroupRuntime,
-    move out: sanguine.raft.StepOutput,
+    move step: sanguine.raft.PendingStep,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, savescum.Wire } {
-    if rt.raft.role != .Leader || rt.raft.config.is_joint() || rt.raft.is_transferring_leader() {
-        rt.invalidate_lease()
+    let .Some(sg_chk) = rt.take_serving() else {
+        step.abandon()
+        return true
     }
-    let installed_snapshot_opt: Option<(u64, Vec<u8>)> = match rt.persist_step_durable(mut out) {
-        .Ok(opt) => move opt,
-        .Err(fault) => return fault.needs_reopen(),
+    if !sg_chk.raft.is_leader() || sg_chk.raft.config.is_joint() || sg_chk.raft.is_transferring_leader() {
+        sg_chk.lease.invalidate()
+        set_lease_read_until(rt.lease_read_until_ns, .None)
+        set_wal_inline_ready(rt.wal_inline_ready, false)
     }
+    rt.put_phase(.Some(.Serving(move sg_chk)))
+
+    let (durable_step, installed_snapshot_opt): (sanguine.raft.DurableStep, Option<(u64, Vec<u8>)>) =
+        match rt.persist_pending_step(move step) {
+            .Ok { durable_step: ds, installed_snapshot: snap_opt } => (move ds, move snap_opt),
+            .Err(fault) => {
+                durable_noop()
+                return fault.needs_reopen()
+            },
+        }
     if move installed_snapshot_opt is .Some((snapshot_index, raw_snapshot_data)) {
         if rt.install_snapshot_into_meta(snapshot_index, move raw_snapshot_data) is .Err(fault) {
+            let _ = durable_step.into_work()
             return fault.needs_reopen()
         }
     }
 
-    let rest: Vec<sanguine.raft.Envelope> =
-        rt.lease.dispatch_after_persist(rt.raft, mut out, std.sys.Clock.now())
-    rt.send_group_envelopes(move rest)
+    let .Some(sg_disp) = rt.take_serving() else {
+        let _ = durable_step.into_work()
+        return true
+    }
+    let work: sanguine.raft.ReadyWork = durable_step.dispatch(mut sg_disp.lease, sg_disp.raft, std.sys.Clock.now())
+    rt.put_phase(.Some(.Serving(move sg_disp)))
+    rt.send_group_envelopes(move work.messages)
 
-    if rt.raft.joint_configs_committed > rt.prev_joint_committed {
-        let delta: u64 = rt.raft.joint_configs_committed - rt.prev_joint_committed
-        rt.metrics.raft_joint_configs.add(delta)
-        rt.prev_joint_committed = rt.raft.joint_configs_committed
+    let jcc_now: u64 = match rt.phase {
+        .Some(.Serving(sg)) => sg.raft.joint_configs_committed,
+        _ => rt.prev_joint_committed,
+    }
+    if jcc_now > rt.prev_joint_committed {
+        rt.metrics.raft_joint_configs.add(jcc_now - rt.prev_joint_committed)
+        rt.prev_joint_committed = jcc_now
     }
 
-    let max_applied: u64 = match rt.apply_committed_entries(out.committed_entries) {
+    let max_applied: u64 = match rt.apply_committed_entries(work.committed_entries) {
         .Ok(idx) => idx,
         .Err(fault) => return fault.needs_reopen(),
     }
     rt.resolve_pending_configs()
-    if rt.raft.role != .Leader && !rt.pending_writes.is_empty() {
+    if match rt.phase { .Some(.Serving(sg)) => !sg.raft.is_leader(), _ => true } && !rt.pending_writes.is_empty() {
         abort_all_pending_writes(mut rt.pending_writes)
     }
 
-    if max_applied > rt.raft.applied_index {
+    let cur_applied: u64 = match rt.phase {
+        .Some(.Serving(sg)) => sg.raft.applied_index,
+        _ => return true,
+    }
+    if max_applied > cur_applied {
+        let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> = match rt.phase {
+            .Some(.Serving(sg)) => sg.meta_kv.share(),
+            _ => return true,
+        }
         let advance_ok: bool = std.sync.Shared.with_mutex<sanguine.meta.Engine, bool>(rt.meta_engine, { mut eng =>
             if max_applied > eng.state.applied_index {
-                if rt.meta_kv is .Some(kv_box) {
-                    let ok: bool = provide { sanguine.store.meta.MetaKv(kv_box) } {
-                        try {
-                            sanguine.meta.set_applied_index(max_applied)?
-                            true
-                        } catch {
-                            err => {
-                                std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore applied_index error (group=${rt.group_id}): $err")
-                                false
-                            },
-                        }
+                let ok: bool = provide { sanguine.store.meta.MetaKv(kv_box) } {
+                    try {
+                        sanguine.meta.set_applied_index(max_applied)?
+                        true
+                    } catch {
+                        err => {
+                            std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore applied_index error (group=${rt.group_id}): $err")
+                            false
+                        },
                     }
-                    if !ok {
-                        return false
-                    }
+                }
+                if !ok {
+                    return false
                 }
                 eng.state.applied_index = max_applied
             }
             true
         })
+        std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move ds => ds.flush_and_close_quiet() })
         if !advance_ok {
             return rt.fail_closed_meta_kv("advance applied_index meta_kv reopen").needs_reopen()
         }
     }
 
-    let ready_after_apply: Vec<sanguine.raft.ReadState> = rt.raft.mark_applied(max_applied)
-    let all_ready: Vec<sanguine.raft.ReadState> = out.ready_reads
+    let .Some(sg_app) = rt.take_serving() else {
+        return true
+    }
+    let ready_after_apply: Vec<sanguine.raft.ReadState> = sg_app.raft.mark_applied(max_applied)
+    rt.put_phase(.Some(.Serving(move sg_app)))
+    let all_ready: Vec<sanguine.raft.ReadState> = work.ready_reads
     for r in ready_after_apply {
         all_ready.push(r)
     }
-    if rt.resolve_ready_reads(all_ready, out.aborted_reads) is .Err(fault) {
+    if rt.resolve_ready_reads(all_ready, work.aborted_reads) is .Err(fault) {
         return fault.needs_reopen()
     }
     if rt.maybe_strip_inline_wal() is .Err(fault) {
@@ -1435,27 +1816,31 @@ pub fn RaftGroupRuntime.process_step_output(
     let meta_applied_now: u64 = std.sync.Shared.with_mutex<sanguine.meta.Engine, u64>(rt.meta_engine, { mut eng =>
         eng.state.applied_index
     })
-    observe_raft_step_invariants(
-        rt.raft,
-        rt.inv_prev_term,
-        rt.inv_prev_commit_index,
-        rt.inv_prev_applied_index,
-        meta_applied_now,
-        rt.inv_prev_meta_applied_index,
-        .Some(savescum.SourceLoc.new("apps/server/raft/raft_engine.blood", 2967u32, "RaftGroupRuntime.process_step_output")),
-    )
-    rt.inv_prev_term = rt.raft.current_term
-    rt.inv_prev_commit_index = rt.raft.commit_index
-    rt.inv_prev_applied_index = rt.raft.applied_index
-    rt.inv_prev_meta_applied_index = meta_applied_now
-    rt.sync_fast_read_until(false)
+    if rt.phase is .Some(.Serving(sg)) {
+        observe_raft_step_invariants(
+            sg.raft,
+            rt.inv_prev_term,
+            rt.inv_prev_commit_index,
+            rt.inv_prev_applied_index,
+            meta_applied_now,
+            rt.inv_prev_meta_applied_index,
+            .Some(savescum.SourceLoc.new("apps/server/raft/raft_engine.blood", 1843u32, "RaftGroupRuntime.process_pending_step")),
+        )
+        rt.inv_prev_term = sg.raft.current_term
+        rt.inv_prev_commit_index = sg.raft.commit_index
+        rt.inv_prev_applied_index = sg.raft.applied_index
+        rt.inv_prev_meta_applied_index = meta_applied_now
+    }
+    rt.sync_fast_read_until()
     false
 }
+
+priv fn durable_noop() {}
 
 priv linear struct RaftEngineStart {
     pub group_id: u64 = 0u64,
     pub raft_id: u64,
-    pub initial_config: sanguine.raft.ClusterConfig,
+    pub initial_config: sanguine.raft.Membership,
     pub snapshot_threshold: u64,
     pub store: sanguine.store.raft.LocalStore,
     pub recovered: sanguine.store.raft.RecoveredRaftState,
@@ -1509,7 +1894,7 @@ priv fn release_raft_engine_start(move s: RaftEngineStart) needs { std.sys.Fs } 
         raft_id: _,
         initial_config: _,
         snapshot_threshold: _,
-        store: _,
+        store,
         recovered: _,
         inbox,
         peers_out,
@@ -1530,6 +1915,7 @@ priv fn release_raft_engine_start(move s: RaftEngineStart) needs { std.sys.Fs } 
         wal_inline_bytes,
         preseeded_inline_bytes,
     } = move s
+    store.close_quiet()
     wal_inline_release_bytes(wal_inline_bytes, preseeded_inline_bytes)
     if move pack is .Some(p) {
         p.release()
@@ -1574,13 +1960,28 @@ pub fn RaftGroupRuntime.apply_seed_snapshot(
     if !validate_snapshot_payload(snapshot.data.view_of()) {
         return false
     }
+    let p_opt: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .None)
+    let sg_opt: Option<ServingGroup> = match move p_opt {
+        .Some(ph) => match move ph {
+            .Serving(s) => .Some(move s),
+            other => {
+                let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(move other))
+                if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+                .None
+            },
+        },
+        .None => .None,
+    }
+    let .Some(sg) = move sg_opt else {
+        return false
+    }
     let init_hs: sanguine.raft.HardState = sanguine.raft.HardState {
         current_term: snapshot.last_included_term,
         voted_for: .None,
     }
     let persisted_ok: bool = try {
-        rt.store.save_hard_state(init_hs)?
-        rt.store.save_snapshot_and_compact_with_fd(mut rt.wal_fd, snapshot, [])?
+        sg.store.save_hard_state(init_hs)?
+        sg.store.save_snapshot_and_compact(snapshot, [])?
         true
     } catch {
         err => {
@@ -1589,49 +1990,66 @@ pub fn RaftGroupRuntime.apply_seed_snapshot(
         },
     }
     if !persisted_ok {
+        let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Serving(move sg)))
+        if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
         return false
     }
-    let seed_cfg: sanguine.raft.ClusterConfig = match snapshot.config {
-        .Some(sc) => sc.clone(),
-        .None => rt.initial_config.clone(),
-    }
+    let seed_cfg: sanguine.raft.Membership = snapshot.config.clone()
     let gcfg: sanguine.raft.Config = sanguine.raft.group_config(
-        make_raft_config(rt.raft.node_config.id),
+        make_raft_config(sg.raft.node_config.id),
         seed_cfg.all_voters(),
         rt.group_id,
     )
     let snapshot_index: u64 = snapshot.last_included_index
     let snap_raw: Vec<u8> = snapshot.data.clone()
-    let recovered_raft = try {
-        sanguine.raft.Node.recover_with_config(
+    let rec_res: Result<sanguine.raft.Node, sanguine.raft.RecoveryError> = try {
+        .Ok(sanguine.raft.Node.recover_with_config(
             gcfg,
             seed_cfg,
             init_hs,
             .Some(move snapshot),
             [],
             xorshift64(mut rt.rng_state),
-        )?
+        )?)
     } catch {
-        sanguine.raft.RecoveryError.CorruptConfigEntry { .. }
-        | sanguine.raft.RecoveryError.LogIndexGap { .. } => return false,
+        err => .Err(err),
     }
-    rt.raft = move recovered_raft
-    rt.inv_prev_term = rt.raft.current_term
-    rt.inv_prev_commit_index = rt.raft.commit_index
-    rt.inv_prev_applied_index = rt.raft.applied_index
-    rt.inv_prev_meta_applied_index = snapshot_index
+    let recovered_raft: sanguine.raft.Node = match move rec_res {
+        .Ok(n) => move n,
+        .Err(err) => {
+            let ServingGroup {
+                owned_range: _,
+                raft: _,
+                lease: _,
+                store,
+                meta_kv,
+                backlog,
+                pack_durable_applied_index: _,
+                incarnation: _,
+            } = move sg
+            wal_inline_release_bytes(rt.wal_inline_bytes, backlog.log_bytes())
+            std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move meta_kv, { move ds =>
+                ds.close_quiet()
+            })
+            let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Fenced { store: move store, cause: .RecoveryFailed(err) }))
+            if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
+            return false
+        },
+    }
     let .Some(new_eng) = install_snapshot_and_load_engine(
-        rt.meta_kv,
+        sg.meta_kv,
         rt.group_id,
-        rt.owned_range,
+        sg.owned_range,
         snap_raw.view_of(),
         snapshot_index,
         "seed",
     ) else {
+        let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Serving(move sg)))
+        if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
         return false
     }
     if new_eng.state.owned_range is .Some((sh, eh)) {
-        rt.owned_range = .Some(sanguine.raft.ShardRange {
+        sg.owned_range = .Some(sanguine.raft.ShardRange {
             group_id: rt.group_id,
             start_hash: sh,
             end_hash: eh,
@@ -1640,10 +2058,17 @@ pub fn RaftGroupRuntime.apply_seed_snapshot(
     std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(rt.meta_engine, { mut eng_slot =>
         eng_slot = move new_eng
     })
-    rt.lease.invalidate()
-    rt.sync_inline_log_bytes()
+    sg.raft = move recovered_raft
+    rt.inv_prev_term = sg.raft.current_term
+    rt.inv_prev_commit_index = sg.raft.commit_index
+    rt.inv_prev_applied_index = sg.raft.applied_index
+    rt.inv_prev_meta_applied_index = snapshot_index
+    sg.lease.invalidate()
+    sg.sync_inline_log_bytes(rt.wal_inline_bytes)
+    let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Serving(move sg)))
+    if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
     rt.update_status_snapshot()
-    rt.sync_fast_read_until(false)
+    rt.sync_fast_read_until()
     rt.publish_gc_fence()
     true
 }
@@ -1665,26 +2090,27 @@ pub fn RaftGroupRuntime.upload_still_idle_for_abort(
     bucket: str,
     upload_id: str,
     expected_fingerprint: u64,
-    pending_batch_cmds: Vec<Vec<u8>>,
+    batch: ProposalBatch,
 ) -> bool needs { std.sys.Fs } {
-    if rt.raft.role != .Leader {
+    let .Some(.Serving(sg)) = rt.phase else {
         return false
     }
-    for raw in pending_batch_cmds {
-        if command_bytes_touches_upload(raw.view_of(), bucket, upload_id) {
-            return false
-        }
+    if !sg.raft.is_leader() {
+        return false
     }
-    for e in rt.raft.log {
-        if e.index > rt.raft.applied_index && !e.data.is_empty() {
-            if command_bytes_touches_upload(e.data.view_of(), bucket, upload_id) {
-                return false
+    if batch.touches_upload(bucket, upload_id) {
+        return false
+    }
+    for e in sg.raft.log {
+        if e.index > sg.raft.applied_index {
+            if e.payload is .App(data) {
+                if command_bytes_touches_upload(data.view_of(), bucket, upload_id) {
+                    return false
+                }
             }
         }
     }
-    let .Some(kv_box) = rt.meta_kv else {
-        return false
-    }
+    let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> = sg.meta_kv
     std.sync.Shared.with_mutex<sanguine.meta.Engine, bool>(rt.meta_engine, { eng =>
         provide { sanguine.store.meta.MetaKvRead(kv_box) } {
             try {
@@ -1701,22 +2127,25 @@ pub fn RaftGroupRuntime.upload_still_idle_for_abort(
 
 pub fn RaftGroupRuntime.handle_propose_abort_if_idle(
     rt: RaftGroupRuntime,
-    needs_reopen: bool,
     bucket: str,
     key: str,
     upload_id: str,
     expected_fingerprint: u64,
-    mut batch: OpenBatch,
+    mut batch: ProposalBatch,
     move reply: std.sync.Sink<ProposeOutcome>,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    if needs_reopen {
-        let _ = reply.try_send(.Unavailable)
+    let (is_ldr, leader_hint): (bool, Option<u64>) = match rt.phase {
+        .Some(.Serving(sg)) => (sg.raft.is_leader(), sg.raft.leader_id()),
+        _ => {
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<ProposeOutcome>(move reply)
+            return
+        },
+    }
+    if !is_ldr {
+        let _ = reply.try_send(.NotLeader { leader_hint })
         std.sync.Sink.release<ProposeOutcome>(move reply)
-    } else if rt.raft.role != .Leader {
-        let _ = reply.try_send(.NotLeader { leader_hint: rt.raft.leader_id })
-        std.sync.Sink.release<ProposeOutcome>(move reply)
-    } else if !rt.upload_still_idle_for_abort(bucket, upload_id, expected_fingerprint, batch.cmds) {
-        // Upload already completed, aborted, or received new part activity; skip safely.
+    } else if !rt.upload_still_idle_for_abort(bucket, upload_id, expected_fingerprint, batch) {
         let _ = reply.try_send(.Applied(.Ok(.Unit)))
         std.sync.Sink.release<ProposeOutcome>(move reply)
     } else {
@@ -1725,69 +2154,87 @@ pub fn RaftGroupRuntime.handle_propose_abort_if_idle(
             key: key.clone(),
             upload_id: upload_id.clone(),
         })
-        if batch.cmds.is_empty() {
-            release_open_batch(std.mem.replace<OpenBatch>(mut batch, OpenBatch.new(std.sys.Clock.now())), rt.wal_inline_bytes)
-        }
-        batch.add(move command_bytes, move reply)
+        batch.push_proposal(
+            Proposal { command_bytes: move command_bytes, reply: move reply, inline_res: .None },
+            std.sys.Clock.now(),
+        )
     }
 }
 
 priv fn handle_maintenance_state_request(
     mut rt: RaftGroupRuntime,
-    needs_reopen: bool,
     now_ms: u64,
     lifecycle_day_ms: u64,
     collect_active_uploads: bool,
     upload_cursor: Vec<u8>,
     move reply: std.sync.Sink<MaintenanceSummary>,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if needs_reopen || rt.meta_kv.is_none() {
-        // Fail closed: do NOT emit an empty digest set when metadata store is unavailable!
-        std.sync.Sink.release<MaintenanceSummary>(move reply)
-        return needs_reopen
+    let (kv_box, role, term, is_committed_voter, leader_id, commit_index, applied_index, owned_rng): (
+        std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
+        sanguine.raft.Role,
+        u64,
+        bool,
+        Option<u64>,
+        u64,
+        u64,
+        Option<sanguine.raft.ShardRange>,
+    ) = match rt.phase {
+        .Some(.Serving(sg)) => (
+            sg.meta_kv.share(),
+            sg.raft.role(),
+            sg.raft.current_term,
+            sg.raft.committed_config.contains_voter(sg.raft.node_config.id)
+                && sg.raft.config.contains_voter(sg.raft.node_config.id),
+            sg.raft.leader_id(),
+            sg.raft.commit_index,
+            sg.raft.applied_index,
+            sg.owned_range,
+        ),
+        _ => {
+            std.sync.Sink.release<MaintenanceSummary>(move reply)
+            return true
+        },
     }
-    let next_reopen: bool = needs_reopen
-    let collect_uploads_here: bool = collect_active_uploads && rt.raft.role == .Leader
-    if rt.meta_kv is .Some(kv_box) {
-        let scan_opt: Option<sanguine.meta.MaintenanceScan> =
-            std.sync.Shared.with_mutex<sanguine.meta.Engine, Option<sanguine.meta.MaintenanceScan>>(rt.meta_engine, { mut eng =>
-                provide { sanguine.store.meta.MetaKvRead(kv_box) } {
-                    try {
-                        .Some(eng.maintenance_scan(now_ms, lifecycle_day_ms, collect_uploads_here, upload_cursor.view_of())?)
-                    } catch {
-                        err => {
-                            std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore maintenance scan error (group=${rt.group_id}): $err")
-                            .None
-                        },
-                    }
+    let collect_uploads_here: bool = collect_active_uploads && role == .Leader
+    let scan_opt: Option<sanguine.meta.MaintenanceScan> =
+        std.sync.Shared.with_mutex<sanguine.meta.Engine, Option<sanguine.meta.MaintenanceScan>>(rt.meta_engine, { mut eng =>
+            provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+                try {
+                    .Some(eng.maintenance_scan(now_ms, lifecycle_day_ms, collect_uploads_here, upload_cursor.view_of())?)
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore maintenance scan error (group=${rt.group_id}): $err")
+                        .None
+                    },
                 }
-            })
-        if move scan_opt is .Some(mscan) {
-            let maintenance_summary: MaintenanceSummary = MaintenanceSummary {
-                role: rt.raft.role,
-                term: rt.raft.current_term,
-                is_committed_voter: rt.raft.committed_config.contains_voter(rt.raft.node_config.id)
-                    && rt.raft.config.contains_voter(rt.raft.node_config.id),
-                leader_id: rt.raft.leader_id,
-                commit_index: rt.raft.commit_index,
-                applied_index: rt.raft.applied_index,
-                active_uploads: move mscan.active_uploads,
-                active_uploads_truncated: mscan.active_uploads_truncated,
-                next_upload_cursor: move mscan.next_upload_cursor,
-                has_due_lifecycle: mscan.has_due_lifecycle,
-                gc_fence: mscan.gc_fence,
-                owned_range: match rt.owned_range {
-                    .Some(r) => .Some((r.start_hash, r.end_hash)),
-                    .None => .None,
-                },
-                referenced_digests: move mscan.referenced_digests,
-                ec_manifests: move mscan.ec_manifests,
-                due_notifications: move mscan.due_notifications,
             }
-            let _ = reply.try_send(move maintenance_summary)
-        } else {
-            next_reopen = rt.fail_closed_meta_kv("maintenance scan meta_kv reopen").needs_reopen()
+        })
+    std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move ds => ds.flush_and_close_quiet() })
+    let next_reopen: bool = false
+    if move scan_opt is .Some(mscan) {
+        let maintenance_summary: MaintenanceSummary = MaintenanceSummary {
+            role,
+            term,
+            is_committed_voter,
+            leader_id,
+            commit_index,
+            applied_index,
+            active_uploads: move mscan.active_uploads,
+            active_uploads_truncated: mscan.active_uploads_truncated,
+            next_upload_cursor: move mscan.next_upload_cursor,
+            has_due_lifecycle: mscan.has_due_lifecycle,
+            gc_fence: mscan.gc_fence,
+            owned_range: match owned_rng {
+                .Some(r) => .Some((r.start_hash, r.end_hash)),
+                .None => .None,
+            },
+            referenced_digests: move mscan.referenced_digests,
+            ec_manifests: move mscan.ec_manifests,
+            due_notifications: move mscan.due_notifications,
         }
+        let _ = reply.try_send(move maintenance_summary)
+    } else {
+        next_reopen = rt.fail_closed_meta_kv("maintenance scan meta_kv reopen").needs_reopen()
     }
     std.sync.Sink.release<MaintenanceSummary>(move reply)
     next_reopen
@@ -1798,101 +2245,210 @@ pub fn RaftGroupRuntime.handle_recv_envelope(
     move env: sanguine.raft.Envelope,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, savescum.Wire } {
     let ack_from: u64 = env.from
-    let ack_info: Option<(u64, u64)> = match env.message {
+    let ack_info: Option<(Option<u64>, u64)> = match env.message {
         .AppendEntriesResponse { ack_term, read_seq, .. } => .Some((ack_term, read_seq)),
         _ => .None,
     }
-    let out: sanguine.raft.StepOutput = rt.raft.step(move env)
+    let .Some(sg_step) = rt.take_serving() else {
+        return true
+    }
+    let step: sanguine.raft.PendingStep = sg_step.raft.step(move env)
     if ack_info is .Some((aterm, aseq)) {
-        rt.lease.record_ack(rt.raft, ack_from, aterm, aseq, LEADER_LEASE_NS)
+        sg_step.lease.record_ack(sg_step.raft, ack_from, aterm, aseq, LEADER_LEASE_NS)
     }
-    rt.process_step_output(move out)
+    rt.put_phase(.Some(.Serving(move sg_step)))
+    rt.process_pending_step(move step)
 }
 
-// Proposals waiting for one shared WAL sync.
-pub linear struct OpenBatch {
-    cmds: Vec<Vec<u8>>,
-    replies: Vec<std.sync.Sink<ProposeOutcome>>,
-    scan: sanguine.s3.BatchScan,
-    inline_bytes: u64 = 0u64,
+// Linear proposal & batch state (R9):
+// Guarantees every accepted inline byte reservation is either committed to the log or released.
+pub linear struct Proposal {
+    pub command_bytes: Vec<u8>,
+    pub reply: std.sync.Sink<ProposeOutcome>,
+    pub inline_res: Option<InlineReservation>,
 }
 
-pub fn OpenBatch.new(now_ns: u64) -> OpenBatch {
-    OpenBatch {
-        cmds: Vec.with_capacity<Vec<u8>>(8u64),
-        replies: Vec.new_linear<std.sync.Sink<ProposeOutcome>>(),
-        scan: sanguine.s3.BatchScan.new(MAX_PROPOSE_BATCH, PROPOSE_COLLECT_MAX_EVENTS, now_ns, PROPOSE_COLLECT_LIMIT_NS),
-        inline_bytes: 0u64,
+priv fn Proposal.refuse(move p: Proposal, move outcome: ProposeOutcome) {
+    let Proposal { command_bytes: _, reply, inline_res } = move p
+    if move inline_res is .Some(r) {
+        r.release()
+    }
+    let _ = reply.try_send(move outcome)
+    std.sync.Sink.release<ProposeOutcome>(move reply)
+}
+
+pub linear enum ProposalBatch {
+    Empty,
+    Collecting {
+        first: Proposal,
+        rest: Vec<Proposal>,
+        scan: sanguine.s3.BatchScan,
+    },
+}
+
+pub fn ProposalBatch.is_empty(b: ProposalBatch) -> bool {
+    b is .Empty
+}
+
+pub fn ProposalBatch.inline_bytes(b: ProposalBatch) -> u64 {
+    match b {
+        .Empty => 0u64,
+        .Collecting { first, rest, .. } => {
+            let total: u64 = match first.inline_res {
+                .Some(r) => r.bytes(),
+                .None => 0u64,
+            }
+            for p in rest {
+                if p.inline_res is .Some(r) {
+                    total += r.bytes()
+                }
+            }
+            total
+        },
     }
 }
 
-pub fn OpenBatch.add(mut b: OpenBatch, move command_bytes: Vec<u8>, move reply: std.sync.Sink<ProposeOutcome>) {
-    if !b.cmds.is_empty() { b.scan.joined() }
-    b.cmds.push(move command_bytes)
-    b.replies.push_linear(move reply)
-}
-
-// Answers every waiting client with `outcome` and leaves the batch empty.
-priv fn OpenBatch.refuse(
-    mut b: OpenBatch,
-    outcome: ProposeOutcome,
-    wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
-) {
-    wal_inline_release_bytes(wal_inline_bytes, b.inline_bytes)
-    b.inline_bytes = 0u64
-    b.cmds = []
-    let replies: Vec<std.sync.Sink<ProposeOutcome>> =
-        std.mem.replace<Vec<std.sync.Sink<ProposeOutcome>>>(mut b.replies, Vec.new_linear<std.sync.Sink<ProposeOutcome>>())
-    for rep in move replies {
-        let _ = rep.try_send(outcome.clone())
-        std.sync.Sink.release<ProposeOutcome>(move rep)
+pub fn ProposalBatch.touches_upload(b: ProposalBatch, bucket: str, upload_id: str) -> bool {
+    match b {
+        .Empty => false,
+        .Collecting { first, rest, .. } => {
+            if command_bytes_touches_upload(first.command_bytes.view_of(), bucket, upload_id) {
+                return true
+            }
+            for p in rest {
+                if command_bytes_touches_upload(p.command_bytes.view_of(), bucket, upload_id) {
+                    return true
+                }
+            }
+            false
+        },
     }
 }
 
-priv fn release_open_batch(
-    move b: OpenBatch,
-    wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
-) {
-    b.refuse(.Unavailable, wal_inline_bytes)
-    let OpenBatch { cmds: _, replies, scan: _, inline_bytes: _ } = move b
-    replies.drain_with { move r => std.sync.Sink.release<ProposeOutcome>(move r) }
+priv fn put_proposal_batch(mut dst: ProposalBatch, move src: ProposalBatch) {
+    let old: ProposalBatch = std.mem.replace<ProposalBatch>(mut dst, move src)
+    release_proposal_batch(move old)
 }
 
-// Appends the batch to the log and writes it with one WAL sync. Returns whether the group has to reopen.
-pub fn RaftGroupRuntime.propose_open_batch(
+pub fn ProposalBatch.push_proposal(mut b: ProposalBatch, move p: Proposal, now_ns: u64) {
+    let old: ProposalBatch = std.mem.replace<ProposalBatch>(mut b, .Empty)
+    match move old {
+        .Empty => {
+            put_proposal_batch(mut b, .Collecting {
+                first: move p,
+                rest: Vec.new_linear<Proposal>(),
+                scan: sanguine.s3.BatchScan.new(MAX_PROPOSE_BATCH, PROPOSE_COLLECT_MAX_EVENTS, now_ns, PROPOSE_COLLECT_LIMIT_NS),
+            })
+        },
+        .Collecting { first, rest, scan } => {
+            scan.joined()
+            rest.push_linear(move p)
+            put_proposal_batch(mut b, .Collecting { first: move first, rest: move rest, scan })
+        },
+    }
+}
+
+pub fn ProposalBatch.passed_event(mut b: ProposalBatch) {
+    let old: ProposalBatch = std.mem.replace<ProposalBatch>(mut b, .Empty)
+    match move old {
+        .Empty => (),
+        .Collecting { first, rest, scan } => {
+            scan.passed_event()
+            put_proposal_batch(mut b, .Collecting { first: move first, rest: move rest, scan })
+        },
+    }
+}
+
+pub fn ProposalBatch.refuse(mut b: ProposalBatch, outcome: ProposeOutcome) {
+    let old: ProposalBatch = std.mem.replace<ProposalBatch>(mut b, .Empty)
+    match move old {
+        .Empty => (),
+        .Collecting { first, rest, scan: _ } => {
+            first.refuse(outcome.clone())
+            rest.drain_with { move p => p.refuse(outcome.clone()) }
+        },
+    }
+}
+
+pub fn release_proposal_batch(move b: ProposalBatch) {
+    match move b {
+        .Empty => (),
+        .Collecting { first, rest, scan: _ } => {
+            first.refuse(.Unavailable)
+            rest.drain_with { move p => p.refuse(.Unavailable) }
+        },
+    }
+}
+
+pub fn RaftGroupRuntime.propose_batch_now(
     mut rt: RaftGroupRuntime,
-    mut batch: OpenBatch,
+    mut batch: ProposalBatch,
     inbox_queued: u64 = 0u64,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, savescum.Wire } {
-    let batch_len: u64 = batch.cmds.len()
-    let waited: bool = batch.scan.has_waited()
-    let batch_inline: u64 = batch.inline_bytes
-    batch.inline_bytes = 0u64
+    let taken: ProposalBatch = std.mem.replace<ProposalBatch>(mut batch, .Empty)
+    let (first, rest, scan): (Proposal, Vec<Proposal>, sanguine.s3.BatchScan) = match move taken {
+        .Collecting { first, rest, scan } => (move first, move rest, scan),
+        .Empty => return false,
+    }
+    let waited: bool = scan.has_waited()
     let sync_start_ns: u64 = std.sys.Clock.now()
-    match rt.raft.propose_batch(std.mem.replace<Vec<Vec<u8>>>(mut batch.cmds, [])) {
-        .Ok((indices, out)) => {
-            rt.inline_log_bytes += batch_inline
-            let replies: Vec<std.sync.Sink<ProposeOutcome>> =
-                std.mem.replace<Vec<std.sync.Sink<ProposeOutcome>>>(mut batch.replies, Vec.new_linear<std.sync.Sink<ProposeOutcome>>())
+
+    let .Some(sg) = rt.take_serving() else {
+        first.refuse(.Unavailable)
+        rest.drain_with { move p => p.refuse(.Unavailable) }
+        return true
+    }
+
+    let cmds: Vec<Vec<u8>> = []
+    let replies: Vec<std.sync.Sink<ProposeOutcome>> = Vec.new_linear<std.sync.Sink<ProposeOutcome>>()
+    let inline_res_list: Vec<InlineReservation> = Vec.new_linear<InlineReservation>()
+
+    let Proposal { command_bytes: c0, reply: r0, inline_res: ir0 } = move first
+    cmds.push(move c0)
+    replies.push_linear(move r0)
+    if move ir0 is .Some(ir) {
+        inline_res_list.push_linear(move ir)
+    }
+    for prop in move rest {
+        let Proposal { command_bytes, reply, inline_res } = move prop
+        cmds.push(move command_bytes)
+        replies.push_linear(move reply)
+        if move inline_res is .Some(ir) {
+            inline_res_list.push_linear(move ir)
+        }
+    }
+    let batch_len: u64 = cmds.len()
+
+    match sg.raft.propose_batch(move cmds) {
+        .Ok((indices, step)) => {
+            let committed_inline: u64 = 0u64
+            inline_res_list.drain_with { move ir => committed_inline += ir.commit_to_log() }
+            if committed_inline > 0u64 {
+                sg.backlog = sg.backlog.with_log_bytes(sg.backlog.log_bytes() + committed_inline)
+            }
             let i: u64 = 0u64
             for rep in move replies {
                 rt.pending_writes.push_linear(PendingWrite {
                     log_index: indices[i],
-                    term: rt.raft.current_term,
+                    term: sg.raft.current_term,
                     reply: move rep,
                 })
                 i += 1u64
             }
-            let needs_reopen: bool = rt.process_step_output(move out)
-            // In multi-voter mode the inbox carries peer traffic, so its length is not pure proposals;
-            // in single-voter mode there are no peers, so `inbox_queued` accurately reflects waiting writers.
-            let q_est: u64 = if rt.raft.config.is_single_voter(rt.raft.node_config.id) { inbox_queued } else { 0u64 }
+            let is_single: bool = sg.raft.config.is_single_voter(sg.raft.node_config.id)
+            rt.put_phase(.Some(.Serving(move sg)))
+            let needs_reopen: bool = rt.process_pending_step(move step)
+            let q_est: u64 = if is_single { inbox_queued } else { 0u64 }
             rt.propose_window.record(batch_len, q_est, std.sys.Clock.now() - sync_start_ns, waited)
             needs_reopen
         },
         .Err(.NotLeader { leader_hint }) => {
-            wal_inline_release_bytes(rt.wal_inline_bytes, batch_inline)
-            batch.refuse(.NotLeader { leader_hint }, rt.wal_inline_bytes)
+            rt.put_phase(.Some(.Serving(move sg)))
+            inline_res_list.drain_with { move ir => ir.release() }
+            replies.drain_with { move rep =>
+                let _ = rep.try_send(.NotLeader { leader_hint })
+                std.sync.Sink.release<ProposeOutcome>(move rep)
+            }
             false
         },
     }
@@ -1904,19 +2460,35 @@ pub fn RaftGroupRuntime.handle_config_change(
     move reply: std.sync.Sink<ConfigChangeOutcome>,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, savescum.Wire } {
     rt.invalidate_lease()
-    let stays_single_self: bool = new_voters.len() == 1u64 && new_voters[0u64] == rt.raft.node_config.id
-    if !stays_single_self {
-        // P2 Rule 4: Block membership expansion into multi-voter configurations until all
-        // outstanding WAL-inlined entries are applied, durably materialized (`SyncMode.Stable`),
-        // and compacted out of the Raft log.
-        for e in rt.raft.log {
-            if e.index > rt.raft.applied_index && sanguine.codec.is_wal_inline_command_bytes(e.data.view_of()) {
-                let _ = reply.try_send(.Unavailable)
-                std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-                return false
+    let (self_id, has_unapplied_inline, needs_strip): (u64, bool, bool) = match rt.phase {
+        .Some(.Serving(sg)) => {
+            let unapp: bool = for e in sg.raft.log {
+                if e.index > sg.raft.applied_index {
+                    if e.payload is .App(data) {
+                        if sanguine.codec.is_wal_inline_command_bytes(data.view_of()) {
+                            break true
+                        }
+                    }
+                }
+            } else {
+                false
             }
+            (sg.raft.node_config.id, unapp, !sg.backlog.is_clean())
+        },
+        _ => {
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+            return true
+        },
+    }
+    let stays_single_self: bool = new_voters.len() == 1u64 && new_voters[0u64] == self_id
+    if !stays_single_self {
+        if has_unapplied_inline {
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+            return false
         }
-        if rt.inline_log_bytes > 0u64 || rt.has_unsynced_inline_blobs {
+        if needs_strip {
             if rt.drop_inlined_payloads() is .Err(fault) {
                 let _ = reply.try_send(.Unavailable)
                 std.sync.Sink.release<ConfigChangeOutcome>(move reply)
@@ -1924,14 +2496,27 @@ pub fn RaftGroupRuntime.handle_config_change(
             }
         }
     }
-    match rt.raft.propose_config_change(new_voters) {
-        .Ok((idx, out)) => {
+    let .Some(sg_cfg) = rt.take_serving() else {
+        let _ = reply.try_send(.Unavailable)
+        std.sync.Sink.release<ConfigChangeOutcome>(move reply)
+        return true
+    }
+    let cfg_r = sg_cfg.raft.propose_config_change(new_voters)
+    let cur_term: u64 = sg_cfg.raft.current_term
+    rt.put_phase(.Some(.Serving(move sg_cfg)))
+    let cfg_res: Result<(u64, sanguine.raft.PendingStep, u64), sanguine.raft.ConfigChangeError> =
+        match move cfg_r {
+            .Ok((idx, step)) => .Ok((idx, move step, cur_term)),
+            .Err(e) => .Err(e),
+        }
+    match move cfg_res {
+        .Ok((idx, step, term)) => {
             rt.pending_configs.push_linear(PendingConfigChange {
                 joint_index: idx,
-                term: rt.raft.current_term,
+                term,
                 reply: move reply,
             })
-            rt.process_step_output(move out)
+            rt.process_pending_step(move step)
         },
         .Err(.NotLeader { leader_hint }) => {
             let _ = reply.try_send(.NotLeader { leader_hint })
@@ -1957,10 +2542,16 @@ pub fn RaftGroupRuntime.handle_transfer_leader(
     move reply: std.sync.Sink<TransferLeaderOutcome>,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, savescum.Wire } {
     rt.invalidate_lease()
-    let tr: Result<sanguine.raft.StepOutput, sanguine.raft.LeaderTransferError> = rt.raft.transfer_leader(target_id)
+    let .Some(sg_tr) = rt.take_serving() else {
+        let _ = reply.try_send(.Unavailable)
+        std.sync.Sink.release<TransferLeaderOutcome>(move reply)
+        return true
+    }
+    let tr: Result<sanguine.raft.PendingStep, sanguine.raft.LeaderTransferError> = sg_tr.raft.transfer_leader(target_id)
+    rt.put_phase(.Some(.Serving(move sg_tr)))
     match move tr {
-        .Ok(out) => {
-            let nr: bool = rt.process_step_output(out.clone())
+        .Ok(step) => {
+            let nr: bool = rt.process_pending_step(move step)
             let _ = reply.try_send(.Initiated)
             std.sync.Sink.release<TransferLeaderOutcome>(move reply)
             nr
@@ -2002,7 +2593,6 @@ pub fn RaftGroupRuntime.handle_read_batch(
     next_read_id += 1u64
     batch_rids.push(rid0)
     batch_reads.push_linear(PendingRead { read_id: rid0, op: move first_op, reply: move first_reply })
-    // Joining a round costs nothing, so take the reads that are right behind this one, and nothing else.
     while batch_rids.len() < MAX_READ_BATCH && deferred.is_empty() {
         let ev: RaftEvent = match inbox.try_recv() {
             .Ok(next) => move next,
@@ -2018,13 +2608,22 @@ pub fn RaftGroupRuntime.handle_read_batch(
             other => deferred.push_linear(move other),
         }
     }
-    let rr: Result<sanguine.raft.StepOutput, sanguine.raft.NotLeaderError> = rt.raft.request_read_batch(batch_rids)
+    let .Some(sg_rb) = rt.take_serving() else {
+        for pr in move batch_reads {
+            let PendingRead { read_id: _, op: _, reply: rep } = move pr
+            let _ = rep.try_send(.Unavailable)
+            std.sync.Sink.release<S3ReadOutcome>(move rep)
+        }
+        return true
+    }
+    let rr: Result<sanguine.raft.PendingStep, sanguine.raft.NotLeaderError> = sg_rb.raft.request_read_batch(batch_rids)
+    rt.put_phase(.Some(.Serving(move sg_rb)))
     match move rr {
-        .Ok(out) => {
+        .Ok(step) => {
             for pr in move batch_reads {
                 rt.pending_reads.push_linear(move pr)
             }
-            rt.process_step_output(out.clone())
+            rt.process_pending_step(move step)
         },
         .Err(.NotLeader { leader_hint }) => {
             for pr in move batch_reads {
@@ -2037,12 +2636,126 @@ pub fn RaftGroupRuntime.handle_read_batch(
     }
 }
 
-// The next queued event, waiting up to `wait_ns` for one when the inbox is empty.
 priv fn take_inbox_event(inbox: std.sync.Channel<RaftEvent>, wait_ns: u64) -> Result<RaftEvent, std.sync.RecvTimeoutError> {
     if inbox.len() == 0u64 && wait_ns == 0u64 {
         return .Err(.Timeout)
     }
     inbox.recv_timeout(std.num.max<u64>(wait_ns, 1u64))
+}
+
+// Constructs the initial `GroupPhase` at boot.
+// CRITICAL D1 FIX: if `Node.recover_with_config` fails (e.g. log gap with non-zero HardState),
+// returns `GroupPhase.Fenced` with NO Raft node — NEVER falls back to a blank term-0 node!
+priv fn init_boot_group_phase(
+    group_id: u64,
+    raft_id: u64,
+    initial_config: sanguine.raft.Membership,
+    move store: sanguine.store.raft.LocalStore,
+    move recovered: sanguine.store.raft.RecoveredRaftState,
+    meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>>,
+    dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
+    pack: Option<PackHandle>,
+    wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+    preseeded_inline_bytes: u64,
+    init_rand: u64,
+) -> (GroupPhase, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let init_inline_bytes: u64 = sum_log_wal_inline_bytes(recovered.log)
+    if init_inline_bytes > preseeded_inline_bytes {
+        wal_inline_add_bytes(wal_inline_bytes, init_inline_bytes - preseeded_inline_bytes)
+    } else if preseeded_inline_bytes > init_inline_bytes {
+        wal_inline_release_bytes(wal_inline_bytes, preseeded_inline_bytes - init_inline_bytes)
+    }
+
+    let group_raft_cfg: sanguine.raft.Config = sanguine.raft.group_config(
+        make_raft_config(raft_id),
+        initial_config.all_voters(),
+        group_id,
+    )
+    let rec_log_clone: Vec<sanguine.raft.LogEntry> = recovered.log.clone()
+    let rec_snap_clone: Option<sanguine.raft.Snapshot> = recovered.snapshot.clone()
+    let raft_res: Result<sanguine.raft.Node, sanguine.raft.RecoveryError> = try {
+        .Ok(sanguine.raft.Node.recover_with_config(
+            group_raft_cfg,
+            initial_config,
+            recovered.hard_state,
+            move recovered.snapshot,
+            move recovered.log,
+            init_rand,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    let raft: sanguine.raft.Node = match move raft_res {
+        .Ok(rn) => move rn,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("sanguine: group=$group_id Raft recovery failed ($err); fencing permanently")
+            wal_inline_release_bytes(wal_inline_bytes, init_inline_bytes)
+            return (.Fenced { store: move store, cause: .RecoveryFailed(err) }, 0u64)
+        },
+    }
+
+    let (def_groups, cur_sm): (u64, sanguine.raft.ShardMap) =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, (u64, sanguine.raft.ShardMap)>(dynamic_shards, { mut reg =>
+            (reg.default_groups, reg.boot_shard_map())
+        })
+    let opened_meta: Option<(
+        std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
+        sanguine.meta.Engine,
+        Option<sanguine.raft.ShardRange>,
+    )> = open_primary_meta_for_group(
+        store.data_dir,
+        group_id,
+        rec_snap_clone,
+        rec_log_clone,
+        def_groups,
+        cur_sm,
+        dynamic_shards,
+        false,
+    )
+    match move opened_meta {
+        .Some((kv_box, init_eng, resolved_rng)) => {
+            let aidx: u64 = init_eng.state.applied_index
+            match recover_wal_inline_blobs_for_group(group_id, pack, store, rec_log_clone, aidx, false) {
+                .Some(pack_dur) => {
+                    std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(meta_engine, { mut eng_slot =>
+                        eng_slot = move init_eng
+                    })
+                    let sg: ServingGroup = ServingGroup {
+                        owned_range: resolved_rng,
+                        raft: move raft,
+                        lease: sanguine.raft.LeaderLease.new(),
+                        store: move store,
+                        meta_kv: move kv_box,
+                        backlog: sanguine.store.recovery.InlineBacklog.from_boot(init_inline_bytes, pack_dur),
+                        pack_durable_applied_index: pack_dur,
+                        incarnation: 1u64,
+                    }
+                    (.Serving(move sg), aidx)
+                },
+                .None => {
+                    std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move ds =>
+                        ds.close_quiet()
+                    })
+                    let rec_phase: GroupPhase = .Recovering {
+                        store: move store,
+                        kv_mode: .FastPath,
+                        incarnation: 1u64,
+                        backlog: sanguine.store.recovery.InlineBacklog.from_boot(init_inline_bytes, 0u64),
+                    }
+                    (move rec_phase, 0u64)
+                },
+            }
+        },
+        .None => {
+            let rec_phase: GroupPhase = .Recovering {
+                store: move store,
+                kv_mode: .FastPath,
+                incarnation: 1u64,
+                backlog: sanguine.store.recovery.InlineBacklog.from_boot(init_inline_bytes, 0u64),
+            }
+            (move rec_phase, 0u64)
+        },
+    }
 }
 
 priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, savescum.Wire } {
@@ -2073,100 +2786,32 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         preseeded_inline_bytes,
     } = move start
 
-    let (def_groups, cur_sm): (u64, sanguine.raft.ShardMap) =
-        std.sync.Shared.with_mutex<DynamicShardRegistry, (u64, sanguine.raft.ShardMap)>(dynamic_shards, { mut reg =>
-            (reg.default_groups, reg.boot_shard_map())
-        })
     let rng_state: u64 = seed_rng(std.sys.Clock.now(), raft_id ^ ((group_id + 1u64) * 1000003u64))
     let init_rand: u64 = xorshift64(mut rng_state)
-    let opened_meta: Option<(
-        std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
-        sanguine.meta.Engine,
-        Option<sanguine.raft.ShardRange>,
-    )> = open_primary_meta_for_group(
-        store.data_dir,
+
+    let (init_phase, boot_aidx): (GroupPhase, u64) = init_boot_group_phase(
         group_id,
-        recovered.snapshot,
-        recovered.log,
-        def_groups,
-        cur_sm,
+        raft_id,
+        initial_config,
+        move store,
+        move recovered,
+        meta_engine,
         dynamic_shards,
-        false,
+        pack,
+        wal_inline_bytes,
+        preseeded_inline_bytes,
+        init_rand,
     )
-    let (meta_kv, owned_range, needs_reopen_boot, init_pack_dur, boot_aidx): (
-        Option<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>>,
-        Option<sanguine.raft.ShardRange>,
-        bool,
-        u64,
-        u64,
-    ) = match move opened_meta {
-        .Some((kv_box, init_eng, resolved_rng)) => {
-            let aidx: u64 = init_eng.state.applied_index
-            match recover_wal_inline_blobs_for_group(group_id, pack, store, recovered.log, aidx, false) {
-                .Some(pack_dur) => {
-                    std.sync.Shared.with_mutex<sanguine.meta.Engine, ()>(meta_engine, { mut eng_slot =>
-                        eng_slot = move init_eng
-                    })
-                    (.Some(move kv_box), resolved_rng, false, pack_dur, aidx)
-                },
-                .None => {
-                    std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move ds =>
-                        ds.close_quiet()
-                    })
-                    (.None, resolved_rng, true, 0u64, 0u64)
-                },
-            }
-        },
-        .None => (.None, resolve_initial_owned_range(group_id, def_groups, .None, recovered.log, cur_sm), true, 0u64, 0u64),
-    }
-    let init_inline_bytes: u64 = sum_log_wal_inline_bytes(recovered.log)
-    if init_inline_bytes > preseeded_inline_bytes {
-        wal_inline_add_bytes(wal_inline_bytes, init_inline_bytes - preseeded_inline_bytes)
-    } else if preseeded_inline_bytes > init_inline_bytes {
-        wal_inline_release_bytes(wal_inline_bytes, preseeded_inline_bytes - init_inline_bytes)
-    }
-    let group_raft_cfg: sanguine.raft.Config = sanguine.raft.group_config(
-        make_raft_config(raft_id),
-        initial_config.all_voters(),
-        group_id,
-    )
-    let raft_recovery_failed = false
-    let raft = try {
-        sanguine.raft.Node.recover_with_config(
-            group_raft_cfg,
-            initial_config,
-            recovered.hard_state,
-            move recovered.snapshot,
-            move recovered.log,
-            init_rand,
-        )?
-    } catch {
-        sanguine.raft.RecoveryError.CorruptConfigEntry { index } => {
-            std.sys.Stdio.eprintln("sanguine: group=${group_id} corrupt Raft config entry at index=${index}; failing closed")
-            raft_recovery_failed = true
-            sanguine.raft.Node.new_with_config(group_raft_cfg, initial_config, init_rand)
-        },
-        sanguine.raft.RecoveryError.LogIndexGap { expected, found } => {
-            std.sys.Stdio.eprintln("sanguine: group=${group_id} Raft log index gap expected=${expected} found=${found}; failing closed")
-            raft_recovery_failed = true
-            sanguine.raft.Node.new_with_config(group_raft_cfg, initial_config, init_rand)
-        },
-    }
 
     let rt: RaftGroupRuntime = RaftGroupRuntime {
         group_id,
-        owned_range,
-        raft: move raft,
+        phase: .Some(move init_phase),
         meta_engine: move meta_engine,
         lease_read_until_ns: move lease_read_until_ns,
         shard_epoch: move shard_epoch,
         dynamic_shards: move dynamic_shards,
         shutdown: move shutdown,
-        lease: sanguine.raft.LeaderLease.new(),
         propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
-        store: move store,
-        wal_fd: .None,
-        meta_kv: move meta_kv,
         initial_config,
         peers_out: move peers_out,
         meta: move meta,
@@ -2189,14 +2834,12 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         pack: move pack,
         wal_inline_ready: move wal_inline_ready,
         wal_inline_bytes: move wal_inline_bytes,
-        pack_durable_applied_index: init_pack_dur,
-        has_unsynced_inline_blobs: false,
-        inline_log_bytes: init_inline_bytes,
-        decode_poisoned: raft_recovery_failed,
     }
-    rt.inv_prev_term = rt.raft.current_term
-    rt.inv_prev_commit_index = rt.raft.commit_index
-    rt.inv_prev_applied_index = rt.raft.applied_index
+    if rt.phase is .Some(.Serving(sg)) {
+        rt.inv_prev_term = sg.raft.current_term
+        rt.inv_prev_commit_index = sg.raft.commit_index
+        rt.inv_prev_applied_index = sg.raft.applied_index
+    }
     rt.inv_prev_meta_applied_index = std.sync.Shared.with_mutex<sanguine.meta.Engine, u64>(rt.meta_engine, { mut eng =>
         eng.state.applied_index
     })
@@ -2210,28 +2853,36 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
     let next_read_id: u64 = 1u64
     let last_tick_ns: u64 = std.sys.Clock.now()
     let prev_loop_ns: u64 = last_tick_ns
-    let needs_reopen: bool = needs_reopen_boot
-    // When booted with `SANGUINE_WAL_INLINE=0`, `recover_wal_inline_blobs_for_group` has already
-    // promoted all pack blobs up to `boot_aidx` to `SyncMode.Stable` and persisted
-    // `pack_durable_idx.bin >= boot_aidx`. Strip applied inline WAL entries immediately on boot.
-    if !needs_reopen && !rt.wal_inline_enabled && rt.inline_log_bytes > 0u64 && boot_aidx > rt.raft.snapshot_index {
-        match rt.boot_durable_strip_proof(boot_aidx) {
-            .Some(proof) => {
-                if !rt.rewrite_stripped_inline_wal(proof, "boot WAL-inline strip") {
-                    needs_reopen = true
+
+    if !rt.wal_inline_enabled && rt.backlog().log_bytes() > 0u64 {
+        if rt.take_serving() is .Some(sg) {
+            if boot_aidx > sg.raft.snapshot_index() {
+                let proof_opt = sg.boot_durable_strip_proof(rt.group_id, boot_aidx)
+                match move proof_opt {
+                    .Some(proof) => {
+                        let ok = sg.rewrite_stripped_inline_wal(rt.group_id, rt.wal_inline_bytes, proof, "boot WAL-inline strip")
+                        proof.release()
+                        rt.put_phase(.Some(.Serving(move sg)))
+                        if !ok {
+                            let _ = rt.fail_closed_meta_kv("boot strip reopen", .FastPath)
+                        }
+                    },
+                    .None => {
+                        rt.put_phase(.Some(.Serving(move sg)))
+                        let _ = rt.fail_closed_meta_kv("boot strip proof missing", .FastPath)
+                    },
                 }
-            },
-            .None => {
-                needs_reopen = true
-            },
+            } else {
+                rt.put_phase(.Some(.Serving(move sg)))
+            }
         }
     }
     rt.update_status_snapshot()
-    rt.sync_fast_read_until(needs_reopen)
-    if !needs_reopen { rt.publish_gc_fence() }
+    rt.sync_fast_read_until()
+    if rt.is_serving() { rt.publish_gc_fence() }
 
-    let batch: OpenBatch = OpenBatch.new(last_tick_ns)
-    defer { release_open_batch(move batch, rt.wal_inline_bytes) }
+    let batch: ProposalBatch = .Empty
+    defer { release_proposal_batch(move batch) }
 
     let running: bool = true
     while running {
@@ -2247,18 +2898,29 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         let tick_wait_ns: u64 = if elapsed_ns >= RAFT_TICK_NS { 1_000_000u64 } else { RAFT_TICK_NS - elapsed_ns }
         let wait_ns: u64 = std.num.min<u64>(tick_wait_ns, 5_000_000u64)
 
-        // An open batch shortens the wait for the next event to what the batch may still cost.
         let write_now: bool = false
         let take_ns: u64 = wait_ns
-        if !batch.cmds.is_empty() {
-            rt.propose_window.max_wait_ns = if batch.inline_bytes > 0u64 {
+        if !batch.is_empty() {
+            let batch_inline: u64 = batch.inline_bytes()
+            rt.propose_window.max_wait_ns = if batch_inline > 0u64 {
                 PROPOSE_INLINE_GROUP_COMMIT_MAX_WAIT_NS
             } else {
                 PROPOSE_GROUP_COMMIT_MAX_WAIT_NS
             }
-            match batch.scan.step(rt.propose_window, now_ns, rt.raft.role == .Leader && !needs_reopen) {
-                .Take(ns) => { take_ns = std.num.min<u64>(ns, wait_ns) },
-                .Close => { write_now = true },
+            let may_wait: bool = match rt.phase {
+                .Some(.Serving(sg)) => sg.raft.is_leader(),
+                _ => false,
+            }
+            match std.mem.replace<ProposalBatch>(mut batch, .Empty) {
+                .Empty => (),
+                .Collecting { first, rest, scan } => {
+                    match scan.step(rt.propose_window, now_ns, may_wait) {
+                        .Take(ns) => { take_ns = std.num.min<u64>(ns, wait_ns) },
+                        .Close => { write_now = true },
+                    }
+                    let old_b: ProposalBatch = std.mem.replace<ProposalBatch>(mut batch, .Collecting { first: move first, rest: move rest, scan })
+                    release_proposal_batch(move old_b)
+                },
             }
         }
         let next_ev_opt: Option<RaftEvent> = if write_now { .None } else { match pop_front_linear_event(mut deferred) {
@@ -2274,122 +2936,134 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         } }
 
         let had_event: bool = next_ev_opt.is_some()
-        if had_event && !batch.cmds.is_empty() && !(next_ev_opt is .Some(.Propose { .. })) {
-            batch.scan.passed_event()
+        if had_event && !batch.is_empty() && !(next_ev_opt is .Some(.Propose { .. })) {
+            batch.passed_event()
         }
         if move next_ev_opt is .Some(ev) {
             match move ev {
                 .Shutdown => { running = false },
                 .GetClusterInfo { reply } => {
-                    let cinfo: ClusterInfo = ClusterInfo {
-                        raft_id: rt.raft.node_config.id,
-                        role: rt.raft.role,
-                        term: rt.raft.current_term,
-                        leader_id: rt.raft.leader_id,
-                        config: rt.raft.config.clone(),
-                        committed_config: rt.raft.committed_config.clone(),
-                        joint_configs_committed: rt.raft.joint_configs_committed,
+                    if rt.phase is .Some(.Serving(sg)) {
+                        let cinfo: ClusterInfo = ClusterInfo {
+                            raft_id: sg.raft.node_config.id,
+                            role: sg.raft.role(),
+                            term: sg.raft.current_term,
+                            leader_id: sg.raft.leader_id(),
+                            config: sg.raft.config.clone(),
+                            committed_config: sg.raft.committed_config.clone(),
+                            joint_configs_committed: sg.raft.joint_configs_committed,
+                        }
+                        let _ = reply.try_send(move cinfo)
                     }
-                    let _ = reply.try_send(move cinfo)
                     std.sync.Sink.release<ClusterInfo>(move reply)
                 },
                 .GetMaintenanceState { now_ms, lifecycle_day_ms, collect_active_uploads, upload_cursor, reply } => {
-                    needs_reopen = handle_maintenance_state_request(
-                        mut rt, needs_reopen, now_ms, lifecycle_day_ms, collect_active_uploads, upload_cursor, move reply,
+                    let _ = handle_maintenance_state_request(
+                        mut rt, now_ms, lifecycle_day_ms, collect_active_uploads, upload_cursor, move reply,
                     )
                 },
                 .SeedSnapshot { snapshot, reply } => {
-                    let seed_ok: bool = if needs_reopen {
-                        false
-                    } else if rt.raft.snapshot_index > 0u64 || !rt.raft.log.is_empty() {
-                        // Already durably seeded (by an earlier SeedSnapshot or leader InstallSnapshot).
-                        true
-                    } else {
-                        let ok: bool = rt.apply_seed_snapshot(move snapshot)
-                        if !ok {
-                            needs_reopen = true
-                        }
-                        ok
+                    let seed_ok: bool = match rt.phase {
+                        .Some(.Serving(sg)) => {
+                            if sg.raft.snapshot_index() > 0u64 || !sg.raft.log.is_empty() {
+                                true
+                            } else {
+                                rt.apply_seed_snapshot(move snapshot)
+                            }
+                        },
+                        _ => false,
                     }
                     let _ = reply.try_send(seed_ok)
                     std.sync.Sink.release<bool>(move reply)
                 },
                 .RecvEnvelope(env) => {
-                    if !needs_reopen {
-                        needs_reopen = rt.handle_recv_envelope(move env)
+                    if rt.is_serving() {
+                        let _ = rt.handle_recv_envelope(move env)
                     }
                 },
                 .Propose { command_bytes, reply } => {
-                    if needs_reopen {
+                    if !rt.is_serving() {
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<ProposeOutcome>(move reply)
                     } else if sanguine.codec.is_wal_inline_command_bytes(command_bytes.view_of()) {
                         let inline_len: u64 = command_bytes.len()
-                        if !rt.is_wal_inline_active(needs_reopen)
-                            || rt.inline_log_bytes + batch.inline_bytes + inline_len > WAL_INLINE_GROUP_MAX_BYTES
-                            || !wal_inline_try_reserve(rt.wal_inline_bytes, inline_len, WAL_INLINE_NODE_MAX_BYTES)
-                        {
+                        let active: bool = match rt.phase {
+                            .Some(.Serving(sg)) => sg.is_wal_inline_active(rt.wal_inline_enabled, rt.pack),
+                            _ => false,
+                        }
+                        let cur_inline: u64 = rt.backlog().log_bytes() + batch.inline_bytes()
+                        if !active || cur_inline + inline_len > WAL_INLINE_GROUP_MAX_BYTES {
                             let _ = reply.try_send(.Applied(.Err(.SlowDown)))
                             std.sync.Sink.release<ProposeOutcome>(move reply)
                         } else {
-                            if batch.cmds.is_empty() {
-                                release_open_batch(std.mem.replace<OpenBatch>(mut batch, OpenBatch.new(std.sys.Clock.now())), rt.wal_inline_bytes)
+                            match InlineReservation.try_reserve(rt.wal_inline_bytes, inline_len, WAL_INLINE_NODE_MAX_BYTES) {
+                                .Some(res) => {
+                                    batch.push_proposal(
+                                        Proposal {
+                                            command_bytes: move command_bytes,
+                                            reply: move reply,
+                                            inline_res: .Some(move res),
+                                        },
+                                        std.sys.Clock.now(),
+                                    )
+                                },
+                                .None => {
+                                    let _ = reply.try_send(.Applied(.Err(.SlowDown)))
+                                    std.sync.Sink.release<ProposeOutcome>(move reply)
+                                },
                             }
-                            batch.inline_bytes += inline_len
-                            batch.add(move command_bytes, move reply)
                         }
                     } else {
-                        if batch.cmds.is_empty() {
-                            release_open_batch(std.mem.replace<OpenBatch>(mut batch, OpenBatch.new(std.sys.Clock.now())), rt.wal_inline_bytes)
-                        }
-                        batch.add(move command_bytes, move reply)
+                        batch.push_proposal(
+                            Proposal { command_bytes: move command_bytes, reply: move reply, inline_res: .None },
+                            std.sys.Clock.now(),
+                        )
                     }
                 },
                 .ProposeAbortIfUploadIdle { bucket, key, upload_id, expected_fingerprint, reply } => {
                     rt.handle_propose_abort_if_idle(
-                        needs_reopen, bucket, key, upload_id, expected_fingerprint, mut batch, move reply,
+                        bucket, key, upload_id, expected_fingerprint, mut batch, move reply,
                     )
                 },
                 .ProposeConfigChange { new_voters, reply } => {
-                    if !batch.cmds.is_empty() {
-                        if needs_reopen {
-                            batch.refuse(.Unavailable, rt.wal_inline_bytes)
+                    if !batch.is_empty() {
+                        if rt.is_serving() {
+                            let _ = rt.propose_batch_now(mut batch)
                         } else {
-                            needs_reopen = rt.propose_open_batch(mut batch)
+                            batch.refuse(.Unavailable)
                         }
                     }
-                    if needs_reopen {
+                    if rt.is_serving() {
+                        let _ = rt.handle_config_change(new_voters, move reply)
+                    } else {
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<ConfigChangeOutcome>(move reply)
-                    } else {
-                        needs_reopen = rt.handle_config_change(new_voters, move reply)
                     }
                 },
                 .TransferLeader { target_id, reply } => {
-                    if needs_reopen {
+                    if rt.is_serving() {
+                        let _ = rt.handle_transfer_leader(target_id, move reply)
+                    } else {
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<TransferLeaderOutcome>(move reply)
-                    } else {
-                        needs_reopen = rt.handle_transfer_leader(target_id, move reply)
                     }
                 },
                 .Read { op, reply } => {
-                    if needs_reopen {
+                    if rt.is_serving() {
+                        let _ = rt.handle_read_batch(inbox, mut deferred, mut next_read_id, move op, move reply)
+                    } else {
                         let _ = reply.try_send(.Unavailable)
                         std.sync.Sink.release<S3ReadOutcome>(move reply)
-                    } else {
-                        needs_reopen = rt.handle_read_batch(inbox, mut deferred, mut next_read_id, move op, move reply)
                     }
                 },
             }
         }
 
-        // Write the batch once it is complete, or once nothing more came in the time it could wait.
-        if !batch.cmds.is_empty() {
-            if needs_reopen {
-                batch.refuse(.Unavailable, rt.wal_inline_bytes)
+        if !batch.is_empty() {
+            if !rt.is_serving() {
+                batch.refuse(.Unavailable)
             } else if write_now || !had_event {
-                needs_reopen = rt.propose_open_batch(mut batch, inbox.len())
+                let _ = rt.propose_batch_now(mut batch, inbox.len())
             }
         }
 
@@ -2403,37 +3077,25 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         }
         if running && since_tick >= RAFT_TICK_NS {
             last_tick_ns = after_ns
-            if needs_reopen {
-                close_wal_fd(mut rt.wal_fd)
-                if rt.reopen("reopen retry", rt.reopen_force_reset_kv) {
-                    rt.reopen_force_reset_kv = false
-                    needs_reopen = false
+            if rt.is_recovering() {
+                if rt.reopen("reopen retry") {
                     rt.publish_gc_fence()
                 }
-            } else {
+            } else if rt.is_serving() {
                 let r_tick: u64 = xorshift64(mut rt.rng_state)
-                let out: sanguine.raft.StepOutput = rt.raft.tick(r_tick)
-                needs_reopen = rt.process_step_output(move out)
+                if rt.take_serving() is .Some(sg) {
+                    let step: sanguine.raft.PendingStep = sg.raft.tick(r_tick)
+                    rt.put_phase(.Some(.Serving(move sg)))
+                    let _ = rt.process_pending_step(move step)
+                }
             }
         }
 
-        if needs_reopen {
-            rt.invalidate_lease()
-            rt.last_published_status = .None
-            std.sync.Shared.with_mutex<RaftStatus, ()>(rt.status, { mut st =>
-                st.role = .Follower
-                st.leader_id = .None
-            })
-        } else {
-            rt.update_status_snapshot()
-            rt.sync_fast_read_until(false)
-        }
+        rt.update_status_snapshot()
+        rt.sync_fast_read_until()
     }
 
-    // M2 + M4: Best-effort strip on graceful shutdown (while PackWriter is still alive).
-    // Note: SIGTERM enforces a deliberate 36 ms cgroup-safe drain bound (#25); booting with
-    // `SANGUINE_WAL_INLINE=0` strips any remaining inline WAL entries deterministically on boot.
-    if !needs_reopen && !rt.decode_poisoned && (rt.inline_log_bytes > 0u64 || rt.has_unsynced_inline_blobs) {
+    if rt.is_serving() && !rt.backlog().is_clean() {
         if rt.drop_inlined_payloads() is .Err(_) {
             std.sys.Stdio.eprintln("sanguine: warning: shutdown WAL-inline strip failed (group=${rt.group_id})")
         }
@@ -2481,7 +3143,6 @@ priv fn run_dynamic_peer_sender(
     }
 }
 
-// Caches resolved peer IPv4 so runtime DNS faults never block Raft RPCs or `SIGTERM` exit.
 priv fn run_peer_raft_sender(
     host: str,
     initial_ip: Option<std.sys.Ipv4Addr>,

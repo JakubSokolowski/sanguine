@@ -1,5 +1,17 @@
 namespace sanguine.server
 
+// Why a dynamic Raft group is being spawned.
+// - `GossipNonVoter`: discovered via ShardMap gossip; boots as `Membership.PassiveNonVoter` with a
+//   `StagedMap` (never publishes epoch before durability).
+// - `SplitChild`: created by a parent shard's committed `SplitShard`; carries a `FlushedSplit`
+//   from the linear chain `ValidSplit -> FlushedSplit -> SeededSplit`.
+// - `Reopen`: administrative / local reopen of an existing shard directory.
+pub linear enum SpawnReason {
+    GossipNonVoter(sanguine.server.shard_map.StagedMap),
+    SplitChild(sanguine.server.shard_map.FlushedSplit),
+    Reopen,
+}
+
 priv fn deliver_seed_snapshot_durable(
     tx: std.sync.Sink<RaftEvent>,
     move snapshot: sanguine.raft.Snapshot,
@@ -36,110 +48,63 @@ priv fn deliver_seed_snapshot_durable(
     }
 }
 
+priv fn publish_durable_shard_map(
+    dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
+    shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    durable: sanguine.server.shard_map.DurableMap,
+) {
+    let dur_sm: sanguine.raft.ShardMap = durable.map()
+    std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(dynamic_shards, { mut reg =>
+        if dur_sm.epoch() > reg.shard_map.epoch() {
+            reg.shard_map = dur_sm.clone()
+        }
+        if reg.staged_shard_map is .Some(staged) {
+            if staged.epoch() <= reg.shard_map.epoch() {
+                reg.staged_shard_map = .None
+            }
+        }
+        let pub_ep: u64 = reg.shard_map.epoch()
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(shard_epoch, { a =>
+            if a.load(std.sync.Ordering.Acquire) < pub_ep {
+                a.store(pub_ep, std.sync.Ordering.Release)
+            }
+        })
+    })
+}
+
 // Serializes `save_shard_map` persistence and publication across both split commits and
-// shard-map gossip:
-// - Rejects conflicting equal-epoch maps (`candidate_sm != durable_map` or `!= incomplete_map`).
-// - Tracks `max_attempted_epoch` BEFORE writing so a partial 3-slot failure (e.g. slot2 written,
-//   slot1 failed) blocks any delayed lower-epoch candidate from overwriting slot2 on disk, while
-//   allowing retries of the exact incomplete candidate to finish all 3 mirror slots.
-// - Publishes `reg.shard_map` and `shard_epoch` while holding `persist_state` so publication
-//   order strictly matches disk durability order (lock order: `persist_state` -> `dynamic_shards`).
+// shard-map gossip via sealed `MapPersistence`.
+// Lock order: `persist_state` -> `dynamic_shards`.
 priv fn persist_and_publish_shard_map(
     dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
     data_dir: str,
-    candidate_sm: sanguine.raft.ShardMap,
+    move candidate_sm: sanguine.raft.ShardMap,
 ) -> bool needs { std.sys.Fs } {
-    let persist_mu: std.sync.Shared<std.sync.Mutex<ShardMapPersistState>> =
-        std.sync.Shared.with_mutex<DynamicShardRegistry, std.sync.Shared<std.sync.Mutex<ShardMapPersistState>>>(dynamic_shards, { mut reg =>
+    let persist_mu: std.sync.Shared<std.sync.Mutex<sanguine.server.shard_map.MapPersistence>> =
+        std.sync.Shared.with_mutex<DynamicShardRegistry, std.sync.Shared<std.sync.Mutex<sanguine.server.shard_map.MapPersistence>>>(dynamic_shards, { mut reg =>
             reg.persist_state.share()
         })
-    defer { std.sync.Shared.release_mutex<ShardMapPersistState>(move persist_mu) }
+    defer { std.sync.Shared.release_mutex<sanguine.server.shard_map.MapPersistence>(move persist_mu) }
 
-    std.sync.Shared.with_mutex<ShardMapPersistState, bool>(persist_mu, { mut st =>
-        let cand_ep: u64 = candidate_sm.epoch()
-        let durable_ep: u64 = st.durable_map.epoch()
-        if cand_ep < durable_ep {
-            // Already superseded by a strictly newer fully durable map; never touch disk or regress.
-            return true
+    std.sync.Shared.with_mutex<sanguine.server.shard_map.MapPersistence, bool>(persist_mu, { mut st =>
+        match st.persist_candidate(data_dir, move candidate_sm) {
+            .Durable(dur) => {
+                publish_durable_shard_map(dynamic_shards, shard_epoch, dur)
+                true
+            },
+            .AlreadySuperseded(dur) => {
+                publish_durable_shard_map(dynamic_shards, shard_epoch, dur)
+                true
+            },
+            .RejectedConflict | .WriteFailed => false,
         }
-        if cand_ep == durable_ep {
-            if candidate_sm != st.durable_map {
-                // Distinct map at the same epoch as what is already durable on disk: fail closed!
-                return false
-            }
-            std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(dynamic_shards, { mut reg =>
-                if st.durable_map.epoch() > reg.shard_map.epoch() {
-                    reg.shard_map = st.durable_map.clone()
-                }
-                let pub_ep: u64 = reg.shard_map.epoch()
-                std.sync.Shared.with<std.sync.Atomic<u64>, ()>(shard_epoch, { a =>
-                    if a.load(std.sync.Ordering.Acquire) < pub_ep {
-                        a.store(pub_ep, std.sync.Ordering.Release)
-                    }
-                })
-            })
-            return true
-        }
-        // cand_ep > durable_ep: check against any partially persisted higher/equal attempt.
-        if cand_ep < st.max_attempted_epoch {
-            // A higher epoch may already have landed in slot2/slot1 on disk; reject stale overwrite!
-            return false
-        }
-        if cand_ep == st.max_attempted_epoch {
-            if st.incomplete_map is .Some(prev_inc) {
-                if candidate_sm != prev_inc {
-                    // Conflicting candidate at the same partially-persisted epoch: fail closed!
-                    return false
-                }
-            }
-        } else {
-            st.max_attempted_epoch = cand_ep
-            st.incomplete_map = .Some(candidate_sm.clone())
-        }
-        let saved_ok: bool = try {
-            sanguine.store.raft.save_shard_map(data_dir, candidate_sm)?
-            true
-        } catch {
-            sanguine.store.Error.Io(_)
-            | sanguine.store.Error.CorruptHardState
-            | sanguine.store.Error.CorruptLog
-            | sanguine.store.Error.InvalidDigest
-            | sanguine.store.Error.DigestMismatch
-            | sanguine.store.Error.BlobNotFound
-            | sanguine.store.Error.CorruptBlob => false,
-        }
-        if !saved_ok {
-            return false
-        }
-        st.durable_map = candidate_sm.clone()
-        st.incomplete_map = .None
-        // Publish while still holding `persist_mu` so routing/gossip always match `st.durable_map`.
-        std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(dynamic_shards, { mut reg =>
-            if candidate_sm.epoch() > reg.shard_map.epoch() {
-                reg.shard_map = candidate_sm.clone()
-            }
-            if reg.staged_shard_map is .Some(staged) {
-                if staged.epoch() <= reg.shard_map.epoch() {
-                    reg.staged_shard_map = .None
-                }
-            }
-            let pub_ep: u64 = reg.shard_map.epoch()
-            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(shard_epoch, { a =>
-                if a.load(std.sync.Ordering.Acquire) < pub_ep {
-                    a.store(pub_ep, std.sync.Ordering.Release)
-                }
-            })
-        })
-        true
     })
 }
 
-priv fn commit_split_map_in_registry(
+priv fn stage_split_map_in_registry(
     dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
-    shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
     split_spec_opt: Option<sanguine.raft.ShardSplitSpec>,
-    publish_epoch: bool = true,
 ) -> Option<sanguine.raft.ShardMap> {
     std.sync.Shared.with_mutex<DynamicShardRegistry, Option<sanguine.raft.ShardMap>>(dynamic_shards, { mut reg =>
         let base_sm: sanguine.raft.ShardMap = reg.boot_shard_map()
@@ -150,38 +115,21 @@ priv fn commit_split_map_in_registry(
             },
             .None => base_sm,
         }
-        if publish_epoch {
-            if next_sm.epoch() > reg.shard_map.epoch() {
-                reg.shard_map = next_sm.clone()
-            }
-            if reg.staged_shard_map is .Some(st) {
-                if st.epoch() <= reg.shard_map.epoch() {
-                    reg.staged_shard_map = .None
-                }
-            }
-            let reg_ep: u64 = reg.shard_map.epoch()
-            std.sync.Shared.with<std.sync.Atomic<u64>, ()>(shard_epoch, { a =>
-                if a.load(std.sync.Ordering.Acquire) < reg_ep {
-                    a.store(reg_ep, std.sync.Ordering.Release)
-                }
-            })
-            .Some(reg.shard_map.clone())
-        } else {
-            if next_sm.epoch() > reg.boot_shard_map().epoch() {
-                reg.staged_shard_map = .Some(next_sm.clone())
-            }
-            .Some(move next_sm)
+        if next_sm.epoch() > reg.boot_shard_map().epoch() {
+            reg.staged_shard_map = .Some(sanguine.server.shard_map.StagedMap.stage(next_sm.clone()))
         }
+        .Some(move next_sm)
     })
 }
 
+// Spawns a dynamic shard group strictly according to `SpawnReason`.
+// Never publishes `shard_epoch` ahead of durable `persist_and_publish_shard_map`.
 priv fn spawn_dynamic_group_with_pack(
     data_dir: str,
     raft_id: u64,
     new_group_id: u64,
-    initial_config: sanguine.raft.ClusterConfig,
-    move seed_snapshot_opt: Option<Vec<u8>>,
-    split_spec_opt: Option<sanguine.raft.ShardSplitSpec>,
+    initial_config: sanguine.raft.Membership,
+    move reason: SpawnReason,
     meta: std.sync.Shared<std.sync.Mutex<NodeInfo>>,
     pins: PinStripes,
     metrics: Metrics,
@@ -190,11 +138,23 @@ priv fn spawn_dynamic_group_with_pack(
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     pack_opt: Option<PackHandle>,
     wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
-    publish_epoch: bool = true,
 ) -> Option<sanguine.raft.ShardMap> needs { std.sys.Fs } {
-    // Check whether `new_group_id` is already registered (e.g. spawned earlier as a passive
-    // gossip learner). Do NOT advance `reg.shard_map` or `shard_epoch` until any required
-    // `SeedSnapshot` has been durably acknowledged by the child group actor.
+    let (split_spec_opt, seed_snapshot_opt): (Option<sanguine.raft.ShardSplitSpec>, Option<Vec<u8>>) = match move reason {
+        .GossipNonVoter(staged) => {
+            std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(dynamic_shards, { mut reg =>
+                if staged.epoch() > reg.boot_shard_map().epoch() {
+                    reg.staged_shard_map = .Some(staged)
+                }
+            })
+            (.None, .None)
+        },
+        .SplitChild(flushed) => {
+            let (valid, snap_bytes) = flushed.take_parts()
+            (.Some(valid.spec()), .Some(move snap_bytes))
+        },
+        .Reopen => (.None, .None),
+    }
+
     let (found_existing, split_spec_valid, existing_tx_opt): (bool, bool, Option<std.sync.Sink<RaftEvent>>) =
         std.sync.Shared.with_mutex<
             DynamicShardRegistry,
@@ -232,7 +192,7 @@ priv fn spawn_dynamic_group_with_pack(
                 last_included_index: 1u64,
                 last_included_term: 1u64,
                 data: move snap_bytes,
-                config: .Some(initial_config.clone()),
+                config: initial_config.clone(),
             }
             deliver_seed_snapshot_durable(gtx, move init_snap, shutdown)
         } else {
@@ -242,7 +202,7 @@ priv fn spawn_dynamic_group_with_pack(
         if !seed_ok {
             return .None
         }
-        return commit_split_map_in_registry(dynamic_shards, shard_epoch, split_spec_opt, publish_epoch)
+        return stage_split_map_in_registry(dynamic_shards, split_spec_opt)
     }
     if found_existing {
         return .None
@@ -271,7 +231,7 @@ priv fn spawn_dynamic_group_with_pack(
                 last_included_index: 1u64,
                 last_included_term: 1u64,
                 data: move snap_bytes,
-                config: .Some(initial_config.clone()),
+                config: initial_config.clone(),
             }
             let persisted_ok: bool = try {
                 gstore.save_hard_state(init_hs)?
@@ -284,6 +244,7 @@ priv fn spawn_dynamic_group_with_pack(
                 },
             }
             if !persisted_ok {
+                gstore.close_quiet()
                 return .None
             }
             race_seed_snap = .Some(init_snap.clone())
@@ -317,34 +278,34 @@ priv fn spawn_dynamic_group_with_pack(
                         .None => true,
                     }
                     if !valid {
+                        gstore.close_quiet()
                         return (.None, .None)
                     }
+                    gstore.close_quiet()
                     return (.None, .Some(g.tx.share()))
                 }
             }
             let .Some(stx) = reg.spawn_tx else {
+                gstore.close_quiet()
                 return (.None, .None)
             }
             let .Some(dout) = reg.dynamic_out else {
+                gstore.close_quiet()
                 return (.None, .None)
             }
-            // Stage or publish the split map BEFORE sending `start` so the spawned group thread
-            // immediately observes its own `ShardRange` via `boot_shard_map()`, and roll back if send fails.
-            let prev_sm: sanguine.raft.ShardMap = reg.shard_map.clone()
-            let prev_staged: Option<sanguine.raft.ShardMap> = reg.staged_shard_map.clone()
+            let prev_staged: Option<sanguine.server.shard_map.StagedMap> = reg.staged_shard_map.clone()
             let candidate_sm: sanguine.raft.ShardMap = match split_spec_opt {
                 .Some(spec) => match reg.boot_shard_map().apply_split_committed(spec) {
                     .Ok(next_sm) => move next_sm,
-                    .Err(_) => return (.None, .None),
+                    .Err(_) => {
+                        gstore.close_quiet()
+                        return (.None, .None)
+                    },
                 },
                 .None => reg.boot_shard_map(),
             }
-            if publish_epoch {
-                if candidate_sm.epoch() > reg.shard_map.epoch() {
-                    reg.shard_map = candidate_sm.clone()
-                }
-            } else if candidate_sm.epoch() > reg.boot_shard_map().epoch() {
-                reg.staged_shard_map = .Some(candidate_sm.clone())
+            if candidate_sm.epoch() > reg.boot_shard_map().epoch() {
+                reg.staged_shard_map = .Some(sanguine.server.shard_map.StagedMap.stage(candidate_sm.clone()))
             }
             let ginbox: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(512u64)
             let gtx: std.sync.Sink<RaftEvent> = ginbox.sink()
@@ -397,25 +358,15 @@ priv fn spawn_dynamic_group_with_pack(
             match stx.try_send(move start) {
                 .Ok(_) => {
                     reg.groups.push_linear(move gh)
-                    if publish_epoch {
-                        let reg_ep: u64 = reg.shard_map.epoch()
-                        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(shard_epoch, { a =>
-                            if a.load(std.sync.Ordering.Acquire) < reg_ep {
-                                a.store(reg_ep, std.sync.Ordering.Release)
-                            }
-                        })
-                    }
                     (.Some(candidate_sm), .None)
                 },
                 .Err(.Full { item }) => {
-                    reg.shard_map = prev_sm
                     reg.staged_shard_map = prev_staged
                     release_raft_engine_start(move item)
                     gh.release()
                     (.None, .None)
                 },
                 .Err(.Closed { item }) => {
-                    reg.shard_map = prev_sm
                     reg.staged_shard_map = prev_staged
                     release_raft_engine_start(move item)
                     gh.release()
@@ -439,10 +390,50 @@ priv fn spawn_dynamic_group_with_pack(
         if !seed_ok {
             return .None
         }
-        return commit_split_map_in_registry(dynamic_shards, shard_epoch, split_spec_opt, publish_epoch)
+        return stage_split_map_in_registry(dynamic_shards, split_spec_opt)
     }
 
     updated_sm_opt
+}
+
+// Convenience wrapper that executes the full linear split chain:
+// `FlushedSplit -> spawn child -> SeededSplit -> persist_and_publish_shard_map`.
+priv fn spawn_split_child(
+    data_dir: str,
+    raft_id: u64,
+    initial_config: sanguine.raft.Membership,
+    move flushed: sanguine.server.shard_map.FlushedSplit,
+    meta: std.sync.Shared<std.sync.Mutex<NodeInfo>>,
+    pins: PinStripes,
+    metrics: Metrics,
+    shard_epoch: std.sync.Shared<std.sync.Atomic<u64>>,
+    dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
+    shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
+    pack_opt: Option<PackHandle>,
+    wal_inline_bytes: Option<std.sync.Shared<std.sync.Atomic<u64>>>,
+) -> Option<sanguine.server.shard_map.SeededSplit> needs { std.sys.Fs } {
+    let spec: sanguine.raft.ShardSplitSpec = flushed.spec()
+    let (valid, snap_bytes) = flushed.take_parts()
+    let rebuilt: sanguine.server.shard_map.FlushedSplit =
+        sanguine.server.shard_map.FlushedSplit.from_flushed(valid, move snap_bytes)
+    let .Some(next_sm) = spawn_dynamic_group_with_pack(
+        data_dir,
+        raft_id,
+        spec.new_group_id,
+        initial_config,
+        .SplitChild(move rebuilt),
+        meta,
+        pins,
+        metrics,
+        shard_epoch,
+        dynamic_shards,
+        shutdown,
+        pack_opt,
+        wal_inline_bytes,
+    ) else {
+        return .None
+    }
+    .Some(sanguine.server.shard_map.SeededSplit.from_seeded(valid, next_sm))
 }
 
 priv fn apply_synced_shard_map(
@@ -456,20 +447,15 @@ priv fn apply_synced_shard_map(
         return false
     }
     let cur_meta: NodeInfo = h.node_info()
-    // Spawn unseeded child shards discovered via ShardMap gossip as passive learners
-    // (empty voter set). They cannot start elections or grant votes with empty state;
-    // they become full voters atomically once EITHER the parent shard applies SplitShard
-    // (SeedSnapshot) OR the child shard's real leader replicates InstallSnapshot.
-    let passive_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([])
+    let passive_cfg: sanguine.raft.Membership = .PassiveNonVoter
+    let staged: sanguine.server.shard_map.StagedMap = sanguine.server.shard_map.StagedMap.stage(incoming_sm.clone())
 
-    // Stage incoming map only for newly spawned child-group boot resolution; NEVER mutate
-    // published `reg.shard_map` (used by routing and gossip) until `save_shard_map` succeeds.
     std.sync.Shared.with_mutex<DynamicShardRegistry, ()>(h.dynamic_shards, { mut reg =>
         for cg in custom_groups {
             let _ = reg.custom_voter_groups.insert(cg)
         }
-        if incoming_sm.epoch() > reg.boot_shard_map().epoch() {
-            reg.staged_shard_map = .Some(incoming_sm.clone())
+        if staged.epoch() > reg.boot_shard_map().epoch() {
+            reg.staged_shard_map = .Some(staged.clone())
         }
     })
 
@@ -483,8 +469,7 @@ priv fn apply_synced_shard_map(
                 cur_meta.raft_id,
                 group_id,
                 passive_cfg,
-                .None,
-                .None,
+                .GossipNonVoter(staged.clone()),
                 h.meta,
                 h.pins,
                 h.metrics,
@@ -493,7 +478,6 @@ priv fn apply_synced_shard_map(
                 h.shutdown,
                 h_pack_opt,
                 h.wal_inline_bytes,
-                false,
             )
             if spawned.is_none() && !h.has_group(group_id) {
                 all_spawned = false
@@ -503,5 +487,5 @@ priv fn apply_synced_shard_map(
     if !all_spawned {
         return false
     }
-    persist_and_publish_shard_map(h.dynamic_shards, h.shard_epoch, cur_meta.config.data_dir, incoming_sm)
+    persist_and_publish_shard_map(h.dynamic_shards, h.shard_epoch, cur_meta.config.data_dir, incoming_sm.clone())
 }

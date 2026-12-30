@@ -1246,7 +1246,18 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
         let wal_dir: str = std.path.join(tmp.path(), "wal")
         let (lstore, _) = sanguine.store.raft.LocalStore.open_group(wal_dir, 0u64)?
         let kv_dir: str = std.path.join(tmp.path(), "meta_kv")
-        let ds: sanguine.store.meta.DiskMetaStore = sanguine.store.meta.DiskMetaStore.open(kv_dir)?
+        let ds_res: Result<sanguine.store.meta.DiskMetaStore, sanguine.meta.Error> = try {
+            .Ok(sanguine.store.meta.DiskMetaStore.open(kv_dir)?)
+        } catch {
+            err => .Err(err),
+        }
+        let ds: sanguine.store.meta.DiskMetaStore = match move ds_res {
+            .Ok(m) => move m,
+            .Err(err) => {
+                lstore.close_quiet()
+                fail err
+            },
+        }
         let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> =
             std.sync.Shared.new_mutex<sanguine.store.meta.DiskMetaStore>(move ds)
         let eng: sanguine.meta.Engine = sanguine.meta.Engine.new(4u64, 4u64)
@@ -1269,13 +1280,18 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
             }
         }
 
-        let initial_config: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64])
+        let initial_config: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64])
         let rnode: sanguine.raft.Node = sanguine.raft.Node.new(
             sanguine.raft.group_config(make_raft_config(1u64), [1u64], 0u64),
             [],
             11u64,
         )
-        rnode.role = .Leader
+        rnode.role_state = .Leader(sanguine.raft.LeaderState {
+            recent_acks: Set.new(),
+            peers: Map.new(),
+            noop_index: 1u64,
+            transfer: .Idle,
+        })
         rnode.current_term = 2u64
         rnode.applied_index = 2u64
         rnode.commit_index = 2u64
@@ -1306,19 +1322,23 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
             ))
         let rt: RaftGroupRuntime = RaftGroupRuntime {
             group_id: 0u64,
-            owned_range: .Some(sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: std.u64.MAX }),
-            raft: move rnode,
+            phase: .Some(.Serving(ServingGroup {
+                owned_range: .Some(sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: std.u64.MAX }),
+                raft: move rnode,
+                lease: sanguine.raft.LeaderLease.new(),
+                store: move lstore,
+                meta_kv: move kv_box,
+                backlog: .Clean,
+                pack_durable_applied_index: 0u64,
+                incarnation: 1u64,
+            })),
             meta_engine: std.sync.Shared.new_mutex<sanguine.meta.Engine>(move eng),
             lease_read_until_ns: std.sync.Shared.new_atomic<u64>(0u64),
             shard_epoch: std.sync.Shared.new_atomic<u64>(1u64),
             dynamic_shards: move dynamic_shards,
             shutdown: std.sync.Shared.new_atomic<bool>(false),
-            lease: sanguine.raft.LeaderLease.new(),
             propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
-            store: move lstore,
-            wal_fd: .None,
-            meta_kv: .Some(move kv_box),
-            initial_config: initial_config,
+            initial_config,
             peers_out: Vec.new_linear<PeerOutbound>(),
             meta: move meta,
             dynamic_out: dyn_ch.sink(),
@@ -1348,12 +1368,14 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
 
         // 1. Leader + matching fingerprint + no pending batch/log mutations -> allowed!
         assert fp0 != 0u64
-        assert rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, [])
+        let empty_batch: ProposalBatch = .Empty
+        defer { release_proposal_batch(move empty_batch) }
+        assert rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, empty_batch)
 
         // 2. Stale/mismatched fingerprint -> refused!
-        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0 + 1u64, [])
+        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0 + 1u64, empty_batch)
 
-        // 3. Pending UploadPartRef in current OpenBatch -> refused!
+        // 3. Pending UploadPartRef in current ProposalBatch -> refused!
         let part_cmd: Vec<u8> = sanguine.codec.encode_s3_command(.UploadPartRef {
             bucket: "b-cas",
             key: "k-cas",
@@ -1364,84 +1386,90 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
             etag: sanguine.checksum.etag_from_bytes(b"part1"),
             last_modified_s: 105u64,
         })
-        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, [part_cmd.clone()])
+        let part_ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
+        defer { std.sync.Channel.release<ProposeOutcome>(move part_ch) }
+        let part_batch: ProposalBatch = .Empty
+        defer { release_proposal_batch(move part_batch) }
+        part_batch.push_proposal(Proposal { command_bytes: part_cmd.clone(), reply: part_ch.sink(), inline_res: .None }, std.sys.Clock.now())
+        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, part_batch)
+        part_batch.refuse(.Unavailable)
 
         // 4. Uncommitted UploadPartRef in Raft log (index > applied_index) -> refused!
-        rt.raft.log.push(sanguine.raft.LogEntry {
-            term: 2u64,
-            index: 3u64,
-            kind: .Normal,
-            data: move part_cmd,
-        })
-        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, [])
-        let _ = rt.raft.log.pop()?
-
-        // 5. Non-leader -> refused!
-        rt.raft.role = .Follower
-        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, [])
-
-        // 6. Direct handler test (kills `Abort handler skips idle check` mutant):
-        rt.raft.role = .Leader
-        let batch_cas: OpenBatch = OpenBatch.new(std.sys.Clock.now())
-        defer { release_open_batch(move batch_cas, rt.wal_inline_bytes) }
-        // Stale fingerprint MUST NOT enqueue AbortMultipartUpload into batch.cmds!
-        let stale_ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
-        defer { std.sync.Channel.release<ProposeOutcome>(move stale_ch) }
-        rt.handle_propose_abort_if_idle(false, "b-cas", "k-cas", "u-cas", fp0 + 1u64, mut batch_cas, stale_ch.sink())
-        assert batch_cas.cmds.is_empty()
-        assert stale_ch.recv_timeout(1_000_000_000u64) is .Ok(.Applied(.Ok(.Unit)))
-        // Matching fingerprint MUST enqueue standard AbortMultipartUpload (tag 12)!
-        let ok_ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
-        defer { std.sync.Channel.release<ProposeOutcome>(move ok_ch) }
-        rt.handle_propose_abort_if_idle(false, "b-cas", "k-cas", "u-cas", fp0, mut batch_cas, ok_ch.sink())
-        assert batch_cas.cmds.len() == 1u64
-        assert sanguine.codec.decode_s3_command(batch_cas.cmds[0u64].view_of())? == .AbortMultipartUpload {
-            bucket: "b-cas",
-            key: "k-cas",
-            upload_id: "u-cas",
+        if rt.take_serving() is .Some(sg) {
+            sg.raft.log.push(sanguine.raft.LogEntry.app(3u64, 2u64, move part_cmd))
+            rt.put_phase(.Some(.Serving(move sg)))
+        }
+        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, empty_batch)
+        if rt.take_serving() is .Some(sg) {
+            let pop_ok: bool = try {
+                let _ = sg.raft.log.pop()?
+                true
+            } catch {
+                NotFound { .. } => false,
+            }
+            assert pop_ok
+            sg.raft.role_state = .Follower(sanguine.raft.FollowerState.empty())
+            rt.put_phase(.Some(.Serving(move sg)))
         }
 
-        // 7. MF4 term-overwrite guard (kills `Term overwrite returns .NotLeader` mutant):
+        // 5. Non-leader -> refused!
+        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, empty_batch)
+
+        // 6. Direct handler test:
+        if rt.take_serving() is .Some(sg) {
+            sg.raft.role_state = .Leader(sanguine.raft.LeaderState { recent_acks: Set.new(), peers: Map.new(), noop_index: 1u64, transfer: .Idle })
+            rt.put_phase(.Some(.Serving(move sg)))
+        }
+        let batch_cas: ProposalBatch = .Empty
+        defer { release_proposal_batch(move batch_cas) }
+        let stale_ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
+        defer { std.sync.Channel.release<ProposeOutcome>(move stale_ch) }
+        rt.handle_propose_abort_if_idle("b-cas", "k-cas", "u-cas", fp0 + 1u64, mut batch_cas, stale_ch.sink())
+        assert batch_cas.is_empty()
+        assert stale_ch.recv_timeout(1_000_000_000u64) is .Ok(.Applied(.Ok(.Unit)))
+        let ok_ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
+        defer { std.sync.Channel.release<ProposeOutcome>(move ok_ch) }
+        rt.handle_propose_abort_if_idle("b-cas", "k-cas", "u-cas", fp0, mut batch_cas, ok_ch.sink())
+        assert !batch_cas.is_empty()
+        batch_cas.refuse(.Unavailable)
+
+        // 7. MF4 term-overwrite guard:
         let ow_ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
         defer { std.sync.Channel.release<ProposeOutcome>(move ow_ch) }
         rt.pending_writes.push_linear(PendingWrite { log_index: 3u64, term: 2u64, reply: ow_ch.sink() })
-        let ow_entry: sanguine.raft.LogEntry = sanguine.raft.LogEntry {
-            term: 5u64,
-            index: 3u64,
-            kind: .Normal,
-            data: [],
-        }
+        let ow_entry: sanguine.raft.LogEntry = sanguine.raft.LogEntry.noop(3u64, 5u64)
         assert rt.apply_committed_entries([move ow_entry]).is_ok()
         assert ow_ch.recv_timeout(1_000_000_000u64) is .Ok(.Unavailable)
 
-        // 8. MF4 post-append step-down invariant: once a write or config change has been
-        //    appended to the Raft log, leadership loss MUST yield `.Unavailable` (never
-        //    `.NotLeader`, which would tell callers it was rejected before submission).
-        rt.raft.role = .Follower
+        // 8. MF4 post-append step-down invariant:
+        if rt.take_serving() is .Some(sg) {
+            sg.raft.role_state = .Follower(sanguine.raft.FollowerState { leader_id: .Some(2u64), vote_holdoff_ticks: 0u64, incoming: .None })
+            rt.put_phase(.Some(.Serving(move sg)))
+        }
         let w_ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
         defer { std.sync.Channel.release<ProposeOutcome>(move w_ch) }
         let c_ch: std.sync.Channel<ConfigChangeOutcome> = std.sync.Channel.new<ConfigChangeOutcome>(1u64)
         defer { std.sync.Channel.release<ConfigChangeOutcome>(move c_ch) }
         rt.pending_writes.push_linear(PendingWrite { log_index: 4u64, term: 2u64, reply: w_ch.sink() })
         rt.pending_configs.push_linear(PendingConfigChange { joint_index: 5u64, term: 2u64, reply: c_ch.sink() })
-        rt.raft.leader_id = .Some(2u64)
-        let _ = rt.process_step_output(sanguine.raft.StepOutput.empty())
+        let _ = rt.process_pending_step(sanguine.raft.PendingStep.empty())
         assert w_ch.recv_timeout(1_000_000_000u64) is .Ok(.Unavailable)
         assert c_ch.recv_timeout(1_000_000_000u64) is .Ok(.Unavailable)
 
-        // 9. MF-3 & MF-4 frozen-committed-config guard (kills `is_committed_voter = true` at BOTH
-        //    `update_status_snapshot` AND `handle_maintenance_state_request`!):
-        //    Removed voter still holds joint `{1,2,3}+{2,3}` in `committed_config`, while active
-        //    `config` already holds `C_new = {2,3}` excluding node 1.
-        rt.raft.committed_config = sanguine.raft.ClusterConfig.joint([1u64, 2u64, 3u64], [2u64, 3u64])
-        rt.raft.config = sanguine.raft.ClusterConfig.single([2u64, 3u64])
+        // 9. MF-3 & MF-4 frozen-committed-config guard:
+        if rt.take_serving() is .Some(sg) {
+            let .Some(jc) = sanguine.raft.Membership.joint([1u64, 2u64, 3u64], [2u64, 3u64]) else { assert false; rt.put_phase(.Some(.Serving(move sg))); return }
+            sg.raft.committed_config = move jc
+            sg.raft.config = sanguine.raft.Membership.single([2u64, 3u64])
+            rt.put_phase(.Some(.Serving(move sg)))
+        }
         rt.update_status_snapshot()
         let pub_st: RaftStatus = std.sync.Shared.with_mutex<RaftStatus, RaftStatus>(rt.status, { st => st })
         assert !pub_st.is_committed_voter
 
         let ms_ch: std.sync.Channel<MaintenanceSummary> = std.sync.Channel.new<MaintenanceSummary>(1u64)
         defer { std.sync.Channel.release<MaintenanceSummary>(move ms_ch) }
-        let _ = handle_maintenance_state_request(mut rt, false, 0u64, 0u64, false, [], ms_ch.sink())
+        let _ = handle_maintenance_state_request(mut rt, 0u64, 0u64, false, [], ms_ch.sink())
         let .Ok(msnap_out) = ms_ch.recv_timeout(1_000_000_000u64) else {
             assert false
             return

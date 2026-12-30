@@ -363,15 +363,18 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
             headers: { Host: checkNode.hostHeader },
             timeoutMs: 2500,
           });
-          if (anonGet !== null && anonGet.status !== 503 && anonGet.status !== 500) {
-            const denied = anonGet.status === 403;
-            savescum.always("s3_split_concurrent_policy_deny_enforced", denied, {
-              node: checkNode.nodeId,
-              polBucket,
-              polKey,
-              status: anonGet.status,
-            });
-            if (denied) savescum.reachable("s3_split_concurrent_policy_deny_403");
+          if (anonGet !== null) {
+            assertAllowedHttpStatus("GetObject(split-policy-anon)", checkNode, anonGet.status, anonGet.body.toString("utf8"));
+            if (anonGet.status !== 503) {
+              const denied = anonGet.status === 403;
+              savescum.always("s3_split_concurrent_policy_deny_enforced", denied, {
+                node: checkNode.nodeId,
+                polBucket,
+                polKey,
+                status: anonGet.status,
+              });
+              if (denied) savescum.reachable("s3_split_concurrent_policy_deny_403");
+            }
           }
         }
       } catch {

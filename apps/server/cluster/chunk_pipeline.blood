@@ -245,16 +245,17 @@ priv fn run_queued_chunk(
 
 // Reads `body` to its end and stores its chunks concurrently, recording every result in `progress`.
 // Every job has finished and is joined before this returns, on success and on any error.
+// Returns `DrainedBody` iff the entire body was cleanly received and verified to EOF.
 pub fn store_upload_chunks(
     h: RaftHandle,
     meta: StaticNodeInfo,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
-    mut body: UploadBody,
+    move body: ReadingBody,
     header_space: u64,
     prefix: [u8],
     mut progress: UploadProgress,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+) -> Option<DrainedBody> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let jobs: std.sync.Shared<std.sync.Mutex<Vec<ChunkJob>>> =
         std.sync.Shared.new_mutex<Vec<ChunkJob>>(Vec.new_linear<ChunkJob>())
     let done: std.sync.Channel<StoredChunk> = std.sync.Channel.new<StoredChunk>(UPLOAD_PIPELINE_DEPTH)
@@ -271,16 +272,59 @@ pub fn store_upload_chunks(
     }
     let footprint: sanguine.s3.ChunkFootprint =
         chunk_footprint(meta.storage_mode, body.max_chunk_bytes(), header_space, body.is_framed())
+    let body_opt: Option<ReadingBody> = .Some(move body)
+    let drained_opt: Option<DrainedBody> = .None
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
             Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let running: u64 = 0u64
-        while !progress.assembly.has_failed() && !body.at_end() {
-            let charge: u64 = footprint.bytes(body.next_chunk_capacity())
-            let .Some(reservation) = reserve_for_chunk(h, meta, charge, done, mut running, mut progress) else { break }
-            let next: Option<std.bytes.Bytes> =
-                receive_chunk(h, meta, fd, mut poller_opt, mut body, prefix, done, mut running, mut progress)
-            let .Some(buf) = move next else {
+        while !progress.assembly.has_failed() {
+            let .Some(cur_body) = std.mem.replace<Option<ReadingBody>>(mut body_opt, .None) else { break }
+            if cur_body.at_end() {
+                match cur_body.step(fd, mut poller_opt, prefix, h.shutdown, std.sys.Clock.now() + UPLOAD_SERVICE_NS) {
+                    .Drained(d) => {
+                        let old_d: Option<DrainedBody> = std.mem.replace<Option<DrainedBody>>(mut drained_opt, .Some(move d))
+                        if move old_d is .Some(od) {
+                            od.discard()
+                        }
+                    },
+                    .Failed(err) => progress.assembly.fail_with(err),
+                    .Waiting(nb) => {
+                        let old_opt: Option<ReadingBody> = std.mem.replace<Option<ReadingBody>>(mut body_opt, .Some(move nb))
+                        if move old_opt is .Some(old_b) {
+                            old_b.discard()
+                        }
+                        service_upload(h, meta, done, mut running, mut progress, 0u64)
+                        continue
+                    },
+                    .Chunk { bytes, body: nb } => {
+                        let _ = bytes
+                        nb.discard()
+                        progress.assembly.fail_with(.InvalidRequest)
+                    },
+                }
+                break
+            }
+            let charge: u64 = footprint.bytes(cur_body.next_chunk_capacity())
+            let .Some(reservation) = reserve_for_chunk(h, meta, charge, done, mut running, mut progress) else {
+                cur_body.discard()
+                break
+            }
+            let (buf_opt, next_body_opt, next_drained_opt, at_eof_now) =
+                receive_chunk(h, meta, fd, mut poller_opt, move cur_body, prefix, done, mut running, mut progress)
+            let old_opt: Option<ReadingBody> = std.mem.replace<Option<ReadingBody>>(mut body_opt, move next_body_opt)
+            if move old_opt is .Some(old_b) {
+                old_b.discard()
+            }
+            if move next_drained_opt is .Some(d) {
+                let old_d: Option<DrainedBody> = std.mem.replace<Option<DrainedBody>>(mut drained_opt, .Some(move d))
+                if move old_d is .Some(od) {
+                    od.discard()
+                }
+                release_reservation(move reservation)
+                break
+            }
+            let .Some(buf) = move buf_opt else {
                 release_reservation(move reservation)
                 break
             }
@@ -292,10 +336,10 @@ pub fn store_upload_chunks(
                 header_space,
                 reservation: move reservation,
             }
-            if running == 0u64 && body.at_end() {
+            if running == 0u64 && at_eof_now {
                 // A single or last chunk has nothing left to overlap with: skip the hand-over.
                 progress.record(run_chunk_job(move job), h.pins, std.sys.Clock.now())
-                break
+                continue
             }
             std.sync.Shared.with_mutex<Vec<ChunkJob>, ()>(jobs, { mut q => q.push_linear(move job) })
             let task: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -319,6 +363,10 @@ pub fn store_upload_chunks(
             std.tasks.Task.join_ok<()>(move t)
         }
     }
+    if move body_opt is .Some(leftover_b) {
+        leftover_b.discard()
+    }
+    move drained_opt
 }
 
 // Collects every finished job, waiting up to `wait_ns` for the first one, and renews leases that need
@@ -391,32 +439,37 @@ priv fn reserve_for_chunk(
     }
 }
 
-// Receives the next chunk of the body, however slowly the client sends it. `.None` at the end of the
-// body or when the upload has failed.
+// Receives the next chunk of the body, however slowly the client sends it.
 priv fn receive_chunk(
     h: RaftHandle,
     meta: StaticNodeInfo,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
-    mut body: UploadBody,
+    move body: ReadingBody,
     prefix: [u8],
     done: std.sync.Channel<StoredChunk>,
     mut running: u64,
     mut progress: UploadProgress,
-) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+) -> (Option<std.bytes.Bytes>, Option<ReadingBody>, Option<DrainedBody>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let cur: ReadingBody = move body
     loop {
-        match body.next_chunk(fd, mut poller_opt, prefix, h.shutdown, std.sys.Clock.now() + UPLOAD_SERVICE_NS) {
-            .Ok(.Chunk(buf)) => return .Some(move buf),
-            .Ok(.End) => return .None,
-            .Ok(.Waiting) => {
+        match cur.step(fd, mut poller_opt, prefix, h.shutdown, std.sys.Clock.now() + UPLOAD_SERVICE_NS) {
+            .Chunk { bytes, body: next } => {
+                let eof: bool = next.at_end()
+                return (.Some(move bytes), .Some(move next), .None, eof)
+            },
+            .Drained(d) => return (.None, .None, .Some(move d), true),
+            .Waiting(next) => {
                 service_upload(h, meta, done, mut running, mut progress, 0u64)
                 if progress.assembly.has_failed() {
-                    return .None
+                    next.discard()
+                    return (.None, .None, .None, false)
                 }
+                cur = move next
             },
-            .Err(err) => {
+            .Failed(err) => {
                 progress.assembly.fail_with(err)
-                return .None
+                return (.None, .None, .None, false)
             },
         }
     }

@@ -175,6 +175,8 @@ static void *guard_thread_main(void *arg) {
         unsigned char siginfo_buf[128];
         struct pollfd fds[2];
         struct timespec ts;
+        struct timespec start_ts;
+        struct timespec now_ts;
         uint64_t drain_val;
     } frame;
 
@@ -189,6 +191,10 @@ static void *guard_thread_main(void *arg) {
     frame.fds[1].fd = -1;
     frame.ts.tv_sec = 0;
     frame.ts.tv_nsec = 0;
+    frame.start_ts.tv_sec = 0;
+    frame.start_ts.tv_nsec = 0;
+    frame.now_ts.tv_sec = 0;
+    frame.now_ts.tv_nsec = 0;
     frame.drain_val = 0;
 
     size_t ps = g_guard.page_size;
@@ -256,14 +262,56 @@ static void *guard_thread_main(void *arg) {
 
     atomic_store_explicit(&g_guard.shutdown_requested, 1, memory_order_release);
 
-    /* Wait up to ~36 ms (step-counted, immune to clock_jump) for clean drain. */
-    for (int step = 0; step < 18; step++) {
+    /*
+     * Wait up to 36 ms in a single SYS_ppoll on wake_fd instead of 18x
+     * SYS_nanosleep(2ms): under heavy 1-vCPU runqueue contention (e.g.
+     * simultaneous node reboots after power_loss), 18 separate wakeups pay
+     * CFS scheduling latency 18 times (~30 ms each -> >500 ms SIGKILL).
+     * A single relative ppoll timeout pays wakeup latency once, wakes
+     * immediately when sanguine_sigterm_guard_stop() sets boot_done and
+     * writes wake_fd, uses the kernel's monotonic hrtimer (immune to
+     * CLOCK_REALTIME clock_jump), and bounds EINTR retries via CLOCK_MONOTONIC.
+     */
+    const int64_t drain_budget_ns = 36000000LL;
+    int64_t rem_ns = drain_budget_ns;
+#ifdef SYS_clock_gettime
+    int have_mono = (raw_syscall2(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&frame.start_ts) == 0);
+#endif
+    for (int attempt = 0; attempt < 4 && rem_ns > 0; attempt++) {
         if (atomic_load_explicit(&g_guard.boot_done, memory_order_acquire) != 0) {
             break;
         }
         frame.ts.tv_sec = 0;
-        frame.ts.tv_nsec = 2000000L;
-        (void)raw_syscall2(SYS_nanosleep, (long)&frame.ts, 0);
+        frame.ts.tv_nsec = (long)rem_ns;
+        long wrc;
+        if (wake_fd >= 0) {
+            frame.fds[0].fd = wake_fd;
+            frame.fds[0].events = POLLIN;
+            frame.fds[0].revents = 0;
+            wrc = raw_syscall5(SYS_ppoll, (long)frame.fds, 1, (long)&frame.ts, 0, 8);
+        } else {
+            wrc = raw_syscall2(SYS_nanosleep, (long)&frame.ts, 0);
+        }
+        if (atomic_load_explicit(&g_guard.boot_done, memory_order_acquire) != 0) {
+            break;
+        }
+        if (wrc != -EINTR) {
+            break;
+        }
+#ifdef SYS_clock_gettime
+        if (!have_mono ||
+            raw_syscall2(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&frame.now_ts) != 0) {
+            break;
+        }
+        int64_t elapsed_ns = (int64_t)(frame.now_ts.tv_sec - frame.start_ts.tv_sec) * 1000000000LL
+            + (int64_t)(frame.now_ts.tv_nsec - frame.start_ts.tv_nsec);
+        if (elapsed_ns < 0 || elapsed_ns >= drain_budget_ns) {
+            break;
+        }
+        rem_ns = drain_budget_ns - elapsed_ns;
+#else
+        break;
+#endif
     }
 
     size_t off = 0;

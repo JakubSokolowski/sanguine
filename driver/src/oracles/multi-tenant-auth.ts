@@ -1,6 +1,6 @@
 import * as savescum from "@savescum/sdk";
 import { pickNode } from "../cluster";
-import { rawHttpRequest, signedRawRequest } from "../http-raw";
+import { assertAllowedHttpStatus, rawHttpRequest, signedRawRequest } from "../http-raw";
 
 const AUTH_POLICY_BUCKET = "sanguine-auth-policy";
 let authPolicySeq = 0;
@@ -117,13 +117,16 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
       target: `/${AUTH_POLICY_BUCKET}/${deniedKey}`,
       headers: { Host: n2.hostHeader },
     });
-    if (anonDeny !== null && anonDeny.status !== 503 && anonDeny.status !== 500) {
-      const ok = anonDeny.status === 403;
-      savescum.always("s3_auth_policy_explicit_deny_enforced", ok, {
-        node: n2.nodeId,
-        status: anonDeny.status,
-      });
-      if (ok) savescum.reachable("s3_auth_policy_explicit_deny_403");
+    if (anonDeny !== null) {
+      assertAllowedHttpStatus("GetObject(auth-anon-deny)", n2, anonDeny.status, anonDeny.body.toString("utf8"));
+      if (anonDeny.status !== 503) {
+        const ok = anonDeny.status === 403;
+        savescum.always("s3_auth_policy_explicit_deny_enforced", ok, {
+          node: n2.nodeId,
+          status: anonDeny.status,
+        });
+        if (ok) savescum.reachable("s3_auth_policy_explicit_deny_403");
+      }
     }
   }
 
@@ -178,13 +181,16 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     secretKey: sk1,
     sessionToken: tok1,
   });
-  if (escPut !== null && escPut.status !== 503 && escPut.status !== 500) {
-    const ok = escPut.status === 403;
-    savescum.always("s3_auth_scoped_prefix_isolation", ok, {
-      node: n2.nodeId,
-      status: escPut.status,
-    });
-    if (ok) savescum.reachable("s3_auth_scoped_prefix_denied_403");
+  if (escPut !== null) {
+    assertAllowedHttpStatus("PutObject(auth-prefix-escape)", n2, escPut.status, escPut.body.toString("utf8"));
+    if (escPut.status !== 503) {
+      const ok = escPut.status === 403;
+      savescum.always("s3_auth_scoped_prefix_isolation", ok, {
+        node: n2.nodeId,
+        status: escPut.status,
+      });
+      if (ok) savescum.reachable("s3_auth_scoped_prefix_denied_403");
+    }
   }
 
   // Rotate secret online -> old secret fails 403, new secret works.
@@ -211,13 +217,16 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
       secretKey: sk1,
       sessionToken: tok1,
     });
-    if (oldGet !== null && oldGet.status !== 503 && oldGet.status !== 500) {
-      const ok = oldGet.status === 403;
-      savescum.always("s3_auth_rotated_old_secret_rejected", ok, {
-        node: n2.nodeId,
-        status: oldGet.status,
-      });
-      if (ok) savescum.reachable("s3_auth_rotated_old_secret_403");
+    if (oldGet !== null) {
+      assertAllowedHttpStatus("GetObject(auth-rotated-old)", n2, oldGet.status, oldGet.body.toString("utf8"));
+      if (oldGet.status !== 503) {
+        const ok = oldGet.status === 403;
+        savescum.always("s3_auth_rotated_old_secret_rejected", ok, {
+          node: n2.nodeId,
+          status: oldGet.status,
+        });
+        if (ok) savescum.reachable("s3_auth_rotated_old_secret_403");
+      }
     }
     const newGet = await signedRawRequest({
       node: n2,

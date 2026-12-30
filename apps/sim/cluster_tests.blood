@@ -56,11 +56,82 @@ priv struct PendingClientRead {
 priv struct SimNode {
     id: u64,
     raft: sanguine.raft.Node,
-    s3: sanguine.s3.State,
+    s3: sanguine.meta.MemEngine,
     fs: std.sim.SimFs,
     alive: bool,
     crashed_until_tick: u64,
     lease: sanguine.raft.LeaderLease,
+    prev_term: u64,
+    prev_commit_index: u64,
+    prev_applied_index: u64,
+    prev_meta_applied_index: u64,
+}
+
+priv fn new_sim_meta_engine() -> sanguine.meta.MemEngine {
+    sanguine.meta.MemEngine.new(
+        sanguine.meta.DEFAULT_META_CACHE_MAX_KEYS,
+        sanguine.meta.DEFAULT_META_CACHE_MAX_UPLOADS,
+        sanguine.s3.StateBugs.none(),
+    )
+}
+
+priv fn check_node_raft_invariants_pre_persist(
+    node: SimNode,
+    mut rt: verify.ReachTracker,
+) -> Option<(str, str)> {
+    let sink: savescum.EventSink = savescum.EventSink.full()
+    node.raft.check_invariants_into(
+        mut sink,
+        node.prev_term,
+        node.prev_commit_index,
+        node.prev_applied_index,
+    )
+    if drain_sink_to_reach_tracker(move sink, mut rt) is .Some(fail_ev) {
+        return .Some((fail_ev.id, fail_ev.message))
+    }
+    if rt.immediate_failure() is .Some(rf) {
+        return .Some(("reach_mismatch", rf.detail()))
+    }
+    .None
+}
+
+// Evaluates production Raft (`sanguine.raft.Invariant`) and S3 metadata
+// (`sanguine.s3.MetaInvariant`) oracles directly against `node.raft` and `node.s3.eng`,
+// advancing monotonic watermarks only after every invariant holds.
+priv fn observe_node_invariants(
+    mut node: SimNode,
+    mut rt: verify.ReachTracker,
+) -> Option<(str, str)> {
+    let .Some(meta_applied_now) = node.s3.eng.applied_index() else {
+        return .Some(("meta_engine_poisoned", "MemEngine entered poisoned state during cluster DST"))
+    }
+    let sink: savescum.EventSink = savescum.EventSink.full()
+    node.raft.check_invariants_into(
+        mut sink,
+        node.prev_term,
+        node.prev_commit_index,
+        node.prev_applied_index,
+    )
+    sanguine.s3.check_meta_invariants_into(
+        mut sink,
+        meta_applied_now,
+        node.prev_meta_applied_index,
+        node.raft.snapshot_index(),
+        node.raft.applied_index,
+        node.raft.commit_index,
+        node.raft.last_log_index(),
+    )
+    if drain_sink_to_reach_tracker(move sink, mut rt) is .Some(fail_ev) {
+        return .Some((fail_ev.id, fail_ev.message))
+    }
+    if rt.immediate_failure() is .Some(rf) {
+        return .Some(("reach_mismatch", rf.detail()))
+    }
+    node.prev_term = node.raft.current_term
+    node.prev_commit_index = node.raft.commit_index
+    node.prev_applied_index = node.raft.applied_index
+    node.prev_meta_applied_index = meta_applied_now
+    .None
 }
 
 priv fn sim_fs_make_raft_dir(mut fs: std.sim.SimFs) {
@@ -196,7 +267,7 @@ priv struct ClusterRunResult {
 }
 
 priv fn check_cluster_safety(
-    nodes: Vec<SimNode>,
+    mut nodes: Vec<SimNode>,
     mut leaders_by_term: Map<u64, u64>,
     mut committed_term_by_idx: Map<u64, u64>,
     mut committed_data_by_idx: Map<u64, Vec<u8>>,
@@ -204,6 +275,16 @@ priv fn check_cluster_safety(
     mut rt: verify.ReachTracker,
 ) -> Option<(str, str)> {
     let n: u64 = nodes.len()
+
+    // Re-verify per-node production oracles at the cluster boundary (per-transition checks
+    // already ran immediately after every tick, step, propose, read, and recovery).
+    for i in 0..n {
+        if nodes[i].alive {
+            if observe_node_invariants(mut nodes[i], mut rt) is .Some(fail) {
+                return .Some(fail)
+            }
+        }
+    }
 
     let election_safe: bool = true
     for i in 0..n {
@@ -301,7 +382,9 @@ priv fn check_cluster_safety(
     for i in 0..n {
         for j in (i + 1u64)..n {
             if nodes[i].alive && nodes[j].alive && nodes[i].raft.applied_index == nodes[j].raft.applied_index {
-                if nodes[i].s3.list_buckets() != nodes[j].s3.list_buckets() {
+                let buckets_i: Vec<str> = nodes[i].s3.with_state({ st => st.list_buckets() })
+                let buckets_j: Vec<str> = nodes[j].s3.with_state({ st => st.list_buckets() })
+                if buckets_i != buckets_j {
                     s3_ok = false
                 }
             }
@@ -331,6 +414,13 @@ priv fn cluster_send(sock: std.os.Fd, msgs: Vec<sanguine.raft.Envelope>) needs {
     }
 }
 
+priv struct PersistDispatchOutcome {
+    invariant_fail: Option<(str, str)>,
+    committed: Vec<sanguine.raft.LogEntry>,
+    ready_reads: Vec<sanguine.raft.ReadPermit>,
+    aborted_reads: Vec<u64>,
+}
+
 priv fn persist_and_dispatch(
     mut node: SimNode,
     sock: std.os.Fd,
@@ -339,11 +429,24 @@ priv fn persist_and_dispatch(
     node_count: u64,
     rand_u64: u64,
     mut rt: verify.ReachTracker,
-) -> (Vec<sanguine.raft.LogEntry>, Vec<sanguine.raft.ReadPermit>, Vec<u64>) needs { std.sys.Net, std.sim.ClockCtrl } {
+) -> PersistDispatchOutcome needs { std.sys.Net, std.sim.ClockCtrl } {
     let cur: sanguine.raft.PendingStep = move step
     let persisted_ok: bool = true
     let durable_opt: Option<sanguine.raft.DurableStep> = .None
     loop {
+        // Check Raft transition invariants BEFORE early appends, persistence, or any disk-fault
+        // reload (including chained `confirm` phases) so neither EIO/ENOSPC recovery nor a
+        // later RPC can mask a broken in-memory Raft transition.
+        if check_node_raft_invariants_pre_persist(node, mut rt) is .Some(fail) {
+            cur.abandon()
+            if move durable_opt is .Some(old_d) { old_d.abandon() }
+            return PersistDispatchOutcome {
+                invariant_fail: .Some(fail),
+                committed: [],
+                ready_reads: [],
+                aborted_reads: [],
+            }
+        }
         // Same order as the server: leader `AppendEntries` leave before the local WAL write, so an
         // injected write error below exercises a persist failure AFTER the entries were sent.
         let early: Vec<sanguine.raft.Envelope> =
@@ -405,18 +508,37 @@ priv fn persist_and_dispatch(
                 sanguine.raft.Node.new(cfg, new_peers(node.id, node_count), rand_u64)
             },
         }
-        node.s3 = sanguine.s3.State.new()
+        node.s3 = new_sim_meta_engine()
         node.lease.invalidate()
-        return ([], [], [])
+        node.prev_term = node.raft.current_term
+        node.prev_commit_index = node.raft.commit_index
+        node.prev_applied_index = node.raft.applied_index
+        node.prev_meta_applied_index = 0u64
+        return PersistDispatchOutcome {
+            invariant_fail: .None,
+            committed: [],
+            ready_reads: [],
+            aborted_reads: [],
+        }
     }
 
     let .Some(ds) = move durable_opt else {
-        return ([], [], [])
+        return PersistDispatchOutcome {
+            invariant_fail: .None,
+            committed: [],
+            ready_reads: [],
+            aborted_reads: [],
+        }
     }
     let work: sanguine.raft.ReadyWork = ds.dispatch(mut node.lease, node.raft, std.sim.Env.now_ns())
     cluster_send(sock, work.messages)
 
-    (work.committed_entries, work.ready_reads, work.aborted_reads)
+    PersistDispatchOutcome {
+        invariant_fail: .None,
+        committed: move work.committed_entries,
+        ready_reads: move work.ready_reads,
+        aborted_reads: move work.aborted_reads,
+    }
 }
 
 priv fn apply_committed_to_node(
@@ -426,7 +548,7 @@ priv fn apply_committed_to_node(
     mut pending_writes: Vec<PendingClientWrite>,
     mut calls: Vec<verify.Call<S3LinOp>>,
     mut rt: verify.ReachTracker,
-) -> (Vec<sanguine.raft.ReadPermit>, u64) {
+) -> Result<(Vec<sanguine.raft.ReadPermit>, u64), str> {
     let applied_count: u64 = 0u64
     let max_idx: u64 = node.raft.applied_index
     for entry in committed {
@@ -446,12 +568,14 @@ priv fn apply_committed_to_node(
                     sanguine.codec.CommandError.InvalidTag => .None,
                     sanguine.codec.CommandError.InvalidUtf8 => .None,
                 }
-                if cmd_opt is .Some(cmd) {
+                let .Some(cmd) = move cmd_opt else {
+                    return .Err("decode_s3_command failed at committed raft index ${entry.index}")
+                }
                 let existed_before: bool = match cmd {
                     .PutObjectRef { bucket, key, .. } => node.s3.head_object(bucket, key).is_ok(),
                     _ => false,
                 }
-                let apply_res = node.s3.apply(move cmd)
+                let apply_res = node.s3.apply(move cmd, entry.index)
                 if existed_before && apply_res.is_ok() {
                     let _ = rt.sometimes("s3_overwrite", true)
                 }
@@ -486,13 +610,14 @@ priv fn apply_committed_to_node(
                     }
                 }
                 pending_writes = move next_pending
-            }
             },
-            .NoOp | .App(_) | .Config(_) => (),
+            .NoOp | .App(_) | .Config(_) => {
+                node.s3.advance_applied_index(entry.index)
+            },
         }
     }
     let ready_reads: Vec<sanguine.raft.ReadPermit> = node.raft.mark_applied(max_idx)
-    (ready_reads, applied_count)
+    .Ok((move ready_reads, applied_count))
 }
 
 priv fn serve_ready_reads(
@@ -673,11 +798,15 @@ priv fn run_cluster_dst(
             nodes.push(SimNode {
                 id: i,
                 raft: sanguine.raft.Node.new(cfg, new_peers(i, node_count), r_init),
-                s3: sanguine.s3.State.new(),
+                s3: new_sim_meta_engine(),
                 fs: move node_fs,
                 alive: true,
                 crashed_until_tick: 0u64,
                 lease: sanguine.raft.LeaderLease.new(),
+                prev_term: 0u64,
+                prev_commit_index: 0u64,
+                prev_applied_index: 0u64,
+                prev_meta_applied_index: 0u64,
             })
         }
 
@@ -725,9 +854,23 @@ priv fn run_cluster_dst(
                             sanguine.raft.Node.new(cfg, new_peers(i, node_count), rand_rec)
                         },
                     }
-                    nodes[i].s3 = sanguine.s3.State.new()
+                    nodes[i].s3 = new_sim_meta_engine()
+                    nodes[i].prev_term = nodes[i].raft.current_term
+                    nodes[i].prev_commit_index = nodes[i].raft.commit_index
+                    nodes[i].prev_applied_index = nodes[i].raft.applied_index
+                    nodes[i].prev_meta_applied_index = 0u64
                     nodes[i].alive = true
                     let _ = rt.sometimes("crash_and_recover", true)
+                    if observe_node_invariants(mut nodes[i], mut rt) is .Some((op, detail)) {
+                        return ClusterRunResult {
+                            ok: false,
+                            fail_op: op,
+                            fail_detail: detail,
+                            calls: move calls,
+                            leader_terms_seen: leaders_by_term.len(),
+                            commits_seen,
+                        }
+                    }
                 }
             }
 
@@ -784,7 +927,7 @@ priv fn run_cluster_dst(
                 }
                 let r_tick: u64 = t.draw<u64>()
                 let out: sanguine.raft.PendingStep = nodes[i].raft.tick(r_tick)
-                let (committed, ready_a, aborted) = persist_and_dispatch(
+                let pd: PersistDispatchOutcome = persist_and_dispatch(
                     mut nodes[i],
                     socks[i],
                     move out,
@@ -793,16 +936,48 @@ priv fn run_cluster_dst(
                     t.draw<u64>(),
                     mut rt,
                 )
-                let (ready_b, applied_n) = apply_committed_to_node(
+                if pd.invariant_fail is .Some((op, detail)) {
+                    return ClusterRunResult {
+                        ok: false,
+                        fail_op: op,
+                        fail_detail: detail,
+                        calls: move calls,
+                        leader_terms_seen: leaders_by_term.len(),
+                        commits_seen,
+                    }
+                }
+                let (ready_b, applied_n) = match apply_committed_to_node(
                     mut nodes[i],
-                    committed,
+                    pd.committed,
                     now_t,
                     mut pending_writes,
                     mut calls,
                     mut rt,
-                )
+                ) {
+                    .Ok(pair) => pair,
+                    .Err(detail) => {
+                        return ClusterRunResult {
+                            ok: false,
+                            fail_op: "s3_command_decode",
+                            fail_detail: detail,
+                            calls: move calls,
+                            leader_terms_seen: leaders_by_term.len(),
+                            commits_seen,
+                        }
+                    },
+                }
                 commits_seen += applied_n
-                serve_ready_reads(nodes[i], ready_a, aborted, now_t, mut pending_reads, mut calls, mut rt)
+                if observe_node_invariants(mut nodes[i], mut rt) is .Some((op, detail)) {
+                    return ClusterRunResult {
+                        ok: false,
+                        fail_op: op,
+                        fail_detail: detail,
+                        calls: move calls,
+                        leader_terms_seen: leaders_by_term.len(),
+                        commits_seen,
+                    }
+                }
+                serve_ready_reads(nodes[i], pd.ready_reads, pd.aborted_reads, now_t, mut pending_reads, mut calls, mut rt)
                 serve_ready_reads(nodes[i], ready_b, [], now_t, mut pending_reads, mut calls, mut rt)
             }
 
@@ -833,7 +1008,7 @@ priv fn run_cluster_dst(
                     }
                     if env_opt is .Some(env) {
                         let out: sanguine.raft.PendingStep = nodes[i].raft.step(move env)
-                        let (committed, ready_a, aborted) = persist_and_dispatch(
+                        let pd: PersistDispatchOutcome = persist_and_dispatch(
                             mut nodes[i],
                             socks[i],
                             move out,
@@ -842,16 +1017,48 @@ priv fn run_cluster_dst(
                             t.draw<u64>(),
                             mut rt,
                         )
-                        let (ready_b, applied_n) = apply_committed_to_node(
+                        if pd.invariant_fail is .Some((op, detail)) {
+                            return ClusterRunResult {
+                                ok: false,
+                                fail_op: op,
+                                fail_detail: detail,
+                                calls: move calls,
+                                leader_terms_seen: leaders_by_term.len(),
+                                commits_seen,
+                            }
+                        }
+                        let (ready_b, applied_n) = match apply_committed_to_node(
                             mut nodes[i],
-                            committed,
+                            pd.committed,
                             now_t,
                             mut pending_writes,
                             mut calls,
                             mut rt,
-                        )
+                        ) {
+                            .Ok(pair) => pair,
+                            .Err(detail) => {
+                                return ClusterRunResult {
+                                    ok: false,
+                                    fail_op: "s3_command_decode",
+                                    fail_detail: detail,
+                                    calls: move calls,
+                                    leader_terms_seen: leaders_by_term.len(),
+                                    commits_seen,
+                                }
+                            },
+                        }
                         commits_seen += applied_n
-                        serve_ready_reads(nodes[i], ready_a, aborted, now_t, mut pending_reads, mut calls, mut rt)
+                        if observe_node_invariants(mut nodes[i], mut rt) is .Some((op, detail)) {
+                            return ClusterRunResult {
+                                ok: false,
+                                fail_op: op,
+                                fail_detail: detail,
+                                calls: move calls,
+                                leader_terms_seen: leaders_by_term.len(),
+                                commits_seen,
+                            }
+                        }
+                        serve_ready_reads(nodes[i], pd.ready_reads, pd.aborted_reads, now_t, mut pending_reads, mut calls, mut rt)
                         serve_ready_reads(nodes[i], ready_b, [], now_t, mut pending_reads, mut calls, mut rt)
                     }
                 }
@@ -898,7 +1105,13 @@ priv fn run_cluster_dst(
                                     key: 0u8,
                                     value: 0u8,
                                 })
-                                let _ = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
+                                let pd: PersistDispatchOutcome = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
+                                if pd.invariant_fail is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
+                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
                             },
                             .Err(_) => (),
                         }
@@ -924,7 +1137,13 @@ priv fn run_cluster_dst(
                                     key: key_id,
                                     value: val_id,
                                 })
-                                let _ = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
+                                let pd: PersistDispatchOutcome = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
+                                if pd.invariant_fail is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
+                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
                             },
                             .Err(_) => (),
                         }
@@ -948,7 +1167,13 @@ priv fn run_cluster_dst(
                                     key: key_id,
                                     value: 0u8,
                                 })
-                                let _ = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
+                                let pd: PersistDispatchOutcome = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
+                                if pd.invariant_fail is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
+                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
                             },
                             .Err(_) => (),
                         }
@@ -969,7 +1194,13 @@ priv fn run_cluster_dst(
                                     key: 0u8,
                                     value: 0u8,
                                 })
-                                let _ = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
+                                let pd: PersistDispatchOutcome = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
+                                if pd.invariant_fail is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
+                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
                             },
                             .Err(_) => (),
                         }
@@ -987,8 +1218,14 @@ priv fn run_cluster_dst(
                                     is_list: false,
                                     key: key_id,
                                 })
-                                let (_, ready_r, aborted_r) = persist_and_dispatch(mut nodes[lid], socks[lid], move rout, bugs, node_count, t.draw<u64>(), mut rt)
-                                serve_ready_reads(nodes[lid], ready_r, aborted_r, now_t, mut pending_reads, mut calls, mut rt)
+                                let pd: PersistDispatchOutcome = persist_and_dispatch(mut nodes[lid], socks[lid], move rout, bugs, node_count, t.draw<u64>(), mut rt)
+                                if pd.invariant_fail is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
+                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
+                                serve_ready_reads(nodes[lid], pd.ready_reads, pd.aborted_reads, now_t, mut pending_reads, mut calls, mut rt)
                             },
                             .Err(_) => (),
                         }
@@ -1006,8 +1243,14 @@ priv fn run_cluster_dst(
                                     is_list: true,
                                     key: 0u8,
                                 })
-                                let (_, ready_r, aborted_r) = persist_and_dispatch(mut nodes[lid], socks[lid], move rout, bugs, node_count, t.draw<u64>(), mut rt)
-                                serve_ready_reads(nodes[lid], ready_r, aborted_r, now_t, mut pending_reads, mut calls, mut rt)
+                                let pd: PersistDispatchOutcome = persist_and_dispatch(mut nodes[lid], socks[lid], move rout, bugs, node_count, t.draw<u64>(), mut rt)
+                                if pd.invariant_fail is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
+                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
+                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
+                                }
+                                serve_ready_reads(nodes[lid], pd.ready_reads, pd.aborted_reads, now_t, mut pending_reads, mut calls, mut rt)
                             },
                             .Err(_) => (),
                         }
@@ -1016,7 +1259,7 @@ priv fn run_cluster_dst(
             }
 
             if check_cluster_safety(
-                nodes,
+                mut nodes,
                 mut leaders_by_term,
                 mut committed_term_by_idx,
                 mut committed_data_by_idx,
@@ -1092,6 +1335,8 @@ priv fn make_dst_reach_tracker(include_5node: bool) -> verify.ReachTracker {
     rt.expect(.Sometimes, "s3_list_v2_ok")
     rt.expect(.Sometimes, "append_pipelined_before_wal")
     rt.expect(.Sometimes, "wal_failed_after_append_sent")
+    register_definitions_in_tracker(sanguine.raft.assertion_definitions().view_of(), mut rt)
+    register_definitions_in_tracker(sanguine.s3.meta_assertion_definitions().view_of(), mut rt)
     rt
 }
 
@@ -1165,6 +1410,26 @@ test "dst campaign with SwarmMask and ReachTracker non-vacuous coverage" {
     )
     proof.assert_ok()
     reach.assert_all()
+    // Ensure even conditional `.AlwaysOrUnreachable` production invariants were genuinely
+    // exercised across the campaign (no vacuous passes).
+    for def in sanguine.raft.assertion_definitions() {
+        let .Some(site) = reach.site(def.id) else {
+            assert false
+            return
+        }
+        assert site.hits > 0u64
+        assert site.false_hits() == 0u64
+    }
+    for def in sanguine.s3.meta_assertion_definitions() {
+        let .Some(site) = reach.site(def.id) else {
+            assert false
+            return
+        }
+        assert site.hits > 0u64
+        assert site.false_hits() == 0u64
+    }
+    assert reach.watermark("margin:sanguine_raft_applied_lte_commit").is_some()
+    assert reach.watermark("margin:sanguine_meta_advance_lte_raft_commit").is_some()
 }
 
 priv fn fiber_run_write(

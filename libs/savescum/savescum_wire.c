@@ -57,6 +57,7 @@
 
 #define SAVESCUM_EMIT_OK 1
 #define SAVESCUM_EMIT_DROPPED 0
+#define SAVESCUM_EMIT_TOO_LARGE -1
 #define SAVESCUM_EMIT_REJECTED -2
 
 #define SAVESCUM_MAX_DEDUP_ENTRIES 4096u
@@ -395,18 +396,22 @@ static int emit_via_channel_locked(const uint8_t *data, size_t len, int is_defin
  * Emits one newline-terminated UTF-8 wire line.
  * Returns:
  *   1 (`SAVESCUM_EMIT_OK`) on success,
- *  -2 (`SAVESCUM_EMIT_REJECTED`) when supervisor replied `err` (caller may retry without details),
- *   0 (`SAVESCUM_EMIT_DROPPED`) when inactive or transport unavailable.
+ *   0 (`SAVESCUM_EMIT_DROPPED`) when inactive or transport unavailable,
+ *  -1 (`SAVESCUM_EMIT_TOO_LARGE`) when payload exceeds `SAVESCUM_MAX_RECORD_BYTES`,
+ *  -2 (`SAVESCUM_EMIT_REJECTED`) when supervisor replied `err` (caller may retry without details).
  */
 int32_t savescum_wire_emit_line(const uint8_t *line, size_t len, int32_t is_define) {
-    if (!ensure_initialized() || !line || len == 0 || len > SAVESCUM_MAX_RECORD_BYTES) {
+    if (!ensure_initialized() || !line || len == 0) {
         return SAVESCUM_EMIT_DROPPED;
+    }
+    if (len > SAVESCUM_MAX_RECORD_BYTES) {
+        return SAVESCUM_EMIT_TOO_LARGE;
     }
     uint8_t buf[SAVESCUM_MAX_RECORD_BYTES];
     size_t out_len = len;
     if (line[len - 1] != '\n') {
         if (len + 1 > sizeof(buf)) {
-            return SAVESCUM_EMIT_DROPPED;
+            return SAVESCUM_EMIT_TOO_LARGE;
         }
         memcpy(buf, line, len);
         buf[len] = '\n';

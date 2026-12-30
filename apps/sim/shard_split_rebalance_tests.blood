@@ -12,7 +12,6 @@ priv struct ShardSimNode {
     base_config: sanguine.raft.Config,
     data_dir: str,
     mr: sanguine.raft.MultiNode,
-    stores: Map<u64, sanguine.store.raft.LocalStore>,
     s3_groups: Map<u64, sanguine.meta.MemEngine>,
     snapshots_taken: u64,
     snapshots_installed: u64,
@@ -42,12 +41,12 @@ priv fn ShardNetPolicy.allows(p: ShardNetPolicy, from: u64, to: u64) -> bool {
 priv fn shard_sim_open_node(
     id: u64,
     data_dir: str,
-    init_cfg: sanguine.raft.ClusterConfig,
+    init_cfg: sanguine.raft.Membership,
     default_sm: sanguine.raft.ShardMap,
     seed: u64,
 ) -> ShardSimNode needs { std.sys.Fs } fails { sanguine.store.Error } {
     let base_config: sanguine.raft.Config = sanguine.raft.Config {
-        id,
+        id: sanguine.raft.NodeId(id),
         election_timeout_min: 6u64,
         election_timeout_max: 8u64,
         heartbeat_interval: 1u64,
@@ -60,12 +59,12 @@ priv fn shard_sim_open_node(
         .Unreadable(err) => fail err,
     }
     let groups: Map<u64, sanguine.raft.Node> = Map.new()
-    let stores: Map<u64, sanguine.store.raft.LocalStore> = Map.new()
     let s3_groups: Map<u64, sanguine.meta.MemEngine> = Map.new()
     let voters: Vec<u64> = init_cfg.all_voters()
 
     for gid in sm.group_ids() {
         let (st, rec) = sanguine.store.raft.LocalStore.open_group(data_dir, gid)?
+        st.close_quiet()
         let s3_init: sanguine.meta.MemEngine = match rec.snapshot {
             .Some(sn) => match sanguine.meta.MemEngine.from_snapshot(sn.data.view_of(), sanguine.s3.StateBugs.none(), .Some(sn.last_included_index)) {
                 .Some(s) => move s,
@@ -84,14 +83,14 @@ priv fn shard_sim_open_node(
                 seed + gid * 37u64,
             )?
         } catch {
-            sanguine.raft.RecoveryError.CorruptConfigEntry { .. }
-            | sanguine.raft.RecoveryError.LogIndexGap { .. } => {
+            sanguine.raft.RecoveryError.LogIndexGap { .. }
+            | sanguine.raft.RecoveryError.TermAheadOfHardState { .. } => {
                 assert false
                 sanguine.raft.Node.new_with_config(gcfg, init_cfg, seed + gid * 37u64)
             },
         }
+        rn.group_id = gid
         groups.insert(gid, move rn)
-        stores.insert(gid, move st)
         s3_groups.insert(gid, move s3_init)
     }
 
@@ -105,47 +104,91 @@ priv fn shard_sim_open_node(
             shard_map: move sm,
             groups: move groups,
         },
-        stores: move stores,
         s3_groups: move s3_groups,
         snapshots_taken: 0u64,
         snapshots_installed: 0u64,
     }
 }
 
-// Applies a single group's `StepOutput` durably to `SimDisk` + `State`, executing deterministic
+// Applies a single group's `PendingStep` durably to `SimDisk` + `State`, executing deterministic
 // `SplitShard` markers atomically and rejecting stale-epoch out-of-range key commands.
 priv fn shard_sim_persist_and_apply(
     mut node: ShardSimNode,
     gid: u64,
-    out: sanguine.raft.StepOutput,
+    move step: sanguine.raft.PendingStep,
     mut net: Vec<sanguine.raft.Envelope>,
     snapshot_threshold: u64,
     mut rejected_stale_count: u64,
 ) needs { std.sys.Fs } fails { sanguine.store.Error } {
-    if node.stores.remove(gid) is .Some(st) {
-        if out.persist_hard_state is .Some(hs) {
-            st.save_hard_state(hs)?
+    let cur: sanguine.raft.PendingStep = move step
+    let out: sanguine.raft.ReadyWork = loop {
+        let point_opt: Option<sanguine.raft.PersistPoint> = match node.mr.groups.get_view(gid) {
+            .Some(rn) => .Some(rn.persist_point()),
+            .None => .None,
         }
-        if out.install_snapshot is .Some(snap) {
-            let .Some(new_s3) = sanguine.meta.MemEngine.from_snapshot(
-                snap.data.view_of(),
-                sanguine.s3.StateBugs.none(),
-                .Some(snap.last_included_index),
-            ) else {
-                node.stores.insert(gid, move st)
-                fail .CorruptLog
-            }
-            if node.mr.groups.get_view(gid) is .Some(rn) {
-                st.save_snapshot_and_compact(snap, rn.log)?
-            }
-            node.s3_groups.insert(gid, move new_s3)
-            node.snapshots_installed += 1u64
-        } else if out.persist_log_from is .Some(from_index) {
-            if node.mr.groups.get_view(gid) is .Some(rn) {
-                st.persist_log(rn.log, from_index)?
-            }
+        let .Some(point) = point_opt else {
+            cur.abandon()
+            return
         }
-        node.stores.insert(gid, move st)
+        let needs_disk: bool = cur.persist_hard_state.is_some() || cur.install_snapshot.is_some() || cur.persist_log_from.is_some()
+        if needs_disk {
+            let st_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
+                .Ok(sanguine.store.raft.LocalStore.open_group(node.data_dir, gid)?)
+            } catch {
+                err => .Err(err),
+            }
+            let st: sanguine.store.raft.LocalStore = match move st_res {
+                .Ok((s, _)) => move s,
+                .Err(err) => {
+                    cur.abandon()
+                    fail err
+                },
+            }
+            if cur.persist_hard_state is .Some(hs) {
+                let r: Result<(), sanguine.store.Error> = try { st.save_hard_state(hs)?; .Ok(()) } catch { e => .Err(e) }
+                if move r is .Err(e) { st.close_quiet(); cur.abandon(); fail e }
+            }
+            if cur.install_snapshot is .Some(snap) {
+                let .Some(new_s3) = sanguine.meta.MemEngine.from_snapshot(
+                    snap.data.view_of(),
+                    sanguine.s3.StateBugs.none(),
+                    .Some(snap.last_included_index),
+                ) else {
+                    st.close_quiet()
+                    cur.abandon()
+                    fail .CorruptLog
+                }
+                if node.mr.groups.get_view(gid) is .Some(rn) {
+                    let r: Result<(), sanguine.store.Error> = try { st.save_snapshot_and_compact(snap, rn.log)?; .Ok(()) } catch { e => .Err(e) }
+                    if move r is .Err(e) { st.close_quiet(); cur.abandon(); fail e }
+                }
+                node.s3_groups.insert(gid, move new_s3)
+                node.snapshots_installed += 1u64
+            } else if cur.persist_log_from is .Some(from_index) {
+                if node.mr.groups.get_view(gid) is .Some(rn) {
+                    let r: Result<(), sanguine.store.Error> = try { st.persist_log(rn.log, from_index)?; .Ok(()) } catch { e => .Err(e) }
+                    if move r is .Err(e) { st.close_quiet(); cur.abandon(); fail e }
+                }
+            }
+            st.close_quiet()
+        }
+        let proof: sanguine.raft.DurableWalProof = sanguine.raft.DurableWalProof.from_durable_sync(point)
+        if node.mr.groups.remove(gid) is .Some(rn) {
+            let (again_opt, ready_opt, err_opt) = cur.confirm(mut rn, proof).into_parts()
+            node.mr.groups.insert(gid, move rn)
+            if move again_opt is .Some(next) {
+                if move ready_opt is .Some(d) { d.abandon() }
+                cur = move next
+            } else if move ready_opt is .Some(ds) {
+                break ds.into_work()
+            } else {
+                let _ = err_opt
+                return
+            }
+        } else {
+            cur.abandon()
+            return
+        }
     }
 
     if !out.committed_entries.is_empty() {
@@ -154,15 +197,22 @@ priv fn shard_sim_persist_and_apply(
             if e.index > max_idx {
                 max_idx = e.index
             }
-            if e.kind != .Normal || e.data.is_empty() {
+            let cmd_opt: Option<sanguine.s3.Command> = match e.payload {
+                .NoOp | .Config(_) => .None,
+                .App(data) if data.is_empty() => .None,
+                .App(data) => {
+                    let .Some(c) = decode_s3_command_opt(data.view_of()) else {
+                        fail .CorruptLog
+                    }
+                    .Some(move c)
+                },
+            }
+            let .Some(cmd) = move cmd_opt else {
                 if node.s3_groups.remove(gid) is .Some(s3) {
                     s3.advance_applied_index(e.index)
                     node.s3_groups.insert(gid, move s3)
                 }
                 continue
-            }
-            let .Some(cmd) = decode_s3_command_opt(e.data.view_of()) else {
-                fail .CorruptLog
             }
             match move cmd {
                 .SplitShard {
@@ -190,13 +240,14 @@ priv fn shard_sim_persist_and_apply(
                             node.s3_groups.insert(gid, move left_s3)
                             fail .CorruptLog
                         }
-                        let src_cfg: sanguine.raft.ClusterConfig = match node.mr.groups.get_view(gid) {
+                        let src_cfg: sanguine.raft.Membership = match node.mr.groups.get_view(gid) {
                             .Some(rn) => rn.committed_config.clone(),
-                            .None => sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64]),
+                            .None => sanguine.raft.Membership.single([1u64, 2u64, 3u64]),
                         }
 
                         if !node.mr.groups.contains(new_group_id) {
                             let (child_store, child_rec) = sanguine.store.raft.LocalStore.open_group(node.data_dir, new_group_id)?
+                            defer { child_store.close_quiet() }
                             let child_snap_opt: Option<sanguine.raft.Snapshot> =
                                 if child_rec.snapshot.is_none() && child_rec.log.is_empty() {
                                     let init_hs: sanguine.raft.HardState = sanguine.raft.HardState {
@@ -207,7 +258,7 @@ priv fn shard_sim_persist_and_apply(
                                         last_included_index: 1u64,
                                         last_included_term: 1u64,
                                         data: move right_snap_bytes,
-                                        config: .Some(src_cfg.clone()),
+                                        config: src_cfg.clone(),
                                     }
                                     child_store.save_hard_state(init_hs)?
                                     child_store.save_snapshot_and_compact(init_snap, [])?
@@ -241,7 +292,6 @@ priv fn shard_sim_persist_and_apply(
                                     node.id * 997u64 + new_group_id,
                                 )
                             }
-                            node.stores.insert(new_group_id, move child_store)
                             node.s3_groups.insert(new_group_id, move right_s3)
                             sanguine.store.raft.save_shard_map(node.data_dir, node.mr.shard_map)?
                         }
@@ -275,8 +325,8 @@ priv fn shard_sim_persist_and_apply(
     if snapshot_threshold > 0u64 {
         let should_compact: bool = match node.mr.groups.get_view(gid) {
             .Some(rn) => rn.log.len() >= snapshot_threshold
-                && rn.applied_index > rn.snapshot_index
-                && (rn.applied_index - rn.snapshot_index) >= snapshot_threshold,
+                && rn.applied_index > rn.snapshot_index()
+                && (rn.applied_index - rn.snapshot_index()) >= snapshot_threshold,
             .None => false,
         }
         if should_compact {
@@ -288,10 +338,9 @@ priv fn shard_sim_persist_and_apply(
                 if node.mr.groups.remove(gid) is .Some(rn) {
                     let target_idx: u64 = rn.applied_index
                     if rn.compact_to(target_idx, move sbytes) is .Some(snap) {
-                        if node.stores.remove(gid) is .Some(st) {
-                            st.save_snapshot_and_compact(snap, rn.log)?
-                            node.stores.insert(gid, move st)
-                        }
+                        let (st, _) = sanguine.store.raft.LocalStore.open_group(node.data_dir, gid)?
+                        defer { st.close_quiet() }
+                        st.save_snapshot_and_compact(snap, rn.log)?
                         node.snapshots_taken += 1u64
                     }
                     node.mr.groups.insert(gid, move rn)
@@ -334,8 +383,8 @@ priv fn shard_sim_drain_net(
             let target: u64 = env.to
             if nodes.remove(target) is .Some(node) {
                 if node.alive {
-                    let (gid, out) = node.mr.step(move env)
-                    shard_sim_persist_and_apply(mut node, gid, out, mut net, snapshot_threshold, mut rejected_stale)?
+                    let (gid, pstep) = node.mr.step(move env)
+                    shard_sim_persist_and_apply(mut node, gid, move pstep, mut net, snapshot_threshold, mut rejected_stale)?
                 }
                 nodes.insert(target, move node)
             }
@@ -356,13 +405,29 @@ priv fn shard_sim_tick_cluster(
     for t in 0u64..ticks {
         for id in 1u64..=node_count {
             if nodes.remove(id) is .Some(node) {
+                let first_err: Option<sanguine.store.Error> = .None
                 if node.alive {
-                    let outs: Vec<(u64, sanguine.raft.StepOutput)> = node.mr.tick_all(seed_base + t * 29u64 + id)
-                    for (gid, out) in move outs {
-                        shard_sim_persist_and_apply(mut node, gid, out, mut net, snapshot_threshold, mut rejected_stale)?
+                    let outs: Vec<(u64, sanguine.raft.PendingStep)> = node.mr.tick_all(seed_base + t * 29u64 + id)
+                    for (gid, pstep) in move outs {
+                        if first_err.is_some() {
+                            pstep.abandon()
+                        } else {
+                            let r: Result<(), sanguine.store.Error> = try {
+                                shard_sim_persist_and_apply(mut node, gid, move pstep, mut net, snapshot_threshold, mut rejected_stale)?
+                                .Ok(())
+                            } catch {
+                                err => .Err(err),
+                            }
+                            if move r is .Err(err) {
+                                first_err = .Some(move err)
+                            }
+                        }
                     }
                 }
                 nodes.insert(id, move node)
+                if move first_err is .Some(err) {
+                    fail err
+                }
             }
         }
         shard_sim_drain_net(mut nodes, mut net, policy, snapshot_threshold, mut rejected_stale)?
@@ -442,7 +507,7 @@ priv fn shard_sim_sync_shard_map_to_non_voters(
     sm: sanguine.raft.ShardMap,
     voters_hint: Vec<u64>,
 ) needs { std.sys.Fs } fails { sanguine.store.Error } {
-    let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single(voters_hint)
+    let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single(voters_hint)
     for id in 1u64..=node_count {
         if nodes.remove(id) is .Some(n) {
             if n.alive && n.mr.shard_map.epoch() < sm.epoch() {
@@ -450,8 +515,8 @@ priv fn shard_sim_sync_shard_map_to_non_voters(
                 for gid in sm.group_ids() {
                     if !n.mr.groups.contains(gid) {
                         let (st, rec) = sanguine.store.raft.LocalStore.open_group(n.data_dir, gid)?
+                        st.close_quiet()
                         let _ = n.mr.spawn_group(n.base_config, init_cfg, gid, move rec.snapshot, n.id * 401u64 + gid)
-                        n.stores.insert(gid, move st)
                         n.s3_groups.insert(gid, sanguine.meta.MemEngine.new())
                     }
                 }
@@ -494,7 +559,7 @@ test "multi-raft: hash_object_key parity and State.split_by_hash_range exact par
                 id: "expire-old",
                 status: .Enabled,
                 filter: sanguine.protocol.LifecycleFilter { prefix: "logs/" },
-                expiration: .Some(sanguine.protocol.LifecycleExpiration { days: .Some(7u64) }),
+                expiration: .Some(.AfterDays(7u64)),
             },
         ],
         expected_range: .Unpinned,
@@ -539,7 +604,7 @@ test "multi-raft: hash_object_key parity and State.split_by_hash_range exact par
     }
 
     let orig_refs: Set<str> = left.referenced_blob_digests()
-    let orig_seq: u64 = left.eng.state.next_version_seq
+    let orig_seq: u64 = left.with_state({ st => st.next_version_seq })
     let sm1: sanguine.raft.ShardMap = sanguine.raft.ShardMap.single()
     let spec: sanguine.raft.ShardSplitSpec = match sm1.plan_split(0u64) {
         .Ok(sp) => sp,
@@ -559,16 +624,16 @@ test "multi-raft: hash_object_key parity and State.split_by_hash_range exact par
     }
     assert left.check_invariants()
     assert right.check_invariants()
-    assert left.eng.state.next_version_seq == orig_seq
-    assert right.eng.state.next_version_seq == orig_seq
+    assert left.with_state({ st => st.next_version_seq }) == orig_seq
+    assert right.with_state({ st => st.next_version_seq }) == orig_seq
 
     // Bucket catalog (versioning & lifecycle) preserved identically on both halves.
-    assert left.eng.state.get_bucket_versioning("ver-bucket") == .Ok(.Enabled)
-    assert right.eng.state.get_bucket_versioning("ver-bucket") == .Ok(.Enabled)
-    assert left.eng.state.get_bucket_lifecycle("ver-bucket").is_ok()
-    assert right.eng.state.get_bucket_lifecycle("ver-bucket").is_ok()
-    assert left.eng.state.head_bucket("plain-bucket").is_ok()
-    assert right.eng.state.head_bucket("plain-bucket").is_ok()
+    assert left.with_state({ st => st.get_bucket_versioning("ver-bucket") }) == .Ok(.Enabled)
+    assert right.with_state({ st => st.get_bucket_versioning("ver-bucket") }) == .Ok(.Enabled)
+    assert left.with_state({ st => st.get_bucket_lifecycle("ver-bucket").is_ok() })
+    assert right.with_state({ st => st.get_bucket_lifecycle("ver-bucket").is_ok() })
+    assert left.with_state({ st => st.head_bucket("plain-bucket").is_ok() })
+    assert right.with_state({ st => st.head_bucket("plain-bucket").is_ok() })
 
     // Exact disjoint key partition + preserved versions/delete markers.
     let left_cnt: u64 = 0u64
@@ -637,7 +702,7 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
         std.sys.SimFs,
         std.sys.Clock.Fixed,
     } {
-        let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
         let sm0: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
         let nodes: Map<u64, ShardSimNode> = Map.new()
         let net: Vec<sanguine.raft.Envelope> = []
@@ -893,7 +958,10 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
                     let .Some(sg) = n.s3_groups.get_view(gid) else { assert false; return }
                     if gid == owner {
                         match sg.get_object("bucket1", k) {
-                            .Ok(obj) => assert obj.storage == .Blob(sanguine.checksum.sha256_hex(want.view_of())),
+                            .Ok(obj) => {
+                                let .Live(live) = obj.content else { assert false; return }
+                                assert live.storage == .Blob(sanguine.checksum.sha256_hex(want.view_of()))
+                            },
                             .Err(_) => assert false,
                         }
                     } else {
@@ -913,7 +981,7 @@ test "multi-raft: TimeoutNow leader transfer handles caught-up, lagging, and cra
         std.sys.SimFs,
         std.sys.Clock.Fixed,
     } {
-        let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
         let sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
         let nodes: Map<u64, ShardSimNode> = Map.new()
         let net: Vec<sanguine.raft.Envelope> = []
@@ -1004,7 +1072,10 @@ test "multi-raft: TimeoutNow leader transfer handles caught-up, lagging, and cra
                 .Err(_) => assert false,
             }
             // While transfer is in-flight, new proposals are paused.
-            assert nl.mr.propose(2u64, [1u8]) is .Err(.NotLeader { .. })
+            match nl.mr.propose(2u64, [1u8]) {
+                .Err(.NotLeader { .. }) => (),
+                .Ok((_, bad_step)) => { bad_step.abandon(); assert false },
+            }
             nodes.insert(g2_lid, move nl)
         }
         shard_sim_tick_cluster(mut nodes, mut net, policy, 3u64, 20u64, 900u64, 0u64, mut rejected_stale)?
@@ -1030,7 +1101,7 @@ test "multi-raft: shard replica-set rebalancing via Raft §6 Joint Consensus wit
         std.sys.SimFs,
         std.sys.Clock.Fixed,
     } {
-        let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64])
+        let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
         let sm: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
         let nodes: Map<u64, ShardSimNode> = Map.new()
         let net: Vec<sanguine.raft.Envelope> = []
@@ -1118,7 +1189,10 @@ test "multi-raft: shard replica-set rebalancing via Raft §6 Joint Consensus wit
             let .Some(nv) = nodes.get_view(id) else { assert false; return }
             let .Some(sg) = nv.s3_groups.get_view(1u64) else { assert false; return }
             match sg.get_object("rebal-bkt", post_key) {
-                .Ok(obj) => assert obj.storage == .Blob(sanguine.checksum.sha256_hex(std.bytes.of_str("written-by-node-4"))),
+                .Ok(obj) => {
+                    let .Live(live) = obj.content else { assert false; return }
+                    assert live.storage == .Blob(sanguine.checksum.sha256_hex(std.bytes.of_str("written-by-node-4")))
+                },
                 .Err(_) => assert false,
             }
         }
@@ -1130,7 +1204,7 @@ test "multi-raft: shard replica-set rebalancing via Raft §6 Joint Consensus wit
 
 priv fn run_shard_chaos_seed(seed: u64) needs { std.sys.Fs } fails { sanguine.store.Error } {
     let prng: u64 = seed | 1u64
-    let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64])
+    let init_cfg: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
     let sm_init: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
     let nodes: Map<u64, ShardSimNode> = Map.new()
     let net: Vec<sanguine.raft.Envelope> = []
@@ -1348,7 +1422,10 @@ priv fn run_shard_chaos_seed(seed: u64) needs { std.sys.Fs } fails { sanguine.st
             let .Some(vn) = nodes.get_view(vid) else { assert false; return }
             let .Some(sg) = vn.s3_groups.get_view(owner_gid) else { assert false; return }
             match sg.get_object("chaos", k) {
-                .Ok(obj) => assert obj.storage == .Blob(want_dig.to_owned()),
+                .Ok(obj) => {
+                    let .Live(live) = obj.content else { assert false; return }
+                    assert live.storage == .Blob(want_dig.to_owned())
+                },
                 .Err(_) => assert false,
             }
             for other_gid in current_sm.group_ids() {
@@ -1398,7 +1475,7 @@ test "SS3K Snapshot preserves owned_range and enforces exact disjoint ListObject
 
     let split_hash: u64 = src_rng.start_hash + (src_rng.end_hash - src_rng.start_hash) / 2u64
     let eng_mem: sanguine.meta.MemEngine = sanguine.meta.MemEngine.new()
-    eng_mem.eng.state.owned_range = .Some((src_rng.start_hash, src_rng.end_hash))
+    let _ = eng_mem.eng.set_authority(.Data(sanguine.s3.OwnedRange { start_hash: src_rng.start_hash, end_hash: src_rng.end_hash }))
     assert eng_mem.apply(.CreateBucket { bucket: "sanguine-data", owner: "sanguine" }).is_ok()
     let expected_all: Vec<str> = []
     let expected_left: Vec<str> = []
@@ -1421,14 +1498,14 @@ test "SS3K Snapshot preserves owned_range and enforces exact disjoint ListObject
     assert !expected_left.is_empty() && !expected_right.is_empty()
 
     let .Some(right_snap) = eng_mem.split_by_hash_range_bytes(src_rng.start_hash, split_hash, src_rng.end_hash) else { assert false; return }
-    assert eng_mem.eng.state.owned_range == .Some((src_rng.start_hash, split_hash))
+    assert eng_mem.eng.authority() == .Some(.Data(sanguine.s3.OwnedRange { start_hash: src_rng.start_hash, end_hash: split_hash }))
 
-    // SS3K snapshot round-trip must preserve owned_range and exact disjoint key sets on both halves.
+    // SS3K snapshot round-trip must preserve authority and exact disjoint key sets on both halves.
     let .Ok(left_snap) = eng_mem.try_export_snapshot() else { assert false; return }
     let .Some(left_dec) = sanguine.meta.MemEngine.from_snapshot(left_snap.view_of()) else { assert false; return }
     let .Some(right_dec) = sanguine.meta.MemEngine.from_snapshot(right_snap.view_of()) else { assert false; return }
-    assert left_dec.eng.state.owned_range == .Some((src_rng.start_hash, split_hash))
-    assert right_dec.eng.state.owned_range == .Some((split_hash + 1u64, src_rng.end_hash))
+    assert left_dec.eng.authority() == .Some(.Data(sanguine.s3.OwnedRange { start_hash: src_rng.start_hash, end_hash: split_hash }))
+    assert right_dec.eng.authority() == .Some(.Data(sanguine.s3.OwnedRange { start_hash: split_hash + 1u64, end_hash: src_rng.end_hash }))
     assert left_dec.check_invariants()
     assert right_dec.check_invariants()
 
@@ -1464,7 +1541,7 @@ test "DeleteBucket expected_range prevents non-empty bucket deletion across conc
     let .Some(r3_pre) = sm2.find_range(3u64) else { assert false; return }
 
     let s3_g3_left: sanguine.meta.MemEngine = sanguine.meta.MemEngine.new()
-    s3_g3_left.eng.state.owned_range = .Some((r3_pre.start_hash, r3_pre.end_hash))
+    let _ = s3_g3_left.eng.set_authority(.Data(sanguine.s3.OwnedRange { start_hash: r3_pre.start_hash, end_hash: r3_pre.end_hash }))
     assert s3_g3_left.apply(.CreateBucket { bucket: "sanguine-ephem", owner: "sanguine" }).is_ok()
     assert s3_g3_left.apply(put_ref_command("sanguine-ephem", "guard-1.txt", std.bytes.of_str("hold-bucket"), content_type: "text/plain")).is_ok()
 
@@ -1501,7 +1578,7 @@ test "DeleteBucket expected_range prevents non-empty bucket deletion across conc
     assert s3_g4_right.apply(.DeleteObject {
         bucket: "sanguine-ephem",
         key: "guard-1.txt",
-        version_id: .None,
+        intent: .Current,
         last_modified_s: 10u64,
         preconditions: sanguine.protocol.WritePreconditions {},
     }).is_ok()
@@ -1510,4 +1587,49 @@ test "DeleteBucket expected_range prevents non-empty bucket deletion across conc
         expected_range: .Pinned { start_hash: sp3.start_hash, end_hash: sp3.split_hash },
     }).is_ok()
     assert s3_g4_right.apply(fresh_del_g4).is_ok()
+}
+
+test "OC2: bucket delete rollback restores latest Group 0 config across data shards even after config_revision advances" {
+    let g0: sanguine.meta.MemEngine = sanguine.meta.MemEngine.new()
+    let d1: sanguine.meta.MemEngine = sanguine.meta.MemEngine.new()
+    let d2: sanguine.meta.MemEngine = sanguine.meta.MemEngine.new()
+    assert g0.apply(.CreateBucket { bucket: "rb-bkt", owner: "sanguine" }).is_ok()
+    assert d1.apply(.CreateBucket { bucket: "rb-bkt", owner: "sanguine" }).is_ok()
+    assert d2.apply(.CreateBucket { bucket: "rb-bkt", owner: "sanguine" }).is_ok()
+
+    // Simulate d1 deleted and d2 ambiguously unavailable during bucket delete.
+    assert d1.apply(.DeleteBucket { bucket: "rb-bkt", expected_range: .Unpinned }).is_ok()
+    // Concurrent PutBucketPolicy commits on Group 0, advancing config_revision.
+    let pol: str = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::rb-bkt/*\"}]}"
+    assert g0.apply(.PutBucketPolicy { bucket: "rb-bkt", policy_json: pol.clone(), expected_range: .Unpinned }).is_ok()
+
+    // Rollback reads Group 0 via shard RPC codec round-trip (works across remote leaders too).
+    let req_bytes: Vec<u8> = sanguine.shard.encode_shard_read_request(.GetBucketConfig { bucket: "rb-bkt" })
+    let .GetBucketConfig { bucket: q_bkt } = sanguine.shard.decode_shard_read_request(req_bytes.view_of())? else {
+        assert false
+        return
+    }
+    let .Ok(cur_cfg) = g0.with_state({ st => st.get_bucket_config(q_bkt) }) else {
+        assert false
+        return
+    }
+    let rep_bytes: Vec<u8> = sanguine.shard.encode_shard_read_reply(.BucketConfig(cur_cfg))
+    let .BucketConfig(decoded_cfg) = sanguine.shard.decode_shard_read_reply(rep_bytes.view_of())? else {
+        assert false
+        return
+    }
+    assert decoded_cfg.policy_json == .Some(pol.clone())
+
+    // Restore both d1 (confirmed deleted) and d2 (ambiguous) using latest Group 0 config.
+    let restore_cmd: sanguine.s3.Command = .RestoreBucketConfig {
+        bucket: "rb-bkt",
+        config: decoded_cfg,
+        expected_range: .Unpinned,
+        restore_mode: .CreateIfMissing,
+    }
+    assert d1.apply(restore_cmd.clone()).is_ok()
+    assert d2.apply(restore_cmd).is_ok()
+
+    assert d1.with_state({ st => st.get_bucket_config("rb-bkt") }) is .Ok(c1) && c1.policy_json == .Some(pol.clone())
+    assert d2.with_state({ st => st.get_bucket_config("rb-bkt") }) is .Ok(c2) && c2.policy_json == .Some(pol)
 }

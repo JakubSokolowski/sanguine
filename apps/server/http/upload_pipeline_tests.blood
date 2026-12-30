@@ -13,8 +13,8 @@ priv fn pattern_bytes(len: u64) -> Vec<u8> {
     out
 }
 
-priv fn upload_body(chunk_size: u64, header_space: u64, http_chunked: bool, content_length: u64) -> UploadBody {
-    UploadBody.new(
+priv fn upload_body(chunk_size: u64, header_space: u64, http_chunked: bool, content_length: u64) -> ReadingUploadBody {
+    ReadingUploadBody.new(
         UploadBodyOptions {
             chunk_size,
             max_object_bytes: 1_073_741_824u64,
@@ -53,18 +53,29 @@ priv fn http_chunked(data: [u8], piece: u64) -> std.bytes.Bytes {
 // Reads the body out of `prefix` alone. Returns the payload and what follows the body.
 priv fn read_body_from_prefix(
     fd: std.os.Fd,
-    mut body: UploadBody,
+    move body: ReadingUploadBody,
     prefix: [u8],
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
 ) -> (Vec<u8>, Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let payload: Vec<u8> = []
     let poller: Option<std.sys.Poller> = .None
     defer { close_opt_poller(mut poller) }
+    let cur: ReadingUploadBody = move body
     loop {
-        match body.next_chunk(fd, mut poller, prefix, shutdown, std.u64.MAX) {
-            .Ok(.Chunk(buf)) => payload.push_bytes(buf.view_of()),
-            .Ok(.End) => return (move payload, std.bytes.Bytes.into_vec(body.leftover(prefix))),
-            _ => return ([], []),
+        match cur.step(fd, mut poller, prefix, shutdown, std.u64.MAX) {
+            .Chunk { bytes, body: next } => {
+                payload.push_bytes(bytes.view_of())
+                cur = move next
+            },
+            .Drained(d) => {
+                let (_, lo) = d.finish()
+                return (move payload, std.bytes.Bytes.into_vec(move lo))
+            },
+            .Waiting(next) => {
+                next.discard()
+                return ([], [])
+            },
+            .Failed(_) => return ([], []),
         }
     }
 }
@@ -77,8 +88,8 @@ priv fn check_leftovers(fd: std.os.Fd, shutdown: std.sync.Shared<std.sync.Atomic
         for piece in [777u64, 65_536u64] {
             let wire: std.bytes.Bytes = http_chunked(data.view_of(), piece)
             wire.push_str(next)
-            let body: UploadBody = upload_body(100_000u64, 0u64, true, 0u64)
-            let (payload, after) = read_body_from_prefix(fd, mut body, wire.view_of(), shutdown)
+            let body: ReadingUploadBody = upload_body(100_000u64, 0u64, true, 0u64)
+            let (payload, after) = read_body_from_prefix(fd, move body, wire.view_of(), shutdown)
             assert payload == data
             assert after == std.bytes.of_str(next)
         }
@@ -86,8 +97,8 @@ priv fn check_leftovers(fd: std.os.Fd, shutdown: std.sync.Shared<std.sync.Atomic
         let plain: std.bytes.Bytes = std.bytes.Bytes.new()
         plain.push_bytes(data.view_of())
         plain.push_str(next)
-        let body: UploadBody = upload_body(100_000u64, 0u64, false, len)
-        let (payload, after) = read_body_from_prefix(fd, mut body, plain.view_of(), shutdown)
+        let body: ReadingUploadBody = upload_body(100_000u64, 0u64, false, len)
+        let (payload, after) = read_body_from_prefix(fd, move body, plain.view_of(), shutdown)
         assert payload == data
         assert after == std.bytes.of_str(next)
     }
@@ -110,14 +121,17 @@ priv fn check_inline_forks(h: RaftHandle, fd: std.os.Fd, stopping: bool) needs {
     let chunk: u64 = 65_536u64
     let data: Vec<u8> = pattern_bytes(chunk * 9u64 + 17u64)
     let space: u64 = upload_chunk_header_space(h, meta, chunk)
-    let body: UploadBody = upload_body(chunk, space, false, data.len())
+    let body: ReadingUploadBody = upload_body(chunk, space, false, data.len())
     let progress: UploadProgress = UploadProgress.new(0u64)
     let poller: Option<std.sys.Poller> = .None
-    provide { std.tasks.Tasks.Deterministic } {
-        store_upload_chunks(h, meta, fd, mut poller, mut body, space, data.view_of(), mut progress)
+    let drained_opt: Option<DrainedUploadBody> = provide { std.tasks.Tasks.Deterministic } {
+        store_upload_chunks(h, meta, fd, mut poller, move body, space, data.view_of(), mut progress)
+    }
+    if move drained_opt is .Some(d) {
+        d.discard()
     }
     close_opt_poller(mut poller)
-    let has_token: bool = progress.leases.token().is_some()
+    let has_token: bool = progress.leases.granted_gc_fence().is_some()
     let UploadProgress { assembly, leases } = move progress
     leases.release(h.pins, std.sys.Clock.now())
     assert budget_used(h.upload_budget.uploads) == 0u64
@@ -129,8 +143,9 @@ priv fn check_inline_forks(h: RaftHandle, fd: std.os.Fd, stopping: bool) needs {
             for i in 0u64..chunks.len() {
                 let at: u64 = i * chunk
                 let want: [u8] = data.view_of()[at..std.num.min<u64>(at + chunk, data.len())]
-                assert chunks[i].digest == sanguine.checksum.sha256_hex(want)
-                assert (try pack_has_blob(h.pack, meta.blobs_dir, chunks[i].digest)).ok() == .Some(true)
+                let .Blob { digest: c_digest, .. } = chunks[i] else { assert false; return }
+                assert c_digest == sanguine.checksum.sha256_hex(want)
+                assert (try pack_has_blob(h.pack, meta.blobs_dir, c_digest)).ok() == .Some(true)
             }
         },
         .Err(err) => {
@@ -164,19 +179,111 @@ priv fn check_uploads_with_inline_forks(h: RaftHandle) needs { std.sys.Fs, std.s
 priv fn check_leases_after_a_shard_move(h: RaftHandle) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let meta: StaticNodeInfo = std.sync.Shared.with<StaticNodeInfo, StaticNodeInfo>(h.static_meta, { m => m.clone() })
     let digest: str = sanguine.checksum.sha256_hex(b"on a peer that does not answer")
-    let leases: WriteLeases = WriteLeases.new(0u64)
+    let other_digest: str = sanguine.checksum.sha256_hex(b"different blob digest")
+    let unleased_cmd: sanguine.s3.Command = .PutObjectRef {
+        bucket: "bkt",
+        key: "unleased",
+        digest: digest.clone(),
+        size: 1u64,
+        etag: "\"etag\"",
+        content_type: "application/octet-stream",
+        last_modified_s: 0u64,
+    }
+    // OB4: `secure` MUST refuse an unleased `PutObjectRef` (no pins, no fence).
+    let unleased_err: Option<sanguine.protocol.Error> =
+        match move sanguine.server.lease.secure(sanguine.server.lease.WriteLeases.new(0u64), move unleased_cmd, h, meta, 0u64) {
+            .Err(refused) => {
+                let (e, back, _) = refused.into_parts()
+                back.release(h.pins, std.sys.Clock.now())
+                .Some(e)
+            },
+            .Ok(sw) => {
+                let (back, _) = sw.abort()
+                back.release(h.pins, std.sys.Clock.now())
+                .None
+            },
+        }
+    assert unleased_err == .Some(.ServiceUnavailable)
+
+    // OB4: `secure` MUST refuse a `PutObjectRef` whose digest is not covered by `l.pins`.
+    let wrong_leases: sanguine.server.lease.WriteLeases = sanguine.server.lease.WriteLeases.new(0u64)
+    assert wrong_leases.pin_local(h.pins, [other_digest], std.sys.Clock.now())
+    let uncovered_cmd: sanguine.s3.Command = .PutObjectRef {
+        bucket: "bkt",
+        key: "uncovered",
+        digest: digest.clone(),
+        size: 1u64,
+        etag: "\"etag\"",
+        content_type: "application/octet-stream",
+        last_modified_s: 0u64,
+    }
+    let uncovered_err: Option<sanguine.protocol.Error> =
+        match move sanguine.server.lease.secure(move wrong_leases, move uncovered_cmd, h, meta, 0u64) {
+            .Err(refused) => {
+                let (e, back, _) = refused.into_parts()
+                back.release(h.pins, std.sys.Clock.now())
+                .Some(e)
+            },
+            .Ok(sw) => {
+                let (back, _) = sw.abort()
+                back.release(h.pins, std.sys.Clock.now())
+                .None
+            },
+        }
+    assert uncovered_err == .Some(.ServiceUnavailable)
+
+    let leases: sanguine.server.lease.WriteLeases = sanguine.server.lease.WriteLeases.new(0u64)
     assert leases.pin_local(h.pins, [digest.clone()], std.sys.Clock.now())
     let fence: u64 = h.pins.current_fence(0u64) ?? 0u64
-    leases.add_placement(ChunkPlacement {
-        remote: [RemoteAck { peer_id: 4_711u64, digest, fence, since_ns: std.sys.Clock.now() }],
-    })
+    let .Some(proof) = PlacementProof.replicated(
+        [],
+        [RemoteAck.new(4_711u64, digest.clone(), fence, std.sys.Clock.now())],
+        1u64,
+    ) else {
+        leases.release(h.pins, std.sys.Clock.now())
+        assert false
+        return
+    }
+    leases.add_placement(move proof)
+    let command: sanguine.s3.Command = .PutObjectRef {
+        bucket: "bkt",
+        key: "obj",
+        digest,
+        size: 1u64,
+        etag: "\"etag\"",
+        content_type: "application/octet-stream",
+        last_modified_s: 0u64,
+    }
     // The lease is recent and for the right group, so the peer need not be asked.
-    assert leases.secure(h, meta, 0u64).is_ok()
+    let (leases, command): (sanguine.server.lease.WriteLeases, sanguine.s3.Command) =
+        match move sanguine.server.lease.secure(move leases, move command, h, meta, 0u64) {
+            .Ok(sw) => sw.abort(),
+            .Err(refused) => {
+                let (_, back, _) = refused.into_parts()
+                back.release(h.pins, std.sys.Clock.now())
+                assert false
+                return
+            },
+        }
+    assert leases.granted_gc_fence() == .Some(fence)
+    assert command.granted_gc_fence() == .None
     // Another group starts at fence 0, where every token still holds. Without a new grant from the peer
     // that must not be enough.
     h.pins.publish_fence(4_712u64, 0u64)
-    assert leases.secure(h, meta, 4_712u64) is .Err(.ServiceUnavailable)
-    leases.release(h.pins, std.sys.Clock.now())
+    let err2: Option<sanguine.protocol.Error> =
+        match move sanguine.server.lease.secure(move leases, move command, h, meta, 4_712u64) {
+            .Err(refused) => {
+                let (e, back, _) = refused.into_parts()
+                back.release(h.pins, std.sys.Clock.now())
+                .Some(e)
+            },
+            .Ok(sw) => {
+                let (back, _) = sw.abort()
+                back.release(h.pins, std.sys.Clock.now())
+                .None
+            },
+        }
+    assert err2 == .Some(.ServiceUnavailable)
 }
 
 // A holder grants what the writer knows when it lags behind, and its own value when the writer does.
@@ -297,39 +404,39 @@ priv fn test_put_with(pack: PackHandle, dir: str, data: Vec<u8>) -> Option<sangu
 }
 
 test "a leased blob outlives its pin and grace window until its group's fence has moved twice" {
-    let pins: PinStripes = PinStripes.new()
+    let pins: sanguine.server.pins.PinStripes = sanguine.server.pins.PinStripes.new()
     defer { pins.release() }
     let digest: str = sanguine.checksum.sha256_hex(b"leased")
     let grace_ns: u64 = 1_000u64
 
     // A group that does not run here grants nothing, so a writer cannot start.
-    let leases: WriteLeases = WriteLeases.new(5u64)
+    let leases: sanguine.server.lease.WriteLeases = sanguine.server.lease.WriteLeases.new(5u64)
     assert !leases.pin_local(pins, [digest.clone()], 10u64)
 
     pins.publish_fence(5u64, 7u64)
     pins.publish_fence(5u64, 3u64) // an older value never replaces a newer one
     assert pins.current_fence(5u64) == .Some(7u64)
     assert leases.pin_local(pins, [digest.clone()], 10u64)
-    assert leases.token() == .Some(7u64)
+    assert leases.granted_gc_fence() == .Some(7u64)
 
     let at: Map<u64, u64> = Map.new()
     at.insert(5u64, 100u64)
-    assert !try_begin_sweep_digest(pins, digest, 0u64, 1_000_000u64, grace_ns, at) // still pinned
+    assert !sanguine.server.pins.try_begin_sweep_digest(pins, digest, 0u64, 1_000_000u64, grace_ns, at) // still pinned
     leases.release(pins, 20u64)
     for (fence, may_sweep) in [(7u64, false), (8u64, false), (9u64, true)] {
         let fences: Map<u64, u64> = Map.new()
         fences.insert(5u64, fence)
-        assert try_begin_sweep_digest(pins, digest, 1_000u64, 1_000_000u64, grace_ns, fences) == may_sweep
-        if may_sweep { finish_sweep_digest(pins, digest) }
+        assert sanguine.server.pins.try_begin_sweep_digest(pins, digest, 1_000u64, 1_000_000u64, grace_ns, fences) == may_sweep
+        if may_sweep { sanguine.server.pins.finish_sweep_digest(pins, digest) }
         // The writer's command, carrying its token, is refused exactly when the blob may go.
         assert sanguine.s3.gc_lease_holds(7u64, fence) == !may_sweep
     }
     // A node that has not read the group's state proves nothing about it.
-    assert !try_begin_sweep_digest(pins, digest, 1_000u64, 1_000_000u64, grace_ns, Map.new())
+    assert !sanguine.server.pins.try_begin_sweep_digest(pins, digest, 1_000u64, 1_000_000u64, grace_ns, Map.new())
 
     // The record goes with the lease.
     assert pins.has_leases()
-    let _ = active_pins(pins, 1_000_000u64, 1_000_000u64, grace_ns, at)
+    let _ = sanguine.server.pins.active_pins(pins, 1_000_000u64, 1_000_000u64, grace_ns, at)
     assert !pins.has_leases()
 }
 

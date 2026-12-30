@@ -69,7 +69,7 @@ test "meta_kv O(page_size) ListObjectsV2 & ListObjectVersions equivalence and pr
         assert got_delim == want_delim
         assert got_delim.common_prefixes == ["dir-a/", "dir-b/"]
         assert got_delim.contents.len() == 3u64
-        assert got_delim.is_truncated
+        assert got_delim.page_end.is_truncated()
 
         let scanned_delim: u64 = std.sync.Shared.with_mutex<MemStore, u64>(kv_box, { mut st => st.scan_keys_read })
         // Strict O(page_size) bound: must read far fewer than 600 keys!
@@ -90,10 +90,9 @@ test "meta_kv O(page_size) ListObjectsV2 & ListObjectVersions equivalence and pr
             for c in g.contents {
                 collected.push(c.key.clone())
             }
-            if !g.is_truncated {
+            let .More(nt) = g.page_end else {
                 break
             }
-            let .Some(nt) = g.next_continuation_token else { assert false; return }
             tok = nt
         }
         assert collected.len() == 200u64
@@ -115,11 +114,11 @@ test "meta_kv O(page_size) ListObjectsV2 & ListObjectVersions equivalence and pr
             assert gv == wv
             total_vers += gv.versions.len()
             total_dms += gv.delete_markers.len()
-            if !gv.is_truncated {
+            let .More(cursor) = gv.page_end else {
                 break
             }
-            km = gv.next_key_marker
-            vm = gv.next_version_id_marker
+            km = cursor.key
+            vm = cursor.version_id ?? ""
         }
         assert total_vers == 11u64
         assert total_dms == 1u64
@@ -135,18 +134,18 @@ test "meta_kv SS3K chunked streaming snapshot roundtrip and corruption rejection
     defer std.sync.Shared.release_mutex<MemStore>(move dst_box)
 
     let state: sanguine.s3.State = sanguine.s3.State.new()
-    state.owned_range = .Some((0u64, 1000u64))
+    state.authority = .Catalog(sanguine.s3.OwnedRange { start_hash: 0u64, end_hash: 1000u64 })
     let src_eng: Engine = Engine.new()
-    src_eng.state.owned_range = .Some((0u64, 1000u64))
+    let _ = src_eng.set_authority(.Catalog(sanguine.s3.OwnedRange { start_hash: 0u64, end_hash: 1000u64 }))
     let cmds: Vec<sanguine.s3.Command> = [
         .CreateBucket { bucket: "snap-b", owner: "alice" },
         .PutBucketVersioning { bucket: "snap-b", status: .Enabled, expected_range: .Unpinned },
         .PutBucketCors { bucket: "snap-b", rules: [sanguine.protocol.CorsRule { id: "r1", allowed_origins: ["*"], allowed_methods: ["GET"] }], expected_range: .Unpinned },
-        .PutBucketLifecycle { bucket: "snap-b", rules: [sanguine.protocol.LifecycleRule { id: "lc1", status: .Enabled, filter: sanguine.protocol.LifecycleFilter { prefix: "tmp/" }, expiration: .Some(sanguine.protocol.LifecycleExpiration { days: .Some(7u64) }) }], expected_range: .Unpinned },
+        .PutBucketLifecycle { bucket: "snap-b", rules: [sanguine.protocol.LifecycleRule { id: "lc1", status: .Enabled, filter: sanguine.protocol.LifecycleFilter { prefix: "tmp/" }, expiration: .Some(.AfterDays(7u64)) }], expected_range: .Unpinned },
         .PutObjectChunked {
             bucket: "snap-b",
             key: "big.bin",
-            chunks: [sanguine.s3.ChunkRef { digest: sanguine.checksum.sha256_hex([1u8]), size: 4u64 }],
+            chunks: [.Blob { digest: sanguine.checksum.sha256_hex([1u8]), size: 4u64 }],
             size: 4u64,
             etag: "\"etag-big\"",
             content_type: "application/octet-stream",
@@ -165,7 +164,7 @@ test "meta_kv SS3K chunked streaming snapshot roundtrip and corruption rejection
             key: "mp.bin",
             upload_id: "up-1",
             part_number: 1u32,
-            chunks: [sanguine.s3.ChunkRef { digest: sanguine.checksum.sha256_hex([2u8]), size: 8u64 }],
+            chunks: [.Blob { digest: sanguine.checksum.sha256_hex([2u8]), size: 8u64 }],
             size: 8u64,
             etag: "\"p1\"",
             last_modified_s: 601u64,
@@ -176,20 +175,26 @@ test "meta_kv SS3K chunked streaming snapshot roundtrip and corruption rejection
     let chunks: Vec<Vec<u8>> = []
     let full_stream: std.bytes.Bytes = std.bytes.Bytes.new()
     provide { MemKv(src_box), KvAsRead } {
-        set_owned_range(.Some((0u64, 1000u64)))?
+        set_authority(sanguine.s3.ShardAuthority.from_range(0u64, 1000u64))?
         let idx: u64 = 1u64
         for c in cmds {
             assert state.apply(c.clone()).is_ok()
             assert src_eng.apply(c.clone(), idx)?.is_ok()
             idx += 1u64
         }
-        let cur: KvSnapshotCursor = KvSnapshotCursor.new()
+        let cur: ExportCursor = ExportCursor.new()
         loop {
-            let (ch, done) = export_snapshot_chunk(mut cur, 128u64)?
-            full_stream.push_bytes(ch.view_of())
-            chunks.push(move ch)
-            if done {
-                break
+            match export_snapshot_step(move cur, 128u64)? {
+                .More { bytes, cursor } => {
+                    full_stream.push_bytes(bytes.view_of())
+                    chunks.push(move bytes)
+                    cur = move cursor
+                },
+                .Last(bytes) => {
+                    full_stream.push_bytes(bytes.view_of())
+                    chunks.push(move bytes)
+                    break
+                },
             }
         }
     }
@@ -198,23 +203,52 @@ test "meta_kv SS3K chunked streaming snapshot roundtrip and corruption rejection
     // Feed chunks split at arbitrary 19-byte boundaries into dst_box!
     let full_bytes: Vec<u8> = std.bytes.Bytes.into_vec(move full_stream)
     provide { MemKv(dst_box), KvAsRead } {
-        let ap: KvSnapshotApplier = KvSnapshotApplier.new()
+        assert !full_bytes.is_empty()
+        let rebuild: DirtyRebuild = begin_dirty_rebuild(cmds.len(), 1u64)?
+        let ap: InstallingSnapshot = InstallingSnapshot.new(cmds.len(), 1u64)
         let off: u64 = 0u64
-        let finished: bool = false
-        while off < full_bytes.len() {
+        loop {
             let end: u64 = std.num.min<u64>(off + 19u64, full_bytes.len())
-            finished = apply_snapshot_chunk(mut ap, full_bytes.view_of()[off..end])?
-            off = end
+            let step_res: Result<InstallStep, Error> = try {
+                .Ok(ap.feed(full_bytes.view_of()[off..end])?)
+            } catch {
+                err => .Err(err),
+            }
+            match move step_res {
+                .Err(err) => {
+                    abort_dirty(move rebuild)
+                    fail err
+                },
+                .Ok(.More(next_ap)) => {
+                    if end >= full_bytes.len() {
+                        next_ap.abort()
+                        abort_dirty(move rebuild)
+                        assert false
+                        return
+                    }
+                    ap = move next_ap
+                    off = end
+                },
+                .Ok(.Validated(validated)) => {
+                    assert end == full_bytes.len()
+                    let dirty_before: bool = is_dirty() catch {
+                        err => {
+                            abort_dirty(move rebuild)
+                            validated.into_complete_write().discard()
+                            fail err
+                        },
+                    }
+                    assert dirty_before
+                    finish_rebuild(move rebuild, validated.into_complete_write())?
+                    break
+                },
+            }
         }
-        assert finished
-        assert is_dirty()?
-        let validated: ValidatedSnapshotInstall = ap.take_validated()?
-        validated.publish(.None)?
         assert !is_dirty()?
         let loaded: Engine = Engine.load_catalog_from_kv()?
-        assert loaded.state.check_invariants()
-        assert loaded.state.owned_range == state.owned_range
-        assert loaded.state.list_buckets() == state.list_buckets()
+        assert loaded.with_ready({ re => re.state.check_invariants() }) == .Some(true)
+        assert loaded.authority() == .Some(state.authority)
+        assert loaded.with_ready({ re => re.state.list_buckets() }) == .Some(state.list_buckets())
         assert loaded.get_object("snap-b", "big.bin")? == state.get_object("snap-b", "big.bin")
         assert loaded.list_multipart_uploads("snap-b", sanguine.protocol.ListMultipartUploadsOptions {})? == state.list_multipart_uploads("snap-b", sanguine.protocol.ListMultipartUploadsOptions {})
     }
@@ -272,7 +306,7 @@ test "sanguine.meta.Engine differential equivalence vs State across all S3 comma
         // Duplicate If-None-Match:* must fail identically on both!
         sanguine.s3.put_ref_command("bucket-1", "k02", [9u8], "text/plain", 102u64, sanguine.protocol.WritePreconditions { if_none_match: .Some("*") }),
         .PutObjectRef { bucket: "bucket-1", key: "k03", digest: sanguine.checksum.sha256_hex([10u8]), size: 4096u64, etag: "\"e3\"", content_type: "application/octet-stream", last_modified_s: 103u64 },
-        .PutObjectChunked { bucket: "bucket-1", key: "k04", chunks: [sanguine.s3.ChunkRef { digest: sanguine.checksum.sha256_hex([11u8]), size: 8192u64 }], size: 8192u64, etag: "\"e4\"", content_type: "application/octet-stream", last_modified_s: 104u64 },
+        .PutObjectChunked { bucket: "bucket-1", key: "k04", chunks: [.Blob { digest: sanguine.checksum.sha256_hex([11u8]), size: 8192u64 }], size: 8192u64, etag: "\"e4\"", content_type: "application/octet-stream", last_modified_s: 104u64 },
         sanguine.s3.put_ref_command("bucket-1", "k05", [5u8], "text/plain", 105u64),
         sanguine.s3.put_ref_command("bucket-1", "k06", [6u8], "text/plain", 106u64),
         sanguine.s3.put_ref_command("bucket-2", "v1", [20u8], "text/plain", 107u64),
@@ -322,7 +356,7 @@ test "sanguine.meta.Engine differential equivalence vs State across all S3 comma
                 id: "exp-k0",
                 status: .Enabled,
                 filter: sanguine.protocol.LifecycleFilter { prefix: "k0" },
-                expiration: .Some(sanguine.protocol.LifecycleExpiration { days: .Some(1u64) }),
+                expiration: .Some(.AfterDays(1u64)),
             }],
             expected_range: .Unpinned,
         },
@@ -350,11 +384,11 @@ test "sanguine.meta.Engine differential equivalence vs State across all S3 comma
 
         // Verify persisted applied_index
         assert get_applied_index()? == aidx - 1u64
-        assert eng.cache_evictions > 0u64
+        assert eng.cache_evictions() > 0u64
 
         // Compare reads, listings, and maintenance scan against ref_s3!
-        assert eng.state.list_buckets() == ["bucket-1", "bucket-2"]
-        assert eng.state.list_buckets() == ref_s3.list_buckets()
+        assert eng.with_ready({ re => re.state.list_buckets() }) == .Some(["bucket-1", "bucket-2"])
+        assert eng.with_ready({ re => re.state.list_buckets() }) == .Some(ref_s3.list_buckets())
         assert eng.is_bucket_empty("bucket-1")? == ref_s3.is_bucket_empty("bucket-1")
         assert eng.is_bucket_empty("bucket-2")? == ref_s3.is_bucket_empty("bucket-2")
         assert eng.get_object("bucket-1", "k01")? == ref_s3.get_object("bucket-1", "k01")
@@ -379,9 +413,9 @@ test "sanguine.meta.Engine differential equivalence vs State across all S3 comma
         let reloaded_eng: Engine = Engine.load_catalog_from_kv(4u64, 2u64)?
         assert reloaded_eng.total_resident_versions_keys() == 0u64
         assert reloaded_eng.total_resident_uploads_keys() == 0u64
-        assert reloaded_eng.state.applied_index == ref_s3.applied_index
-        assert reloaded_eng.state.list_buckets() == ref_s3.list_buckets()
-        assert reloaded_eng.state.list_credentials() == ref_s3.list_credentials()
+        assert reloaded_eng.applied_index() == .Some(ref_s3.applied_index)
+        assert reloaded_eng.with_ready({ re => re.state.list_buckets() }) == .Some(ref_s3.list_buckets())
+        assert reloaded_eng.with_ready({ re => re.state.list_credentials() }) == .Some(ref_s3.list_credentials())
         assert reloaded_eng.get_object("bucket-1", "mp/b")? == ref_s3.get_object("bucket-1", "mp/b")
 
         // Verify streaming SplitShard partitions all keys cleanly across left & right halves!
@@ -390,8 +424,8 @@ test "sanguine.meta.Engine differential equivalence vs State across all S3 comma
         let got_left_eng: Engine = Engine.load_catalog_from_kv(4u64, 2u64)?
         let .Some(got_right_mem) = MemEngine.from_snapshot(right_ss3k.view_of()) else { assert false; return }
 
-        assert got_left_eng.state.owned_range == .Some((0u64, split_hash))
-        assert got_right_mem.eng.state.owned_range == .Some((split_hash + 1u64, std.u64.MAX))
+        assert got_left_eng.authority() == .Some(.Catalog(sanguine.s3.OwnedRange { start_hash: 0u64, end_hash: split_hash }))
+        assert got_right_mem.eng.authority() == .Some(.Data(sanguine.s3.OwnedRange { start_hash: split_hash + 1u64, end_hash: std.u64.MAX }))
         let want_left: sanguine.s3.State = ref_s3.clone()
         want_left.retain_hash_range(0u64, split_hash)
         let want_right: sanguine.s3.State = ref_s3.clone()
@@ -435,20 +469,22 @@ test "sanguine.meta.Engine enforces strict O(cache) resident RAM cap across 2500
         // Strict memory bound: only 64 of 2500 keys resident in RAM!
         assert eng.cached_object_count() == max_cache
         assert eng.total_resident_versions_keys() == max_cache
-        assert eng.cache_evictions == 2500u64 - max_cache
+        assert eng.cache_evictions() == 2500u64 - max_cache
 
         // Cold read of evicted key obj-000000 succeeds via MetaKv hydration & stays <= max_cache!
         let .Ok(first) = eng.get_object("huge", "obj-000000")? else { assert false; return }
-        assert first.etag == "\"e0\""
+        let .Live(first_live) = first.content else { assert false; return }
+        assert first_live.etag == "\"e0\""
         assert eng.total_resident_versions_keys() == max_cache
 
         // Repeated hot read of obj-000000 is an in-RAM cache hit (0 MetaKv.get calls)!
-        let hits_before: u64 = eng.cache_hits
+        let hits_before: u64 = eng.with_ready({ re => re.cache_hits }) ?? 0u64
         let kv_gets_before: u64 = std.sync.Shared.with_mutex<MemStore, u64>(kv_box, { mut st => st.get_calls })
         let .Ok(first_again) = eng.get_object("huge", "obj-000000")? else { assert false; return }
         let kv_gets_after: u64 = std.sync.Shared.with_mutex<MemStore, u64>(kv_box, { mut st => st.get_calls })
-        assert first_again.etag == "\"e0\""
-        assert eng.cache_hits == hits_before + 1u64
+        let .Live(first_again_live) = first_again.content else { assert false; return }
+        assert first_again_live.etag == "\"e0\""
+        assert (eng.with_ready({ re => re.cache_hits }) ?? 0u64) == hits_before + 1u64
         assert kv_gets_after == kv_gets_before
 
         // Listing all 2500 keys paginates cleanly directly from MetaKv without polluting LRU!
@@ -460,10 +496,9 @@ test "sanguine.meta.Engine enforces strict O(cache) resident RAM cap across 2500
                 continuation_token: tok.clone(),
             })? else { assert false; return }
             listed += page.contents.len()
-            if !page.is_truncated {
+            let .More(nt) = page.page_end else {
                 break
             }
-            let .Some(nt) = page.next_continuation_token else { assert false; return }
             tok = nt
         }
         assert listed == 2500u64
@@ -577,7 +612,7 @@ test "sanguine.meta.Engine randomized 40-trial differential DST vs State (includ
                 if step == 17u64 {
                     eng = Engine.load_catalog_from_kv(cap, 1u64)?
                     assert eng.total_resident_versions_keys() == 0u64
-                    assert eng.state.applied_index == ref_s3.applied_index
+                    assert eng.applied_index() == .Some(ref_s3.applied_index)
                 }
             }
 
@@ -658,12 +693,12 @@ test "sanguine.meta.Engine.apply_batch coalesced commit matches State across CAS
         }
         let got_results: Vec<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>> = eng.apply_batch(move indexed_batch)?
         assert got_results == want_results
-        assert eng.state.applied_index == 10u64
+        assert eng.applied_index() == .Some(10u64)
         assert eng.total_resident_versions_keys() <= 2u64
 
         // Cold restart from MetaKv MUST match State identically!
         let cold: Engine = Engine.load_catalog_from_kv(2u64, 2u64)?
-        assert cold.state.applied_index == 10u64
+        assert cold.applied_index() == .Some(10u64)
         assert cold.list_objects("b-batch", sanguine.protocol.ListObjectsV2Options {})? == ref_s3.list_objects("b-batch", sanguine.protocol.ListObjectsV2Options {})
         for k in ["k1", "k2", "k3", "k4"] {
             assert cold.get_object_version("b-batch", k, .None)? == ref_s3.get_object_version("b-batch", k, .None)
@@ -679,8 +714,8 @@ test "sanguine.meta.Engine.apply_batch coalesced commit matches State across CAS
             _ => ?,
         }
         assert bad_cmd_rejected
-        assert !cold.poisoned
-        assert cold.state.applied_index == 10u64
+        assert !cold.is_poisoned()
+        assert cold.applied_index() == .Some(10u64)
 
         let bad_idx_rejected: bool = try {
             let _ = cold.apply_batch([(10u64, sanguine.s3.put_ref_command("b-batch", "k9", [1u8], "text/plain", 30u64))])?
@@ -690,7 +725,7 @@ test "sanguine.meta.Engine.apply_batch coalesced commit matches State across CAS
             _ => ?,
         }
         assert bad_idx_rejected
-        assert !cold.poisoned
+        assert !cold.is_poisoned()
 
         // Notification outbox trim within one apply_batch must not resurrect trimmed events on restart.
         let rules: Vec<sanguine.protocol.NotificationRule> = []
@@ -714,87 +749,123 @@ test "sanguine.meta.Engine.apply_batch coalesced commit matches State across CAS
             notif_batch.push((12u64 + pi, move c))
         }
         let _ = cold.apply_batch(move notif_batch)?
-        assert cold.state.event_outbox.len() == ref_s3.event_outbox.len()
-        assert cold.state.event_outbox.len() <= 4096u64
+        assert cold.with_ready({ re => re.state.event_outbox.len() }) == .Some(ref_s3.event_outbox.len())
+        assert (cold.with_ready({ re => re.state.event_outbox.len() }) ?? std.u64.MAX) <= 4096u64
 
         let reloaded_ob: Engine = Engine.load_catalog_from_kv(2u64, 2u64)?
-        assert reloaded_ob.state.event_outbox.len() == ref_s3.event_outbox.len()
-        assert reloaded_ob.state.event_outbox[0u64].seq == ref_s3.event_outbox[0u64].seq
+        assert reloaded_ob.with_ready({ re => re.state.event_outbox.len() }) == .Some(ref_s3.event_outbox.len())
+        assert reloaded_ob.with_ready({ re => re.state.event_outbox[0u64].seq }) == .Some(ref_s3.event_outbox[0u64].seq)
     }
 }
 
 priv fn listing_sample_entry(i: u64) -> sanguine.s3.ObjectEntry {
     let digest: str = sanguine.checksum.sha256_hex(std.bytes.of_str("d$i").view_of())
-    let ec: sanguine.erasure.EcManifest = sanguine.erasure.EcManifest {
-        data_shards: 2u8,
-        parity_shards: 1u8,
-        shard_size: 7u64,
-        original_size: 13u64,
-        shard_digests: [digest.clone(), digest.clone(), digest.clone()],
+    let .Ok(ec_layout) = sanguine.erasure.Layout.new(2u8, 1u8) else {
+        assert false
+        return sanguine.s3.ObjectEntry { key: "", content: .DeleteMarker }
     }
-    let chunks: Vec<sanguine.s3.ChunkRef> = [
-        sanguine.s3.ChunkRef { digest: digest.clone(), size: 5u64, ec: .None },
-        sanguine.s3.ChunkRef { digest: "", size: 6u64, ec: .Some(ec.clone()) },
+    let .Ok(ec) = sanguine.erasure.EcManifest.new(
+        ec_layout,
+        7u64,
+        13u64,
+        [digest.clone(), digest.clone(), digest.clone()],
+    ) else {
+        assert false
+        return sanguine.s3.ObjectEntry { key: "", content: .DeleteMarker }
+    }
+    let chunks: Vec<sanguine.s3.ChunkStorage> = [
+        .Blob { digest: digest.clone(), size: 5u64 },
+        .Ec(ec.clone()),
     ]
-    let storage: sanguine.s3.ObjectStorage = match i % 5u64 {
+    let vid: sanguine.s3.VersionId = .Assigned("v$i")
+    if i % 5u64 == 4u64 {
+        return sanguine.s3.ObjectEntry {
+            key: "dir/key-$i <&>",
+            version_id: vid,
+            last_modified_s: 1_700_000_000u64 + i,
+            content: .DeleteMarker,
+        }
+    }
+    let storage: sanguine.s3.LiveStorage = match i % 5u64 {
         0u64 => .Blob(digest.clone()),
         1u64 => .Ec(ec.clone()),
         2u64 => .Chunked(chunks.clone()),
-        3u64 => .Multipart([
+        _ => .Multipart([
             sanguine.s3.ObjectPartRef {
                 part_number: 1u32,
-                digest: digest.clone(),
-                size: 9u64,
+                storage: .Chunked(move chunks),
                 etag: "\"p1\"",
-                ec: .Some(ec),
-                chunks: move chunks,
-                checksums: sanguine.checksum.ObjectChecksums.from_single(.Crc32c, "AAAAAA=="),
+                checksums: sanguine.checksum.ObjectChecksum.from_single(.Crc32c, "AAAAAA=="),
             },
         ]),
-        _ => .DeleteMarker,
     }
     sanguine.s3.ObjectEntry {
         key: "dir/key-$i <&>",
-        version_id: "v$i",
-        storage: move storage,
-        size: 1_000u64 + i,
-        etag: "\"etag-$i\"",
-        content_type: "text/plain",
+        version_id: vid,
         last_modified_s: 1_700_000_000u64 + i,
-        noncurrent_since_s: i,
-        tags: [sanguine.protocol.ObjectTag { key: "team", value: "t$i" }],
-        metadata: sanguine.protocol.ObjectMetadata {
-            cache_control: if i % 2u64 == 0u64 { .Some("no-cache") } else { .None },
-            user_metadata: [("x-amz-meta-a", "b$i"), ("x-amz-meta-c", "")],
-        },
-        checksums: sanguine.checksum.ObjectChecksums.from_single(.Crc32, "BBBBBB=="),
-        acl: .PublicRead,
-        legal_hold: if i % 3u64 == 0u64 { .Some(.On) } else { .None },
+        content: .Live(sanguine.s3.LiveObject {
+            storage: move storage,
+            size: 1_000u64 + i,
+            etag: "\"etag-$i\"",
+            content_type: "text/plain",
+            tags: [sanguine.protocol.ObjectTag { key: "team", value: "t$i" }],
+            metadata: sanguine.protocol.ObjectMetadata {
+                cache_control: if i % 2u64 == 0u64 { .Some("no-cache") } else { .None },
+                user_metadata: [("x-amz-meta-a", "b$i"), ("x-amz-meta-c", "")],
+            },
+            checksums: sanguine.checksum.ObjectChecksum.from_single(.Crc32, "BBBBBB=="),
+            acl: .PublicRead,
+            legal_hold: if i % 3u64 == 0u64 { .Some(.On) } else { .None },
+        }),
     }
 }
 
 priv fn listed_version_of(e: sanguine.s3.ObjectEntry) -> ListVersionEntry {
+    let (is_delete_marker, size, etag): (bool, u64, str) = match e.content {
+        .DeleteMarker => (true, 0u64, ""),
+        .Live(live) => (false, live.size, live.etag.clone()),
+    }
     ListVersionEntry {
-        version_id: e.version_id.clone(),
-        is_delete_marker: e.is_delete_marker(),
-        size: e.effective_size(),
-        etag: e.etag.clone(),
+        version_id: e.version_id.wire_str(),
+        is_delete_marker,
+        size,
+        etag,
         last_modified_s: e.last_modified_s,
     }
+}
+
+priv fn build_listing_stack(first: u64, depth: u64, key: str) -> sanguine.s3.VersionStack {
+    let entries: Vec<sanguine.s3.ObjectEntry> = []
+    for d in 0u64..depth {
+        let e: sanguine.s3.ObjectEntry = listing_sample_entry(first + d)
+        e.key = key.clone()
+        entries.push(move e)
+    }
+    let last_idx: u64 = depth - 1u64
+    let current: Option<sanguine.s3.ObjectEntry> = .None
+    let older: Vec<sanguine.s3.OlderVersion> = []
+    let pos: u64 = 0u64
+    for e in move entries {
+        if pos == last_idx {
+            current = .Some(move e)
+        } else {
+            older.push(sanguine.s3.OlderVersion { entry: move e, noncurrent_since_s: pos + 1u64 })
+        }
+        pos += 1u64
+    }
+    let .Some(cur) = move current else {
+        return sanguine.s3.VersionStack.singleton(sanguine.s3.ObjectEntry { key: key.clone(), content: .DeleteMarker })
+    }
+    sanguine.s3.VersionStack.from_parts(move cur, move older)
 }
 
 test "listing projection reports exactly what a full decode would, for every storage layout" {
     for first in 0u64..6u64 {
         for depth in 1u64..5u64 {
-            let stack: Vec<sanguine.s3.ObjectEntry> = []
-            for d in 0u64..depth {
-                let e: sanguine.s3.ObjectEntry = listing_sample_entry(first + d)
-                e.key = "key-ü"
-                stack.push(move e)
-            }
+            let stack: sanguine.s3.VersionStack = build_listing_stack(first, depth, "key-ü")
             let raw: Vec<u8> = encode_object_stack(stack, false)
-            let at: Vec<u8> = kv_key_object("bkt", stack[0u64].key)
-            let top: sanguine.s3.ObjectEntry = stack[depth - 1u64].clone()
+            let at: Vec<u8> = kv_key_object("bkt", stack.current().key)
+            let top: sanguine.s3.ObjectEntry = stack.current().to_owned()
 
             let latest_only: ListRow = project_list_row(at.view_of(), raw.view_of(), false)?
             assert latest_only.key == top.key
@@ -804,8 +875,9 @@ test "listing projection reports exactly what a full decode would, for every sto
             let all: ListRow = project_list_row(at.view_of(), raw.view_of(), true)?
             assert all.latest == latest_only.latest
             assert all.older.len() == depth - 1u64
+            let older: [sanguine.s3.OlderVersion] = stack.older_view()
             for i in 0u64..all.older.len() {
-                assert all.older[i] == listed_version_of(stack[depth - 2u64 - i])
+                assert all.older[i] == listed_version_of(older[depth - 2u64 - i].entry)
             }
 
             // Any truncation fails closed, as the full decoder does.
@@ -828,7 +900,9 @@ test "a cross-shard ListV2 reply round-trips compactly and rejects legacy full o
     let listed: Vec<sanguine.protocol.ListV2Entry> = []
     for i in 0u64..5u64 {
         let e: sanguine.s3.ObjectEntry = listing_sample_entry(i)
-        listed.push(sanguine.protocol.ListV2Entry.of(e))
+        if sanguine.protocol.ListV2Entry.of(e) is .Some(v) {
+            listed.push(v)
+        }
         entries.push(move e)
     }
     let page: sanguine.protocol.ListObjectsV2Result = sanguine.protocol.ListObjectsV2Result {
@@ -836,10 +910,9 @@ test "a cross-shard ListV2 reply round-trips compactly and rejects legacy full o
         prefix: "",
         delimiter: "",
         max_keys: 5u64,
-        key_count: 5u64,
-        is_truncated: false,
+        key_count: listed.len(),
         continuation_token: "",
-        next_continuation_token: .None,
+        page_end: .Complete,
         contents: move listed,
         common_prefixes: ["p/"],
     }
@@ -853,9 +926,8 @@ test "a cross-shard ListV2 reply round-trips compactly and rejects legacy full o
     for f in ["b", "", ""] { sanguine.codec.push_str(mut legacy, f) }
     legacy.push_u64_le(5u64)
     legacy.push_u64_le(5u64)
-    legacy.push_byte(0u8)
     for f in ["", ""] { sanguine.codec.push_str(mut legacy, f) }
-    sanguine.codec.push_opt_str(mut legacy, .None)
+    legacy.push_byte(0u8)
     legacy.push_byte(0u8)
     legacy.push_byte(0u8)
     sanguine.codec.push_str(mut legacy, "")
@@ -892,14 +964,8 @@ priv fn both_decoders_accept(kv_key: [u8], raw: [u8]) -> Option<bool> {
     .Some(full)
 }
 
-priv fn corruption_stack(first: u64, depth: u64) -> Vec<sanguine.s3.ObjectEntry> {
-    let stack: Vec<sanguine.s3.ObjectEntry> = []
-    for d in 0u64..depth {
-        let e: sanguine.s3.ObjectEntry = listing_sample_entry(first + d)
-        e.key = "photos/a.jpg"
-        stack.push(move e)
-    }
-    stack
+priv fn corruption_stack(first: u64, depth: u64) -> sanguine.s3.VersionStack {
+    build_listing_stack(first, depth, "photos/a.jpg")
 }
 
 test "the listing projection refuses exactly the corrupt records the full decoder refuses" {
@@ -941,11 +1007,17 @@ test "named corruptions of an object record are refused by both decoders" {
         assert both_decoders_accept(wrong.view_of(), good.view_of()) == .Some(false)
     }
     // An older version that names another object, below a latest one that is fine.
-    let mixed: Vec<sanguine.s3.ObjectEntry> = corruption_stack(0u64, 2u64)
-    mixed[0u64].key = "photos/z.jpg"
+    let wrong_older: sanguine.s3.ObjectEntry = listing_sample_entry(0u64)
+    wrong_older.key = "photos/z.jpg"
+    let good_top: sanguine.s3.ObjectEntry = listing_sample_entry(1u64)
+    good_top.key = "photos/a.jpg"
+    let mixed: sanguine.s3.VersionStack = sanguine.s3.VersionStack.from_parts(
+        move good_top,
+        [sanguine.s3.OlderVersion { entry: move wrong_older, noncurrent_since_s: 1u64 }],
+    )
     assert both_decoders_accept(at.view_of(), encode_object_stack(mixed, false).view_of()) == .Some(false)
-    // No version at all.
-    assert both_decoders_accept(at.view_of(), encode_object_stack([], false).view_of()) == .Some(false)
+    // Empty bytes are refused (no empty stack can even be constructed!).
+    assert both_decoders_accept(at.view_of(), b"") == .Some(false)
 
     // Each damaged field by itself: find its bytes and break them.
     for (field, damage) in [("text/plain", 0xffu8), ("team", 0xc0u8), ("x-amz-meta-a", 0xfeu8), ("etag-1", 0x80u8)] {
@@ -967,13 +1039,16 @@ test "named corruptions of an object record are refused by both decoders" {
 // Every command that can reference a freshly written blob.
 priv fn fenced_commands() -> Vec<sanguine.s3.Command> {
     let digest: str = sanguine.checksum.sha256_hex(b"fenced")
-    let ec: sanguine.erasure.EcManifest = sanguine.erasure.EcManifest {
-        data_shards: 2u8, parity_shards: 1u8, shard_size: 4u64, original_size: 7u64,
-        shard_digests: [digest.clone(), digest.clone(), digest.clone()],
-    }
-    let chunks: Vec<sanguine.s3.ChunkRef> = [
-        sanguine.s3.ChunkRef { digest: digest.clone(), size: 5u64, ec: .None },
-        sanguine.s3.ChunkRef { digest: "", size: 7u64, ec: .Some(ec.clone()) },
+    let .Ok(ec_layout) = sanguine.erasure.Layout.new(2u8, 1u8) else { assert false; return [] }
+    let .Ok(ec) = sanguine.erasure.EcManifest.new(
+        ec_layout,
+        4u64,
+        7u64,
+        [digest.clone(), digest.clone(), digest.clone()],
+    ) else { assert false; return [] }
+    let chunks: Vec<sanguine.s3.ChunkStorage> = [
+        .Blob { digest: digest.clone(), size: 5u64 },
+        .Ec(ec.clone()),
     ]
     [
         .PutObjectRef { bucket: "fenced", key: "a", digest: digest.clone(), size: 5u64, etag: "e", content_type: "t", is_copy: true },
@@ -994,7 +1069,7 @@ test "every blob-referencing command keeps its token on the wire and is refused 
     assert base.apply(.CreateBucket { bucket: "fenced", owner: "o" }).is_ok()
     assert base.apply(.CreateMultipartUpload { bucket: "fenced", key: "m", upload_id: "u", content_type: "t" }).is_ok()
     for i in 0u64..7u64 {
-        assert base.apply(.AdvanceGcFence { expected: i }).is_ok()
+        assert base.apply(.AdvanceGcFence { op: .AdvanceIfEqual { expected: i } }).is_ok()
     }
     let base_snap: Vec<u8> = base.export_snapshot()
     let seen: u64 = 0u64
@@ -1010,7 +1085,7 @@ test "every blob-referencing command keeps its token on the wire and is refused 
             // Nothing but the token has changed.
             assert got.clone().with_granted_gc_fence(.None) == plain
             let .Some(s) = MemEngine.from_snapshot(base_snap.view_of()) else { assert false; return }
-            assert s.eng.state.gc_fence == 7u64
+            assert s.eng.gc_fence() == .Some(7u64)
             let before: u64 = s.referenced_blob_digests().len()
             let res: Result<sanguine.s3.ApplyResult, sanguine.protocol.Error> = s.apply(move got)
             if admitted {
@@ -1027,16 +1102,21 @@ test "every blob-referencing command keeps its token on the wire and is refused 
 
 test "the GC fence moves only from the expected value and its answer crosses the wire" {
     let s: sanguine.s3.State = sanguine.s3.State.new()
-    for (expected, after) in [(GC_READ, 0u64), (0u64, 1u64), (0u64, 1u64), (5u64, 1u64), (1u64, 2u64), (GC_READ, 2u64)] {
-        let command: sanguine.s3.Command = over_the_wire(.AdvanceGcFence { expected })?
-        assert command == .AdvanceGcFence { expected }
+    for (op, after) in [
+        (sanguine.s3.FenceOp.Read, 0u64),
+        (.AdvanceIfEqual { expected: 0u64 }, 1u64),
+        (.AdvanceIfEqual { expected: 0u64 }, 1u64),
+        (.AdvanceIfEqual { expected: 5u64 }, 1u64),
+        (.AdvanceIfEqual { expected: 1u64 }, 2u64),
+        (.Read, 2u64),
+    ] {
+        let command: sanguine.s3.Command = over_the_wire(.AdvanceGcFence { op })?
+        assert command == .AdvanceGcFence { op }
         assert s.apply(move command) == .Ok(.GcFence(after))
         let reply: Vec<u8> = sanguine.shard.encode_shard_command_reply(.GcFence(after))
         assert sanguine.shard.decode_shard_command_reply(reply.view_of())? == .GcFence(after)
     }
 }
-
-priv const GC_READ: u64 = sanguine.s3.GC_FENCE_READ
 
 test "the GC fence survives cold reload, snapshot install and a shard split" {
     let kv_box: std.sync.Shared<std.sync.Mutex<MemStore>> = std.sync.Shared.new_mutex<MemStore>(MemStore.new())
@@ -1045,12 +1125,12 @@ test "the GC fence survives cold reload, snapshot install and a shard split" {
         let eng: Engine = Engine.new()
         assert eng.apply(.CreateBucket { bucket: "fenced", owner: "o" }, 1u64)?.is_ok()
         for i in 0u64..3u64 {
-            assert eng.apply(.AdvanceGcFence { expected: i }, 2u64 + i)? == .Ok(.GcFence(i + 1u64))
+            assert eng.apply(.AdvanceGcFence { op: .AdvanceIfEqual { expected: i } }, 2u64 + i)? == .Ok(.GcFence(i + 1u64))
         }
         // In one batch with a command that the new value already refuses, and one it does not.
         let cmds: Vec<sanguine.s3.Command> = fenced_commands()
         let batch: Vec<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>> = eng.apply_batch([
-            (5u64, .AdvanceGcFence { expected: 3u64 }),
+            (5u64, .AdvanceGcFence { op: .AdvanceIfEqual { expected: 3u64 } }),
             (6u64, cmds[0u64].clone().with_granted_gc_fence(.Some(2u64))),
             (7u64, cmds[1u64].clone().with_granted_gc_fence(.Some(3u64))),
         ])?
@@ -1059,21 +1139,39 @@ test "the GC fence survives cold reload, snapshot install and a shard split" {
         assert batch[2u64].is_ok()
 
         let cold: Engine = Engine.load_catalog_from_kv()?
-        assert cold.state.gc_fence == 4u64
+        assert cold.gc_fence() == .Some(4u64)
         assert cold.maintenance_scan(0u64, 0u64, false)?.gc_fence == 4u64
         assert cold.apply(cmds[2u64].clone().with_granted_gc_fence(.Some(2u64)), 8u64)? == .Err(.ServiceUnavailable)
 
         // A split hands the value to both halves, a snapshot to whoever installs it.
         let child: Vec<u8> = cold.split_by_hash_range(0u64, std.u64.MAX / 2u64, std.u64.MAX, 9u64)?
-        assert cold.state.gc_fence == 4u64
+        assert cold.gc_fence() == .Some(4u64)
         for snap in [child, export_full_snapshot()?] {
             Kv.clear_all()?
-            assert Engine.load_catalog_from_kv()?.state.gc_fence == 0u64
-            let applier: KvSnapshotApplier = KvSnapshotApplier.new()
-            assert apply_snapshot_chunk(mut applier, snap.view_of())?
-            let validated: ValidatedSnapshotInstall = applier.take_validated()?
-            validated.publish(.None)?
-            assert Engine.load_catalog_from_kv()?.state.gc_fence == 4u64
+            let reloaded_empty: Engine = Engine.load_catalog_from_kv()?
+            assert reloaded_empty.gc_fence() == .Some(0u64)
+            let rebuild: DirtyRebuild = begin_dirty_rebuild(9u64, 1u64)?
+            let applier: InstallingSnapshot = InstallingSnapshot.new(9u64, 1u64)
+            let step_res: Result<InstallStep, Error> = try {
+                .Ok(applier.feed(snap.view_of())?)
+            } catch {
+                err => .Err(err),
+            }
+            match move step_res {
+                .Err(err) => {
+                    abort_dirty(move rebuild)
+                    fail err
+                },
+                .Ok(.More(rem)) => {
+                    rem.abort()
+                    abort_dirty(move rebuild)
+                    assert false
+                    return
+                },
+                .Ok(.Validated(validated)) => finish_rebuild(move rebuild, validated.into_complete_write())?,
+            }
+            let reloaded_after: Engine = Engine.load_catalog_from_kv()?
+            assert reloaded_after.gc_fence() == .Some(4u64)
         }
     }
 }
@@ -1089,7 +1187,7 @@ test "Wave3: KvRead read-only capability separation, meta_kv_set_owned_range, an
         assert !eng.is_poisoned()
         assert eng.apply(.CreateBucket { bucket: "ro-b", owner: "sanguine" }, 1u64)?.is_ok()
         assert eng.apply(sanguine.s3.put_ref_command("ro-b", "k1", "hello", "text/plain"), 2u64)?.is_ok()
-        set_owned_range(.Some((10u64, 99u64)))?
+        set_authority(sanguine.s3.ShardAuthority.from_range(10u64, 99u64))?
     }
 
     // Pure read-only phase provides ONLY `MemKvRead` (no `Kv` write capability in scope).
@@ -1097,7 +1195,7 @@ test "Wave3: KvRead read-only capability separation, meta_kv_set_owned_range, an
         assert !is_dirty()?
         assert get_applied_index()? == 2u64
         let e: Engine = Engine.load_catalog_from_kv(4u64, 4u64)?
-        assert e.state.owned_range == .Some((10u64, 99u64))
+        assert e.authority() == .Some(.Data(sanguine.s3.OwnedRange { start_hash: 10u64, end_hash: 99u64 }))
         assert e.is_bucket_empty("ro-b")? == .Ok(false)
         assert e.get_object("ro-b", "k1")?.is_ok()
         assert e.head_object("ro-b", "k1")?.is_ok()
@@ -1157,11 +1255,16 @@ test "strict KV decoders reject trailing bytes, altered stack counts, duplicate 
     assert (try project_list_row(obj_key.view_of(), trailing_obj.view_of(), false)) is .Err(.Corrupt)
     assert (try project_list_row(obj_key.view_of(), trailing_obj.view_of(), true)) is .Err(.Corrupt)
 
-    // 2. Decreasing encoded count from 2 -> 1 leaves unread trailing bytes and MUST fail `.Corrupt`.
-    let altered_count: Vec<u8> = obj_raw.clone()
-    altered_count[0u64] = 1u8
-    assert (try decode_object_stack(altered_count.view_of())) is .Err(.Corrupt)
-    assert (try project_list_row(obj_key.view_of(), altered_count.view_of(), false)) is .Err(.Corrupt)
+    // 2. Decreasing encoded older_count from 1 -> 0 leaves unread trailing bytes and MUST fail `.Corrupt`;
+    //    increasing it from 1 -> 2 runs past EOF and MUST also fail `.Corrupt`.
+    let altered_low: Vec<u8> = obj_raw.clone()
+    altered_low[0u64] = 0u8
+    assert (try decode_object_stack(altered_low.view_of())) is .Err(.Corrupt)
+    assert (try project_list_row(obj_key.view_of(), altered_low.view_of(), false)) is .Err(.Corrupt)
+    let altered_high: Vec<u8> = obj_raw.clone()
+    altered_high[0u64] = 2u8
+    assert (try decode_object_stack(altered_high.view_of())) is .Err(.Corrupt)
+    assert (try project_list_row(obj_key.view_of(), altered_high.view_of(), true)) is .Err(.Corrupt)
 
     // 3. Empty key suffix `o/strict-b\0` MUST fail `.Corrupt` in `project_list_row` (no empty wildcard!).
     let empty_suffix_key: Vec<u8> = kv_key_object("strict-b", "")
@@ -1225,13 +1328,202 @@ test "strict KV decoders reject trailing bytes, altered stack counts, duplicate 
     let bad_up: sanguine.s3.MultipartUpload = up_dec.clone()
     bad_up.parts.insert(3u32, sanguine.s3.UploadedPart {
         part_number: 3u32,
-        digest: "not-a-valid-sha256",
-        ec: .None,
-        chunks: [],
-        size: 16u64,
+        storage: .Blob { digest: "not-a-valid-sha256", size: 16u64 },
         etag: "\"e3\"",
         last_modified_s: 203u64,
     })
     mem_bad_part.store.put(up_key.view_of(), encode_multipart_upload(bad_up, false).view_of())
     assert !mem_bad_part.check_invariants()
+}
+
+test "EngineState hides state and caches once poisoned and preserves first RecoveryReason" {
+    let eng: Engine = Engine.new(8u64, 4u64)
+    assert !eng.is_poisoned()
+    assert eng.recovery_reason().is_none()
+    assert eng.applied_index() == .Some(0u64)
+    assert eng.gc_fence() == .Some(0u64)
+    assert eng.authority() == .Some(.Unsharded)
+    assert eng.set_applied_index(7u64)
+    assert eng.applied_index() == .Some(7u64)
+
+    eng.mark_poisoned(.Io("disk fail"))
+    eng.mark_poisoned(.Corrupt)
+    assert eng.is_poisoned()
+    assert eng.recovery_reason() == .Some(.Io("disk fail"))
+    assert eng.applied_index().is_none()
+    assert eng.gc_fence().is_none()
+    assert eng.authority().is_none()
+    assert eng.with_ready({ re => re.state.applied_index }).is_none()
+    assert eng.with_ready_mut({ mut re => re.state.applied_index = 99u64 }).is_none()
+    assert !eng.set_applied_index(99u64)
+    assert !eng.set_authority(.Catalog(sanguine.s3.OwnedRange { start_hash: 0u64, end_hash: 1u64 }))
+    assert !eng.set_bugs(sanguine.s3.StateBugs.none())
+}
+
+test "KeyLru typed LruSlot and LruEnds preserve LRU order across promote, remove, reuse, and remove_bucket" {
+    let lru: KeyLru = KeyLru.new(4u64)
+    assert lru.len() == 0u64
+    assert lru.pop_lru().is_none()
+
+    lru.insert_no_evict("b1", "k1")
+    lru.insert_no_evict("b1", "k2")
+    lru.insert_no_evict("b2", "k3")
+    assert lru.len() == 3u64
+    assert lru.touch("b1", "k1")
+    assert lru.remove("b1", "k2")
+    assert !lru.remove("b1", "missing")
+    assert lru.len() == 2u64
+
+    // Reuse freed slot and verify MRU/LRU order.
+    lru.insert_no_evict("b1", "k4")
+    assert lru.len() == 3u64
+    assert lru.pop_lru() == .Some(("b2", "k3"))
+    assert lru.pop_lru() == .Some(("b1", "k1"))
+    lru.remove_bucket("b1")
+    assert lru.len() == 0u64
+    assert lru.pop_lru().is_none()
+}
+
+test "UploadCoverage distinguishes Full and Partial rotating scans including next None" {
+    let kv_box: std.sync.Shared<std.sync.Mutex<MemStore>> =
+        std.sync.Shared.new_mutex<MemStore>(MemStore.new())
+    defer std.sync.Shared.release_mutex<MemStore>(move kv_box)
+    provide { MemKv(kv_box), KvAsRead } {
+        let eng: Engine = Engine.new(8u64, 8u64)
+        assert eng.apply(.CreateBucket { bucket: "cov-b", owner: "o" }, 1u64)?.is_ok()
+        assert eng.apply(.CreateMultipartUpload {
+            bucket: "cov-b",
+            key: "k1",
+            upload_id: "u1",
+            content_type: "application/octet-stream",
+            initiated_s: 10u64,
+        }, 2u64)?.is_ok()
+
+        let full_scan: MaintenanceScan = eng.maintenance_scan(0u64, 0u64, true, [])?
+        assert full_scan.upload_coverage == .Full
+        assert full_scan.active_uploads.len() == 1u64
+
+        let mid_cur: Vec<u8> = kv_key_upload("cov-b", "u1")
+        let partial_scan: MaintenanceScan = eng.maintenance_scan(0u64, 0u64, true, mid_cur.view_of())?
+        assert partial_scan.upload_coverage == .Partial { next: .None }
+        assert partial_scan.active_uploads.len() == 1u64
+    }
+}
+
+test "linear InstallingSnapshot and DirtyRebuild enforce explicit target_index and fail-closed abort" {
+    let kv_box: std.sync.Shared<std.sync.Mutex<MemStore>> =
+        std.sync.Shared.new_mutex<MemStore>(MemStore.new())
+    defer std.sync.Shared.release_mutex<MemStore>(move kv_box)
+
+    // Build an SS3K stream WITHOUT `m/aidx`.
+    let w: KvSnapshotWriter = KvSnapshotWriter.new()
+    w.push_entry(kv_key_str("m/gcf").view_of(), encode_u64_le_value(5u64).view_of())
+    let no_aidx_snap: Vec<u8> = w.finish()
+    assert snapshot_applied_index(no_aidx_snap.view_of())?.is_none()
+    // `MemEngine.from_snapshot` with `.None` override MUST refuse a stream missing `m/aidx` (no default 0!).
+    assert MemEngine.from_snapshot(no_aidx_snap.view_of()).is_none()
+    assert MemEngine.from_snapshot(no_aidx_snap.view_of(), sanguine.s3.StateBugs.none(), .Some(12u64)).is_some()
+
+    provide { MemKv(kv_box), KvAsRead } {
+        // 1. Aborting a DirtyRebuild leaves `m/dirty` set.
+        let r1: DirtyRebuild = begin_dirty_rebuild(88u64, 1u64)?
+        let d1: bool = is_dirty() catch {
+            err => {
+                abort_dirty(move r1)
+                fail err
+            },
+        }
+        assert d1
+        abort_dirty(move r1)
+        assert is_dirty()?
+
+        // 2. Completing with a mismatched `CompleteMetadataWrite.target_index` fails `.Corrupt`.
+        let r2: DirtyRebuild = begin_dirty_rebuild(88u64, 2u64)?
+        let ap_mismatch: InstallingSnapshot = InstallingSnapshot.new(77u64, 2u64)
+        let mismatch_feed: Result<InstallStep, Error> = try {
+            .Ok(ap_mismatch.feed(no_aidx_snap.view_of())?)
+        } catch {
+            err => .Err(err),
+        }
+        let mismatch_err: Result<(), Error> = match move mismatch_feed {
+            .Err(err) => {
+                abort_dirty(move r2)
+                .Err(err)
+            },
+            .Ok(.More(rem)) => {
+                rem.abort()
+                abort_dirty(move r2)
+                .Err(.Poisoned)
+            },
+            .Ok(.Validated(v)) => try {
+                finish_rebuild(move r2, v.into_complete_write())?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            },
+        }
+        assert mismatch_err == .Err(.Corrupt)
+        assert is_dirty()?
+
+        // 2b. Completing with a mismatched `rebuild_id` fails `.Corrupt` and keeps `m/dirty` set.
+        let r_rid: DirtyRebuild = begin_dirty_rebuild(88u64, 11u64)?
+        let ap_bad_rid: InstallingSnapshot = InstallingSnapshot.new(88u64, 22u64)
+        let bad_rid_feed: Result<InstallStep, Error> = try {
+            .Ok(ap_bad_rid.feed(no_aidx_snap.view_of())?)
+        } catch {
+            err => .Err(err),
+        }
+        let bad_rid_res: Result<(), Error> = match move bad_rid_feed {
+            .Ok(.Validated(v)) => try {
+                finish_rebuild(move r_rid, v.into_complete_write())?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            },
+            .Ok(.More(rem)) => {
+                rem.abort()
+                abort_dirty(move r_rid)
+                .Err(.Poisoned)
+            },
+            .Err(err) => {
+                abort_dirty(move r_rid)
+                .Err(err)
+            },
+        }
+        assert bad_rid_res == .Err(.Corrupt)
+        assert is_dirty()?
+
+        // 3. Matching explicit target_index and rebuild_id atomically clears `m/dirty` and publishes `m/aidx == 88`.
+        let r3: DirtyRebuild = begin_dirty_rebuild(88u64, 33u64)?
+        let ok_feed: Result<InstallStep, Error> = try {
+            let ap_ok: InstallingSnapshot = InstallingSnapshot.new(88u64, 33u64)
+            .Ok(ap_ok.feed(no_aidx_snap.view_of())?)
+        } catch {
+            err => .Err(err),
+        }
+        match move ok_feed {
+            .Err(err) => {
+                abort_dirty(move r3)
+                fail err
+            },
+            .Ok(.More(rem)) => {
+                rem.abort()
+                abort_dirty(move r3)
+                assert false
+            },
+            .Ok(.Validated(v)) => {
+                let d3: bool = is_dirty() catch {
+                    err => {
+                        abort_dirty(move r3)
+                        v.into_complete_write().discard()
+                        fail err
+                    },
+                }
+                assert d3
+                finish_rebuild(move r3, v.into_complete_write())?
+            },
+        }
+        assert !is_dirty()?
+        assert get_applied_index()? == 88u64
+    }
 }

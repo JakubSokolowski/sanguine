@@ -245,14 +245,15 @@ pub fn decode_and_verify_aws_chunked_with_trailers(
     if has_trailer {
         let trailer_map: Map<str, str> = Map.new()
         let got_trailer_sig: Option<str> = .None
+        let saw_end_crlf: bool = false
         while pos < raw_body.len() {
-            let line_end: u64 = match find_crlf(raw_body, pos) {
-                .Some(e) => e,
-                .None => raw_body.len(),
+            let .Some(line_end) = find_crlf(raw_body, pos) else {
+                return .Err(.InvalidRequest)
             }
             let line: str = std.bytes.to_str(raw_body[pos..line_end]) ?? ""
-            pos = if line_end + 2u64 <= raw_body.len() { line_end + 2u64 } else { raw_body.len() }
+            pos = line_end + 2u64
             if line.is_empty() {
+                saw_end_crlf = true
                 break
             }
             if record_aws_chunked_trailer_line(
@@ -265,6 +266,9 @@ pub fn decode_and_verify_aws_chunked_with_trailers(
                 return .Err(e)
             }
         }
+        if !saw_end_crlf || pos != raw_body.len() {
+            return .Err(.InvalidRequest)
+        }
 
         if verify_aws_chunked_trailers(
             declared_trailers,
@@ -276,6 +280,11 @@ pub fn decode_and_verify_aws_chunked_with_trailers(
         ) is .Err(e) {
             return .Err(e)
         }
+    } else {
+        // After the zero-length chunk header line, require the final empty CRLF and nothing else.
+        if pos + 2u64 != raw_body.len() || raw_body[pos] != 13u8 || raw_body[pos + 1u64] != 10u8 {
+            return .Err(.InvalidRequest)
+        }
     }
 
     .Ok(AwsChunkedDecoded {
@@ -286,13 +295,25 @@ pub fn decode_and_verify_aws_chunked_with_trailers(
 
 // Incremental streaming `aws-chunked` decoder & per-chunk SigV4 signature verifier.
 // Processes arbitrarily split wire buffers with O(1) state (bounded to one chunk hash + trailer tail).
-@derive(Copy, Eq, Show)
-priv enum AwsChunkPhase {
-    ReadHeader,
-    ReadBody,
-    ReadBodyCrlf,
-    ReadTrailers,
-    Done,
+// Phase-local fields live inside `ChunkPhase` so failed decoders cannot be fed and wiped hashers
+// cannot be accessed outside the `Body` phase.
+priv enum ChunkPhase {
+    Header,
+    Body {
+        remaining: u64,
+        expected_sig: Option<str>,
+        sha: std.crypto.Sha256,
+    },
+    BodyCrlf,
+    Trailers {
+        trailer_map: Map<str, str>,
+        trailers: Vec<(str, str)>,
+        saw_sig: Option<str>,
+    },
+    Done {
+        trailers: Vec<(str, str)>,
+    },
+    Failed,
 }
 
 pub struct StreamingAwsChunkedDecoder {
@@ -300,14 +321,8 @@ pub struct StreamingAwsChunkedDecoder {
     signing_key: [u8; 32],
     mode: AwsChunkedMode,
     declared_trailers: Vec<str>,
-    phase: AwsChunkPhase,
+    phase: ChunkPhase,
     pending: std.bytes.Bytes,
-    chunk_remaining: u64,
-    chunk_expected_sig: Option<str>,
-    chunk_sha: std.crypto.Sha256,
-    trailer_map: Map<str, str>,
-    trailers: Vec<(str, str)>,
-    saw_trailer_sig: Option<str>,
 }
 
 pub fn StreamingAwsChunkedDecoder.new(
@@ -334,174 +349,207 @@ pub fn StreamingAwsChunkedDecoder.new(
         signing_key,
         mode,
         declared_trailers: declared_trailers.clone(),
-        phase: .ReadHeader,
+        phase: .Header,
         pending: std.bytes.Bytes.new(),
-        chunk_remaining: 0,
-        chunk_expected_sig: .None,
-        chunk_sha: std.crypto.Sha256.new(),
-        trailer_map: Map.new(),
-        trailers: [],
-        saw_trailer_sig: .None,
     })
 }
 
 pub fn StreamingAwsChunkedDecoder.is_done(dec: StreamingAwsChunkedDecoder) -> bool {
-    dec.phase == .Done
+    dec.phase is .Done { .. }
 }
 
 pub fn StreamingAwsChunkedDecoder.trailers(dec: StreamingAwsChunkedDecoder) -> Vec<(str, str)> {
-    dec.trailers.clone()
+    match dec.phase {
+        .Done { trailers } => trailers.clone(),
+        .Trailers { trailers, .. } => trailers.clone(),
+        _ => [],
+    }
 }
 
 // Feeds raw wire bytes and appends decoded payload bytes into `out`.
 // Returns `Ok(true)` once the terminating zero-chunk and trailers have been fully verified.
+// Any error transitions the decoder permanently to `.Failed` (fail-closed).
 pub fn StreamingAwsChunkedDecoder.feed(
     mut dec: StreamingAwsChunkedDecoder,
     wire: [u8],
     mut out: std.bytes.Bytes,
 ) -> Result<bool, Error> {
+    if dec.phase is .Failed {
+        return .Err(.SignatureDoesNotMatch)
+    }
+    if dec.phase is .Done { .. } {
+        if !wire.is_empty() || !dec.pending.is_empty() {
+            dec.phase = .Failed
+            return .Err(.InvalidRequest)
+        }
+        return .Ok(true)
+    }
     if !wire.is_empty() {
         dec.pending.push_bytes(wire)
     }
     loop {
-        if dec.phase == .Done {
-            return .Ok(true)
-        }
-        if dec.phase == .ReadHeader {
-            let raw: [u8] = dec.pending.view_of()
-            let .Some(line_end) = find_crlf(raw, 0u64) else {
-                if raw.len() > 8192u64 {
-                    return .Err(.SignatureDoesNotMatch)
+        let cur: ChunkPhase = std.mem.replace<ChunkPhase>(mut dec.phase, .Failed)
+        match move cur {
+            .Failed => return .Err(.SignatureDoesNotMatch),
+            .Done { trailers } => {
+                if !dec.pending.is_empty() {
+                    return .Err(.InvalidRequest)
                 }
-                return .Ok(false)
-            }
-            let header_line: str = std.bytes.to_str(raw[0u64..line_end]) ?? ""
-            dec.pending.consume(line_end + 2u64)
-
-            let (size_hex, chunk_sig_opt): (str, Option<str>) = parse_chunk_header_line(header_line)
-            let .Some(chunk_len) = parse_hex_u64(size_hex) else {
-                return .Err(.SignatureDoesNotMatch)
-            }
-            if chunk_len == 0 {
-                if dec.mode.verify_chunk_sigs() {
-                    let .Some(got_sig) = chunk_sig_opt else {
+                dec.phase = .Done { trailers: move trailers }
+                return .Ok(true)
+            },
+            .Header => {
+                let raw: [u8] = dec.pending.view_of()
+                let .Some(line_end) = find_crlf(raw, 0u64) else {
+                    if raw.len() > 8192u64 {
                         return .Err(.SignatureDoesNotMatch)
                     }
-                    match verify_chunk_signature(
-                        dec.signing_key,
-                        dec.signing_context,
-                        EMPTY_SHA256_HEX,
-                        got_sig,
-                    ) {
-                        .Ok(next) => { dec.signing_context.prev_sig = next },
-                        .Err(e) => return .Err(e),
-                    }
+                    dec.phase = .Header
+                    return .Ok(false)
                 }
-                dec.phase = .ReadTrailers
-                continue
-            }
-            if dec.mode.verify_chunk_sigs() && chunk_sig_opt.is_none() {
-                return .Err(.SignatureDoesNotMatch)
-            }
-            dec.chunk_remaining = chunk_len
-            dec.chunk_expected_sig = chunk_sig_opt
-            dec.chunk_sha = std.crypto.Sha256.new()
-            dec.phase = .ReadBody
-            continue
-        }
+                let header_line: str = std.bytes.to_str(raw[0u64..line_end]) ?? ""
+                dec.pending.consume(line_end + 2u64)
 
-        if dec.phase == .ReadBody {
-            let avail: u64 = dec.pending.len()
-            if avail == 0u64 {
-                return .Ok(false)
-            }
-            let take: u64 = if avail < dec.chunk_remaining { avail } else { dec.chunk_remaining }
-            let slice: [u8] = dec.pending.view_range(0u64, take)
-            if dec.mode.verify_chunk_sigs() && !dec.chunk_sha.is_wiped() {
-                dec.chunk_sha.update(slice)
-            }
-            out.push_bytes(slice)
-            dec.pending.consume(take)
-            dec.chunk_remaining -= take
-            if dec.chunk_remaining == 0 {
-                if dec.mode.verify_chunk_sigs() {
-                    let .Some(got_sig) = std.mem.replace<Option<str>>(mut dec.chunk_expected_sig, .None) else {
-                        return .Err(.SignatureDoesNotMatch)
-                    }
-                    let c_hash: str = if dec.chunk_sha.is_wiped() {
-                        EMPTY_SHA256_HEX
-                    } else {
-                        let raw32: [u8; 32] = dec.chunk_sha.finish()
-                        std.enc.hex_str(raw32)
-                    }
-                    match verify_chunk_signature(
-                        dec.signing_key,
-                        dec.signing_context,
-                        c_hash,
-                        got_sig,
-                    ) {
-                        .Ok(next) => { dec.signing_context.prev_sig = next },
-                        .Err(e) => return .Err(e),
-                    }
-                }
-                dec.phase = .ReadBodyCrlf
-                continue
-            }
-            return .Ok(false)
-        }
-
-        if dec.phase == .ReadBodyCrlf {
-            if dec.pending.len() < 2u64 {
-                return .Ok(false)
-            }
-            let raw: [u8] = dec.pending.view_of()
-            if raw[0] != '\r' || raw[1] != '\n' {
-                return .Err(.SignatureDoesNotMatch)
-            }
-            dec.pending.consume(2u64)
-            dec.phase = .ReadHeader
-            continue
-        }
-
-        if dec.phase == .ReadTrailers {
-            let raw: [u8] = dec.pending.view_of()
-            let .Some(line_end) = find_crlf(raw, 0u64) else {
-                if raw.len() > 8192u64 {
+                let (size_hex, chunk_sig_opt): (str, Option<str>) = parse_chunk_header_line(header_line)
+                let .Some(chunk_len) = parse_hex_u64(size_hex) else {
                     return .Err(.SignatureDoesNotMatch)
                 }
+                if chunk_len == 0 {
+                    if dec.mode.verify_chunk_sigs() {
+                        let .Some(got_sig) = chunk_sig_opt else {
+                            return .Err(.SignatureDoesNotMatch)
+                        }
+                        match verify_chunk_signature(
+                            dec.signing_key,
+                            dec.signing_context,
+                            EMPTY_SHA256_HEX,
+                            got_sig,
+                        ) {
+                            .Ok(next) => { dec.signing_context.prev_sig = next },
+                            .Err(e) => return .Err(e),
+                        }
+                    }
+                    dec.phase = .Trailers {
+                        trailer_map: Map.new(),
+                        trailers: [],
+                        saw_sig: .None,
+                    }
+                    continue
+                }
+                if dec.mode.verify_chunk_sigs() && chunk_sig_opt.is_none() {
+                    return .Err(.SignatureDoesNotMatch)
+                }
+                dec.phase = .Body {
+                    remaining: chunk_len,
+                    expected_sig: chunk_sig_opt,
+                    sha: std.crypto.Sha256.new(),
+                }
+                continue
+            },
+            .Body { remaining, expected_sig, sha } => {
+                let avail: u64 = dec.pending.len()
+                if avail == 0u64 {
+                    dec.phase = .Body { remaining, expected_sig, sha: move sha }
+                    return .Ok(false)
+                }
+                let take: u64 = if avail < remaining { avail } else { remaining }
+                let slice: [u8] = dec.pending.view_range(0u64, take)
+                if dec.mode.verify_chunk_sigs() {
+                    sha.update(slice)
+                }
+                out.push_bytes(slice)
+                dec.pending.consume(take)
+                let left: u64 = remaining - take
+                if left == 0 {
+                    if dec.mode.verify_chunk_sigs() {
+                        let .Some(got_sig) = expected_sig else {
+                            return .Err(.SignatureDoesNotMatch)
+                        }
+                        let raw32: [u8; 32] = sha.finish()
+                        let c_hash: str = std.enc.hex_str(raw32)
+                        match verify_chunk_signature(
+                            dec.signing_key,
+                            dec.signing_context,
+                            c_hash,
+                            got_sig,
+                        ) {
+                            .Ok(next) => { dec.signing_context.prev_sig = next },
+                            .Err(e) => return .Err(e),
+                        }
+                    }
+                    dec.phase = .BodyCrlf
+                    continue
+                }
+                dec.phase = .Body { remaining: left, expected_sig, sha: move sha }
                 return .Ok(false)
-            }
-            let line: str = std.bytes.to_str(raw[0u64..line_end]) ?? ""
-            dec.pending.consume(line_end + 2u64)
-            if line.is_empty() {
+            },
+            .BodyCrlf => {
+                if dec.pending.len() < 2u64 {
+                    dec.phase = .BodyCrlf
+                    return .Ok(false)
+                }
+                let raw: [u8] = dec.pending.view_of()
+                if raw[0] != '\r' || raw[1] != '\n' {
+                    return .Err(.SignatureDoesNotMatch)
+                }
+                dec.pending.consume(2u64)
+                dec.phase = .Header
+                continue
+            },
+            .Trailers { trailer_map, trailers, saw_sig } => {
+                let raw: [u8] = dec.pending.view_of()
+                let .Some(line_end) = find_crlf(raw, 0u64) else {
+                    if raw.len() > 8192u64 {
+                        return .Err(.SignatureDoesNotMatch)
+                    }
+                    dec.phase = .Trailers {
+                        trailer_map: move trailer_map,
+                        trailers: move trailers,
+                        saw_sig,
+                    }
+                    return .Ok(false)
+                }
+                let line: str = std.bytes.to_str(raw[0u64..line_end]) ?? ""
+                dec.pending.consume(line_end + 2u64)
+                if line.is_empty() {
+                    if !dec.pending.is_empty() {
+                        return .Err(.InvalidRequest)
+                    }
+                    if dec.mode.has_trailer() {
+                        if verify_aws_chunked_trailers(
+                            dec.declared_trailers,
+                            trailer_map,
+                            dec.mode.verify_chunk_sigs(),
+                            saw_sig,
+                            dec.signing_key,
+                            dec.signing_context,
+                        ) is .Err(e) {
+                            return .Err(e)
+                        }
+                    }
+                    dec.phase = .Done { trailers: move trailers }
+                    return .Ok(true)
+                }
                 if dec.mode.has_trailer() {
-                    if verify_aws_chunked_trailers(
+                    if record_aws_chunked_trailer_line(
+                        line,
                         dec.declared_trailers,
-                        dec.trailer_map,
-                        dec.mode.verify_chunk_sigs(),
-                        dec.saw_trailer_sig,
-                        dec.signing_key,
-                        dec.signing_context,
+                        mut trailer_map,
+                        mut trailers,
+                        mut saw_sig,
                     ) is .Err(e) {
                         return .Err(e)
                     }
+                } else {
+                    return .Err(.InvalidRequest)
                 }
-                dec.phase = .Done
-                return .Ok(true)
-            }
-            if dec.mode.has_trailer() {
-                if record_aws_chunked_trailer_line(
-                    line,
-                    dec.declared_trailers,
-                    mut dec.trailer_map,
-                    mut dec.trailers,
-                    mut dec.saw_trailer_sig,
-                ) is .Err(e) {
-                    return .Err(e)
+                dec.phase = .Trailers {
+                    trailer_map: move trailer_map,
+                    trailers: move trailers,
+                    saw_sig,
                 }
-            }
-            continue
+                continue
+            },
         }
     }
-    .Ok(dec.phase == .Done)
 }

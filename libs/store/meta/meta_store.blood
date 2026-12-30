@@ -118,16 +118,170 @@ pub fn default_meta_kv_config() -> kv.Config {
     }
 }
 
+@derive(Copy)
+priv struct ConfirmedAbsent {
+    priv fingerprint: KeyFingerprint,
+}
+
+@derive(Copy)
+priv struct SuspectMiss {
+    fingerprint: KeyFingerprint,
+}
+
+priv enum LookupResult {
+    Found(Vec<u8>),
+    Absent(ConfirmedAbsent),
+    Verify(SuspectMiss),
+}
+
+priv fn confirm_absent_from_bloom(key: [u8]) -> ConfirmedAbsent {
+    ConfirmedAbsent { fingerprint: key_fingerprint(key) }
+}
+
+priv fn confirm_absent_from_delete(key: [u8]) -> ConfirmedAbsent {
+    ConfirmedAbsent { fingerprint: key_fingerprint(key) }
+}
+
+priv fn cache_confirmed_absent(mut cache: Set<KeyFingerprint>, proof: ConfirmedAbsent) {
+    if cache.len() >= CONFIRMED_ABSENT_MAX {
+        cache.clear()
+    }
+    let _ = cache.insert(proof.fingerprint)
+}
+
+priv linear struct OpenMetaStore {
+    db: kv.KvDb,
+    presence_bits: Vec<u64>,
+    confirmed_absent: Set<KeyFingerprint>,
+}
+
+priv linear enum StoreState {
+    Open(OpenMetaStore),
+    Poisoned { reason: str },
+}
+
 pub linear struct DiskMetaStore {
     pub dir: str,
-    priv db: kv.KvDb,
-    priv poisoned: bool = false,
-    priv presence_bits: Vec<u64>,
-    priv confirmed_absent: Set<KeyFingerprint>,
+    priv state: StoreState,
 }
 
 pub fn DiskMetaStore.is_poisoned(s: DiskMetaStore) -> bool {
-    s.poisoned || s.db.is_poisoned()
+    match s.state {
+        .Open(open) => open.db.is_poisoned(),
+        .Poisoned { .. } => true,
+    }
+}
+
+pub fn DiskMetaStore.poison_reason(s: DiskMetaStore) -> Option<str> {
+    match s.state {
+        .Open(open) => if open.db.is_poisoned() { .Some("kv db poisoned") } else { .None },
+        .Poisoned { reason } => .Some(reason.clone()),
+    }
+}
+
+priv fn close_store_state(move st: StoreState) needs { std.sys.Fs } {
+    match move st {
+        .Open(open) => {
+            let OpenMetaStore { db, presence_bits: _, confirmed_absent: _ } = move open
+            db.close_quiet()
+        },
+        .Poisoned { .. } => {},
+    }
+}
+
+priv fn set_store_state(mut s: DiskMetaStore, move next: StoreState) needs { std.sys.Fs } {
+    let prev: StoreState = std.mem.replace<StoreState>(mut s.state, move next)
+    close_store_state(move prev)
+}
+
+priv fn poison_open(mut s: DiskMetaStore, move open: OpenMetaStore, move reason: str) needs { std.sys.Fs } {
+    let OpenMetaStore { db, presence_bits: _, confirmed_absent: _ } = move open
+    db.close_quiet()
+    set_store_state(mut s, .Poisoned { reason })
+}
+
+priv fn take_open(mut s: DiskMetaStore) -> OpenMetaStore needs { std.sys.Fs } fails { sanguine.meta.Error } {
+    let cur: StoreState = std.mem.replace<StoreState>(mut s.state, .Poisoned { reason: "in-flight" })
+    match move cur {
+        .Open(open) => {
+            if open.db.is_poisoned() {
+                poison_open(mut s, move open, "kv db poisoned")
+                fail .Poisoned
+            }
+            move open
+        },
+        .Poisoned { reason } => {
+            set_store_state(mut s, .Poisoned { reason })
+            fail .Poisoned
+        },
+    }
+}
+
+priv fn finish_open_result<T>(
+    mut s: DiskMetaStore,
+    move open: OpenMetaStore,
+    move res: Result<T, sanguine.meta.Error>,
+) -> T needs { std.sys.Fs } fails { sanguine.meta.Error } {
+    match move res {
+        .Ok(val) => {
+            set_store_state(mut s, .Open(move open))
+            move val
+        },
+        .Err(err) => {
+            poison_open(mut s, move open, "$err")
+            fail err
+        },
+    }
+}
+
+priv fn classify_lookup(
+    open: OpenMetaStore,
+    key: [u8],
+    move got: Option<Vec<u8>>,
+) -> LookupResult {
+    if move got is .Some(val) {
+        return .Found(move val)
+    }
+    if !presence_may_contain_bits(open.presence_bits, key) {
+        return .Absent(confirm_absent_from_bloom(key))
+    }
+    let fp: KeyFingerprint = key_fingerprint(key)
+    if open.confirmed_absent.contains(fp) {
+        return .Absent(ConfirmedAbsent { fingerprint: fp })
+    }
+    .Verify(SuspectMiss { fingerprint: fp })
+}
+
+// `pkg/kv` `Pread` probes SSTable Bloom filters and index blocks without per-read checksums;
+// on a `.None` for a key tracked by our in-RAM presence filter, verify full SSTable/blob
+// BLAKE3 seals (`fsck`) and bypass the Bloom filter via a single-key range scan before
+// producing a sealed `ConfirmedAbsent` witness.
+priv fn verify_suspect_miss(
+    mut open: OpenMetaStore,
+    key: [u8],
+    suspect: SuspectMiss,
+) -> ConfirmedAbsent needs { std.sys.Fs } fails { sanguine.meta.Error } {
+    try {
+        open.db.fsck()?
+    } catch {
+        err => fail map_kv_err(err),
+    }
+    let found_via_scan: bool = false
+    let next_k: Vec<u8> = next_key_after_bytes(key)
+    let _scan_stats: kv.ScanStats = try {
+        open.db.scan_each_while(.Some(key), .Some(next_k.view_of()), { k, _v =>
+            if bytes_eq_slice(k, key) {
+                found_via_scan = true
+            }
+            false
+        })?
+    } catch {
+        err => fail map_kv_err(err),
+    }
+    if found_via_scan {
+        fail .Corrupt
+    }
+    ConfirmedAbsent { fingerprint: suspect.fingerprint }
 }
 
 // Removes derived KV files in `dir` so a corrupted secondary index can be rebuilt
@@ -192,10 +346,11 @@ pub fn DiskMetaStore.open_with(dir: str, config: kv.Config) -> DiskMetaStore nee
     }
     DiskMetaStore {
         dir: dir.clone(),
-        db: move db,
-        poisoned: false,
-        presence_bits: move presence_bits,
-        confirmed_absent: Set.new(),
+        state: .Open(OpenMetaStore {
+            db: move db,
+            presence_bits: move presence_bits,
+            confirmed_absent: Set.new(),
+        }),
     }
 }
 
@@ -204,190 +359,147 @@ pub fn DiskMetaStore.open(dir: str) -> DiskMetaStore needs { std.sys.Fs } fails 
 }
 
 pub fn DiskMetaStore.close_quiet(move s: DiskMetaStore) needs { std.sys.Fs } {
-    let DiskMetaStore { dir: _, db, poisoned: _, presence_bits: _, confirmed_absent: _ } = move s
-    db.close_quiet()
+    let DiskMetaStore { dir: _, state } = move s
+    match move state {
+        .Open(open) => {
+            let OpenMetaStore { db, presence_bits: _, confirmed_absent: _ } = move open
+            db.close_quiet()
+        },
+        .Poisoned { .. } => {},
+    }
 }
 
 pub fn DiskMetaStore.flush_and_close_quiet(move s: DiskMetaStore) needs { std.sys.Fs } {
-    let DiskMetaStore { dir: _, db, poisoned, presence_bits: _, confirmed_absent: _ } = move s
-    if !poisoned && !db.is_poisoned() {
-        let _ = try {
-            db.flush()?
-            true
-        } catch {
-            err => {
-                let _ = err
-                false
-            },
-        }
+    let DiskMetaStore { dir: _, state } = move s
+    match move state {
+        .Open(open) => {
+            let OpenMetaStore { db, presence_bits: _, confirmed_absent: _ } = move open
+            if !db.is_poisoned() {
+                let _ = try {
+                    db.flush()?
+                    true
+                } catch {
+                    err => {
+                        let _ = err
+                        false
+                    },
+                }
+            }
+            db.close_quiet()
+        },
+        .Poisoned { .. } => {},
     }
-    db.close_quiet()
 }
 
 pub fn DiskMetaStore.flush(mut s: DiskMetaStore) needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
-    try {
-        s.db.flush()?
+    let open: OpenMetaStore = take_open(mut s)?
+    let res: Result<(), sanguine.meta.Error> = try {
+        open.db.flush()?
+        .Ok(())
     } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
+        err => .Err(map_kv_err(err)),
     }
+    finish_open_result(mut s, move open, move res)?
 }
 
 pub fn DiskMetaStore.compact(mut s: DiskMetaStore) needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
-    try {
-        s.db.compact()?
-    } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
-    }
-    // Rebuild presence_bits from currently live keys so deleted keys never saturate the filter.
-    let fresh_bits: Vec<u64> = new_presence_bits()
-    try {
-        let _stats: kv.ScanStats = s.db.scan_each_while(.None, .None, { k, _v =>
+    let open: OpenMetaStore = take_open(mut s)?
+    let res: Result<(), sanguine.meta.Error> = try {
+        open.db.compact()?
+        // Rebuild presence_bits from currently live keys so deleted keys never saturate the filter.
+        let fresh_bits: Vec<u64> = new_presence_bits()
+        let _stats: kv.ScanStats = open.db.scan_each_while(.None, .None, { k, _v =>
             presence_insert_bits(mut fresh_bits, k)
             true
         })?
+        open.presence_bits = move fresh_bits
+        open.confirmed_absent.clear()
+        .Ok(())
     } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
+        err => .Err(map_kv_err(err)),
     }
-    s.presence_bits = move fresh_bits
-    s.confirmed_absent.clear()
+    finish_open_result(mut s, move open, move res)?
 }
 
 pub fn DiskMetaStore.fsck(mut s: DiskMetaStore) needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
-    try {
-        s.db.fsck()?
+    let open: OpenMetaStore = take_open(mut s)?
+    let res: Result<(), sanguine.meta.Error> = try {
+        open.db.fsck()?
+        .Ok(())
     } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
+        err => .Err(map_kv_err(err)),
     }
+    finish_open_result(mut s, move open, move res)?
 }
 
-priv fn DiskMetaStore.mark_key_present(mut s: DiskMetaStore, key: [u8]) {
-    presence_insert_bits(mut s.presence_bits, key)
-    let _ = s.confirmed_absent.remove(key_fingerprint(key))
+priv fn mark_open_key_present(mut open: OpenMetaStore, key: [u8]) {
+    presence_insert_bits(mut open.presence_bits, key)
+    let _ = open.confirmed_absent.remove(key_fingerprint(key))
 }
 
-priv fn DiskMetaStore.mark_key_deleted(mut s: DiskMetaStore, key: [u8]) {
-    if s.confirmed_absent.len() >= CONFIRMED_ABSENT_MAX {
-        s.confirmed_absent.clear()
-    }
-    let _ = s.confirmed_absent.insert(key_fingerprint(key))
+priv fn mark_open_key_deleted(mut open: OpenMetaStore, key: [u8]) {
+    cache_confirmed_absent(mut open.confirmed_absent, confirm_absent_from_delete(key))
 }
 
 pub fn DiskMetaStore.get(mut s: DiskMetaStore, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
-    let got: Option<Vec<u8>> = try {
-        s.db.get(key)?
+    let open: OpenMetaStore = take_open(mut s)?
+    let got_res: Result<Option<Vec<u8>>, sanguine.meta.Error> = try {
+        .Ok(open.db.get(key)?)
     } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
+        err => .Err(map_kv_err(err)),
+    }
+    let got: Option<Vec<u8>> = match move got_res {
+        .Ok(v) => move v,
+        .Err(err) => {
+            poison_open(mut s, move open, "$err")
+            fail err
         },
     }
-    if got.is_some() {
-        return move got
-    }
-    if !presence_may_contain_bits(s.presence_bits, key) {
-        return .None
-    }
-    let fp: KeyFingerprint = key_fingerprint(key)
-    if s.confirmed_absent.contains(fp) {
-        return .None
-    }
-    // `pkg/kv` `Pread` probes SSTable Bloom filters and index blocks without per-read checksums;
-    // on a `.None` for a key tracked by our in-RAM presence filter, verify full SSTable/blob
-    // BLAKE3 seals (`fsck`) and bypass the Bloom filter via a single-key range scan before
-    // trusting the miss.
-    try {
-        s.db.fsck()?
-    } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
-    }
-    let found_via_scan: bool = false
-    let next_k: Vec<u8> = next_key_after_bytes(key)
-    let _scan_stats: kv.ScanStats = try {
-        s.db.scan_each_while(.Some(key), .Some(next_k.view_of()), { k, _v =>
-            if bytes_eq_slice(k, key) {
-                found_via_scan = true
+    let lookup: LookupResult = classify_lookup(open, key, move got)
+    let res: Result<Option<Vec<u8>>, sanguine.meta.Error> = match move lookup {
+        .Found(val) => .Ok(.Some(move val)),
+        .Absent(_proof) => .Ok(.None),
+        .Verify(suspect) => {
+            try {
+                let proof: ConfirmedAbsent = verify_suspect_miss(mut open, key, suspect)?
+                cache_confirmed_absent(mut open.confirmed_absent, proof)
+                .Ok(.None)
+            } catch {
+                err => .Err(err),
             }
-            false
-        })?
-    } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
         },
     }
-    if found_via_scan {
-        s.poisoned = true
-        fail .Corrupt
-    }
-    if s.confirmed_absent.len() >= CONFIRMED_ABSENT_MAX {
-        s.confirmed_absent.clear()
-    }
-    let _ = s.confirmed_absent.insert(fp)
-    .None
+    finish_open_result(mut s, move open, move res)?
 }
 
 pub fn DiskMetaStore.put(mut s: DiskMetaStore, key: [u8], value: [u8]) needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
-    try {
-        s.db.put(key, value)?
+    let open: OpenMetaStore = take_open(mut s)?
+    let res: Result<(), sanguine.meta.Error> = try {
+        open.db.put(key, value)?
+        mark_open_key_present(mut open, key)
+        .Ok(())
     } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
+        err => .Err(map_kv_err(err)),
     }
-    s.mark_key_present(key)
+    finish_open_result(mut s, move open, move res)?
 }
 
 pub fn DiskMetaStore.delete(mut s: DiskMetaStore, key: [u8]) needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
-    try {
-        s.db.delete(key)?
+    let open: OpenMetaStore = take_open(mut s)?
+    let res: Result<(), sanguine.meta.Error> = try {
+        open.db.delete(key)?
+        mark_open_key_deleted(mut open, key)
+        .Ok(())
     } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
+        err => .Err(map_kv_err(err)),
     }
-    s.mark_key_deleted(key)
+    finish_open_result(mut s, move open, move res)?
 }
 
 pub fn DiskMetaStore.apply_batch(mut s: DiskMetaStore, ops: Vec<sanguine.meta.Op>) needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
+    let open: OpenMetaStore = take_open(mut s)?
     if ops.is_empty() {
+        set_store_state(mut s, .Open(move open))
         return
     }
     let batch: kv.WriteBatch = kv.WriteBatch.new()
@@ -397,20 +509,19 @@ pub fn DiskMetaStore.apply_batch(mut s: DiskMetaStore, ops: Vec<sanguine.meta.Op
             .Delete { key } => batch.delete(key.view_of()),
         }
     }
-    try {
-        s.db.write_batch(batch)?
-    } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
-    }
-    for op in ops {
-        match op {
-            .Put { key, .. } => s.mark_key_present(key.view_of()),
-            .Delete { key } => s.mark_key_deleted(key.view_of()),
+    let res: Result<(), sanguine.meta.Error> = try {
+        open.db.write_batch(batch)?
+        for op in ops {
+            match op {
+                .Put { key, .. } => mark_open_key_present(mut open, key.view_of()),
+                .Delete { key } => mark_open_key_deleted(mut open, key.view_of()),
+            }
         }
+        .Ok(())
+    } catch {
+        err => .Err(map_kv_err(err)),
     }
+    finish_open_result(mut s, move open, move res)?
 }
 
 pub fn DiskMetaStore.scan_range(
@@ -419,14 +530,12 @@ pub fn DiskMetaStore.scan_range(
     end_key: [u8],
     limit: u64,
 ) -> Vec<sanguine.meta.Entry> needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
+    let open: OpenMetaStore = take_open(mut s)?
     let out: Vec<sanguine.meta.Entry> = []
     let from_opt: Option<[u8]> = if start_key.is_empty() { .None } else { .Some(start_key) }
     let to_opt: Option<[u8]> = if end_key.is_empty() { .None } else { .Some(end_key) }
-    let _stats: kv.ScanStats = try {
-        s.db.scan_each_while(from_opt, to_opt, { k, v =>
+    let res: Result<Vec<sanguine.meta.Entry>, sanguine.meta.Error> = try {
+        let _stats: kv.ScanStats = open.db.scan_each_while(from_opt, to_opt, { k, v =>
             if limit > 0u64 && out.len() >= limit {
                 return false
             }
@@ -444,13 +553,11 @@ pub fn DiskMetaStore.scan_range(
                 true
             }
         })?
+        .Ok(move out)
     } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
+        err => .Err(map_kv_err(err)),
     }
-    out
+    finish_open_result(mut s, move open, move res)?
 }
 
 // Projects object records to list rows inside the scan, while each value is still borrowed from the
@@ -462,15 +569,13 @@ pub fn DiskMetaStore.scan_list_rows(
     limit: u64,
     all_versions: bool,
 ) -> Vec<sanguine.meta.ListRow> needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
+    let open: OpenMetaStore = take_open(mut s)?
     let out: Vec<sanguine.meta.ListRow> = []
     let bad_record: bool = false
     let from_opt: Option<[u8]> = if start_key.is_empty() { .None } else { .Some(start_key) }
     let to_opt: Option<[u8]> = if end_key.is_empty() { .None } else { .Some(end_key) }
-    let _stats: kv.ScanStats = try {
-        s.db.scan_each_while(from_opt, to_opt, { k, v =>
+    let scan_res: Result<(), sanguine.meta.Error> = try {
+        let _stats: kv.ScanStats = open.db.scan_each_while(from_opt, to_opt, { k, v =>
             let row: Option<sanguine.meta.ListRow> = try {
                 .Some(sanguine.meta.project_list_row(k, v, all_versions)?)
             } catch {
@@ -487,12 +592,15 @@ pub fn DiskMetaStore.scan_list_rows(
                 false
             }
         })?
+        .Ok(())
     } catch {
-        err => {
-            s.poisoned = true
-            fail map_kv_err(err)
-        },
+        err => .Err(map_kv_err(err)),
     }
+    if scan_res is .Err(err) {
+        poison_open(mut s, move open, "$err")
+        fail err
+    }
+    set_store_state(mut s, .Open(move open))
     if bad_record {
         fail .Corrupt
     }
@@ -500,13 +608,17 @@ pub fn DiskMetaStore.scan_list_rows(
 }
 
 pub fn DiskMetaStore.clear_all(mut s: DiskMetaStore) needs { std.sys.Fs } fails { sanguine.meta.Error } {
-    if s.is_poisoned() {
-        fail .Poisoned
-    }
-    loop {
-        let keys_to_del: Vec<Vec<u8>> = []
-        let _stats: kv.ScanStats = try {
-            s.db.scan_each_while(.None, .None, { k, _v =>
+    let open: OpenMetaStore = take_open(mut s)?
+    let dirty_key: Vec<u8> = sanguine.meta.kv_key_meta_dirty()
+    let kept_dirty: bool = false
+    let res: Result<(), sanguine.meta.Error> = try {
+        loop {
+            let keys_to_del: Vec<Vec<u8>> = []
+            let _stats: kv.ScanStats = open.db.scan_each_while(.None, .None, { k, _v =>
+                if k == dirty_key.view_of() {
+                    kept_dirty = true
+                    return true
+                }
                 if keys_to_del.len() >= CLEAR_BATCH_COUNT {
                     return false
                 }
@@ -515,32 +627,27 @@ pub fn DiskMetaStore.clear_all(mut s: DiskMetaStore) needs { std.sys.Fs } fails 
                 keys_to_del.push(std.bytes.Bytes.into_vec(move kb))
                 keys_to_del.len() < CLEAR_BATCH_COUNT
             })?
-        } catch {
-            err => {
-                s.poisoned = true
-                fail map_kv_err(err)
-            },
+            if keys_to_del.is_empty() {
+                break
+            }
+            let batch: kv.WriteBatch = kv.WriteBatch.new()
+            for k in keys_to_del {
+                batch.delete(k.view_of())
+            }
+            open.db.write_batch(batch)?
         }
-        if keys_to_del.is_empty() {
-            break
+        for w in mut open.presence_bits {
+            w = 0u64
         }
-        let batch: kv.WriteBatch = kv.WriteBatch.new()
-        for k in keys_to_del {
-            batch.delete(k.view_of())
+        if kept_dirty {
+            presence_insert_bits(mut open.presence_bits, dirty_key.view_of())
         }
-        try {
-            s.db.write_batch(batch)?
-        } catch {
-            err => {
-                s.poisoned = true
-                fail map_kv_err(err)
-            },
-        }
+        open.confirmed_absent.clear()
+        .Ok(())
+    } catch {
+        err => .Err(map_kv_err(err)),
     }
-    for w in mut s.presence_bits {
-        w = 0u64
-    }
-    s.confirmed_absent.clear()
+    finish_open_result(mut s, move open, move res)?
 }
 
 pub layer MetaKvRead(

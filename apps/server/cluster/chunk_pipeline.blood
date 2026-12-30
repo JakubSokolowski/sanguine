@@ -26,7 +26,7 @@ priv const UPLOAD_SERVICE_NS: u64 = 200_000_000u64
 
 priv linear struct ChunkJob {
     h: RaftHandle,
-    ordinal: u64,
+    ticket: sanguine.s3.ChunkSlotTicket,
     group_id: u64,
     // `header_space` reserved bytes, then the payload.
     buf: std.bytes.Bytes,
@@ -35,36 +35,37 @@ priv linear struct ChunkJob {
 }
 
 priv fn release_chunk_job(move j: ChunkJob) needs { std.sys.Fs, std.sys.Net } {
-    let ChunkJob { h, ordinal: _, group_id: _, buf: _, header_space: _, reservation } = move j
+    let ChunkJob { h, ticket, group_id: _, buf: _, header_space: _, reservation } = move j
+    ticket.discard()
     release_reservation(move reservation)
     h.release()
 }
 
 priv linear struct StoredChunk {
-    ordinal: u64,
-    res: Result<sanguine.s3.ChunkRef, sanguine.protocol.Error>,
-    leases: WriteLeases,
+    ticket: sanguine.s3.ChunkSlotTicket,
+    res: Result<sanguine.s3.ChunkStorage, sanguine.protocol.Error>,
+    leases: sanguine.server.lease.WriteLeases,
 }
 
 // What an upload has stored so far.
 pub linear struct UploadProgress {
     pub assembly: sanguine.s3.ChunkAssembly,
-    pub leases: WriteLeases,
+    pub leases: sanguine.server.lease.WriteLeases,
 }
 
 pub fn UploadProgress.new(group_id: u64) -> UploadProgress {
-    UploadProgress { assembly: sanguine.s3.ChunkAssembly.new(), leases: WriteLeases.new(group_id) }
+    UploadProgress { assembly: sanguine.s3.ChunkAssembly.new(), leases: sanguine.server.lease.WriteLeases.new(group_id) }
 }
 
-pub fn UploadProgress.release(move p: UploadProgress, pins: PinStripes, now_ns: u64) {
-    let UploadProgress { assembly: _, leases } = move p
-    leases.release(pins, now_ns)
-}
-
-priv fn UploadProgress.record(mut p: UploadProgress, move sc: StoredChunk) {
-    let StoredChunk { ordinal, res, leases } = move sc
-    p.leases.absorb(move leases)
-    p.assembly.complete(ordinal, move res)
+priv fn UploadProgress.record(mut p: UploadProgress, move sc: StoredChunk, pins: sanguine.server.pins.PinStripes, now_ns: u64) {
+    let StoredChunk { ticket, res, leases } = move sc
+    match move p.leases.absorb(move leases) {
+        .Ok(_) => p.assembly.complete(move ticket, move res),
+        .Err(err) => {
+            err.release(pins, now_ns)
+            p.assembly.complete(move ticket, .Err(.ServiceUnavailable))
+        },
+    }
 }
 
 // Bytes to reserve in front of each chunk so a single-node Replicated chunk is framed in place.
@@ -81,7 +82,7 @@ pub fn upload_chunk_header_space(h: RaftHandle, meta: StaticNodeInfo, chunk_size
 
 // Hashes, pins, encodes and durably stores one chunk. Never returns `.Ok` without durable quorum.
 priv fn run_chunk_job(move j: ChunkJob) -> StoredChunk needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
-    let ChunkJob { h, ordinal, group_id, buf, header_space, reservation } = move j
+    let ChunkJob { h, ticket, group_id, buf, header_space, reservation } = move j
     // Frames this job queues share its reservation.
     let pack: PackHandle = h.pack.share_with_reservation(reservation)
     defer {
@@ -89,7 +90,7 @@ priv fn run_chunk_job(move j: ChunkJob) -> StoredChunk needs { std.sys.Fs, std.s
         release_reservation(move reservation)
         h.release()
     }
-    let sc: StoredChunk = StoredChunk { ordinal, res: .Err(.ServiceUnavailable), leases: WriteLeases.new(group_id) }
+    let sc: StoredChunk = StoredChunk { ticket: move ticket, res: .Err(.ServiceUnavailable), leases: sanguine.server.lease.WriteLeases.new(group_id) }
     if is_shutdown(h.shutdown) {
         return move sc
     }
@@ -117,7 +118,6 @@ priv fn store_ec_chunk(
     header_space: u64,
     mut sc: StoredChunk,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
-    let size: u64 = buf.len() - header_space
     let encoded: Option<sanguine.erasure.EcStripe> =
         encode_framed_stripe(buf.view_range(header_space, buf.len()), data_shards, parity_shards)
     let .Some(stripe) = move encoded else {
@@ -126,7 +126,7 @@ priv fn store_ec_chunk(
     }
     // The shards replace the chunk; free it before the disk and network waits.
     buf = std.bytes.Bytes.new()
-    if !sc.leases.pin_local(h.pins, stripe.manifest.shard_digests, std.sys.Clock.now()) {
+    if !sc.leases.pin_local(h.pins, stripe.manifest.shard_digests(), std.sys.Clock.now()) {
         return
     }
     match place_ec_stripe(
@@ -144,7 +144,7 @@ priv fn store_ec_chunk(
         .Ok((manifest, placement)) => {
             note_ec_encoded(h)
             sc.leases.add_placement(move placement)
-            sc.res = .Ok(sanguine.s3.ChunkRef { digest: "", size, ec: .Some(move manifest) })
+            sc.res = .Ok(.Ec(move manifest))
         },
         .Err(err) => { sc.res = .Err(err) },
     }
@@ -163,7 +163,7 @@ priv fn store_replicated_chunk(
     if !sc.leases.pin_local(h.pins, [digest.clone()], std.sys.Clock.now()) {
         return
     }
-    let chunk: sanguine.s3.ChunkRef = sanguine.s3.ChunkRef { digest: digest.clone(), size, ec: .None }
+    let chunk: sanguine.s3.ChunkStorage = .Blob { digest: digest.clone(), size }
 
     // Membership may have changed since the buffer was laid out, so decide on the current peers.
     if h.current_peers().is_empty() {
@@ -182,7 +182,11 @@ priv fn store_replicated_chunk(
             },
         }
         let .Some(ack) = stored else { return }
-        if ack is .Some(da) { sc.leases.add_placement(ChunkPlacement { local: [da] }) }
+        if ack is .Some(da) {
+            if PlacementProof.replicated([da], [], 1u64) is .Some(p) {
+                sc.leases.add_placement(move p)
+            }
+        }
         sc.res = .Ok(move chunk)
         return
     }
@@ -215,8 +219,9 @@ priv fn store_replicated_chunk(
     }
 }
 
-priv fn release_stored_chunk(move sc: StoredChunk, pins: PinStripes, now_ns: u64) {
-    let StoredChunk { ordinal: _, res: _, leases } = move sc
+priv fn release_stored_chunk(move sc: StoredChunk, pins: sanguine.server.pins.PinStripes, now_ns: u64) {
+    let StoredChunk { ticket, res: _, leases } = move sc
+    ticket.discard()
     leases.release(pins, now_ns)
 }
 
@@ -243,16 +248,17 @@ priv fn run_queued_chunk(
 
 // Reads `body` to its end and stores its chunks concurrently, recording every result in `progress`.
 // Every job has finished and is joined before this returns, on success and on any error.
+// Returns `DrainedUploadBody` iff the entire body was cleanly received and verified to EOF.
 pub fn store_upload_chunks(
     h: RaftHandle,
     meta: StaticNodeInfo,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
-    mut body: UploadBody,
+    move body: ReadingUploadBody,
     header_space: u64,
     prefix: [u8],
     mut progress: UploadProgress,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+) -> Option<DrainedUploadBody> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let jobs: std.sync.Shared<std.sync.Mutex<Vec<ChunkJob>>> =
         std.sync.Shared.new_mutex<Vec<ChunkJob>>(Vec.new_linear<ChunkJob>())
     let done: std.sync.Channel<StoredChunk> = std.sync.Channel.new<StoredChunk>(UPLOAD_PIPELINE_DEPTH)
@@ -269,31 +275,74 @@ pub fn store_upload_chunks(
     }
     let footprint: sanguine.s3.ChunkFootprint =
         chunk_footprint(meta.storage_mode, body.max_chunk_bytes(), header_space, body.is_framed())
+    let body_opt: Option<ReadingUploadBody> = .Some(move body)
+    let drained_opt: Option<DrainedUploadBody> = .None
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> =
             Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let running: u64 = 0u64
-        while !progress.assembly.has_failed() && !body.at_end() {
-            let charge: u64 = footprint.bytes(body.next_chunk_capacity())
-            let .Some(reservation) = reserve_for_chunk(h, meta, charge, done, mut running, mut progress) else { break }
-            let next: Option<std.bytes.Bytes> =
-                receive_chunk(h, meta, fd, mut poller_opt, mut body, prefix, done, mut running, mut progress)
-            let .Some(buf) = move next else {
+        while !progress.assembly.has_failed() {
+            let .Some(cur_body) = std.mem.replace<Option<ReadingUploadBody>>(mut body_opt, .None) else { break }
+            if cur_body.at_end() {
+                match cur_body.step(fd, mut poller_opt, prefix, h.shutdown, std.sys.Clock.now() + UPLOAD_SERVICE_NS) {
+                    .Drained(d) => {
+                        let old_d: Option<DrainedUploadBody> = std.mem.replace<Option<DrainedUploadBody>>(mut drained_opt, .Some(move d))
+                        if move old_d is .Some(od) {
+                            od.discard()
+                        }
+                    },
+                    .Failed(err) => progress.assembly.fail_with(err),
+                    .Waiting(nb) => {
+                        let old_opt: Option<ReadingUploadBody> = std.mem.replace<Option<ReadingUploadBody>>(mut body_opt, .Some(move nb))
+                        if move old_opt is .Some(old_b) {
+                            old_b.discard()
+                        }
+                        service_upload(h, meta, done, mut running, mut progress, 0u64)
+                        continue
+                    },
+                    .Chunk { bytes, body: nb } => {
+                        let _ = bytes
+                        nb.discard()
+                        progress.assembly.fail_with(.InvalidRequest)
+                    },
+                }
+                break
+            }
+            let charge: u64 = footprint.bytes(cur_body.next_chunk_capacity())
+            let .Some(reservation) = reserve_for_chunk(h, meta, charge, done, mut running, mut progress) else {
+                cur_body.discard()
+                break
+            }
+            let (buf_opt, next_body_opt, next_drained_opt, at_eof_now) =
+                receive_chunk(h, meta, fd, mut poller_opt, move cur_body, prefix, done, mut running, mut progress)
+            let old_opt: Option<ReadingUploadBody> = std.mem.replace<Option<ReadingUploadBody>>(mut body_opt, move next_body_opt)
+            if move old_opt is .Some(old_b) {
+                old_b.discard()
+            }
+            if move next_drained_opt is .Some(d) {
+                let old_d: Option<DrainedUploadBody> = std.mem.replace<Option<DrainedUploadBody>>(mut drained_opt, .Some(move d))
+                if move old_d is .Some(od) {
+                    od.discard()
+                }
+                release_reservation(move reservation)
+                break
+            }
+            let .Some(buf) = move buf_opt else {
                 release_reservation(move reservation)
                 break
             }
             let job: ChunkJob = ChunkJob {
                 h: h.share(),
-                ordinal: progress.assembly.open_slot(),
+                ticket: progress.assembly.open_slot(),
                 group_id: progress.leases.group_id,
                 buf: move buf,
                 header_space,
                 reservation: move reservation,
             }
-            if running == 0u64 && body.at_end() {
+            if running == 0u64 && at_eof_now {
                 // A single or last chunk has nothing left to overlap with: skip the hand-over.
-                progress.record(run_chunk_job(move job))
-                break
+                progress.record(run_chunk_job(move job), h.pins, std.sys.Clock.now())
+                continue
             }
             std.sync.Shared.with_mutex<Vec<ChunkJob>, ()>(jobs, { mut q => q.push_linear(move job) })
             let task: std.tasks.Task<(), std.tasks.NoError> = fork {
@@ -317,6 +366,10 @@ pub fn store_upload_chunks(
             std.tasks.Task.join_ok<()>(move t)
         }
     }
+    if move body_opt is .Some(leftover_b) {
+        leftover_b.discard()
+    }
+    move drained_opt
 }
 
 // Collects every finished job, waiting up to `wait_ns` for the first one, and renews leases that need
@@ -344,7 +397,7 @@ priv fn service_upload(
         }
         let .Some(sc) = move got else { break }
         left_ns = 0u64
-        progress.record(move sc)
+        progress.record(move sc, h.pins, std.sys.Clock.now())
         running -= 1u64
     }
     if !progress.assembly.has_failed() {
@@ -389,32 +442,37 @@ priv fn reserve_for_chunk(
     }
 }
 
-// Receives the next chunk of the body, however slowly the client sends it. `.None` at the end of the
-// body or when the upload has failed.
+// Receives the next chunk of the body, however slowly the client sends it.
 priv fn receive_chunk(
     h: RaftHandle,
     meta: StaticNodeInfo,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
-    mut body: UploadBody,
+    move body: ReadingUploadBody,
     prefix: [u8],
     done: std.sync.Channel<StoredChunk>,
     mut running: u64,
     mut progress: UploadProgress,
-) -> Option<std.bytes.Bytes> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+) -> (Option<std.bytes.Bytes>, Option<ReadingUploadBody>, Option<DrainedUploadBody>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let cur: ReadingUploadBody = move body
     loop {
-        match body.next_chunk(fd, mut poller_opt, prefix, h.shutdown, std.sys.Clock.now() + UPLOAD_SERVICE_NS) {
-            .Ok(.Chunk(buf)) => return .Some(move buf),
-            .Ok(.End) => return .None,
-            .Ok(.Waiting) => {
+        match cur.step(fd, mut poller_opt, prefix, h.shutdown, std.sys.Clock.now() + UPLOAD_SERVICE_NS) {
+            .Chunk { bytes, body: next } => {
+                let eof: bool = next.at_end()
+                return (.Some(move bytes), .Some(move next), .None, eof)
+            },
+            .Drained(d) => return (.None, .None, .Some(move d), true),
+            .Waiting(next) => {
                 service_upload(h, meta, done, mut running, mut progress, 0u64)
                 if progress.assembly.has_failed() {
-                    return .None
+                    next.discard()
+                    return (.None, .None, .None, false)
                 }
+                cur = move next
             },
-            .Err(err) => {
+            .Failed(err) => {
                 progress.assembly.fail_with(err)
-                return .None
+                return (.None, .None, .None, false)
             },
         }
     }

@@ -1,48 +1,90 @@
 namespace sanguine.server
 
+@derive(Copy)
+pub struct ReusableMetadata {
+    pub kv_applied_index: u64,
+}
+
+@derive(Eq, Show)
+pub enum RebuildReason {
+    ForcedReset,
+    OpenFailed(str),
+    Dirty,
+    IndexOutOfBounds { kv_index: u64, snapshot_index: u64, last_log_index: u64 },
+    UnspawnedSplit,
+    CatalogLoadFailed(str),
+}
+
+pub enum BootDecision {
+    Reuse(ReusableMetadata),
+    Rebuild(RebuildReason),
+}
+
 priv fn validate_snapshot_payload(raw: [u8]) -> bool {
     sanguine.meta.is_kv_snapshot(raw) && sanguine.meta.validate_kv_snapshot(raw)
+}
+
+priv fn stream_snapshot_into_complete_write(
+    raw: [u8],
+    snapshot_index: u64,
+    rebuild_id: u64,
+) -> sanguine.meta.CompleteMetadataWrite needs { sanguine.meta.Kv } fails { sanguine.meta.Error } {
+    if !sanguine.meta.is_kv_snapshot(raw) {
+        fail .Corrupt
+    }
+    let ap: sanguine.meta.InstallingSnapshot = sanguine.meta.InstallingSnapshot.new(snapshot_index, rebuild_id)
+    let off: u64 = 0u64
+    while off < raw.len() {
+        let end: u64 = std.num.min<u64>(off + 65536u64, raw.len())
+        let (next_ap_opt, validated_opt) = ap.feed(raw[off..end])?.into_parts()
+        if move next_ap_opt is .Some(next_ap) {
+            if move validated_opt is .Some(v) {
+                next_ap.abort()
+                v.into_complete_write().discard()
+                fail .Corrupt
+            }
+            ap = move next_ap
+            off = end
+        } else if move validated_opt is .Some(validated) {
+            if end != raw.len() {
+                validated.into_complete_write().discard()
+                fail .Corrupt
+            }
+            return validated.into_complete_write()
+        } else {
+            fail .Corrupt
+        }
+    }
+    ap.abort()
+    fail .Corrupt
+}
+
+@overflow(wrap)
+priv fn derive_rebuild_id(group_id: u64, snapshot_index: u64, nonce: u64) -> u64 {
+    let h: u64 = std.rand.splitmix_mix(
+        nonce ^ ((group_id + 1u64) * 0x9e3779b97f4a7c15u64) ^ (snapshot_index * 0xbf58476d1ce4e5b9u64)
+    )
+    if h == 0u64 { 1u64 } else { h }
 }
 
 priv fn install_snapshot_bytes_into_meta_kv(
     raw: [u8],
     snapshot_index: u64,
+    rebuild_id: u64,
 ) needs { sanguine.meta.Kv } fails { sanguine.meta.Error } {
-    if !sanguine.meta.is_kv_snapshot(raw) {
-        fail .Corrupt
+    let rebuild: sanguine.meta.DirtyRebuild = sanguine.meta.begin_dirty_rebuild(snapshot_index, rebuild_id)?
+    let rid: u64 = rebuild.rebuild_id()
+    let complete_res: Result<sanguine.meta.CompleteMetadataWrite, sanguine.meta.Error> = try {
+        .Ok(stream_snapshot_into_complete_write(raw, snapshot_index, rid)?)
+    } catch {
+        err => .Err(err),
     }
-    let ap: sanguine.meta.KvSnapshotApplier = sanguine.meta.KvSnapshotApplier.new()
-    let off: u64 = 0u64
-    while off < raw.len() {
-        let end: u64 = std.num.min<u64>(off + 65536u64, raw.len())
-        let _ = sanguine.meta.apply_snapshot_chunk(mut ap, raw[off..end])?
-        off = end
-    }
-    let validated: sanguine.meta.ValidatedSnapshotInstall = ap.take_validated()?
-    validated.publish(.Some(snapshot_index))?
-}
-
-priv fn close_wal_fd(mut wal_fd: Option<std.os.Fd>) needs { std.sys.Fs } {
-    let old: Option<std.os.Fd> = std.mem.replace<Option<std.os.Fd>>(mut wal_fd, .None)
-    if move old is .Some(f) {
-        std.sys.Fs.close_quiet(move f)
-    }
-}
-
-priv fn close_meta_kv(
-    mut slot: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>>,
-    flush_first: bool = false,
-) needs { std.sys.Fs } {
-    let old: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>> =
-        std.mem.replace<Option<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>>>(mut slot, .None)
-    if move old is .Some(kv_box) {
-        std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move ds =>
-            if flush_first {
-                ds.flush_and_close_quiet()
-            } else {
-                ds.close_quiet()
-            }
-        })
+    match move complete_res {
+        .Ok(complete) => sanguine.meta.finish_rebuild(move rebuild, move complete)?,
+        .Err(err) => {
+            sanguine.meta.abort_dirty(move rebuild)
+            fail err
+        },
     }
 }
 
@@ -53,14 +95,19 @@ priv enum DecodedEntry {
 }
 
 priv fn decode_raft_entry(entry: sanguine.raft.LogEntry) -> DecodedEntry {
-    if entry.kind == .Normal && entry.data.len() > 0u64 {
-        try {
-            .Command(sanguine.codec.decode_s3_command(entry.data.view_of())?)
-        } catch {
-            err => .Undecodable(err),
-        }
-    } else {
-        .NoOp
+    match entry.payload {
+        .App(data) => {
+            if data.len() > 0u64 {
+                try {
+                    .Command(sanguine.codec.decode_s3_command(data.view_of())?)
+                } catch {
+                    err => .Undecodable(err),
+                }
+            } else {
+                .NoOp
+            }
+        },
+        .NoOp | .Config(_) => .NoOp,
     }
 }
 
@@ -140,16 +187,22 @@ priv fn persist_owned_range_if_missing(
     mut eng: sanguine.meta.Engine,
     resolved_rng: Option<sanguine.raft.ShardRange>,
 ) -> bool needs { std.sys.Fs } {
-    if eng.state.owned_range.is_some() {
+    let .Some(cur_auth) = eng.authority() else {
+        return false
+    }
+    if cur_auth.owned_range().is_some() {
         return true
     }
     let .Some(rng) = resolved_rng else {
         return true
     }
-    eng.state.owned_range = .Some((rng.start_hash, rng.end_hash))
+    let next_auth: sanguine.s3.ShardAuthority = sanguine.s3.ShardAuthority.from_range(rng.start_hash, rng.end_hash)
+    if !eng.set_authority(next_auth) {
+        return false
+    }
     provide { sanguine.store.meta.MetaKv(kv_box) } {
         try {
-            sanguine.meta.set_owned_range(eng.state.owned_range)?
+            sanguine.meta.set_authority(next_auth)?
             true
         } catch {
             err => {
@@ -178,25 +231,25 @@ priv fn flush_meta_kv_box(kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.
 // known `owned_range` fallback, and flushes `DiskMetaStore` durably before publishing.
 // Shared by both `RaftGroupRuntime.install_snapshot_into_meta` and `apply_seed_snapshot`.
 priv fn install_snapshot_and_load_engine(
-    meta_kv: Option<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>>,
+    kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
     group_id: u64,
     owned_range: Option<sanguine.raft.ShardRange>,
     raw_snapshot: [u8],
     snapshot_index: u64,
     log_label: str,
+    rebuild_nonce: u64 = 1u64,
 ) -> Option<sanguine.meta.Engine> needs { std.sys.Fs, std.sys.Stdio } {
-    let .Some(kv_box) = meta_kv else {
-        return .None
-    }
+    let rebuild_id: u64 = derive_rebuild_id(group_id, snapshot_index, rebuild_nonce)
     let eng_opt: Option<sanguine.meta.Engine> = provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
         try {
-            install_snapshot_bytes_into_meta_kv(raw_snapshot, snapshot_index)?
+            install_snapshot_bytes_into_meta_kv(raw_snapshot, snapshot_index, rebuild_id)?
             let eng: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv()?
-            eng.state.applied_index = snapshot_index
-            if eng.state.owned_range.is_none() {
+            let _ = eng.set_applied_index(snapshot_index)
+            if eng.authority() is .Some(cur_auth) && cur_auth.owned_range().is_none() {
                 if owned_range is .Some(rng) {
-                    eng.state.owned_range = .Some((rng.start_hash, rng.end_hash))
-                    sanguine.meta.set_owned_range(eng.state.owned_range)?
+                    let next_auth: sanguine.s3.ShardAuthority = sanguine.s3.ShardAuthority.from_range(rng.start_hash, rng.end_hash)
+                    let _ = eng.set_authority(next_auth)
+                    sanguine.meta.set_authority(next_auth)?
                 }
             }
             .Some(move eng)
@@ -215,6 +268,35 @@ priv fn install_snapshot_and_load_engine(
     } else {
         .None
     }
+}
+
+priv fn decide_boot_path(
+    group_id: u64,
+    snapshot_index: u64,
+    last_log_index: u64,
+    recovered_log: Vec<sanguine.raft.LogEntry>,
+    dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
+) -> BootDecision needs { sanguine.meta.KvRead } fails { sanguine.meta.Error } {
+    if sanguine.meta.is_dirty()? {
+        return .Rebuild(.Dirty)
+    }
+    let kv_applied_index: u64 = sanguine.meta.get_applied_index()?
+    if kv_applied_index < snapshot_index
+        || kv_applied_index > last_log_index
+        || (snapshot_index > 0u64 && kv_applied_index == 0u64)
+    {
+        return .Rebuild(.IndexOutOfBounds {
+            kv_index: kv_applied_index,
+            snapshot_index,
+            last_log_index,
+        })
+    }
+    if kv_applied_index > snapshot_index
+        && has_unspawned_split_at_or_before(group_id, recovered_log, kv_applied_index, dynamic_shards)
+    {
+        return .Rebuild(.UnspawnedSplit)
+    }
+    .Reuse(ReusableMetadata { kv_applied_index })
 }
 
 // Opens or deterministically rebuilds the authoritative primary `DiskMetaStore` and
@@ -237,6 +319,7 @@ priv fn open_primary_meta_for_group(
     cur_sm: sanguine.raft.ShardMap,
     dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>>,
     force_reset: bool = false,
+    rebuild_nonce: u64 = 1u64,
 ) -> Option<(
     std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
     sanguine.meta.Engine,
@@ -253,60 +336,83 @@ priv fn open_primary_meta_for_group(
         recovered_log[recovered_log.len() - 1u64].index
     }
 
-    // 1. Fast path: try opening existing DiskMetaStore without rebuilding.
-    if !force_reset {
-        let fast_ds_opt: Option<sanguine.store.meta.DiskMetaStore> = try {
-            .Some(sanguine.store.meta.DiskMetaStore.open(kv_dir)?)
+    // 1. Fast path: decide whether existing DiskMetaStore can be reused without rebuilding.
+    let boot_reason: RebuildReason = if force_reset {
+        .ForcedReset
+    } else {
+        let fast_ds_res: Result<sanguine.store.meta.DiskMetaStore, sanguine.meta.Error> = try {
+            .Ok(sanguine.store.meta.DiskMetaStore.open(kv_dir)?)
         } catch {
             err => {
                 std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore open needs rebuild (group=$group_id): $err")
-                .None
+                .Err(err)
             },
         }
-        if move fast_ds_opt is .Some(ds) {
-            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> =
-                std.sync.Shared.new_mutex<sanguine.store.meta.DiskMetaStore>(move ds)
-            let loaded_opt: Option<sanguine.meta.Engine> =
-                provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+        match move fast_ds_res {
+            .Err(err) => .OpenFailed("$err"),
+            .Ok(ds) => {
+                let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> =
+                    std.sync.Shared.new_mutex<sanguine.store.meta.DiskMetaStore>(move ds)
+                let decision: BootDecision = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
                     try {
-                        let kv_dirty: bool = sanguine.meta.is_dirty()?
-                        let kv_applied_index: u64 = sanguine.meta.get_applied_index()?
-                        let idx_valid: bool = !kv_dirty
-                            && kv_applied_index >= snapshot_index
-                            && kv_applied_index <= last_log_idx
-                            && !(snapshot_index > 0u64 && kv_applied_index == 0u64)
-                            && !(kv_applied_index > snapshot_index && has_unspawned_split_at_or_before(group_id, recovered_log, kv_applied_index, dynamic_shards))
-                        if idx_valid {
-                            let eng: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv()?
-                            eng.state.applied_index = kv_applied_index
-                            .Some(move eng)
-                        } else {
-                            .None
-                        }
+                        decide_boot_path(group_id, snapshot_index, last_log_idx, recovered_log, dynamic_shards)?
                     } catch {
                         err => {
                             std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore catalog load needs rebuild (group=$group_id): $err")
-                            .None
+                            .Rebuild(.CatalogLoadFailed("$err"))
                         },
                     }
                 }
-            if move loaded_opt is .Some(eng) {
-                let resolved_rng: Option<sanguine.raft.ShardRange> = resolve_initial_owned_range(
-                    group_id,
-                    def_groups,
-                    eng.state.owned_range,
-                    recovered_log,
-                    cur_sm,
-                )
-                if persist_owned_range_if_missing(kv_box, mut eng, resolved_rng) {
-                    return .Some((move kv_box, move eng, resolved_rng))
+                match move decision {
+                    .Reuse(reusable) => {
+                        let loaded_opt: Option<sanguine.meta.Engine> =
+                            provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+                                try {
+                                    let eng: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv()?
+                                    let _ = eng.set_applied_index(reusable.kv_applied_index)
+                                    .Some(move eng)
+                                } catch {
+                                    err => {
+                                        std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore catalog load needs rebuild (group=$group_id): $err")
+                                        .None
+                                    },
+                                }
+                            }
+                        if move loaded_opt is .Some(eng) {
+                            let snap_rng: Option<(u64, u64)> = match eng.authority() {
+                                .Some(auth) => match auth.owned_range() {
+                                    .Some(r) => .Some((r.start_hash, r.end_hash)),
+                                    .None => .None,
+                                },
+                                .None => .None,
+                            }
+                            let resolved_rng: Option<sanguine.raft.ShardRange> = resolve_initial_owned_range(
+                                group_id,
+                                def_groups,
+                                snap_rng,
+                                recovered_log,
+                                cur_sm,
+                            )
+                            if persist_owned_range_if_missing(kv_box, mut eng, resolved_rng) {
+                                return .Some((move kv_box, move eng, resolved_rng))
+                            }
+                        }
+                        std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move d =>
+                            d.close_quiet()
+                        })
+                        .CatalogLoadFailed("catalog reload or range persist failed")
+                    },
+                    .Rebuild(reason) => {
+                        std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move d =>
+                            d.close_quiet()
+                        })
+                        move reason
+                    },
                 }
-            }
-            std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move d =>
-                d.close_quiet()
-            })
+            },
         }
     }
+    let _ = boot_reason
 
     // 2. Rebuild path: reset KV dir and stream authoritative Raft snapshot into DiskMetaStore.
     let reset_ok: bool = try {
@@ -334,17 +440,44 @@ priv fn open_primary_meta_for_group(
     }
     let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> =
         std.sync.Shared.new_mutex<sanguine.store.meta.DiskMetaStore>(move fresh_ds)
-    let rebuilt_opt: Option<sanguine.meta.Engine> =
+    let rebuilt_opt: Option<(sanguine.meta.Engine, sanguine.meta.DirtyRebuild, sanguine.meta.CompleteMetadataWrite)> =
         provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
             try {
-                if snapshot_opt is .Some(sn) {
-                    install_snapshot_bytes_into_meta_kv(sn.data.view_of(), sn.last_included_index)?
-                } else {
-                    sanguine.meta.set_applied_index(0u64)?
+                let rebuild_id: u64 = derive_rebuild_id(group_id, snapshot_index, rebuild_nonce)
+                let rebuild: sanguine.meta.DirtyRebuild = sanguine.meta.begin_dirty_rebuild(snapshot_index, rebuild_id)?
+                let rid: u64 = rebuild.rebuild_id()
+                let write_res: Result<sanguine.meta.CompleteMetadataWrite, sanguine.meta.Error> = try {
+                    if snapshot_opt is .Some(sn) {
+                        .Ok(stream_snapshot_into_complete_write(sn.data.view_of(), sn.last_included_index, rid)?)
+                    } else {
+                        .Ok(sanguine.meta.write_empty_metadata_init(rid)?)
+                    }
+                } catch {
+                    err => .Err(err),
                 }
-                let eng: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv()?
-                eng.state.applied_index = snapshot_index
-                .Some(move eng)
+                let complete: sanguine.meta.CompleteMetadataWrite = match move write_res {
+                    .Ok(c) => move c,
+                    .Err(err) => {
+                        sanguine.meta.abort_dirty(move rebuild)
+                        fail err
+                    },
+                }
+                let load_res: Result<sanguine.meta.Engine, sanguine.meta.Error> = try {
+                    let eng: sanguine.meta.Engine = sanguine.meta.Engine.load_catalog_from_kv()?
+                    let _ = eng.set_applied_index(snapshot_index)
+                    .Ok(move eng)
+                } catch {
+                    err => .Err(err),
+                }
+                let eng: sanguine.meta.Engine = match move load_res {
+                    .Ok(e) => move e,
+                    .Err(err) => {
+                        complete.discard()
+                        sanguine.meta.abort_dirty(move rebuild)
+                        fail err
+                    },
+                }
+                .Some((move eng, move rebuild, move complete))
             } catch {
                 err => {
                     std.sys.Stdio.eprintln("sanguine: fail-closed primary DiskMetaStore snapshot rebuild error (group=$group_id): $err")
@@ -352,20 +485,46 @@ priv fn open_primary_meta_for_group(
                 },
             }
         }
-    let .Some(eng) = move rebuilt_opt else {
+    let .Some((eng, rebuild, complete)) = move rebuilt_opt else {
         std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move d =>
             d.close_quiet()
         })
         return .None
     }
+    let snap_rng: Option<(u64, u64)> = match eng.authority() {
+        .Some(auth) => match auth.owned_range() {
+            .Some(r) => .Some((r.start_hash, r.end_hash)),
+            .None => .None,
+        },
+        .None => .None,
+    }
     let resolved_rng: Option<sanguine.raft.ShardRange> = resolve_initial_owned_range(
         group_id,
         def_groups,
-        eng.state.owned_range,
+        snap_rng,
         recovered_log,
         cur_sm,
     )
     if !persist_owned_range_if_missing(kv_box, mut eng, resolved_rng) {
+        complete.discard()
+        sanguine.meta.abort_dirty(move rebuild)
+        std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move d =>
+            d.close_quiet()
+        })
+        return .None
+    }
+    let finish_ok: bool = provide { sanguine.store.meta.MetaKv(kv_box) } {
+        try {
+            sanguine.meta.finish_rebuild(move rebuild, move complete)?
+            true
+        } catch {
+            err => {
+                let _ = err
+                false
+            },
+        }
+    }
+    if !finish_ok {
         std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move kv_box, { move d =>
             d.close_quiet()
         })

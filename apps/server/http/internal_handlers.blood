@@ -15,27 +15,39 @@ priv fn requested_lease(request: http.Request) -> Option<sanguine.s3.BlobLease> 
     }
 }
 
-// Stores a blob or shard sent by a peer, and leases it when its writer asked for that. `framed` holds `PACK_FRAME_HEADER_BYTES` reserved bytes and then the body, whose
-// SHA-256 is `body_hash`.
+// Sealed proof that a peer blob frame's SHA-256 matches its content-addressed `digest`.
+priv struct VerifiedPeerFrame {
+    priv digest: str,
+    priv framed: std.bytes.Bytes,
+}
+
+priv fn VerifiedPeerFrame.verify(
+    digest: str,
+    body_hash: str,
+    move framed: std.bytes.Bytes,
+) -> Option<VerifiedPeerFrame> {
+    if body_hash != digest {
+        .None
+    } else {
+        .Some(VerifiedPeerFrame { digest: digest.clone(), framed: move framed })
+    }
+}
+
+// Stores a blob or shard sent by a peer, and leases it when its writer asked for that.
 priv fn store_peer_blob(
     h: RaftHandle,
     pack: PackHandle,
     blobs_dir: str,
-    digest: str,
-    body_hash: str,
-    move framed: std.bytes.Bytes,
+    move checked: VerifiedPeerFrame,
     asked: Option<sanguine.s3.BlobLease>,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
-    if body_hash != digest {
-        // Malformed address or bytes that do not hash to it: nothing is stored.
-        return http.Response.empty(400u16)
-    }
+    let VerifiedPeerFrame { digest, framed } = move checked
     let lease: Option<sanguine.s3.BlobLease> = lease_to_grant(h, asked)
-    if !pin_write_digest(h.pins, digest, std.sys.Clock.now(), lease) {
+    if !sanguine.server.pins.pin_write_digest(h.pins, digest, std.sys.Clock.now(), lease) {
         return http.Response.empty(503u16)
     }
     // The pin ends with this request. The lease stays until the writer's group has moved on.
-    defer { unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
+    defer { sanguine.server.pins.unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
     let payload_len: u64 = framed.len() - sanguine.store.blob.PACK_FRAME_HEADER_BYTES
     try {
         if payload_len <= sanguine.store.blob.PACK_MAX_BLOB_BYTES {
@@ -93,12 +105,13 @@ priv fn handle_internal_blob_put(
     let body_hash: str = sanguine.checksum.sha256_hex(framed.view_range(sanguine.store.blob.PACK_FRAME_HEADER_BYTES, full))
     let target: str = std.bytes.to_str(request.path()) ?? ""
     let response: http.Response = match verify_internal_rpc_auth_prehashed(meta.credentials.secret_key, http.Method.Put, target, request, body_hash) {
-        .Some(tok) => sign_forwarded_http_response(
-            meta.credentials.secret_key,
-            tok,
-            false,
-            store_peer_blob(h, pack, meta.blobs_dir, request.param(0u64) ?? "", body_hash, move framed, requested_lease(request)),
-        ),
+        .Some(signer) => {
+            let inner: http.Response = match VerifiedPeerFrame.verify(request.param(0u64) ?? "", body_hash, move framed) {
+                .Some(checked) => store_peer_blob(h, pack, meta.blobs_dir, move checked, requested_lease(request)),
+                .None => http.Response.empty(400u16),
+            }
+            signer.sign(meta.credentials.secret_key, false, move inner)
+        },
         .None => http.Response.empty(403u16),
     }
     write_http_response_to_fd(fd, mut poller_opt, response, false, keep_alive, h.shutdown) && keep_alive
@@ -129,7 +142,7 @@ priv fn handle_internal_blob_route(
     } else {
         sanguine.checksum.sha256_hex(req_body)
     }
-    let .Some(request_mac) = verify_internal_rpc_auth_prehashed(meta.credentials.secret_key, request.method(), auth_target, request, body_hash) else {
+    let .Some(signer) = verify_internal_rpc_auth_prehashed(meta.credentials.secret_key, request.method(), auth_target, request, body_hash) else {
         return http.Response.empty(403u16)
     }
     let is_head: bool = request.method() == http.Method.Head
@@ -139,11 +152,14 @@ priv fn handle_internal_blob_route(
         let digest: str = request.param(0u64) ?? ""
         let framed: std.bytes.Bytes = sanguine.store.blob.new_pack_frame_buffer(request.body_bytes().len())
         framed.push_bytes(request.body_bytes())
-        store_peer_blob(h, h.pack, blobs_dir, digest, body_hash, move framed, requested_lease(request))
+        match VerifiedPeerFrame.verify(digest, body_hash, move framed) {
+            .Some(checked) => store_peer_blob(h, h.pack, blobs_dir, move checked, requested_lease(request)),
+            .None => http.Response.empty(400u16),
+        }
     } else if rid == ROUTE_INTERNAL_BLOB_GET {
         let digest: str = request.param(0u64) ?? ""
-        pin_read_digests(h.pins, [digest.clone()])
-        defer { unpin_read_digests(h.pins, [digest.clone()]) }
+        let rpins: sanguine.server.pins.ReadPins = sanguine.server.pins.ReadPins.acquire(h.pins, [digest.clone()])
+        defer { rpins.release() }
         let q_range: Option<str> = query_param(target_query, "range")
         // Only accept HMAC-authenticated `?range=<off>-<len>` query parameter.
         if q_range is .Some(raw_rng) {
@@ -233,7 +249,7 @@ priv fn handle_internal_blob_route(
             .None
         }
         let .Some(lease_val) = lease_to_grant(h, asked) else {
-            return sign_forwarded_http_response(meta.credentials.secret_key, request_mac, is_head, http.Response.empty(400u16))
+            return signer.sign(meta.credentials.secret_key, is_head, http.Response.empty(400u16))
         }
         let lease: Option<sanguine.s3.BlobLease> = .Some(lease_val)
         let out_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
@@ -245,10 +261,10 @@ priv fn handle_internal_blob_route(
                 if !sanguine.checksum.is_valid_digest(d) {
                     continue
                 }
-                let pinned: bool = pin_write_digest(h.pins, d, std.sys.Clock.now(), lease)
+                let pinned: bool = sanguine.server.pins.pin_write_digest(h.pins, d, std.sys.Clock.now(), lease)
                 defer {
                     if pinned {
-                        unpin_write_digest(h.pins, d, std.sys.Clock.now())
+                        sanguine.server.pins.unpin_write_digest(h.pins, d, std.sys.Clock.now())
                     }
                 }
                 let present: bool = if verify {
@@ -270,5 +286,5 @@ priv fn handle_internal_blob_route(
         http.Response.empty(404u16)
     }
 
-    sign_forwarded_http_response(meta.credentials.secret_key, request_mac, is_head, move response, prehashed_resp_body)
+    signer.sign(meta.credentials.secret_key, is_head, move response, prehashed_resp_body)
 }

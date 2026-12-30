@@ -56,9 +56,13 @@ priv fn sleep_cancel_aware(
     }
 }
 
+priv enum MaintenanceCoverage {
+    Partial,
+    Complete(sanguine.server.gc.VerifiedLiveBlobs),
+}
+
 priv struct CollectedMaintenanceState {
-    all_snaps_ok: bool,
-    covered: Option<sanguine.server.gc.VerifiedLiveBlobs>,
+    coverage: MaintenanceCoverage,
     // Fence of the very state each group's `refs` were read from.
     fences: Map<u64, u64>,
     refs: Vec<str>,
@@ -101,7 +105,10 @@ priv fn local_voter_snapshot_is_fresh(
             .Some(li) => .Some(li),
             .None => match h.read_linearizable_for(group_id, .GetShardAppliedIndex) {
                 .ShardAppliedIndex(li) => .Some(li),
-                _ => .None,
+                other => {
+                    S3ReadOutcome.release(move other)
+                    .None
+                },
             },
         }
         return match leader_applied_index_opt {
@@ -195,7 +202,7 @@ priv fn collect_maintenance_snapshots(
     disk_blobs: Vec<str>,
     mut gc_cand_cursor: u64,
 ) -> CollectedMaintenanceState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    let all_snaps_ok: bool = true
+    let missing_gids: Vec<u64> = []
     let fences: Map<u64, u64> = Map.new()
     let union_ref_set: Set<str> = Set.new()
     let local_live_set: Set<str> = Set.new()
@@ -226,7 +233,8 @@ priv fn collect_maintenance_snapshots(
                 } else {
                     .None
                 },
-                _ => {
+                other => {
+                    S3ReadOutcome.release(move other)
                     pre_leader_read_failed = true
                     .None
                 },
@@ -260,23 +268,30 @@ priv fn collect_maintenance_snapshots(
                 // a follower/non-voter's local MetaKv replica is fail-closed or unavailable.
                 remote_gids.push(group_id)
             } else {
-                all_snaps_ok = false
+                missing_gids.push(group_id)
             }
             continue
         }
 
         if maintenance_summary.role == .Leader && !is_shutdown(h.shutdown) {
             if collect_uploads {
-                if maintenance_summary.next_upload_cursor.is_empty() {
-                    let _ = upload_cursors.remove(group_id)
-                } else {
-                    upload_cursors.insert(group_id, maintenance_summary.next_upload_cursor.clone())
+                let (is_truncated, next_cur_opt): (bool, Option<Vec<u8>>) = match maintenance_summary.upload_coverage {
+                    .Full => (false, .None),
+                    .Partial { next } => (true, next.clone()),
+                }
+                match move next_cur_opt {
+                    .None => {
+                        let _ = upload_cursors.remove(group_id)
+                    },
+                    .Some(cur) => {
+                        upload_cursors.insert(group_id, move cur)
+                    },
                 }
                 let due_idle: Vec<sanguine.protocol.IdleUploadProbe> = idle_uploads.observe_and_plan(
                     group_id,
                     group_mono,
                     maintenance_summary.active_uploads,
-                    maintenance_summary.active_uploads_truncated,
+                    is_truncated,
                 )
                 for tgt in due_idle {
                     if is_shutdown(h.shutdown) {
@@ -375,7 +390,9 @@ priv fn collect_maintenance_snapshots(
     // ReadIndex bounded candidate check against the shard's leader.
     if !remote_gids.is_empty() {
         if is_shutdown(h.shutdown) {
-            all_snaps_ok = false
+            for gid in remote_gids {
+                missing_gids.push(gid)
+            }
         } else {
             let candidates: Vec<str> = select_remote_gc_candidates(disk_blobs, local_live_set, mut gc_cand_cursor)
             for group_id in remote_gids {
@@ -396,25 +413,27 @@ priv fn collect_maintenance_snapshots(
                         checked_candidates: .Some(candidates.clone()),
                     })
                 } else {
-                    all_snaps_ok = false
+                    missing_gids.push(group_id)
                 }
             }
         }
     }
 
     let final_pub_fences: Map<u64, u64> = h.pins.current_fences()
-    let covered: Option<sanguine.server.gc.VerifiedLiveBlobs> = if all_snaps_ok {
-        sanguine.server.gc.VerifiedLiveBlobs.build(group_ids, reports, watermark, final_pub_fences)
+    let coverage: MaintenanceCoverage = if missing_gids.is_empty() {
+        match sanguine.server.gc.VerifiedLiveBlobs.build(group_ids, reports, watermark, final_pub_fences) {
+            .Some(c) => {
+                watermark.advance_from_covered(c)
+                .Complete(move c)
+            },
+            .None => .Partial,
+        }
     } else {
-        .None
-    }
-    if covered is .Some(c) {
-        watermark.advance_from_covered(c)
+        .Partial
     }
 
     CollectedMaintenanceState {
-        all_snaps_ok,
-        covered: move covered,
+        coverage: move coverage,
         fences: move fences,
         refs: move refs,
         ec_manifests: move ec_manifests,
@@ -431,8 +450,7 @@ priv fn deliver_due_notifications(
         if is_shutdown(h.shutdown) {
             break
         }
-        let acked_ids: Vec<str> = []
-        let failed_updates: Vec<(str, u32, u64)> = []
+        let results: Map<str, sanguine.protocol.DeliveryResult> = Map.new()
         let delivered_cnt: u64 = 0u64
         let failed_cnt: u64 = 0u64
         let dropped_cnt: u64 = 0u64
@@ -456,23 +474,25 @@ priv fn deliver_due_notifications(
                 .None => false,
             }
             if ok {
-                acked_ids.push(ev.event_id.clone())
+                results.insert(ev.event_id.clone(), .Delivered)
                 delivered_cnt += 1u64
             } else {
-                let next_att: u32 = ev.attempts + 1u32
-                let backoff: u64 = sanguine.protocol.notification_backoff_s(next_att)
-                failed_updates.push((ev.event_id.clone(), next_att, wall_s + backoff))
+                let next_attempts: u64 = ev.schedule.attempts() + 1u64
                 failed_cnt += 1u64
-                if next_att >= sanguine.protocol.MAX_NOTIFICATION_DELIVERY_ATTEMPTS {
+                if next_attempts >= sanguine.protocol.MAX_NOTIFICATION_DELIVERY_ATTEMPTS {
+                    results.insert(ev.event_id.clone(), .Exhausted)
                     dropped_cnt += 1u64
+                } else {
+                    let backoff: u64 = sanguine.protocol.notification_backoff_s(next_attempts)
+                    let retry_attempts: sanguine.protocol.PositiveU64 = sanguine.protocol.PositiveU64.check(next_attempts) ?? 1u64
+                    results.insert(ev.event_id.clone(), .Retry { attempts: retry_attempts, next_s: wall_s + backoff })
                 }
             }
         }
 
-        if !acked_ids.is_empty() || !failed_updates.is_empty() {
+        if !results.is_empty() {
             if h.propose_for(group_id, .AckNotificationEvents {
-                acked_ids: move acked_ids,
-                failed_updates: move failed_updates,
+                results: move results,
             }) is .Applied(.Ok(_)) {
                 if delivered_cnt > 0u64 {
                     h.metrics.notifications_delivered.add(delivered_cnt)
@@ -500,13 +520,13 @@ priv fn reconcile_shard_voters_and_gossip(
     let custom_groups: Set<u64> = h.custom_voter_groups()
     if h.get_cluster_info_for(0u64) is .Some(g0_info) {
         if !g0_info.config.is_joint() && !g0_info.committed_config.is_joint() {
-            let want_voters: Vec<u64> = g0_info.committed_config.voters
+            let want_voters: Vec<u64> = g0_info.committed_config.all_voters()
             for group_id in group_ids {
                 if group_id == 0u64 || custom_groups.contains(group_id) {
                     continue
                 }
                 if h.get_cluster_info_for(group_id) is .Some(gi) {
-                    if gi.role == .Leader && !gi.config.is_joint() && gi.committed_config.voters != want_voters {
+                    if gi.role == .Leader && !gi.config.is_joint() && gi.committed_config.all_voters() != want_voters {
                         let _ = h.propose_config_change_for(group_id, want_voters)
                     }
                 }
@@ -572,14 +592,14 @@ priv fn repair_local_ec_shards(
         let total_sh: u64 = m.total_shards()
         if total_sh > 0u64 && my_pos < active_voters.len() {
             let my_sh_idx: u64 = my_pos % total_sh
-            let my_digest: str = m.shard_digests[my_sh_idx]
+            let my_digest: str = m.shard_digests()[my_sh_idx]
             let has_local = (try pack_has_blob(h.pack, cur_meta.blobs_dir, my_digest)).ok() ?? false
             if !has_local {
                 let t_now: u64 = std.sys.Clock.now()
-                if !pin_write_digest(h.pins, my_digest, t_now) {
+                if !sanguine.server.pins.pin_write_digest(h.pins, my_digest, t_now) {
                     continue
                 }
-                defer { unpin_write_digest(h.pins, my_digest, std.sys.Clock.now()) }
+                defer { sanguine.server.pins.unpin_write_digest(h.pins, my_digest, std.sys.Clock.now()) }
                 let healed: bool = repair_ec_shard_local(
                     h.pack,
                     cur_meta.blobs_dir,
@@ -607,11 +627,11 @@ priv fn repair_local_ec_shards(
         let total_sh: u64 = sm.total_shards()
         if total_sh > 0u64 {
             let my_sh_idx: u64 = my_pos % total_sh
-            let my_digest: str = sm.shard_digests[my_sh_idx]
+            let my_digest: str = sm.shard_digests()[my_sh_idx]
             if !pack_has_verified_blob_on_node(h.pack, cur_meta.blobs_dir, my_digest) {
                 let t_now: u64 = std.sys.Clock.now()
-                if pin_write_digest(h.pins, my_digest, t_now) {
-                    defer { unpin_write_digest(h.pins, my_digest, std.sys.Clock.now()) }
+                if sanguine.server.pins.pin_write_digest(h.pins, my_digest, t_now) {
+                    defer { sanguine.server.pins.unpin_write_digest(h.pins, my_digest, std.sys.Clock.now()) }
                     let healed: bool = repair_ec_shard_local(
                         h.pack,
                         cur_meta.blobs_dir,
@@ -662,10 +682,10 @@ priv fn repair_local_blobs_pull(
         let has_local = (try pack_has_blob(h.pack, cur_meta.blobs_dir, digest)).ok() ?? false
         if !has_local {
             let t_now: u64 = std.sys.Clock.now()
-            if !pin_write_digest(h.pins, digest, t_now) {
+            if !sanguine.server.pins.pin_write_digest(h.pins, digest, t_now) {
                 continue
             }
-            defer { unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
+            defer { sanguine.server.pins.unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
             let fetch_ok: bool = match fetch_blob_with_read_repair(h.pack, cur_meta.blobs_dir, cur_meta.peers, cur_meta.credentials.secret_key, digest, h.shutdown, h.peer_pool) {
                 .Ok(_) => true,
                 .Err(_) => false,
@@ -684,8 +704,8 @@ priv fn repair_local_blobs_pull(
         let digest: str = rep_refs[s_idx]
         if !pack_has_verified_blob_on_node(h.pack, cur_meta.blobs_dir, digest) {
             let t_now: u64 = std.sys.Clock.now()
-            if pin_write_digest(h.pins, digest, t_now) {
-                defer { unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
+            if sanguine.server.pins.pin_write_digest(h.pins, digest, t_now) {
+                defer { sanguine.server.pins.unpin_write_digest(h.pins, digest, std.sys.Clock.now()) }
                 let fetch_ok: bool = match fetch_blob_with_read_repair(h.pack, cur_meta.blobs_dir, cur_meta.peers, cur_meta.credentials.secret_key, digest, h.shutdown, h.peer_pool) {
                     .Ok(_) => true,
                     .Err(_) => false,
@@ -740,15 +760,15 @@ priv fn push_missing_blobs_to_peers(
                 break
             }
             let md: str = missing[mi]
-            pin_read_digests(h.pins, [md.clone()])
+            let rpins: sanguine.server.pins.ReadPins = sanguine.server.pins.ReadPins.acquire(h.pins, [md.clone()])
             let bytes_res: Result<Vec<u8>, sanguine.store.Error> = try {
                 .Ok(pack_get_blob(h.pack, cur_meta.blobs_dir, md)?)
             } catch {
                 err => .Err(err),
             }
-            unpin_read_digests(h.pins, [md.clone()])
+            rpins.release()
             if bytes_res is .Ok(bytes) {
-                if put_blob_to_peer(peer.host, peer.cached_ip, peer.port, cur_meta.credentials.secret_key, md, bytes.view_of(), h.shutdown, h.peer_pool).is_some() {
+                if put_blob_unleased(peer.host, peer.cached_ip, peer.port, cur_meta.credentials.secret_key, md, bytes.view_of(), h.shutdown, h.peer_pool) {
                     pushed_now += 1u64
                 }
             }
@@ -798,28 +818,27 @@ priv fn advance_gc_fences(
     }
     let period_ns: u64 = std.num.max<u64>(grace_ns, MIN_GC_FENCE_PERIOD_NS)
     let now_ns: u64 = std.sys.Clock.now()
-    let due: Vec<(u64, u64)> = []
+    let due: Vec<(u64, sanguine.s3.FenceOp)> = []
     for group_id in fences.keys_view() {
         // Defensive fallback when `advance_gc_fences` is called before `gate.set_base`.
         if gate.needs_base(group_id) {
-            due.push((group_id, sanguine.s3.GC_FENCE_READ))
+            due.push((group_id, .Read))
         } else if gate.due_advance(group_id, now_ns, period_ns) is .Some(expected) {
-            due.push((group_id, expected))
+            due.push((group_id, .AdvanceIfEqual { expected }))
         }
     }
     if due.is_empty() {
         return
     }
     let meta: StaticNodeInfo = std.sync.Shared.with<StaticNodeInfo, StaticNodeInfo>(h.static_meta, { m => m.clone() })
-    for (group_id, expected) in due {
+    for (group_id, op) in due {
         if is_shutdown(h.shutdown) {
             return
         }
-        if shard_propose_command(h, meta, group_id, .AdvanceGcFence { expected }) is .GcFence(fence) {
-            if expected == sanguine.s3.GC_FENCE_READ {
-                gate.set_base(group_id, fence)
-            } else {
-                gate.observe(group_id, fence, std.sys.Clock.now())
+        if shard_propose_command(h, meta, group_id, .AdvanceGcFence { op }) is .GcFence(fence) {
+            match op {
+                .Read => gate.set_base(group_id, fence),
+                .AdvanceIfEqual { .. } => gate.observe(group_id, fence, std.sys.Clock.now()),
             }
         }
     }
@@ -845,7 +864,7 @@ priv fn run_local_blob_gc(
     if is_shutdown(h.shutdown) {
         return false
     }
-    let .Some(covered) = state.covered else {
+    let .Complete(covered) = state.coverage else {
         return false
     }
     let disk_count: u64 = disk_blobs.len()
@@ -877,7 +896,7 @@ priv fn run_local_blob_gc(
         .Some(move deferred)
     }
 
-    let (read_pins, write_pins) = active_pins(h.pins, reference_snapshot_ns, now_ns, grace_ns, covered.fences())
+    let (read_pins, write_pins) = sanguine.server.pins.active_pins(h.pins, reference_snapshot_ns, now_ns, grace_ns, covered.fences())
     let to_sweep: Vec<str> = covered.plan_sweep(
         mut gc_tracker,
         now_ns,
@@ -919,20 +938,10 @@ priv fn run_local_blob_gc(
             }
             let _ = gc_delete_retry_ns.remove(d)
         }
-        if covered.try_acquire_sweep_permit(d, gate, { dig, fences =>
-            try_begin_sweep_digest(h.pins, dig, reference_snapshot_ns, sweep_ts, grace_ns, fences)
-        }) is .Some(permit) {
+        if covered.try_acquire_sweep_permit(d, gate, h.pins, reference_snapshot_ns, sweep_ts, grace_ns) is .Some(permit) {
             sweep_attempts += 1u64
-            let (is_pinned, is_leased, is_sweeping): (bool, bool, bool) = {
-                let si: u64 = pin_stripe_index(d)
-                std.sync.Shared.with_mutex<BlobPinRegistry, (bool, bool, bool)>(h.pins.shards[si], { mut reg =>
-                    (
-                        reg.read_pins.contains(d) || reg.write_pins.contains(d),
-                        reg.leases.protects(d, covered.fences()),
-                        reg.sweeping.contains(d),
-                    )
-                })
-            }
+            let (is_pinned, is_leased, is_sweeping): (bool, bool, bool) =
+                h.pins.inspect_sweep_state(d, covered.fences())
             observe_gc_sweep_permit_invariant(
                 d,
                 is_pinned,
@@ -944,7 +953,7 @@ priv fn run_local_blob_gc(
             } catch {
                 err => .Err(err),
             }
-            permit.release({ dig => finish_sweep_digest(h.pins, dig) })
+            permit.release()
             if del_res is .Ok(true) {
                 gc_tracker.record_swept(d)
                 let _ = gc_delete_retry_ns.remove(d)
@@ -976,8 +985,8 @@ priv fn run_local_blob_gc(
 
 // Executes repair/heal over all known-live manifests/refs collected from healthy shards
 // (never gated on every shard succeeding), and gates GC sweep strictly on full linearizable
-// `VerifiedLiveBlobs` coverage (`state.all_snaps_ok`), while allowing healthy shards to keep
-// advancing fences when leases or a closed restart gate wait.
+// `VerifiedLiveBlobs` coverage (`state.coverage is .Complete(_)`), while allowing healthy shards
+// to keep advancing fences when leases or a closed restart gate wait.
 priv fn run_maintenance_post_collect(
     h: RaftHandle,
     cur_meta: NodeInfo,
@@ -998,7 +1007,7 @@ priv fn run_maintenance_post_collect(
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, savescum.Wire } {
     let ec_shard_set: Set<str> = Set.new()
     for em in state.ec_manifests {
-        for sd in em.shard_digests {
+        for sd in em.shard_digests() {
             let _ = ec_shard_set.insert(sd.clone())
         }
     }
@@ -1028,7 +1037,7 @@ priv fn run_maintenance_post_collect(
         observed_group_ids.push(group_id)
     }
 
-    if !state.all_snaps_ok || state.covered.is_none() {
+    if state.coverage is .Partial {
         // Settle expired leases for the healthy shards observed in `state.fences` before
         // checking `has_leases()` (leases for missing shards remain intact), so idle healthy
         // shards stop proposing fence advances once their leases have expired.
@@ -1072,11 +1081,9 @@ priv fn run_maintenance_loop(
     let gc_delete_retry_ns: Map<str, u64> = Map.new()
 
     let gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
-    let idle_uploads: sanguine.protocol.IdleUploadTracker = sanguine.protocol.IdleUploadTracker.new(sanguine.protocol.IdleUploadConfig {
-        ttl_ns: sanguine.protocol.saturating_secs_to_ns(config.upload_ttl_s),
-        min_idle_scans: 2u64,
-        max_abort_per_cycle: 64u64,
-    })
+    let idle_uploads: sanguine.protocol.IdleUploadTracker = sanguine.protocol.IdleUploadTracker.new(
+        sanguine.protocol.IdleUploadPolicy.from_s(config.upload_ttl_s),
+    )
     let upload_cursors: Map<u64, Vec<u8>> = Map.new()
     let gc_watermark: sanguine.server.gc.Watermark = sanguine.server.gc.Watermark.new()
     let gc_cand_cursor: u64 = 0u64
@@ -1101,18 +1108,17 @@ priv fn run_maintenance_loop(
             break
         }
         cycle += 1u64
-        if h.pack.drives is .Some(jb) {
+        if h.pack.drives_health() is .Some(jh) {
             let _ = pack_probe_and_reopen_offline_drives(h.pack, false)
-            let jh: sanguine.store.blob.DrivesHealth =
-                std.sync.Shared.with_mutex<sanguine.store.blob.Drives, sanguine.store.blob.DrivesHealth>(jb, { mut pool =>
-                    pool.health()
+            if h.pack.drives_health() is .Some(jh2) {
+                std.sync.Shared.with_mutex<MaintenanceStats, ()>(h.maintenance_stats_shared, { mut bs =>
+                    bs.drives_total = jh2.drives_total
+                    bs.drives_healthy = jh2.drives_healthy
+                    bs.drives_offline = jh2.drives_offline
+                    bs.drive_faults = jh2.total_faults
                 })
-            std.sync.Shared.with_mutex<MaintenanceStats, ()>(h.maintenance_stats_shared, { mut bs =>
-                bs.drives_total = jh.drives_total
-                bs.drives_healthy = jh.drives_healthy
-                bs.drives_offline = jh.drives_offline
-                bs.drive_faults = jh.total_faults
-            })
+            }
+            let _ = jh
         }
         let cur_meta: NodeInfo = h.node_info()
 

@@ -1,21 +1,30 @@
 namespace sanguine.server
 
-// Incremental reader for one streaming `PutObject` / `UploadPart` body. It receives from the socket,
-// undoes HTTP chunked and `aws-chunked` framing, feeds the whole-object hashers, and hands out
-// chunk buffers of at most `chunk_size` payload bytes. RAM stays at one chunk plus two scratch buffers.
-pub struct UploadBody {
+priv enum WireInput {
+    ContentLength { remaining: u64 },
+    Chunked { decoder: http.ChunkedDecoder },
+    Done,
+}
+
+priv enum AwsInput {
+    None,
+    Active(sanguine.protocol.StreamingAwsChunkedDecoder),
+    Finished { trailers: Vec<(str, str)> },
+}
+
+// Incremental linear reader for one streaming `PutObject` / `UploadPart` body. It receives from
+// the socket, undoes HTTP chunked and `aws-chunked` framing, feeds the whole-object hashers, and
+// hands out chunk buffers of at most `chunk_size` payload bytes. RAM stays at one chunk plus two
+// scratch buffers.
+pub linear struct ReadingUploadBody {
     priv chunk_size: u64,
     priv max_object_bytes: u64,
     // Zero bytes reserved in front of every chunk so it can become a pack frame without a copy.
     priv header_space: u64,
-    priv http_chunked: bool,
-    priv http_dec: http.ChunkedDecoder,
-    priv aws_dec: Option<sanguine.protocol.StreamingAwsChunkedDecoder>,
-    priv aws_finished: bool,
-    // Body bytes still expected on the wire (`Content-Length` framing only).
-    priv content_remaining: u64,
+    priv wire_input: WireInput,
+    priv aws_input: AwsInput,
+    priv is_framed_initial: bool,
     priv prefix_pos: u64,
-    priv wire_done: bool,
     priv total: u64,
     priv md5: sanguine.checksum.StreamingMd5,
     priv sha256: Option<sanguine.checksum.StreamingSha256>,
@@ -24,7 +33,7 @@ pub struct UploadBody {
     priv decoded: std.bytes.Bytes,
     priv decoded_pos: u64,
     priv wire: std.bytes.Bytes,
-    // The chunk being received, while `next_chunk` is between two calls.
+    // The chunk being received, while `step` is between two calls.
     priv partial: Option<std.bytes.Bytes>,
     // Wire bytes received after the end of a chunked body: the start of the next request.
     priv after: std.bytes.Bytes,
@@ -32,13 +41,42 @@ pub struct UploadBody {
     priv heard_ns: u64,
 }
 
-pub enum BodyStep {
+// Hashes and verified trailers of a body that was read to its end.
+pub struct UploadBodySummary {
+    pub total: u64,
+    pub etag: str,
+    pub md5_base64: str,
+    pub sha256_hex: Option<str>,
+    pub checksum: Option<(sanguine.checksum.Algorithm, str)>,
+    pub trailers: Vec<(str, str)>,
+}
+
+// Proof that a streaming upload body was read cleanly to EOF and all framing/trailers verified.
+// ONLY `DrainedUploadBody` exposes `finish(move self) -> (UploadBodySummary, leftover)`.
+pub linear struct DrainedUploadBody {
+    priv summary: UploadBodySummary,
+    priv leftover: std.bytes.Bytes,
+}
+
+pub fn DrainedUploadBody.finish(move d: DrainedUploadBody) -> (UploadBodySummary, std.bytes.Bytes) {
+    let DrainedUploadBody { summary, leftover } = move d
+    (move summary, move leftover)
+}
+
+pub fn DrainedUploadBody.discard(move d: DrainedUploadBody) {
+    let DrainedUploadBody { summary, leftover } = move d
+    let _ = summary
+    let _ = leftover
+}
+
+pub linear enum UploadBodyStep {
     // `header_space` reserved bytes followed by up to `chunk_size` payload bytes. Only the last chunk
     // is shorter.
-    Chunk(std.bytes.Bytes),
-    End,
+    Chunk { bytes: std.bytes.Bytes, body: ReadingUploadBody },
     // The time given to the call is up; what has arrived so far is kept for the next one.
-    Waiting,
+    Waiting(ReadingUploadBody),
+    Drained(DrainedUploadBody),
+    Failed(sanguine.protocol.Error),
 }
 
 @derive(Copy)
@@ -52,22 +90,30 @@ pub struct UploadBodyOptions {
     pub checksum_algorithm: Option<sanguine.checksum.Algorithm> = .None,
 }
 
-pub fn UploadBody.new(
+pub fn ReadingUploadBody.new(
     options: UploadBodyOptions,
     move aws_dec: Option<sanguine.protocol.StreamingAwsChunkedDecoder>,
-) -> UploadBody {
-    let content_remaining: u64 = if options.http_chunked { 0u64 } else { options.content_length }
-    UploadBody {
+) -> ReadingUploadBody {
+    let wire_input: WireInput = if options.http_chunked {
+        .Chunked { decoder: http.ChunkedDecoder.new() }
+    } else if options.content_length == 0u64 {
+        .Done
+    } else {
+        .ContentLength { remaining: options.content_length }
+    }
+    let is_framed_initial: bool = options.http_chunked || aws_dec.is_some()
+    let aws_input: AwsInput = match move aws_dec {
+        .Some(dec) => .Active(move dec),
+        .None => .None,
+    }
+    ReadingUploadBody {
         chunk_size: options.chunk_size,
         max_object_bytes: options.max_object_bytes,
         header_space: options.header_space,
-        http_chunked: options.http_chunked,
-        http_dec: http.ChunkedDecoder.new(),
-        aws_dec: move aws_dec,
-        aws_finished: false,
-        content_remaining,
+        wire_input,
+        aws_input,
+        is_framed_initial,
         prefix_pos: 0u64,
-        wire_done: !options.http_chunked && content_remaining == 0u64,
         total: 0u64,
         md5: sanguine.checksum.StreamingMd5.new(),
         sha256: if options.hash_sha256 { .Some(sanguine.checksum.StreamingSha256.new()) } else { .None },
@@ -84,37 +130,61 @@ pub fn UploadBody.new(
     }
 }
 
-pub fn UploadBody.max_chunk_bytes(b: UploadBody) -> u64 {
+pub fn ReadingUploadBody.discard(move b: ReadingUploadBody) {
+    let ReadingUploadBody {
+        chunk_size: _,
+        max_object_bytes: _,
+        header_space: _,
+        wire_input: _,
+        aws_input: _,
+        is_framed_initial: _,
+        prefix_pos: _,
+        total: _,
+        md5: _,
+        sha256,
+        checksum,
+        decoded: _,
+        decoded_pos: _,
+        wire: _,
+        partial: _,
+        after: _,
+        heard_ns: _,
+    } = move b
+    if move sha256 is .Some(h) {
+        h.discard()
+    }
+    if move checksum is .Some(h) {
+        h.discard()
+    }
+}
+
+pub fn ReadingUploadBody.max_chunk_bytes(b: ReadingUploadBody) -> u64 {
     b.chunk_size
 }
 
 // Whether the body needs decoding, and so two scratch buffers besides the chunk.
-pub fn UploadBody.is_framed(b: UploadBody) -> bool {
-    b.http_chunked || b.aws_dec.is_some()
+pub fn ReadingUploadBody.is_framed(b: ReadingUploadBody) -> bool {
+    b.is_framed_initial
 }
 
 // Payload bytes the buffer of the next chunk will have room for.
-pub fn UploadBody.next_chunk_capacity(b: UploadBody) -> u64 {
-    if b.is_framed() { b.chunk_size } else { std.num.min<u64>(b.chunk_size, b.content_remaining) }
-}
-
-// Bytes that came in behind the finished body on the same connection. `prefix` is the slice that was
-// given to `next_chunk`.
-pub fn UploadBody.leftover(b: UploadBody, prefix: [u8]) -> std.bytes.Bytes {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_bytes(b.after.view_of())
-    if b.prefix_pos < prefix.len() {
-        out.push_bytes(prefix[b.prefix_pos..prefix.len()])
+pub fn ReadingUploadBody.next_chunk_capacity(b: ReadingUploadBody) -> u64 {
+    if b.is_framed() {
+        b.chunk_size
+    } else {
+        match b.wire_input {
+            .ContentLength { remaining } => std.num.min<u64>(b.chunk_size, remaining),
+            _ => 0u64,
+        }
     }
-    out
 }
 
 // Whether every payload byte has already been handed out.
-pub fn UploadBody.at_end(b: UploadBody) -> bool {
-    b.wire_done && b.decoded_pos >= b.decoded.len()
+pub fn ReadingUploadBody.at_end(b: ReadingUploadBody) -> bool {
+    (b.wire_input is .Done) && b.decoded_pos >= b.decoded.len()
 }
 
-priv fn UploadBody.absorb(mut b: UploadBody, fresh: [u8]) -> Result<(), sanguine.protocol.Error> {
+priv fn ReadingUploadBody.absorb(mut b: ReadingUploadBody, fresh: [u8]) -> Result<(), sanguine.protocol.Error> {
     b.total += fresh.len()
     if b.total > b.max_object_bytes {
         return .Err(.EntityTooLarge)
@@ -124,21 +194,29 @@ priv fn UploadBody.absorb(mut b: UploadBody, fresh: [u8]) -> Result<(), sanguine
         std.mem.replace<Option<sanguine.checksum.StreamingSha256>>(mut b.sha256, .None)
     if move sha is .Some(h) {
         h.update(fresh)
-        b.sha256 = .Some(move h)
+        let prev_sha: Option<sanguine.checksum.StreamingSha256> =
+            std.mem.replace<Option<sanguine.checksum.StreamingSha256>>(mut b.sha256, .Some(move h))
+        if move prev_sha is .Some(p) {
+            p.discard()
+        }
     }
     let ck: Option<sanguine.checksum.StreamingChecksum> =
         std.mem.replace<Option<sanguine.checksum.StreamingChecksum>>(mut b.checksum, .None)
     if move ck is .Some(h) {
         h.update(fresh)
-        b.checksum = .Some(move h)
+        let prev_ck: Option<sanguine.checksum.StreamingChecksum> =
+            std.mem.replace<Option<sanguine.checksum.StreamingChecksum>>(mut b.checksum, .Some(move h))
+        if move prev_ck is .Some(p) {
+            p.discard()
+        }
     }
     .Ok(())
 }
 
 // Receives, or takes from the bytes that arrived with the request head, at most `max` wire bytes
 // into `into`. Returns 0 only when nothing more is expected, and `.None` when nothing came by `until_ns`.
-priv fn UploadBody.read_wire(
-    mut b: UploadBody,
+priv fn ReadingUploadBody.read_wire(
+    mut b: ReadingUploadBody,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
     prefix: [u8],
@@ -147,7 +225,11 @@ priv fn UploadBody.read_wire(
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     until_ns: u64,
 ) -> Result<Option<u64>, sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let want: u64 = if b.http_chunked { max } else { std.num.min<u64>(max, b.content_remaining) }
+    let want: u64 = match b.wire_input {
+        .Done => 0u64,
+        .Chunked { .. } => max,
+        .ContentLength { remaining } => std.num.min<u64>(max, remaining),
+    }
     if want == 0u64 {
         return .Ok(.Some(0u64))
     }
@@ -173,16 +255,21 @@ priv fn UploadBody.read_wire(
         }
         b.heard_ns = std.sys.Clock.now()
     }
-    if !b.http_chunked {
-        b.content_remaining -= got
+    let cur_w: WireInput = std.mem.replace<WireInput>(mut b.wire_input, .Done)
+    match move cur_w {
+        .ContentLength { remaining } => {
+            let left: u64 = remaining - got
+            b.wire_input = if left == 0u64 { .Done } else { .ContentLength { remaining: left } }
+        },
+        other => { b.wire_input = move other },
     }
     .Ok(.Some(got))
 }
 
 // Reads one piece of the wire and leaves its decoded payload in `decoded`. `.Ok(false)` when nothing
 // came by `until_ns`.
-priv fn UploadBody.decode_more(
-    mut b: UploadBody,
+priv fn ReadingUploadBody.decode_more(
+    mut b: ReadingUploadBody,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
     prefix: [u8],
@@ -193,7 +280,10 @@ priv fn UploadBody.decode_more(
     wire.clear()
     match b.read_wire(fd, mut poller_opt, prefix, mut wire, STREAM_IO_CHUNK_BYTES, shutdown, until_ns) {
         .Ok(.Some(_)) => (),
-        .Ok(.None) => return .Ok(false),
+        .Ok(.None) => {
+            b.wire = move wire
+            return .Ok(false)
+        },
         .Err(e) => return .Err(e),
     }
     b.decoded.clear()
@@ -201,40 +291,65 @@ priv fn UploadBody.decode_more(
 
     // Undo HTTP chunked framing first, then `aws-chunked`.
     let unchunked: std.bytes.Bytes = std.bytes.Bytes.new()
-    if b.http_chunked {
-        let fed: Option<u64> = try {
-            .Some(b.http_dec.feed(wire.view_of(), mut unchunked)?)
-        } catch {
-            http.BadReply { .. } => .None,
-        }
-        let .Some(used) = fed else { return .Err(.InvalidRequest) }
-        b.wire_done = b.http_dec.is_done()
-        if b.wire_done && used < wire.len() {
-            b.after.push_bytes(wire.view_range(used, wire.len()))
-        }
-        wire.clear()
-    } else {
-        b.wire_done = b.content_remaining == 0u64
-        std.mem.swap(mut unchunked, mut wire)
+    let cur_w: WireInput = std.mem.replace<WireInput>(mut b.wire_input, .Done)
+    match move cur_w {
+        .Chunked { decoder } => {
+            let fed: Option<u64> = try {
+                .Some(decoder.feed(wire.view_of(), mut unchunked)?)
+            } catch {
+                http.BadReply { .. } => .None,
+            }
+            let .Some(used) = fed else { return .Err(.InvalidRequest) }
+            if decoder.is_done() {
+                if used < wire.len() {
+                    b.after.push_bytes(wire.view_range(used, wire.len()))
+                }
+                b.wire_input = .Done
+            } else {
+                b.wire_input = .Chunked { decoder: move decoder }
+            }
+            wire.clear()
+        },
+        .ContentLength { remaining } => {
+            b.wire_input = if remaining == 0u64 { .Done } else { .ContentLength { remaining } }
+            std.mem.swap(mut unchunked, mut wire)
+        },
+        .Done => {
+            b.wire_input = .Done
+            std.mem.swap(mut unchunked, mut wire)
+        },
     }
+    let wire_done: bool = b.wire_input is .Done
 
-    let aws: Option<sanguine.protocol.StreamingAwsChunkedDecoder> =
-        std.mem.replace<Option<sanguine.protocol.StreamingAwsChunkedDecoder>>(mut b.aws_dec, .None)
-    match move aws {
-        .Some(dec) => {
-            if !unchunked.is_empty() || b.wire_done {
+    let cur_aws: AwsInput = std.mem.replace<AwsInput>(mut b.aws_input, .None)
+    match move cur_aws {
+        .Active(dec) => {
+            let aws_done: bool = false
+            if !unchunked.is_empty() || wire_done {
                 match dec.feed(unchunked.view_of(), mut b.decoded) {
-                    .Ok(done) => { b.aws_finished = done },
+                    .Ok(done) => { aws_done = done },
                     .Err(e) => return .Err(e),
                 }
             }
-            b.aws_dec = .Some(move dec)
-            if b.wire_done && !b.aws_finished {
-                return .Err(.SignatureDoesNotMatch)
+            if aws_done {
+                b.aws_input = .Finished { trailers: dec.trailers() }
+            } else {
+                if wire_done {
+                    return .Err(.SignatureDoesNotMatch)
+                }
+                b.aws_input = .Active(move dec)
             }
             b.wire = move unchunked
         },
+        .Finished { trailers } => {
+            if !unchunked.is_empty() {
+                return .Err(.InvalidRequest)
+            }
+            b.aws_input = .Finished { trailers: move trailers }
+            b.wire = move unchunked
+        },
         .None => {
+            b.aws_input = .None
             let spent: std.bytes.Bytes = std.mem.replace<std.bytes.Bytes>(mut b.decoded, move unchunked)
             b.wire = move spent
         },
@@ -242,28 +357,105 @@ priv fn UploadBody.decode_more(
     .Ok(true)
 }
 
-// Works on the next chunk until it is complete, the body ends, or `until_ns` has passed. The caller
-// has reserved memory for `next_chunk_capacity()` before it asks for a new chunk.
-pub fn UploadBody.next_chunk(
-    mut b: UploadBody,
+priv fn finalize_drained(move b: ReadingUploadBody, prefix: [u8]) -> DrainedUploadBody {
+    let ReadingUploadBody {
+        chunk_size: _,
+        max_object_bytes: _,
+        header_space: _,
+        wire_input: _,
+        aws_input,
+        is_framed_initial: _,
+        prefix_pos,
+        total,
+        md5,
+        sha256,
+        checksum,
+        decoded: _,
+        decoded_pos: _,
+        wire: _,
+        partial: _,
+        after,
+        heard_ns: _,
+    } = move b
+    let leftover: std.bytes.Bytes = std.bytes.Bytes.new()
+    leftover.push_bytes(after.view_of())
+    if prefix_pos < prefix.len() {
+        leftover.push_bytes(prefix[prefix_pos..prefix.len()])
+    }
+    let sha256_hex: Option<str> = match move sha256 {
+        .Some(h) => .Some(h.finish_hex()),
+        .None => .None,
+    }
+    let ck_out: Option<(sanguine.checksum.Algorithm, str)> = match move checksum {
+        .Some(h) => {
+            let algo: sanguine.checksum.Algorithm = h.algorithm()
+            .Some((algo, h.finish_base64()))
+        },
+        .None => .None,
+    }
+    let trailers: Vec<(str, str)> = match move aws_input {
+        .Finished { trailers: tr } => move tr,
+        _ => [],
+    }
+    DrainedUploadBody {
+        summary: UploadBodySummary {
+            total,
+            etag: md5.finish_etag(),
+            md5_base64: md5.finish_base64(),
+            sha256_hex,
+            checksum: ck_out,
+            trailers: move trailers,
+        },
+        leftover: move leftover,
+    }
+}
+
+// Advances the linear body reader until one chunk is complete, the body drains to EOF, `until_ns`
+// expires, or an error occurs. The caller has reserved memory for `next_chunk_capacity()`.
+pub fn ReadingUploadBody.step(
+    move b: ReadingUploadBody,
     fd: std.os.Fd,
     mut poller_opt: Option<std.sys.Poller>,
     prefix: [u8],
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     until_ns: u64,
-) -> Result<BodyStep, sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> UploadBodyStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let direct: bool = !b.is_framed()
-    let out: std.bytes.Bytes = match std.mem.replace<Option<std.bytes.Bytes>>(mut b.partial, .None) {
+    let prev_partial: Option<std.bytes.Bytes> = std.mem.replace<Option<std.bytes.Bytes>>(mut b.partial, .None)
+    let out: std.bytes.Bytes = match move prev_partial {
         .Some(p) => move p,
         .None => {
             if b.at_end() {
-                return .Ok(.End)
-            }
-            let cap: u64 = b.next_chunk_capacity()
-            if b.header_space > 0u64 {
-                sanguine.store.blob.new_pack_frame_buffer(cap)
+                if b.aws_input is .Active(_) {
+                    // Zero-length body with active aws-chunked decoder: drain/verify terminator.
+                    match b.decode_more(fd, mut poller_opt, prefix, shutdown, until_ns) {
+                        .Ok(true) => (),
+                        .Ok(false) => return .Waiting(move b),
+                        .Err(e) => {
+                            b.discard()
+                            return .Failed(e)
+                        },
+                    }
+                    if !b.at_end() {
+                        let cap_after: u64 = b.next_chunk_capacity()
+                        if b.header_space > 0u64 {
+                            sanguine.store.blob.new_pack_frame_buffer(cap_after)
+                        } else {
+                            std.bytes.Bytes.with_capacity(cap_after)
+                        }
+                    } else {
+                        return .Drained(finalize_drained(move b, prefix))
+                    }
+                } else {
+                    return .Drained(finalize_drained(move b, prefix))
+                }
             } else {
-                std.bytes.Bytes.with_capacity(cap)
+                let cap: u64 = b.next_chunk_capacity()
+                if b.header_space > 0u64 {
+                    sanguine.store.blob.new_pack_frame_buffer(cap)
+                } else {
+                    std.bytes.Bytes.with_capacity(cap)
+                }
             }
         },
     }
@@ -274,12 +466,15 @@ pub fn UploadBody.next_chunk(
             // Receive straight into the chunk.
             let ask: u64 = std.num.min<u64>(STREAM_IO_CHUNK_BYTES, full - start)
             match b.read_wire(fd, mut poller_opt, prefix, mut out, ask, shutdown, until_ns) {
-                .Ok(.Some(_)) => { b.wire_done = b.content_remaining == 0u64 },
+                .Ok(.Some(_)) => (),
                 .Ok(.None) => {
                     b.partial = .Some(move out)
-                    return .Ok(.Waiting)
+                    return .Waiting(move b)
                 },
-                .Err(e) => return .Err(e),
+                .Err(e) => {
+                    b.discard()
+                    return .Failed(e)
+                },
             }
         } else {
             if b.decoded_pos >= b.decoded.len() {
@@ -287,9 +482,12 @@ pub fn UploadBody.next_chunk(
                     .Ok(true) => (),
                     .Ok(false) => {
                         b.partial = .Some(move out)
-                        return .Ok(.Waiting)
+                        return .Waiting(move b)
                     },
-                    .Err(e) => return .Err(e),
+                    .Err(e) => {
+                        b.discard()
+                        return .Failed(e)
+                    },
                 }
             }
             let take: u64 = std.num.min<u64>(full - start, b.decoded.len() - b.decoded_pos)
@@ -298,53 +496,18 @@ pub fn UploadBody.next_chunk(
         }
         if out.len() > start {
             if b.absorb(out.view_range(start, out.len())) is .Err(e) {
-                return .Err(e)
+                b.discard()
+                return .Failed(e)
             }
         }
         // A client that keeps trickling must not hold up the rest of the upload either.
         if out.len() < full && !b.at_end() && std.sys.Clock.now() >= until_ns {
             b.partial = .Some(move out)
-            return .Ok(.Waiting)
+            return .Waiting(move b)
         }
     }
     if out.len() == b.header_space {
-        return .Ok(.End)
+        return .Drained(finalize_drained(move b, prefix))
     }
-    .Ok(.Chunk(move out))
-}
-
-// Hashes and verified trailers of a body that was read to its end.
-pub struct UploadBodySummary {
-    pub total: u64,
-    pub etag: str,
-    pub md5_base64: str,
-    pub sha256_hex: Option<str>,
-    pub checksum: Option<(sanguine.checksum.Algorithm, str)>,
-    pub trailers: Vec<(str, str)>,
-}
-
-pub fn UploadBody.finish(move b: UploadBody) -> UploadBodySummary {
-    let sha256_hex: Option<str> = .None
-    let sha: Option<sanguine.checksum.StreamingSha256> =
-        std.mem.replace<Option<sanguine.checksum.StreamingSha256>>(mut b.sha256, .None)
-    if move sha is .Some(h) {
-        sha256_hex = .Some(h.finish_hex())
-    }
-    let checksum: Option<(sanguine.checksum.Algorithm, str)> = .None
-    let ck: Option<sanguine.checksum.StreamingChecksum> =
-        std.mem.replace<Option<sanguine.checksum.StreamingChecksum>>(mut b.checksum, .None)
-    if move ck is .Some(h) {
-        checksum = .Some((h.algorithm, h.finish_base64()))
-    }
-    UploadBodySummary {
-        total: b.total,
-        etag: b.md5.finish_etag(),
-        md5_base64: b.md5.finish_base64(),
-        sha256_hex,
-        checksum,
-        trailers: match b.aws_dec {
-            .Some(d) => d.trailers(),
-            .None => [],
-        },
-    }
+    .Chunk { bytes: move out, body: move b }
 }

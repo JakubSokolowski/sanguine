@@ -193,6 +193,155 @@ priv fn fetch_remote_maintenance_state(
     .Some(move rm)
 }
 
+priv fn capture_pre_scan_applied_index(
+    h: RaftHandle,
+    static_meta: StaticNodeInfo,
+    group_id: u64,
+    st_before: RaftStatus,
+) -> (Option<u64>, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if st_before.role == .Leader
+        && st_before.is_committed_voter
+        && st_before.term > 0u64
+        && !is_shutdown(h.shutdown)
+    {
+        match h.read_linearizable_for(group_id, .GetShardAppliedIndex) {
+            .ShardAppliedIndex(li) => if h.status_for(group_id).term == st_before.term {
+                (.Some(li), false)
+            } else {
+                (.None, false)
+            },
+            other => {
+                S3ReadOutcome.release(move other)
+                (.None, true)
+            },
+        }
+    } else if st_before.role == .Follower
+        && st_before.is_committed_voter
+        && st_before.leader_id.is_some()
+        && !is_shutdown(h.shutdown)
+    {
+        match shard_read_op(h, static_meta, group_id, .GetShardAppliedIndex) {
+            .ShardAppliedIndex(li) => (.Some(li), false),
+            _ => (.None, false),
+        }
+    } else {
+        (.None, false)
+    }
+}
+
+priv fn process_leader_maintenance_actions(
+    h: RaftHandle,
+    group_id: u64,
+    config: MaintenanceConfig,
+    wall_ms: u64,
+    group_mono: sanguine.protocol.MonoInstant,
+    collect_uploads: bool,
+    maintenance_summary: MaintenanceSummary,
+    mut idle_uploads: sanguine.protocol.IdleUploadTracker,
+    mut upload_cursors: Map<u64, Vec<u8>>,
+) {
+    if maintenance_summary.role == .Leader && !is_shutdown(h.shutdown) {
+        if collect_uploads {
+            let (is_truncated, next_cur_opt): (bool, Option<Vec<u8>>) = match maintenance_summary.upload_coverage {
+                .Full => (false, .None),
+                .Partial { next } => (true, next.clone()),
+            }
+            match move next_cur_opt {
+                .None => {
+                    let _ = upload_cursors.remove(group_id)
+                },
+                .Some(cur) => {
+                    upload_cursors.insert(group_id, move cur)
+                },
+            }
+            let due_idle: Vec<sanguine.protocol.IdleUploadProbe> = idle_uploads.observe_and_plan(
+                group_id,
+                group_mono,
+                maintenance_summary.active_uploads,
+                is_truncated,
+            )
+            for tgt in due_idle {
+                if is_shutdown(h.shutdown) {
+                    break
+                }
+                let _ = h.propose_abort_if_upload_idle_for(
+                    group_id,
+                    tgt.bucket,
+                    tgt.key,
+                    tgt.upload_id,
+                    tgt.fingerprint,
+                )
+            }
+        } else {
+            idle_uploads.clear_group(group_id)
+            let _ = upload_cursors.remove(group_id)
+        }
+    } else {
+        idle_uploads.clear_group(group_id)
+        let _ = upload_cursors.remove(group_id)
+    }
+
+    // Leader-proposed Raft-replicated bucket lifecycle expiration sweeper (never mutates locally).
+    if maintenance_summary.role == .Leader && maintenance_summary.has_due_lifecycle && wall_ms > 0u64 && !is_shutdown(h.shutdown) {
+        match h.propose_for(group_id, .ApplyLifecycleExpiration { now_ms: wall_ms, day_ms: config.lifecycle_day_ms }) {
+            .Applied(.Ok(.LifecycleApplied(lres))) => {
+                let tot: u64 = lres.expired_current
+                    + lres.expired_noncurrent
+                    + lres.expired_delete_markers
+                    + lres.aborted_uploads
+                if tot > 0u64 {
+                    std.sync.Shared.with_mutex<MaintenanceStats, ()>(h.maintenance_stats_shared, { mut bs =>
+                        bs.lifecycle_expired += tot
+                    })
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn collect_remote_maintenance_reports(
+    h: RaftHandle,
+    static_meta: StaticNodeInfo,
+    remote_group_ids: Vec<u64>,
+    disk_blobs: Vec<str>,
+    local_live_set: Set<str>,
+    mut gc_cand_cursor: u64,
+    mut watermark: sanguine.server.gc.Watermark,
+    mut fences: Map<u64, u64>,
+    mut reports: Vec<sanguine.server.gc.GroupMaintenanceReport>,
+    mut missing_group_ids: Vec<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if is_shutdown(h.shutdown) {
+        for group_id in remote_group_ids {
+            missing_group_ids.push(group_id)
+        }
+        return
+    }
+    let candidates: Vec<str> = select_remote_gc_candidates(disk_blobs, local_live_set, mut gc_cand_cursor)
+    for group_id in remote_group_ids {
+        if fetch_remote_maintenance_state(h, static_meta, group_id, candidates) is .Some(rm) {
+            watermark.observe(group_id, rm.applied_index, rm.gc_fence)
+            fences.insert(group_id, rm.gc_fence)
+            // Remote `live_digests` authorize GC safety ONLY — never add them to
+            // `refs` (replication repair), because EC shards have no remote manifest
+            // here and would otherwise be replicated to every peer as regular blobs.
+            reports.push(sanguine.server.gc.GroupMaintenanceReport {
+                group_id: group_id,
+                owned_range: rm.owned_range,
+                authority: .RemoteLinearizable { leader_id: rm.leader_id },
+                applied_index: rm.applied_index,
+                commit_index: rm.commit_index,
+                gc_fence: rm.gc_fence,
+                referenced_digests: move rm.live_digests,
+                checked_candidates: .Some(candidates.clone()),
+            })
+        } else {
+            missing_group_ids.push(group_id)
+        }
+    }
+}
+
 priv fn collect_maintenance_snapshots(
     h: RaftHandle,
     group_ids: Vec<u64>,
@@ -223,36 +372,8 @@ priv fn collect_maintenance_snapshots(
     // invalidates healthy replicas, while pre-no-op leader snapshots are always rejected).
     for group_id in group_ids {
         let st_before: RaftStatus = h.status_for(group_id)
-        let pre_leader_read_failed: bool = false
-        let pre_leader_applied_index: Option<u64> = if st_before.role == .Leader
-            && st_before.is_committed_voter
-            && st_before.term > 0u64
-            && !is_shutdown(h.shutdown)
-        {
-            match h.read_linearizable_for(group_id, .GetShardAppliedIndex) {
-                .ShardAppliedIndex(li) => if h.status_for(group_id).term == st_before.term {
-                    .Some(li)
-                } else {
-                    .None
-                },
-                other => {
-                    S3ReadOutcome.release(move other)
-                    pre_leader_read_failed = true
-                    .None
-                },
-            }
-        } else if st_before.role == .Follower
-            && st_before.is_committed_voter
-            && st_before.leader_id.is_some()
-            && !is_shutdown(h.shutdown)
-        {
-            match shard_read_op(h, static_meta, group_id, .GetShardAppliedIndex) {
-                .ShardAppliedIndex(li) => .Some(li),
-                _ => .None,
-            }
-        } else {
-            .None
-        }
+        let (pre_leader_applied_index, pre_leader_read_failed): (Option<u64>, bool) =
+            capture_pre_scan_applied_index(h, static_meta, group_id, st_before)
 
         let u_cur: Vec<u8> = upload_cursors.lookup(group_id) ?? []
         let msnap_opt: Option<MaintenanceSummary> =
@@ -275,64 +396,17 @@ priv fn collect_maintenance_snapshots(
             continue
         }
 
-        if maintenance_summary.role == .Leader && !is_shutdown(h.shutdown) {
-            if collect_uploads {
-                let (is_truncated, next_cur_opt): (bool, Option<Vec<u8>>) = match maintenance_summary.upload_coverage {
-                    .Full => (false, .None),
-                    .Partial { next } => (true, next.clone()),
-                }
-                match move next_cur_opt {
-                    .None => {
-                        let _ = upload_cursors.remove(group_id)
-                    },
-                    .Some(cur) => {
-                        upload_cursors.insert(group_id, move cur)
-                    },
-                }
-                let due_idle: Vec<sanguine.protocol.IdleUploadProbe> = idle_uploads.observe_and_plan(
-                    group_id,
-                    group_mono,
-                    maintenance_summary.active_uploads,
-                    is_truncated,
-                )
-                for tgt in due_idle {
-                    if is_shutdown(h.shutdown) {
-                        break
-                    }
-                    let _ = h.propose_abort_if_upload_idle_for(
-                        group_id,
-                        tgt.bucket,
-                        tgt.key,
-                        tgt.upload_id,
-                        tgt.fingerprint,
-                    )
-                }
-            } else {
-                idle_uploads.clear_group(group_id)
-                let _ = upload_cursors.remove(group_id)
-            }
-        } else {
-            idle_uploads.clear_group(group_id)
-            let _ = upload_cursors.remove(group_id)
-        }
-
-        // Leader-proposed Raft-replicated bucket lifecycle expiration sweeper (never mutates locally).
-        if maintenance_summary.role == .Leader && maintenance_summary.has_due_lifecycle && wall_ms > 0u64 && !is_shutdown(h.shutdown) {
-            match h.propose_for(group_id, .ApplyLifecycleExpiration { now_ms: wall_ms, day_ms: config.lifecycle_day_ms }) {
-                .Applied(.Ok(.LifecycleApplied(lres))) => {
-                    let tot: u64 = lres.expired_current
-                        + lres.expired_noncurrent
-                        + lres.expired_delete_markers
-                        + lres.aborted_uploads
-                    if tot > 0u64 {
-                        std.sync.Shared.with_mutex<MaintenanceStats, ()>(h.maintenance_stats_shared, { mut bs =>
-                            bs.lifecycle_expired += tot
-                        })
-                    }
-                },
-                _ => (),
-            }
-        }
+        process_leader_maintenance_actions(
+            h,
+            group_id,
+            config,
+            wall_ms,
+            group_mono,
+            collect_uploads,
+            maintenance_summary,
+            mut idle_uploads,
+            mut upload_cursors,
+        )
 
         let floor: sanguine.server.gc.GroupFloor = watermark.floor_for(group_id)
         let pub_fence: u64 = published_fences.lookup(group_id) ?? 0u64
@@ -391,34 +465,18 @@ priv fn collect_maintenance_snapshots(
     // Pass 2: for any non-voter, stale follower, or regressed local replica, issue a single
     // ReadIndex bounded candidate check against the shard's leader.
     if !remote_gids.is_empty() {
-        if is_shutdown(h.shutdown) {
-            for gid in remote_gids {
-                missing_gids.push(gid)
-            }
-        } else {
-            let candidates: Vec<str> = select_remote_gc_candidates(disk_blobs, local_live_set, mut gc_cand_cursor)
-            for group_id in remote_gids {
-                if fetch_remote_maintenance_state(h, static_meta, group_id, candidates) is .Some(rm) {
-                    watermark.observe(group_id, rm.applied_index, rm.gc_fence)
-                    fences.insert(group_id, rm.gc_fence)
-                    // Remote `live_digests` authorize GC safety ONLY — never add them to
-                    // `refs` (replication repair), because EC shards have no remote manifest
-                    // here and would otherwise be replicated to every peer as regular blobs.
-                    reports.push(sanguine.server.gc.GroupMaintenanceReport {
-                        group_id: group_id,
-                        owned_range: rm.owned_range,
-                        authority: .RemoteLinearizable { leader_id: rm.leader_id },
-                        applied_index: rm.applied_index,
-                        commit_index: rm.commit_index,
-                        gc_fence: rm.gc_fence,
-                        referenced_digests: move rm.live_digests,
-                        checked_candidates: .Some(candidates.clone()),
-                    })
-                } else {
-                    missing_gids.push(group_id)
-                }
-            }
-        }
+        collect_remote_maintenance_reports(
+            h,
+            static_meta,
+            remote_gids,
+            disk_blobs,
+            local_live_set,
+            mut gc_cand_cursor,
+            mut watermark,
+            mut fences,
+            mut reports,
+            mut missing_gids,
+        )
     }
 
     let final_pub_fences: Map<u64, u64> = h.pins.current_fences()

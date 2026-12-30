@@ -520,56 +520,157 @@ priv fn classify_wal_record_corruption(raw: [u8], pos: u64, records: u64, sealed
     }
 }
 
-priv fn replay_wal(
-    raw: [u8],
-    expected_seq: u64,
-    base_index: u64,
-    mut log: Vec<sanguine.raft.LogEntry>,
-) -> WalReplay {
+priv fn parse_wal_header_and_seal_page(raw: [u8], expected_seq: u64) -> Result<u64, WalReplay> {
     if raw.len() < sanguine.store.SEGMENT_HEADER_LEN {
-        return .Fatal(.CorruptHeader)
+        return .Err(.Fatal(.CorruptHeader))
     }
     let hdr_magic: u32 = std.bytes.load_u32_le(raw, 0u64)
     let hdr_seq: u64 = std.bytes.load_u64_le(raw, 4u64)
     let header_hash: u64 = std.bytes.load_u64_le(raw, 12u64)
     if hdr_magic != MAGIC_WAL_HEADER || header_hash != std.hash.fnv1a(raw[0u64..12u64]) {
-        return .Fatal(.CorruptHeader)
+        return .Err(.Fatal(.CorruptHeader))
     }
     if hdr_seq < expected_seq {
-        return .Superseded { records: 0u64, sealed_floor: 0u64 }
+        return .Err(.Superseded { records: 0u64, sealed_floor: 0u64 })
     }
     if hdr_seq > expected_seq {
-        return .Fatal(.HeaderAheadOfCheckpoint)
+        return .Err(.Fatal(.HeaderAheadOfCheckpoint))
     }
 
     if raw.len() < WAL_PAGE_BYTES {
-        return .Fatal(.CorruptHeader)
+        return .Err(.Fatal(.CorruptHeader))
     }
     let seal_off: u64 = sanguine.store.SEGMENT_HEADER_LEN
     if std.bytes.load_u32_le(raw, seal_off) != MAGIC_WAL_REC
         || raw[seal_off + 4u64] != WAL_REC_SEAL_FLOOR
         || std.bytes.load_u32_le(raw, seal_off + 5u64).to_u64() != 8u64
     {
-        return .Fatal(.CorruptHeader)
+        return .Err(.Fatal(.CorruptHeader))
     }
     let seal_hash: u64 = std.bytes.load_u64_le(raw, seal_off + 17u64)
     if seal_hash != std.hash.fnv1a(raw[seal_off + 4u64..seal_off + 17u64]) {
-        return .Fatal(.CorruptHeader)
+        return .Err(.Fatal(.CorruptHeader))
     }
     let sealed_floor: u64 = std.bytes.load_u64_le(raw, seal_off + 9u64)
     if sealed_floor < WAL_PAGE_BYTES || sealed_floor % WAL_PAGE_BYTES != 0u64 {
-        return .Fatal(.CorruptHeader)
+        return .Err(.Fatal(.CorruptHeader))
     }
     let pad0_off: u64 = seal_off + 25u64
     if std.bytes.load_u32_le(raw, pad0_off) != MAGIC_WAL_REC || raw[pad0_off + 4u64] != WAL_REC_PAD {
-        return .Fatal(.CorruptHeader)
+        return .Err(.Fatal(.CorruptHeader))
     }
     let pad0_blen: u64 = std.bytes.load_u32_le(raw, pad0_off + 5u64).to_u64()
     let pad0_hash: u64 = std.bytes.load_u64_le(raw, pad0_off + 9u64)
     if pad0_hash != std.hash.fnv1a(raw[pad0_off + 4u64..pad0_off + 9u64])
         || pad0_off + 17u64 + pad0_blen != WAL_PAGE_BYTES
     {
-        return .Fatal(.CorruptHeader)
+        return .Err(.Fatal(.CorruptHeader))
+    }
+    .Ok(sealed_floor)
+}
+
+priv fn decode_wal_batch_ops(body: [u8], base_index: u64, initial_last: u64) -> Option<Vec<ReplayOp>> {
+    let blen: u64 = body.len()
+    if blen < 4u64 {
+        return .None
+    }
+    let op_count: u64 = std.bytes.load_u32_le(body, 0u64).to_u64()
+    if op_count == 0u64 {
+        return .None
+    }
+    let bpos: u64 = 4u64
+    let sim_last: u64 = initial_last
+    let batch_ops: Vec<ReplayOp> = []
+    for _ in 0u64..op_count {
+        if bpos + 5u64 > blen {
+            return .None
+        }
+        let okind: u8 = body[bpos]
+        let olen: u64 = std.bytes.load_u32_le(body, bpos + 1u64).to_u64()
+        bpos += 5u64
+        if bpos + olen > blen {
+            return .None
+        }
+        let obody: [u8] = body[bpos..bpos + olen]
+        bpos += olen
+        if okind == WAL_OP_TRUNCATE {
+            if olen != 8u64 {
+                return .None
+            }
+            let new_last_idx: u64 = std.bytes.load_u64_le(obody, 0u64)
+            if new_last_idx <= base_index {
+                sim_last = base_index
+            } else if new_last_idx < sim_last {
+                sim_last = new_last_idx
+            }
+            batch_ops.push(.Truncate(new_last_idx))
+        } else if okind == WAL_OP_APPEND {
+            let entry_opt: Option<sanguine.raft.LogEntry> = try {
+                .Some(sanguine.raft.decode_log_entry(obody)?)
+            } catch {
+                sanguine.raft.CodecError.Truncated
+                | sanguine.raft.CodecError.BadMagic
+                | sanguine.raft.CodecError.ChecksumMismatch
+                | sanguine.raft.CodecError.InvalidTag => .None,
+            }
+            let .Some(entry) = move entry_opt else {
+                return .None
+            }
+            let e_idx: u64 = entry.index
+            if e_idx <= base_index || e_idx > sim_last + 1u64 {
+                return .None
+            }
+            sim_last = e_idx
+            batch_ops.push(.Append(move entry))
+        } else {
+            return .None
+        }
+    }
+    if bpos != blen {
+        return .None
+    }
+    .Some(move batch_ops)
+}
+
+priv fn apply_wal_batch_ops(
+    move batch_ops: Vec<ReplayOp>,
+    base_index: u64,
+    mut log: Vec<sanguine.raft.LogEntry>,
+) {
+    for op in move batch_ops {
+        match move op {
+            .Truncate(val_idx) => {
+                let cur_last: u64 = base_index + log.len()
+                if val_idx <= base_index {
+                    log.clear()
+                } else if val_idx < cur_last {
+                    let keep_len = val_idx - base_index
+                    log.truncate(keep_len)
+                }
+            },
+            .Append(entry) => {
+                let cur_last: u64 = base_index + log.len()
+                if entry.index == cur_last + 1u64 {
+                    log.push(move entry)
+                } else {
+                    let offset = entry.index - base_index - 1u64
+                    log.truncate(offset)
+                    log.push(move entry)
+                }
+            },
+        }
+    }
+}
+
+priv fn replay_wal(
+    raw: [u8],
+    expected_seq: u64,
+    base_index: u64,
+    mut log: Vec<sanguine.raft.LogEntry>,
+) -> WalReplay {
+    let sealed_floor: u64 = match parse_wal_header_and_seal_page(raw, expected_seq) {
+        .Ok(sf) => sf,
+        .Err(early) => return early,
     }
 
     let pos: u64 = WAL_PAGE_BYTES
@@ -620,94 +721,17 @@ priv fn replay_wal(
         if expected_hash != std.hash.fnv1a(chk_slice) {
             return classify_wal_record_corruption(raw, pos, records, sealed_floor)
         }
-        let body: [u8] = raw[pos + 9u64..pos + 9u64 + blen]
-        if kind == WAL_REC_BATCH {
-            if blen < 4u64 {
-                return classify_wal_record_corruption(raw, pos, records, sealed_floor)
-            }
-            let op_count: u64 = std.bytes.load_u32_le(body, 0u64).to_u64()
-            if op_count == 0u64 {
-                return classify_wal_record_corruption(raw, pos, records, sealed_floor)
-            }
-            let bpos: u64 = 4u64
-            let sim_last: u64 = base_index + log.len()
-            let batch_ops: Vec<ReplayOp> = []
-            for _ in 0u64..op_count {
-                if bpos + 5u64 > blen {
-                    return classify_wal_record_corruption(raw, pos, records, sealed_floor)
-                }
-                let okind: u8 = body[bpos]
-                let olen: u64 = std.bytes.load_u32_le(body, bpos + 1u64).to_u64()
-                bpos += 5u64
-                if bpos + olen > blen {
-                    return classify_wal_record_corruption(raw, pos, records, sealed_floor)
-                }
-                let obody: [u8] = body[bpos..bpos + olen]
-                bpos += olen
-                if okind == WAL_OP_TRUNCATE {
-                    if olen != 8u64 {
-                        return classify_wal_record_corruption(raw, pos, records, sealed_floor)
-                    }
-                    let new_last_idx: u64 = std.bytes.load_u64_le(obody, 0u64)
-                    if new_last_idx <= base_index {
-                        sim_last = base_index
-                    } else if new_last_idx < sim_last {
-                        sim_last = new_last_idx
-                    }
-                    batch_ops.push(.Truncate(new_last_idx))
-                } else if okind == WAL_OP_APPEND {
-                    let entry_opt: Option<sanguine.raft.LogEntry> = try {
-                        .Some(sanguine.raft.decode_log_entry(obody)?)
-                    } catch {
-                        sanguine.raft.CodecError.Truncated
-                        | sanguine.raft.CodecError.BadMagic
-                        | sanguine.raft.CodecError.ChecksumMismatch
-                        | sanguine.raft.CodecError.InvalidTag => .None,
-                    }
-                    let .Some(entry) = move entry_opt else {
-                        return classify_wal_record_corruption(raw, pos, records, sealed_floor)
-                    }
-                    let e_idx: u64 = entry.index
-                    if e_idx <= base_index || e_idx > sim_last + 1u64 {
-                        return classify_wal_record_corruption(raw, pos, records, sealed_floor)
-                    }
-                    sim_last = e_idx
-                    batch_ops.push(.Append(move entry))
-                } else {
-                    return classify_wal_record_corruption(raw, pos, records, sealed_floor)
-                }
-            }
-            if bpos != blen {
-                return classify_wal_record_corruption(raw, pos, records, sealed_floor)
-            }
-            for op in move batch_ops {
-                match move op {
-                    .Truncate(val_idx) => {
-                        let cur_last: u64 = base_index + log.len()
-                        if val_idx <= base_index {
-                            log.clear()
-                        } else if val_idx < cur_last {
-                            let keep_len = val_idx - base_index
-                            log.truncate(keep_len)
-                        }
-                    },
-                    .Append(entry) => {
-                        let cur_last: u64 = base_index + log.len()
-                        if entry.index == cur_last + 1u64 {
-                            log.push(move entry)
-                        } else {
-                            let offset = entry.index - base_index - 1u64
-                            log.truncate(offset)
-                            log.push(move entry)
-                        }
-                    },
-                }
-            }
-            records += op_count
-            pos = rec_end
-            continue
+        if kind != WAL_REC_BATCH {
+            return classify_wal_record_corruption(raw, pos, records, sealed_floor)
         }
-        return classify_wal_record_corruption(raw, pos, records, sealed_floor)
+        let body: [u8] = raw[pos + 9u64..pos + 9u64 + blen]
+        let .Some(batch_ops) = decode_wal_batch_ops(body, base_index, base_index + log.len()) else {
+            return classify_wal_record_corruption(raw, pos, records, sealed_floor)
+        }
+        let op_count: u64 = batch_ops.len()
+        apply_wal_batch_ops(move batch_ops, base_index, mut log)
+        records += op_count
+        pos = rec_end
     }
     if sealed_floor > pos {
         return .RepairableTail {
@@ -1002,6 +1026,188 @@ pub fn LocalStore.open_group_slot_with_repair(
 }
 
 // Reads a Raft group into a read-only snapshot WITHOUT making it durable.
+priv fn upgrade_slot_from_mirrors(
+    raft_dir: str,
+    slot: MirrorSlot,
+    mut hard_state: sanguine.raft.HardState,
+    mut checkpoint_seq: u64,
+    mut snapshot_opt: Option<sanguine.raft.Snapshot>,
+    mut log: Vec<sanguine.raft.LogEntry>,
+    checkpoint_mirrors_in_sync: bool,
+) -> bool needs { std.sys.Fs } {
+    if slot == .SecondBackup {
+        return false
+    }
+    let hs_upgraded: bool = false
+    let ckpt_upgraded: bool = false
+    let all_mirrors_synced: bool = checkpoint_mirrors_in_sync
+    let higher: Vec<MirrorSlot> = match slot {
+        .Primary => [.Backup, .SecondBackup],
+        .Backup => [.SecondBackup],
+        .SecondBackup => [],
+    }
+    for mslot in higher {
+        let hs_opt: Option<sanguine.raft.HardState> = try {
+            .Some(load_hard_state_from_slot(raft_dir, mslot)?)
+        } catch {
+            sanguine.store.Error.Io(_)
+            | sanguine.store.Error.CorruptHardState
+            | sanguine.store.Error.CorruptLog
+            | sanguine.store.Error.InvalidDigest
+            | sanguine.store.Error.BlobNotFound
+            | sanguine.store.Error.CorruptBlob
+            | sanguine.store.Error.DigestMismatch => .None,
+        }
+        if hs_opt is .Some(mhs) {
+            if hard_state_is_newer(mhs, hard_state) {
+                hard_state = mhs
+                hs_upgraded = true
+            }
+        }
+        let ck_opt: Option<(u64, Option<sanguine.raft.Snapshot>, Vec<sanguine.raft.LogEntry>, bool)> = try {
+            .Some(load_checkpoint_from_slot(raft_dir, mslot)?)
+        } catch {
+            sanguine.store.Error.Io(_)
+            | sanguine.store.Error.CorruptHardState
+            | sanguine.store.Error.CorruptLog
+            | sanguine.store.Error.InvalidDigest
+            | sanguine.store.Error.BlobNotFound
+            | sanguine.store.Error.CorruptBlob
+            | sanguine.store.Error.DigestMismatch => .None,
+        }
+        if move ck_opt is .Some((mseq, msnap, mlog, mexisted)) {
+            if !mexisted || mseq != checkpoint_seq {
+                all_mirrors_synced = false
+            }
+            if mseq > checkpoint_seq {
+                checkpoint_seq = mseq
+                snapshot_opt = move msnap
+                log = move mlog
+                ckpt_upgraded = true
+            }
+        } else {
+            all_mirrors_synced = false
+        }
+    }
+    let mirrors_in_sync: bool = all_mirrors_synced && slot == .Primary
+    if hs_upgraded && slot == .Primary {
+        let enc_hs: Vec<u8> = sanguine.raft.encode_hard_state(hard_state)
+        let _ = try {
+            sanguine.store.write_durable_stable(hard_state_path(raft_dir), enc_hs.view_of())?
+            true
+        } catch {
+            sanguine.store.Error.Io(_)
+            | sanguine.store.Error.CorruptHardState
+            | sanguine.store.Error.CorruptLog
+            | sanguine.store.Error.InvalidDigest
+            | sanguine.store.Error.BlobNotFound
+            | sanguine.store.Error.CorruptBlob
+            | sanguine.store.Error.DigestMismatch => false,
+        }
+    }
+    if ckpt_upgraded && slot == .Primary {
+        let enc_ck: Vec<u8> = encode_checkpoint(checkpoint_seq, snapshot_opt, log)
+        let _ = try {
+            sanguine.store.write_durable_stable(checkpoint_path(raft_dir), enc_ck.view_of())?
+            true
+        } catch {
+            sanguine.store.Error.Io(_)
+            | sanguine.store.Error.CorruptHardState
+            | sanguine.store.Error.CorruptLog
+            | sanguine.store.Error.InvalidDigest
+            | sanguine.store.Error.BlobNotFound
+            | sanguine.store.Error.CorruptBlob
+            | sanguine.store.Error.DigestMismatch => false,
+        }
+    }
+    mirrors_in_sync
+}
+
+priv fn replay_and_confirm_wal(
+    wal_p: str,
+    checkpoint_seq: u64,
+    snapshot_index: u64,
+    base_checkpoint_log: Vec<sanguine.raft.LogEntry>,
+    policy: sanguine.store.TruncationPolicy,
+    mut log: Vec<sanguine.raft.LogEntry>,
+) -> (u64, bool, u64) needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let raw_wal: Vec<u8> = try { std.sys.Fs.read(wal_p)? } catch { err => fail .Io(err) }
+    let wal_len: u64 = raw_wal.len()
+    let replay: WalReplay = replay_wal(raw_wal.view_of(), checkpoint_seq, snapshot_index, mut log)
+    let confirmed_opt: Option<sanguine.store.ConfirmedTail> = .None
+    if !(replay is .Clean(_)) {
+        let prev_raw: Vec<u8> = raw_wal.clone()
+        for _retry in 0u8..3u8 {
+            let retry_raw: Vec<u8> = try { std.sys.Fs.read(wal_p)? } catch { err => fail .Io(err) }
+            let retry_log: Vec<sanguine.raft.LogEntry> = base_checkpoint_log.clone()
+            let retry_replay: WalReplay = replay_wal(retry_raw.view_of(), checkpoint_seq, snapshot_index, mut retry_log)
+            if retry_replay is .Clean(_) {
+                wal_len = retry_raw.len()
+                log = move retry_log
+                replay = retry_replay
+                break
+            }
+            if retry_raw == prev_raw {
+                let ct: sanguine.store.ConfirmedTail = sanguine.store.ConfirmedTail.confirm_against(
+                    wal_p,
+                    move retry_raw,
+                    { confirmed_bytes =>
+                        let confirm_log: Vec<sanguine.raft.LogEntry> = base_checkpoint_log.clone()
+                        match replay_wal(confirmed_bytes, checkpoint_seq, snapshot_index, mut confirm_log) {
+                            .Clean(vp) => .Ok((vp.valid_end, vp.sealed_floor)),
+                            .RepairableTail { prefix, .. } => .Ok((prefix.valid_end, prefix.sealed_floor)),
+                            .Superseded { sealed_floor, .. } => .Ok((0u64, sealed_floor)),
+                            .Fatal(_) => .Err(.CorruptLog),
+                        }
+                    },
+                )?
+                let cv: [u8] = ct.bytes_view()
+                let confirmed_log: Vec<sanguine.raft.LogEntry> = base_checkpoint_log.clone()
+                let confirmed_replay: WalReplay = replay_wal(cv, checkpoint_seq, snapshot_index, mut confirmed_log)
+                wal_len = cv.len()
+                log = move confirmed_log
+                replay = confirmed_replay
+                if !(confirmed_replay is .Clean(_)) {
+                    confirmed_opt = .Some(move ct)
+                }
+                break
+            }
+            prev_raw = retry_raw.clone()
+            wal_len = retry_raw.len()
+            log = move retry_log
+            replay = retry_replay
+        }
+    }
+    match replay {
+        .Clean(vp) => (vp.records, wal_len >= sanguine.store.SEGMENT_HEADER_LEN, wal_len),
+        .Superseded { .. } => {
+            if confirmed_opt.is_none() {
+                fail .CorruptLog
+            }
+            let synced_len: u64 = reinit_stale_wal_header(wal_p, checkpoint_seq)?
+            (0u64, true, synced_len)
+        },
+        .RepairableTail { prefix, .. } => {
+            let .Some(ct) = move confirmed_opt else {
+                fail .CorruptLog
+            }
+            if ct.valid_end() != prefix.valid_end || ct.sealed_floor() != prefix.sealed_floor {
+                fail .CorruptLog
+            }
+            let authority: sanguine.store.RepairAuthority = match policy {
+                .Never => fail .CorruptLog,
+                .KeepAtLeast(fl) => sanguine.store.RepairAuthority.live(move ct, fl),
+                .BootConfirmed => sanguine.store.RepairAuthority.boot(move ct),
+            }
+            let synced_len: u64 = repair_torn_wal_tail(wal_p, authority)?
+            (prefix.records, true, synced_len)
+        },
+        .Fatal(_) => {
+            fail .CorruptLog
+        },
+    }
+}
+
 // Cannot be used to boot a live Raft group; call `reseal(move snap, mut floor)` first.
 pub fn LocalStore.read_group_slot(
     data_dir: str,
@@ -1021,96 +1227,16 @@ pub fn LocalStore.read_group_slot(
     }
 
     let hard_state: sanguine.raft.HardState = load_hard_state_from_slot(raft_dir, slot)?
-    let (checkpoint_seq, snapshot_opt, log, checkpoint_mirrors_in_sync) = load_checkpoint_from_slot(raft_dir, slot)?
-
-    if slot != .SecondBackup {
-        let hs_upgraded: bool = false
-        let ckpt_upgraded: bool = false
-        let all_mirrors_synced: bool = checkpoint_mirrors_in_sync
-        let higher: Vec<MirrorSlot> = match slot {
-            .Primary => [.Backup, .SecondBackup],
-            .Backup => [.SecondBackup],
-            .SecondBackup => [],
-        }
-        for mslot in higher {
-            let hs_opt: Option<sanguine.raft.HardState> = try {
-                .Some(load_hard_state_from_slot(raft_dir, mslot)?)
-            } catch {
-                sanguine.store.Error.Io(_)
-                | sanguine.store.Error.CorruptHardState
-                | sanguine.store.Error.CorruptLog
-                | sanguine.store.Error.InvalidDigest
-                | sanguine.store.Error.BlobNotFound
-                | sanguine.store.Error.CorruptBlob
-                | sanguine.store.Error.DigestMismatch => .None,
-            }
-            if hs_opt is .Some(mhs) {
-                if hard_state_is_newer(mhs, hard_state) {
-                    hard_state = mhs
-                    hs_upgraded = true
-                }
-            }
-            let ck_opt: Option<(u64, Option<sanguine.raft.Snapshot>, Vec<sanguine.raft.LogEntry>, bool)> = try {
-                .Some(load_checkpoint_from_slot(raft_dir, mslot)?)
-            } catch {
-                sanguine.store.Error.Io(_)
-                | sanguine.store.Error.CorruptHardState
-                | sanguine.store.Error.CorruptLog
-                | sanguine.store.Error.InvalidDigest
-                | sanguine.store.Error.BlobNotFound
-                | sanguine.store.Error.CorruptBlob
-                | sanguine.store.Error.DigestMismatch => .None,
-            }
-            if move ck_opt is .Some((mseq, msnap, mlog, mexisted)) {
-                if !mexisted || mseq != checkpoint_seq {
-                    all_mirrors_synced = false
-                }
-                if mseq > checkpoint_seq {
-                    checkpoint_seq = mseq
-                    snapshot_opt = move msnap
-                    log = move mlog
-                    ckpt_upgraded = true
-                }
-            } else {
-                all_mirrors_synced = false
-            }
-        }
-        if !all_mirrors_synced || slot != .Primary {
-            checkpoint_mirrors_in_sync = false
-        }
-        if hs_upgraded && slot == .Primary {
-            let enc_hs: Vec<u8> = sanguine.raft.encode_hard_state(hard_state)
-            let _ = try {
-                sanguine.store.write_durable_stable(hard_state_path(raft_dir), enc_hs.view_of())?
-                true
-            } catch {
-                sanguine.store.Error.Io(_)
-                | sanguine.store.Error.CorruptHardState
-                | sanguine.store.Error.CorruptLog
-                | sanguine.store.Error.InvalidDigest
-                | sanguine.store.Error.BlobNotFound
-                | sanguine.store.Error.CorruptBlob
-                | sanguine.store.Error.DigestMismatch => false,
-            }
-        }
-        if ckpt_upgraded && slot == .Primary {
-            let enc_ck: Vec<u8> = encode_checkpoint(checkpoint_seq, snapshot_opt, log)
-            let _ = try {
-                sanguine.store.write_durable_stable(checkpoint_path(raft_dir), enc_ck.view_of())?
-                true
-            } catch {
-                sanguine.store.Error.Io(_)
-                | sanguine.store.Error.CorruptHardState
-                | sanguine.store.Error.CorruptLog
-                | sanguine.store.Error.InvalidDigest
-                | sanguine.store.Error.BlobNotFound
-                | sanguine.store.Error.CorruptBlob
-                | sanguine.store.Error.DigestMismatch => false,
-            }
-        }
-    } else {
-        checkpoint_mirrors_in_sync = false
-    }
+    let (checkpoint_seq, snapshot_opt, log, raw_mirrors_in_sync) = load_checkpoint_from_slot(raft_dir, slot)?
+    let checkpoint_mirrors_in_sync: bool = upgrade_slot_from_mirrors(
+        raft_dir,
+        slot,
+        mut hard_state,
+        mut checkpoint_seq,
+        mut snapshot_opt,
+        mut log,
+        raw_mirrors_in_sync,
+    )
 
     let snapshot_index: u64 = match snapshot_opt {
         .Some(sn) => sn.last_included_index,
@@ -1120,91 +1246,17 @@ pub fn LocalStore.read_group_slot(
     let base_checkpoint_log: Vec<sanguine.raft.LogEntry> = log.clone()
     let wal_p: str = wal_path(raft_dir)
     let wal_exists: bool = try { std.sys.Fs.exists(wal_p)? } catch { err => fail .Io(err) }
-    let wal_records: u64 = 0u64
-    let wal_initialized: bool = false
-    let synced_wal_len: u64 = 0u64
-    if wal_exists {
-        let raw_wal: Vec<u8> = try { std.sys.Fs.read(wal_p)? } catch { err => fail .Io(err) }
-        let wal_len: u64 = raw_wal.len()
-        let replay: WalReplay = replay_wal(raw_wal.view_of(), checkpoint_seq, snapshot_index, mut log)
-        let confirmed_opt: Option<sanguine.store.ConfirmedTail> = .None
-        if !(replay is .Clean(_)) {
-            let prev_raw: Vec<u8> = raw_wal.clone()
-            for _retry in 0u8..3u8 {
-                let retry_raw: Vec<u8> = try { std.sys.Fs.read(wal_p)? } catch { err => fail .Io(err) }
-                let retry_log: Vec<sanguine.raft.LogEntry> = base_checkpoint_log.clone()
-                let retry_replay: WalReplay = replay_wal(retry_raw.view_of(), checkpoint_seq, snapshot_index, mut retry_log)
-                if retry_replay is .Clean(_) {
-                    wal_len = retry_raw.len()
-                    log = move retry_log
-                    replay = retry_replay
-                    break
-                }
-                if retry_raw == prev_raw {
-                    let ct: sanguine.store.ConfirmedTail = sanguine.store.ConfirmedTail.confirm_against(
-                        wal_p,
-                        move retry_raw,
-                        { confirmed_bytes =>
-                            let confirm_log: Vec<sanguine.raft.LogEntry> = base_checkpoint_log.clone()
-                            match replay_wal(confirmed_bytes, checkpoint_seq, snapshot_index, mut confirm_log) {
-                                .Clean(vp) => .Ok((vp.valid_end, vp.sealed_floor)),
-                                .RepairableTail { prefix, .. } => .Ok((prefix.valid_end, prefix.sealed_floor)),
-                                .Superseded { sealed_floor, .. } => .Ok((0u64, sealed_floor)),
-                                .Fatal(_) => .Err(.CorruptLog),
-                            }
-                        },
-                    )?
-                    let cv: [u8] = ct.bytes_view()
-                    let confirmed_log: Vec<sanguine.raft.LogEntry> = base_checkpoint_log.clone()
-                    let confirmed_replay: WalReplay = replay_wal(cv, checkpoint_seq, snapshot_index, mut confirmed_log)
-                    wal_len = cv.len()
-                    log = move confirmed_log
-                    replay = confirmed_replay
-                    if !(confirmed_replay is .Clean(_)) {
-                        confirmed_opt = .Some(move ct)
-                    }
-                    break
-                }
-                prev_raw = retry_raw.clone()
-                wal_len = retry_raw.len()
-                log = move retry_log
-                replay = retry_replay
-            }
-        }
-        match replay {
-            .Clean(vp) => {
-                wal_records = vp.records
-                wal_initialized = wal_len >= sanguine.store.SEGMENT_HEADER_LEN
-                synced_wal_len = wal_len
-            },
-            .Superseded { .. } => {
-                if confirmed_opt.is_none() {
-                    fail .CorruptLog
-                }
-                synced_wal_len = reinit_stale_wal_header(wal_p, checkpoint_seq)?
-                wal_initialized = true
-                wal_records = 0u64
-            },
-            .RepairableTail { prefix, .. } => {
-                let .Some(ct) = move confirmed_opt else {
-                    fail .CorruptLog
-                }
-                if ct.valid_end() != prefix.valid_end || ct.sealed_floor() != prefix.sealed_floor {
-                    fail .CorruptLog
-                }
-                let authority: sanguine.store.RepairAuthority = match policy {
-                    .Never => fail .CorruptLog,
-                    .KeepAtLeast(fl) => sanguine.store.RepairAuthority.live(move ct, fl),
-                    .BootConfirmed => sanguine.store.RepairAuthority.boot(move ct),
-                }
-                synced_wal_len = repair_torn_wal_tail(wal_p, authority)?
-                wal_initialized = true
-                wal_records = prefix.records
-            },
-            .Fatal(_) => {
-                fail .CorruptLog
-            },
-        }
+    let (wal_records, wal_initialized, synced_wal_len): (u64, bool, u64) = if wal_exists {
+        replay_and_confirm_wal(
+            wal_p,
+            checkpoint_seq,
+            snapshot_index,
+            base_checkpoint_log,
+            policy,
+            mut log,
+        )?
+    } else {
+        (0u64, false, 0u64)
     }
 
     let snap_copy: Option<sanguine.raft.Snapshot> = snapshot_opt.clone()

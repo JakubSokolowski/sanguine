@@ -1,14 +1,102 @@
-# Sanguine Paired Benchmark Results
+# Sanguine Benchmark Record
 
-Generated from [`benchmarks/post_refactor_results.json`](../benchmarks/post_refactor_results.json) via `python3 scripts/bench/render_results.py` (verified in CI by `render_results.py --check`). Do not edit between the markers by hand.
+Generated from [`benchmarks/runs/`](../benchmarks/runs/) via `blood run sanguine.bench.main -- render` (verified in CI by `blood run sanguine.bench.main -- render --check`). Do not edit between the markers by hand.
 
-<!-- BEGIN GENERATED: scripts/bench/render_results.py -->
+- **Local refactor loop:** `blood run sanguine.bench.main -- paired --against origin/main --quick`
+- **Commit a milestone campaign:** `blood run sanguine.bench.main -- record --from <campaign.json> --label "<title>"`
 
-Base is `e0875e42697a513898efd8a0b59d30730f7af691` (`origin/main` after PR #32), new is `d094a56b6cd4678ac0357127aa77ed5061e17344`. Host: Apple M1 Pro, macOS-27.0.1-arm64-arm-64bit-Mach-O. One SSD and `lo0` are shared by all nodes and by the load generator.
+<!-- BEGIN GENERATED: sanguine.bench.render -->
 
-Healthy workloads: 162 runs. Client errors, base / new: 0 / 0. `503`s, base / new: 0 / 0. Runs without a result: none.
+### Recorded Campaigns & Hardware Profiles
 
-### 8.1 Throughput and Latency
+| Run ID | Label | Revision(s) | Kind | Compiler | Hardware | Warp Runs | Sanguine Warp Errs / `503` | Other Recorded Errs (Ref / CAS / Fault) |
+|---|---|---|---|---|---|---:|---:|---|
+| `2026-12-23-m14-1-multi-raft` | M14.1 multi-Raft baseline | `m14.1-multi-raft` | `snapshot` | `blood 0.0.19` | Apple M1 Pro (32 GiB, arm64) | 14 | 0 / n/a | none |
+| `2026-12-24-m12-large-objects` | M12 large-object & JBOD4 baseline | `992f5e7` | `snapshot` | `blood 0.0.19` | Apple M1 Pro (32 GiB, arm64) | 12 | 0 / n/a | none |
+| `2026-12-25-m15-full-suite` | M15 full head-to-head & resilience suite | `bda1a78` | `snapshot` | `blood 0.0.19` | Apple M1 Pro (32 GiB, arm64) | 58 | 0 / n/a | ref-warp=12223, cas=8753 (`503`=300), fault=480, gc=-0.1% |
+| `2026-12-25-m16-post-audit` | M16 (post-audit A1-A8 + 4-tier Raft RPC DAG fix) | `b25ffcf` | `snapshot` | `blood 0.0.19` | Apple M1 Pro (32 GiB, arm64) | 50 | 0 / n/a | ref-warp=13771, cas=450 (`503`=0), fault=685 |
+| `2026-12-26-pr32-single-node` | Effect of PR #32 alone, single node | `d284d1f` → `d6b15e1` | `paired` | `blood 0.0.19` | Apple M1 Pro (32 GiB, arm64) | 16 | 0 / 0 | none |
+| `2026-12-26-post-refactor` | Post-refactor paired campaign | `e0875e4` → `d094a56` | `paired` | `blood 0.0.19` | Apple M1 Pro (32 GiB, arm64) | 162 | 0 / 0 | fault=2111 |
+
+### Longitudinal Progress (by Hardware Profile)
+
+#### Hardware: Apple M1 Pro (10c, 32 GiB, macOS-27.0.1-arm64-arm-64bit-Mach-O, arm64) (`apple-m1-pro-10c-32g-darwin-arm64`)
+
+Medians of each run's `new` revision on this hardware profile. Single-run `snapshot` baselines and alternating multi-round `paired` campaigns are listed together for trajectory tracking; use paired A/B campaigns for strict apples-to-apples attribution.
+
+**1 node, replicated**
+
+| Workload | Unit | `m14-1-multi-raft` (`m14.1-multi-raft`) | `m12-large-objects` (`992f5e7`) | `m15-full-suite` (`bda1a78`) | `m16-post-audit` (`b25ffcf`) | `pr32-single-node` (`d6b15e1`) | `post-refactor` (`d094a56`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `stat-4k` | obj/s | 40,035 | — | 38,264 | 25,792 | 24,976 | 28,531 |
+| `get-4k` | obj/s | 36,217 | — | 32,122 | 24,365 | 23,659 | 28,193 |
+| `put-4k` | obj/s | 434 | — | 320 | 690 | 909 | 1,354 |
+| `put-64k` | obj/s | — | — | 329 | 493 | — | 1,345 |
+| `put-1m` | MiB/s | 287 | — | 256 | 287 | — | 458 |
+| `put-16m` | MiB/s | — | — | 958 | 573 | — | 1,129 |
+| `put-64m` | MiB/s | — | 815 | 877 | 767 | — | 1,043 |
+| `get-1m` | MiB/s | 2,873 | — | 2,843 | 3,061 | — | 3,513 |
+| `get-16m` | MiB/s | — | — | 2,767 | 3,612 | — | 3,570 |
+| `get-64m` | MiB/s | — | 3,086 | 3,105 | 3,436 | — | — |
+| `range-64m` | MiB/s | — | 1,946 | 1,536 | 1,836 | — | 2,721 |
+| `list-1k` | obj/s | 475,955 | — | 300,548 | 313,847 | 262,889 | 450,544 |
+| `list-10k` | obj/s | — | — | 287,756 | 392,088 | — | 592,795 |
+| `mixed-64k` | obj/s | 1,608 | — | 1,105 | 1,543 | — | 2,988 |
+
+**1 node, 4 drives, EC 2+2**
+
+| Workload | Unit | `post-refactor` (`d094a56`) |
+|---|---|---:|
+| `put-1m` | MiB/s | 203 |
+| `put-64m` | MiB/s | 553 |
+| `get-64m` | MiB/s | 3,260 |
+| `range-64m` | MiB/s | 2,693 |
+
+**3 nodes, EC 2+1**
+
+| Workload | Unit | `m14-1-multi-raft` (`m14.1-multi-raft`) | `m15-full-suite` (`bda1a78`) | `m16-post-audit` (`b25ffcf`) | `post-refactor` (`d094a56`) |
+|---|---|---:|---:|---:|---:|
+| `put-4k` | obj/s | 148 | 98.0 | 99.8 | 112 |
+| `put-1m` | MiB/s | 141 | 104 | 98.0 | 109 |
+| `put-64m` | MiB/s | — | 276 | 253 | 791 |
+| `get-4k` | obj/s | 12,520 | 7,991 | 9,665 | 11,848 |
+| `stat-4k` | obj/s | 21,853 | 18,974 | 20,982 | 25,419 |
+| `list-1k` | obj/s | 284,735 | 99,511 | 84,459 | 123,622 |
+| `get-64m` | MiB/s | — | 1,388 | 1,103 | 1,890 |
+| `range-64m` | MiB/s | — | 150 | 131 | 1,247 |
+
+**3 nodes, replicated**
+
+| Workload | Unit | `m15-full-suite` (`bda1a78`) | `m16-post-audit` (`b25ffcf`) | `post-refactor` (`d094a56`) |
+|---|---|---:|---:|---:|
+| `put-4k` | obj/s | 99.9 | 102 | 120 |
+| `put-64m` | MiB/s | 231 | 198 | 469 |
+
+**Kernels (`blood bench`, µs — lower is faster)**
+
+| Kernel | `m16-post-audit` (`b25ffcf`) | `post-refactor` (`d094a56`) |
+|---|---:|---:|
+| `bench_crc32c_1m` | 601 | 206 |
+| `bench_crc64nvme_1m` | 736 | 567 |
+| `bench_md5_1m` | 2,029 | 1,609 |
+| `bench_rs_decode_degraded_2_1_1m` | 1,507 | 778 |
+| `bench_rs_decode_degraded_4_2_1m` | 2,259 | 814 |
+| `bench_rs_decode_healthy_2_1_1m` | 654 | 503 |
+| `bench_rs_encode_2_1_1m` | 4,039 | 2,867 |
+| `bench_rs_encode_2_1_64k` | 255 | 180 |
+| `bench_rs_encode_4_2_1m` | 4,993 | 2,895 |
+| `bench_rs_encode_storage_2_1_1m` | 3,405 | 2,377 |
+| `bench_rs_encode_stripe_2_1_1m` | — | 778 |
+| `bench_sha256_1m` | 629 | 484 |
+
+### Latest Paired Campaign: Post-refactor paired campaign (`2026-12-26-post-refactor`)
+
+Base is `e0875e42697a513898efd8a0b59d30730f7af691`, new is `d094a56b6cd4678ac0357127aa77ed5061e17344`. Hardware: Apple M1 Pro (10c, 32 GiB, macOS-27.0.1-arm64-arm-64bit-Mach-O, arm64).
+Notes: Base is origin/main after PR #32; one SSD and lo0 are shared by all nodes and by the load generator.
+
+Healthy workloads: 162 runs. Client errors, base / new: 0 / 0. `503`s, base / new: 0 / 0.
+
+#### Throughput and Latency
 
 **1 node, replicated** — 78 runs of 7s; power: AC, load 5.9–13.4
 
@@ -59,7 +147,7 @@ Healthy workloads: 162 runs. Client errors, base / new: 0 / 0. `503`s, base / ne
 
 Slower than base by more than 3%: none.
 
-### 8.2 Memory and Storage
+#### Memory and Storage
 
 Base → new, medians, RSS of the largest node. `warp` first uploads the objects a read workload needs. That memory stays resident, so the setup peak says what uploads cost, and only the measured phase says what the workload itself adds.
 
@@ -93,7 +181,7 @@ Base → new, medians, RSS of the largest node. `warp` first uploads the objects
 | 3 nodes, replicated: `put-4k` | 20.0 → 15.1 | 20.7 → 20.8 | 26.6 → 27.9 | 3.56× → 3.57× |
 | 3 nodes, replicated: `put-64m` | 153 → 114 | 200 → 119 | 314 → 130 | 3.00× → 3.00× |
 
-Memory over a long read — 3 nodes, EC 2+1, four clients upload 64 MiB objects and then read them for 38 s. Peak MiB of the largest node per phase, every run listed; power: AC, load 6.9–10.4; failed requests: 0
+Memory over a long read — 3 nodes, EC 2+1, four clients upload 64 MiB objects and then read them for 38 s. Peak MiB of the largest node per phase, every run listed; power: AC; failed requests: 0
 
 | Build | Round | upload | read 0-3 s | read 3-8 s | read 8-18 s | read 18-38 s |
 |---|---:|---:|---:|---:|---:|---:|
@@ -102,37 +190,31 @@ Memory over a long read — 3 nodes, EC 2+1, four clients upload 64 MiB objects 
 | new | 1 | 127 | 175 | 175 | 176 | 135 |
 | new | 2 | 129 | 184 | 185 | 186 | 141 |
 
-### 8.3 Conditional Writes, Faults and Kernels
+#### Contention, Faults, and Kernels
 
-Conditional writes and open-loop reads — 8 runs, every run listed; power: AC, load 3.4–6.9
+CAS, open-loop read, and listing — 8 runs; power: AC, load 3.4–6.9
 
-| Nodes | Measurement | Base, by round | New, by round | Ratio of medians |
-|---|---|---:|---:|---:|
-| 1 | `If-None-Match: *`, commits/s | 54.9 / 48.3 | 60.6 / 65.7 | **1.22×** |
-| 1 | `If-None-Match: *`, p50 ms | 16.8 / 17.7 | 11.0 / 10.5 | 0.62× |
-| 1 | `If-None-Match: *`, p99 ms | 21.6 / 29.0 | 28.7 / 26.3 | 1.09× |
-| 1 | `If-Match`, commits/s | 74.5 / 72.4 | 78.3 / 69.2 | 1.00× |
-| 1 | `If-Match`, p99 ms | 25.7 / 26.6 | 18.6 / 34.3 | 1.01× |
-| 1 | Open-loop GET, p99 ms | 4.83 / 5.89 | 5.34 / 5.54 | 1.01× |
-| 1 | Open-loop GET, p99.9 ms | 12.6 / 10.8 | 11.2 / 16.8 | 1.20× |
-| 3 | `If-None-Match: *`, commits/s | 8.04 / 7.42 | 9.43 / 9.21 | **1.21×** |
-| 3 | `If-None-Match: *`, p50 ms | 76.1 / 82.9 | 63.7 / 62.7 | 0.79× |
-| 3 | `If-None-Match: *`, p99 ms | 142 / 161 | 135 / 155 | 0.96× |
-| 3 | `If-Match`, commits/s | 19.4 / 18.4 | 22.8 / 22.1 | **1.19×** |
-| 3 | `If-Match`, p99 ms | 192 / 183 | 125 / 116 | 0.64× |
-| 3 | Open-loop GET, p99 ms | 1.55 / 4.25 | 2.27 / 2.90 | 0.89× |
-| 3 | Open-loop GET, p99.9 ms | 6.42 / 9.50 | 10.6 / 14.3 | 1.57× |
+| Target | Test | Base | New | Ratio | Notes |
+|---|---|---:|---:|---:|---|
+| 1 node | `If-None-Match` commits/s | 51.6 | 63.2 | 1.22× | linearizable, `503`: 0 |
+| 1 node | `If-Match` counter commits/s | 73.4 | 73.8 | 1.00× | lost updates: 0, errors: 0 |
+| 1 node | Open-loop GET p99, ms | 5.36 | 5.44 | 0.99× | achieved 1,515 / 1,515 rps, errors: 0 |
+| 1 node | Full scan (2k keys), keys/s | 202,593 | 247,460 | 1.22× |  |
+| 1 node | Narrow prefix p50, ms | 0.32 | 0.29 | 1.11× |  |
+| 3 nodes, EC 2+1 | `If-None-Match` commits/s | 7.73 | 9.32 | 1.21× | linearizable, `503`: 0 |
+| 3 nodes, EC 2+1 | `If-Match` counter commits/s | 18.9 | 22.5 | 1.19× | lost updates: 0, errors: 0 |
+| 3 nodes, EC 2+1 | Open-loop GET p99, ms | 2.90 | 2.58 | 1.12× | achieved 1,515 / 1,515 rps, errors: 0 |
+| 3 nodes, EC 2+1 | Full scan (2k keys), keys/s | 94,567 | 146,688 | 1.55× |  |
+| 3 nodes, EC 2+1 | Narrow prefix p50, ms | 1.59 | 1.30 | 1.22× |  |
 
-Runs that were not linearizable: 0. `503`s, base / new: 0 / 0. Other errors, base / new: 0 / 0.
-
-Fault injection — 20 runs, every run listed; power: AC, load 5.2–12.6
+Fault injection — 20 runs, every run listed; power: AC
 
 | Scenario | Round | Base | New |
 |---|---:|---|---|
-| Follower `SIGKILL`: degraded EC reads | 1 | 5,199 ops/s, p99 2.61 ms, 31200× `200`, 518× `503` (`503`: 518), 0 corrupt, lost data: 0 | 5,414 ops/s, p99 2.33 ms, 32492× `200` (`503`: 0), 0 corrupt, lost data: 0 |
-| Follower `SIGKILL`: degraded EC reads | 2 | 5,364 ops/s, p99 2.29 ms, 32188× `200`, 502× `503` (`503`: 502), 0 corrupt, lost data: 0 | 5,333 ops/s, p99 2.35 ms, 32005× `200`, 990× `503` (`503`: 990), 0 corrupt, lost data: 0 |
-| Leader `SIGKILL`: writes to the groups it led | 1 | first commit after 673 ms, 25× `200`, 24× `503` (`503`: 24), 0 lost, 0 stale | first commit after 759 ms, 25× `200`, 28× `503` (`503`: 28), 0 lost, 0 stale |
-| Leader `SIGKILL`: writes to the groups it led | 2 | first commit after 776 ms, 25× `200`, 28× `503` (`503`: 28), 0 lost, 0 stale | first commit after 585 ms, 25× `200`, 21× `503` (`503`: 21), 0 lost, 0 stale |
+| Follower `SIGKILL`: degraded EC reads | 1 | 5,199 ops/s, p99 2.61 ms, 31200× `200`, 518× `503`, 0 corrupt, lost data: 0 | 5,414 ops/s, p99 2.33 ms, 32492× `200` (`503`: 0), 0 corrupt, lost data: 0 |
+| Follower `SIGKILL`: degraded EC reads | 2 | 5,364 ops/s, p99 2.29 ms, 32188× `200`, 502× `503`, 0 corrupt, lost data: 0 | 5,333 ops/s, p99 2.35 ms, 32005× `200`, 990× `503`, 0 corrupt, lost data: 0 |
+| Leader `SIGKILL`: writes to the groups it led | 1 | first commit after 673 ms, 25× `200`, 24× `503`, 0 lost, 0 stale | first commit after 759 ms, 25× `200`, 28× `503`, 0 lost, 0 stale |
+| Leader `SIGKILL`: writes to the groups it led | 2 | first commit after 776 ms, 25× `200`, 28× `503`, 0 lost, 0 stale | first commit after 585 ms, 25× `200`, 21× `503`, 0 lost, 0 stale |
 | Membership `3 → 4 → 3` under load | 1 | 258 ops/s, 1410× `200` (`503`: 0), 0 lost | 238 ops/s, 1306× `200` (`503`: 0), 0 lost |
 | Membership `3 → 4 → 3` under load | 2 | 260 ops/s, 1422× `200` (`503`: 0), 0 lost | 241 ops/s, 1322× `200` (`503`: 0), 0 lost |
 | Churn, then GC | 1 | 45.36 → 5.98 MiB (−86.8%, 336 blobs) after 4.0 s; 9.73 MiB at 3.5 s | 45.37 → 6.0 MiB (−86.8%, 336 blobs) after 6.1 s; 52.28 MiB at 3.5 s |
@@ -140,7 +222,7 @@ Fault injection — 20 runs, every run listed; power: AC, load 5.2–12.6
 | JBOD `2+2`, one drive lost: reads | 1 | 6,873 ops/s, p99 1.99 ms, 41245× `200` (`503`: 0), 0 corrupt, lost data: 0 | 6,885 ops/s, p99 2.04 ms, 41317× `200` (`503`: 0), 0 corrupt, lost data: 0 |
 | JBOD `2+2`, one drive lost: reads | 2 | 6,926 ops/s, p99 1.98 ms, 41560× `200` (`503`: 0), 0 corrupt, lost data: 0 | 6,951 ops/s, p99 2.00 ms, 41715× `200` (`503`: 0), 0 corrupt, lost data: 0 |
 
-Kernels (`blood bench`) — power: AC, load 7.9–8.2
+Kernels (`blood bench`) — power: AC
 
 | Kernel | Base, µs | New, µs | Base / new |
 |---|---:|---:|---:|
@@ -156,19 +238,6 @@ Kernels (`blood bench`) — power: AC, load 7.9–8.2
 | `bench_rs_encode_storage_2_1_1m` | 2,689 | 2,377 | 1.13× |
 | `bench_rs_encode_stripe_2_1_1m` | — | 778 | new only |
 | `bench_sha256_1m` | 484 | 484 | 1.00× |
-
-### 8.4 Earlier Measurements
-
-Not repeated in this campaign and not comparable with the tables above.
-
-**Effect of PR #32 alone, single node** (AC power, load ~10-18, 7 s runs; every run is in the file)
-
-| Workload | Before: `d284d1f63558` | After: `d6b15e1aea6b` |
-|---|---:|---:|
-| `stat-4k` | 22,019 obj/s (2 runs) | 24,976 obj/s (2 runs) |
-| `get-4k` | 22,801 obj/s (2 runs) | 23,659 obj/s (2 runs) |
-| `list-1k` | 241,346 obj/s (2 runs) | 262,889 obj/s (2 runs) |
-| `put-4k` | 940 obj/s (2 runs) | 909 obj/s (2 runs) |
 
 <!-- END GENERATED -->
 

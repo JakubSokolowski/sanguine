@@ -1,0 +1,1545 @@
+namespace sanguine.bench
+
+@derive(Copy)
+pub struct ShardRange {
+    pub group_id: u64
+    pub start_hash: u64
+    pub end_hash: u64
+    pub leader_id: u64
+}
+
+priv struct ReadPhaseAgg {
+    pub lats: Vec<f64>
+    pub ok: u64
+    pub corrupt: u64
+    pub errors: u64
+    pub seen: Map<str, u64>
+}
+
+priv fn inc_counter(mut counts: Map<str, u64>, key: str) {
+    let prev: u64 = counts.lookup(key) ?? 0u64
+    counts.insert(key.clone(), prev + 1u64)
+}
+
+priv fn merge_counter(mut dst: Map<str, u64>, src: Map<str, u64>) {
+    let sk: [str] = src.keys_view()
+    for i in 0u64..sk.len {
+        let k: str = sk[i]
+        let prev: u64 = dst.lookup(k) ?? 0u64
+        let add: u64 = src.lookup(k) ?? 0u64
+        dst.insert(k.clone(), prev + add)
+    }
+}
+
+priv fn get_healthz_leader(host: str) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let resp: HttpResponse = http_get_plain(host, "/healthz", 1500u64) catch {
+        err => { let _ = err; return .None },
+    }
+    if resp.status != 200u16 {
+        return .None
+    }
+    let text: str = std.text.from_utf8(resp.body) catch { std.Malformed { .. } => return .None }
+    healthz_leader_id(text)
+}
+
+pub fn parse_shards_json(text: str) -> Vec<ShardRange> {
+    let parsed: std.json.Value = std.json.Value.parse(text) catch { std.json.Bad { .. } => return [] }
+    let .Some(list_v) = parsed.get_view("shards") else { return [] }
+    let out: Vec<ShardRange> = []
+    for i in 0u64..list_v.len() {
+        let .Some(item) = list_v.at_view(i) else { return [] }
+        let .Some(gid) = json_get_u64_or_decimal_str(item, "group_id") else { return [] }
+        let .Some(sh) = json_get_u64_or_decimal_str(item, "start_hash") else { return [] }
+        let .Some(eh) = json_get_u64_or_decimal_str(item, "end_hash") else { return [] }
+        let .Some(lid) = json_get_u64_or_decimal_str(item, "leader_id") else { return [] }
+        out.push(ShardRange { group_id: gid, start_hash: sh, end_hash: eh, leader_id: lid })
+    }
+    out
+}
+
+priv fn get_shards(host: str) -> Vec<ShardRange> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cli: KeepAliveS3Client = KeepAliveS3Client.new(host, ACCESS_KEY, SECRET_KEY, 3000u64, true) catch {
+        err => { let _ = err; return [] },
+    }
+    let empty_h: Map<str, str> = Map.new()
+    let empty_b: Vec<u8> = []
+    let resp_res: Result<HttpResponse, Error> = try {
+        .Ok(cli.request("GET", "/_admin/cluster/shards", "", empty_b.view_of(), empty_h, true)?)
+    } catch {
+        err => .Err(err),
+    }
+    cli.close()
+    let resp: HttpResponse = match resp_res {
+        .Ok(r) => r,
+        .Err(_) => return [],
+    }
+    if resp.status != 200u16 {
+        return []
+    }
+    let text: str = std.text.from_utf8(resp.body) catch { std.Malformed { .. } => return [] }
+    parse_shards_json(text)
+}
+
+priv fn wait_all_groups_led(host: str, timeout_ms: u64) -> Vec<ShardRange> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1000000u64
+    while std.sys.Clock.now() < deadline {
+        let shards: Vec<ShardRange> = get_shards(host)
+        if !shards.is_empty() {
+            let all_led: bool = for i in 0u64..shards.len() {
+                if shards[i].leader_id == 0u64 {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_led {
+                return shards
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(100i64))
+    }
+    fail .Timeout { message: "some Raft group never elected a leader" }
+}
+
+priv fn group_of_key(shards: Vec<ShardRange>, bucket: str, key: str) -> u64 fails { Error } {
+    let h: u64 = object_key_hash(bucket, key)
+    for i in 0u64..shards.len() {
+        let sh: ShardRange = shards[i]
+        if sh.start_hash <= h && h <= sh.end_hash {
+            return sh.group_id
+        }
+    }
+    fail .Invariant { message: "no group owns ${bucket}/${key}" }
+}
+
+priv fn degraded_node_env(extra: Map<str, str>) -> Map<str, str> {
+    let env: Map<str, str> = Map.new()
+    env.insert("SANGUINE_REPAIR_INTERVAL_MS", "250")
+    env.insert("SANGUINE_GC_INTERVAL_MS", "250")
+    env.insert("SANGUINE_GC_GRACE_MS", "1500")
+    let ek: [str] = extra.keys_view()
+    for i in 0u64..ek.len {
+        env.insert(ek[i].clone(), extra.lookup(ek[i]) ?? "")
+    }
+    env
+}
+
+priv fn measure_verified_reads(
+    target_hosts: Vec<str>,
+    bucket: str,
+    keys: Vec<str>,
+    expected_digests: Map<str, [u8; 32]>,
+    dur_s: f64,
+    workers: u64,
+) -> std.json.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let t0_ns: u64 = std.sys.Clock.now()
+    let deadline_ns: u64 = t0_ns + (dur_s * 1000000000.0).to_u64()
+    let agg: std.sync.Mutex<ReadPhaseAgg> =
+        std.sync.Mutex.new<ReadPhaseAgg>(ReadPhaseAgg {
+            lats: [],
+            ok: 0u64,
+            corrupt: 0u64,
+            errors: 0u64,
+            seen: Map.new(),
+        })
+
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for wid in 0u64..workers {
+            let t = fork {
+                let host: str = target_hosts[wid % target_hosts.len()].clone()
+                let l_lats: Vec<f64> = []
+                let l_ok: u64 = 0u64
+                let l_cor: u64 = 0u64
+                let l_err: u64 = 0u64
+                let l_seen: Map<str, u64> = Map.new()
+                let cli_res: Result<KeepAliveS3Client, Error> = try {
+                    .Ok(KeepAliveS3Client.new(host, ACCESS_KEY, SECRET_KEY, 15000u64, true)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match move cli_res {
+                    .Err(_) => {
+                        inc_counter(mut l_seen, "ConnectError")
+                        l_err += 1u64
+                    },
+                    .Ok(cli) => {
+                        let empty_h: Map<str, str> = Map.new()
+                        let idx: u64 = wid
+                        while std.sys.Clock.now() < deadline_ns {
+                            let k: str = keys[idx % keys.len()]
+                            idx += workers
+                            let ts: u64 = std.sys.Clock.now()
+                            let gr_res: Result<HttpResponse, Error> = try {
+                                .Ok(cli.get_object(bucket, k, empty_h)?)
+                            } catch {
+                                err => .Err(err),
+                            }
+                            let dt_ms: f64 = (std.sys.Clock.now() - ts).to_f64() / 1000000.0
+                            match gr_res {
+                                .Ok(gr) => {
+                                    inc_counter(mut l_seen, "${gr.status}")
+                                    if gr.status == 200u16 {
+                                        let actual_hash: [u8; 32] = std.crypto.sha256(gr.body.view_of())
+                                        let exp_opt: Option<[u8; 32]> = expected_digests.lookup(k)
+                                        if exp_opt == .Some(actual_hash) {
+                                            l_ok += 1u64
+                                            l_lats.push(dt_ms)
+                                        } else {
+                                            l_cor += 1u64
+                                        }
+                                    } else {
+                                        l_err += 1u64
+                                    }
+                                },
+                                .Err(err) => {
+                                    let ename: str = match err {
+                                        .Timeout { .. } => "TimeoutError",
+                                        .Http { .. } | .StaleKeepAlive { .. } => "HttpError",
+                                        .Io { .. } => "IoError",
+                                        .BadInput { .. } | .Json { .. } | .Process { .. } | .ResumeMismatch { .. } | .Invariant { .. } => "Error",
+                                    }
+                                    inc_counter(mut l_seen, ename)
+                                    l_err += 1u64
+                                },
+                            }
+                        }
+                        cli.close()
+                    },
+                }
+                agg.with { mut a =>
+                    for li in 0u64..l_lats.len() { a.lats.push(l_lats[li]) }
+                    a.ok += l_ok
+                    a.corrupt += l_cor
+                    a.errors += l_err
+                    merge_counter(mut a.seen, l_seen)
+                }
+            }
+            tasks.push_linear(move t)
+        }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+
+    let elapsed_raw: f64 = (std.sys.Clock.now() - t0_ns).to_f64() / 1000000000.0
+    let elapsed: f64 = if elapsed_raw < 0.001 { 0.001 } else { elapsed_raw }
+    let agg_inner: ReadPhaseAgg = std.sync.Mutex.into_inner(move agg)
+    let lats: Vec<f64> = agg_inner.lats
+    let ok: u64 = agg_inner.ok
+    let corrupt: u64 = agg_inner.corrupt
+    let errors: u64 = agg_inner.errors
+    let seen: Map<str, u64> = agg_inner.seen
+
+    json_object([
+        ("ops_s", json_f64(round_decimals(ok.to_f64() / elapsed, 2u64))),
+        ("mib_s", json_f64(round_decimals((ok.to_f64() * 64.0 / 1024.0) / elapsed, 2u64))),
+        ("ok", json_u64(ok)),
+        ("corrupt", json_u64(corrupt)),
+        ("errors", json_u64(errors)),
+        ("answers", status_breakdown_to_json(seen)),
+        ("latency", latency_summary_to_json(summarize_latencies_ms(lats))),
+    ])
+}
+
+priv fn sum_metric(hosts: Vec<str>, metric_name: str) -> f64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let total: f64 = 0.0
+    for i in 0u64..hosts.len() {
+        if scrape_prometheus_metrics(hosts[i]) is .Some(m) {
+            total = total + (m.lookup(metric_name) ?? 0.0)
+        }
+    }
+    total
+}
+
+priv fn stop_node_slots(move slots: Vec<Option<ManagedChild>>, work_dir: str) needs { std.sys.Process, std.sys.Fs } {
+    slots.drain_with { move opt =>
+        if move opt is .Some(ch) {
+            ch.sigkill_and_wait()
+        }
+    }
+    let _ = try { std.sys.Fs.remove_tree(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn peers_for_3node(ports: Vec<u16>, idx: u64) -> str {
+    let ps: Vec<str> = []
+    for j in 1u64..=3u64 {
+        if j != idx {
+            ps.push("sanguine-${j}@127.0.0.1:${ports[j - 1u64]}")
+        }
+    }
+    std.text.join(ps, ",")
+}
+
+pub fn scenario_follower_kill_ec_degraded(
+    sanguine_bin: str,
+    base_port: u16,
+) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let work_dir: str = new_temp_dir(.None, "sanguine-deg-ec-")?
+    let ports: Vec<u16> = [base_port, base_port + 1u16, base_port + 2u16]
+    let hosts: Vec<str> = ["127.0.0.1:${ports[0u64]}", "127.0.0.1:${ports[1u64]}", "127.0.0.1:${ports[2u64]}"]
+    let data_dirs: Vec<str> = [std.path.join(work_dir, "n1"), std.path.join(work_dir, "n2"), std.path.join(work_dir, "n3")]
+    let log_paths: Vec<str> = [std.path.join(work_dir, "n1.log"), std.path.join(work_dir, "n2.log"), std.path.join(work_dir, "n3.log")]
+    let slots: Vec<Option<ManagedChild>> = Vec.new_linear<Option<ManagedChild>>()
+
+    let res: Result<std.json.Value, Error> = try {
+        let env: Map<str, str> = degraded_node_env(Map.new())
+        for idx in 1u64..=3u64 {
+            std.sys.Fs.make_dir_all(data_dirs[idx - 1u64]) catch {
+                err => fail .Io { message: "mkdir failed: ${err}" },
+            }
+            let ch: ManagedChild = spawn_sanguine_node(NodeSpawnConfig {
+                binary: sanguine_bin.clone(),
+                node_id: "sanguine-${idx}",
+                port: ports[idx - 1u64],
+                peers: peers_for_3node(ports, idx),
+                data_dir: data_dirs[idx - 1u64].clone(),
+                log_path: log_paths[idx - 1u64].clone(),
+                storage_mode: "ec",
+                ec_data: "2",
+                ec_parity: "1",
+                extra_env: env.clone(),
+                append_log: true,
+            })?
+            slots.push_linear(.Some(move ch))
+        }
+        wait_http_ready(hosts[0u64], "/healthz", { code, body =>
+            if code != 200u16 { return false }
+            if healthz_leader_id(body) is .Some(lid) { lid >= 1u64 && lid <= 3u64 } else { false }
+        }, 25000u64)?
+
+        let leader_id: u64 = get_healthz_leader(hosts[0u64]) ?? 1u64
+        let victim_idx: u64 = if leader_id != 1u64 { 1u64 } else { 2u64 }
+        let victim_led_groups: Vec<std.json.Value> = []
+        let shards_before: Vec<ShardRange> = get_shards(hosts[0u64])
+        for si in 0u64..shards_before.len() {
+            if shards_before[si].leader_id == victim_idx {
+                victim_led_groups.push(json_u64(shards_before[si].group_id))
+            }
+        }
+        let survivor_hosts: Vec<str> = []
+        for i in 0u64..3u64 {
+            if i + 1u64 != victim_idx {
+                survivor_hosts.push(hosts[i].clone())
+            }
+        }
+
+        let seed_c: KeepAliveS3Client = KeepAliveS3Client.new(survivor_hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+        let expected_digests: Map<str, [u8; 32]> = Map.new()
+        let keys: Vec<str> = []
+        let seed_res: Result<(), Error> = try {
+            let bst: u16 = seed_c.create_bucket("deg-ec")?
+            if bst != 200u16 && bst != 409u16 {
+                fail .Http { message: "CreateBucket deg-ec failed: HTTP ${bst}" }
+            }
+            let empty_h: Map<str, str> = Map.new()
+            for i in 0u64..80u64 {
+                let payload: Vec<u8> = new_random_payload(65536u64)
+                let key: str = "obj-${pad_u64(i, 4u64)}.bin"
+                let pr: HttpResponse = seed_c.put_object("deg-ec", key, payload.view_of(), empty_h, false)?
+                if pr.status != 200u16 {
+                    fail .Http { message: "Seed PUT ${key} failed: HTTP ${pr.status}" }
+                }
+                expected_digests.insert(key.clone(), std.crypto.sha256(payload.view_of()))
+                keys.push(key)
+            }
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        seed_c.close()
+        match seed_res {
+            .Ok(()) => {},
+            .Err(err) => fail err,
+        }
+
+        let healthy: std.json.Value = measure_verified_reads(hosts, "deg-ec", keys, expected_digests, 6.0, 8u64)
+        let recon_before: f64 = sum_metric(survivor_hosts, "sanguine_ec_shards_reconstructed_total")
+
+        // SIGKILL victim follower and wipe its data dir
+        let victim_slot: Option<ManagedChild> = std.mem.replace<Option<ManagedChild>>(mut slots[victim_idx - 1u64], .None)
+        if move victim_slot is .Some(vch) {
+            vch.sigkill_and_wait()
+        }
+        let _ = try { std.sys.Fs.remove_tree(data_dirs[victim_idx - 1u64])?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all(data_dirs[victim_idx - 1u64]) catch {
+            err => fail .Io { message: "recreate victim dir failed: ${err}" },
+        }
+        std.sys.Clock.sleep(std.time.millis(300i64))
+
+        let degraded: std.json.Value = measure_verified_reads(survivor_hosts, "deg-ec", keys, expected_digests, 6.0, 8u64)
+        let recon_after: f64 = sum_metric(survivor_hosts, "sanguine_ec_shards_reconstructed_total")
+
+        let vc: KeepAliveS3Client = KeepAliveS3Client.new(survivor_hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+        let verified_intact: u64 = 0u64
+        let empty_h2: Map<str, str> = Map.new()
+        for i in 0u64..keys.len() {
+            let k: str = keys[i]
+            let gr_opt: Option<HttpResponse> = try { .Some(vc.get_object("deg-ec", k, empty_h2)?) } catch { err => { let _ = err; .None } }
+            if gr_opt is .Some(gr) {
+                if gr.status == 200u16 && expected_digests.lookup(k) == .Some(std.crypto.sha256(gr.body.view_of())) {
+                    verified_intact += 1u64
+                }
+            }
+        }
+        vc.close()
+
+        let rep_before: f64 = sum_metric(hosts, "sanguine_ec_shards_repaired_total")
+        let t_restart: u64 = std.sys.Clock.now()
+        let restarted: ManagedChild = spawn_sanguine_node(NodeSpawnConfig {
+            binary: sanguine_bin.clone(),
+            node_id: "sanguine-${victim_idx}",
+            port: ports[victim_idx - 1u64],
+            peers: peers_for_3node(ports, victim_idx),
+            data_dir: data_dirs[victim_idx - 1u64].clone(),
+            log_path: log_paths[victim_idx - 1u64].clone(),
+            storage_mode: "ec",
+            ec_data: "2",
+            ec_parity: "1",
+            extra_env: env.clone(),
+            append_log: true,
+        })?
+        let old_none: Option<ManagedChild> = std.mem.replace<Option<ManagedChild>>(mut slots[victim_idx - 1u64], .Some(move restarted))
+        if move old_none is .Some(o) { o.sigkill_and_wait() }
+
+        wait_http_ready(hosts[victim_idx - 1u64], "/healthz", { code, body =>
+            if code != 200u16 { return false }
+            if healthz_leader_id(body) is .Some(lid) { lid >= 1u64 && lid <= 3u64 } else { false }
+        }, 20000u64)?
+        let node_ready_mttr_ms: f64 = round_decimals((std.sys.Clock.now() - t_restart).to_f64() / 1000000.0, 1u64)
+
+        let repair_reads: std.json.Value = measure_verified_reads(hosts, "deg-ec", keys, expected_digests, 6.0, 8u64)
+        let rep_after: f64 = sum_metric(hosts, "sanguine_ec_shards_repaired_total")
+
+        let healthy_ops: f64 = json_get_f64(healthy, "ops_s") ?? 0.0
+        let deg_ops: f64 = json_get_f64(degraded, "ops_s") ?? 0.0
+        let denom: f64 = if healthy_ops > 0.01 { healthy_ops } else { 0.01 }
+        let recon_delta: u64 = if recon_after > recon_before { (recon_after - recon_before).to_u64() } else { 0u64 }
+        let rep_delta: u64 = if rep_after > rep_before { (rep_after - rep_before).to_u64() } else { 0u64 }
+
+        .Ok(json_object([
+            ("scenario", json_str("sanguine_3node_ec_follower_kill_and_heal")),
+            ("victim_node", json_str("sanguine-${victim_idx}")),
+            ("victim_led_groups", json_list(victim_led_groups)),
+            ("healthy_reads", healthy),
+            ("degraded_reads", degraded),
+            ("healing_reads", repair_reads),
+            ("degraded_throughput_ratio", json_f64(round_decimals(deg_ops / denom, 2u64))),
+            ("ec_shards_reconstructed_during_degraded", json_u64(recon_delta)),
+            ("ec_shards_repaired_after_restart", json_u64(rep_delta)),
+            ("node_rejoin_mttr_ms", json_f64(node_ready_mttr_ms)),
+            ("all_keys_intact", json_u64(verified_intact)),
+            ("total_keys", json_u64(keys.len())),
+            ("data_loss", json_u64(keys.len() - verified_intact)),
+        ]))
+    } catch {
+        err => .Err(err),
+    }
+
+    stop_node_slots(move slots, work_dir)
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn scenario_leader_kill_failover(
+    sanguine_bin: str,
+    base_port: u16,
+) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let work_dir: str = new_temp_dir(.None, "sanguine-deg-leader-")?
+    let ports: Vec<u16> = [base_port, base_port + 1u16, base_port + 2u16]
+    let hosts: Vec<str> = ["127.0.0.1:${ports[0u64]}", "127.0.0.1:${ports[1u64]}", "127.0.0.1:${ports[2u64]}"]
+    let data_dirs: Vec<str> = [std.path.join(work_dir, "n1"), std.path.join(work_dir, "n2"), std.path.join(work_dir, "n3")]
+    let log_paths: Vec<str> = [std.path.join(work_dir, "n1.log"), std.path.join(work_dir, "n2.log"), std.path.join(work_dir, "n3.log")]
+    let slots: Vec<Option<ManagedChild>> = Vec.new_linear<Option<ManagedChild>>()
+
+    let res: Result<std.json.Value, Error> = try {
+        let env: Map<str, str> = degraded_node_env(Map.new())
+        for idx in 1u64..=3u64 {
+            std.sys.Fs.make_dir_all(data_dirs[idx - 1u64]) catch {
+                err => fail .Io { message: "mkdir failed: ${err}" },
+            }
+            let ch: ManagedChild = spawn_sanguine_node(NodeSpawnConfig {
+                binary: sanguine_bin.clone(),
+                node_id: "sanguine-${idx}",
+                port: ports[idx - 1u64],
+                peers: peers_for_3node(ports, idx),
+                data_dir: data_dirs[idx - 1u64].clone(),
+                log_path: log_paths[idx - 1u64].clone(),
+                storage_mode: "ec",
+                ec_data: "2",
+                ec_parity: "1",
+                extra_env: env.clone(),
+                append_log: true,
+            })?
+            slots.push_linear(.Some(move ch))
+        }
+        wait_http_ready(hosts[0u64], "/healthz", { code, body =>
+            if code != 200u16 { return false }
+            if healthz_leader_id(body) is .Some(lid) { lid >= 1u64 && lid <= 3u64 } else { false }
+        }, 25000u64)?
+
+        let shards: Vec<ShardRange> = wait_all_groups_led(hosts[0u64], 20000u64)?
+        let leader_id: u64 = shards[0u64].leader_id
+        let affected_set: Set<u64> = Set.new()
+        let affected_sorted: Vec<u64> = []
+        for i in 0u64..shards.len() {
+            if shards[i].leader_id == leader_id {
+                if affected_set.insert(shards[i].group_id) {
+                    affected_sorted.push(shards[i].group_id)
+                }
+            }
+        }
+        affected_sorted.sort()
+
+        let survivor_hosts: Vec<str> = []
+        for i in 0u64..3u64 {
+            if i + 1u64 != leader_id {
+                survivor_hosts.push(hosts[i].clone())
+            }
+        }
+
+        let c: KeepAliveS3Client = KeepAliveS3Client.new(survivor_hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+        let committed: Map<str, str> = Map.new()
+        let pre_status: Map<str, u64> = Map.new()
+        let post_status: Map<str, u64> = Map.new()
+        let pre_lats: Vec<f64> = []
+        let post_lats: Vec<f64> = []
+        let stale_reads: u64 = 0u64
+
+        let pre_res: Result<(), Error> = try {
+            let bucket_ok: bool = for _ in 0u64..20u64 {
+                let st_opt: Option<u16> = try { .Some(c.create_bucket("failover")?) } catch { err => { let _ = err; .None } }
+                if st_opt == .Some(200u16) || st_opt == .Some(409u16) {
+                    break true
+                }
+                std.sys.Clock.sleep(std.time.millis(150i64))
+            } else {
+                false
+            }
+            if !bucket_ok {
+                fail .Http { message: "failed to create failover bucket" }
+            }
+            let empty_h: Map<str, str> = Map.new()
+            for seq in 0u64..25u64 {
+                let n: u64 = 0u64
+                let key: str = loop {
+                    let cand: str = "pre-${pad_u64(seq, 5u64)}-${n}"
+                    if affected_set.contains(group_of_key(shards, "failover", cand)?) {
+                        break cand
+                    }
+                    n += 1u64
+                }
+                let val: str = "val-${seq}-pre"
+                let t0: u64 = std.sys.Clock.now()
+                let pr: HttpResponse = c.put_object("failover", key, val, empty_h, false)?
+                inc_counter(mut pre_status, "${pr.status}")
+                if pr.status == 200u16 {
+                    pre_lats.push((std.sys.Clock.now() - t0).to_f64() / 1000000.0)
+                    committed.insert(key, val)
+                }
+            }
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        c.close()
+        match pre_res {
+            .Ok(()) => {},
+            .Err(err) => fail err,
+        }
+
+        let t_kill: u64 = std.sys.Clock.now()
+        let vslot: Option<ManagedChild> = std.mem.replace<Option<ManagedChild>>(mut slots[leader_id - 1u64], .None)
+        if move vslot is .Some(lch) {
+            lch.sigkill_and_wait()
+        }
+
+        let first_post_commit_ms: Option<f64> = .None
+        let seq: u64 = 25u64
+        let deadline: u64 = std.sys.Clock.now() + 12000000000u64
+        let empty_h2: Map<str, str> = Map.new()
+        while std.sys.Clock.now() < deadline && post_lats.len() < 25u64 {
+            let h: str = survivor_hosts[seq % survivor_hosts.len()]
+            let n: u64 = 0u64
+            let key: str = loop {
+                let cand: str = "post-${pad_u64(seq, 5u64)}-${n}"
+                if affected_set.contains(group_of_key(shards, "failover", cand)?) {
+                    break cand
+                }
+                n += 1u64
+            }
+            let cli: KeepAliveS3Client = KeepAliveS3Client.new(h, ACCESS_KEY, SECRET_KEY, 3000u64, true)?
+            let val: str = "val-${seq}-post"
+            let t0: u64 = std.sys.Clock.now()
+            let pr_res: Result<HttpResponse, Error> = try {
+                .Ok(cli.put_object("failover", key, val, empty_h2, false)?)
+            } catch {
+                err => .Err(err),
+            }
+            let dt_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+            cli.close()
+            match pr_res {
+                .Ok(pr) => {
+                    inc_counter(mut post_status, "${pr.status}")
+                    if pr.status == 200u16 {
+                        if first_post_commit_ms.is_none() {
+                            first_post_commit_ms = .Some(round_decimals((std.sys.Clock.now() - t_kill).to_f64() / 1000000.0, 1u64))
+                        }
+                        post_lats.push(dt_ms)
+                        committed.insert(key.clone(), val.clone())
+                        let other_h: str = survivor_hosts[(seq + 1u64) % survivor_hosts.len()]
+                        let oc: KeepAliveS3Client = KeepAliveS3Client.new(other_h, ACCESS_KEY, SECRET_KEY, 3000u64, true)?
+                        let gr_opt: Option<HttpResponse> = try { .Some(oc.get_object("failover", key, empty_h2)?) } catch { err => { let _ = err; .None } }
+                        oc.close()
+                        match gr_opt {
+                            .Some(gr) => {
+                                let g_opt: Option<str> = try { .Some(std.text.from_utf8(gr.body)?) } catch { std.Malformed { .. } => .None }
+                                if gr.status != 200u16 || g_opt != .Some(val.clone()) {
+                                    stale_reads += 1u64
+                                }
+                            },
+                            .None => stale_reads += 1u64,
+                        }
+                        seq += 1u64
+                    } else {
+                        std.sys.Clock.sleep(std.time.millis(20i64))
+                    }
+                },
+                .Err(err) => {
+                    let ename: str = match err {
+                        .Timeout { .. } => "TimeoutError",
+                        .Http { .. } | .StaleKeepAlive { .. } => "HttpError",
+                        .Io { .. } | .BadInput { .. } | .Json { .. } | .Process { .. } | .ResumeMismatch { .. } | .Invariant { .. } => "Error",
+                    }
+                    inc_counter(mut post_status, ename)
+                    std.sys.Clock.sleep(std.time.millis(20i64))
+                },
+            }
+        }
+
+        let vc: KeepAliveS3Client = KeepAliveS3Client.new(survivor_hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+        let lost_writes: u64 = 0u64
+        let ckeys: [str] = committed.keys_view()
+        for i in 0u64..ckeys.len {
+            let k: str = ckeys[i]
+            let exp_v: str = committed.lookup(k) ?? ""
+            let gr_opt: Option<HttpResponse> = try { .Some(vc.get_object("failover", k, empty_h2)?) } catch { err => { let _ = err; .None } }
+            match gr_opt {
+                .Some(gr) => {
+                    let g_opt: Option<str> = try { .Some(std.text.from_utf8(gr.body)?) } catch { std.Malformed { .. } => .None }
+                    if gr.status != 200u16 || g_opt != .Some(exp_v) {
+                        lost_writes += 1u64
+                    }
+                },
+                .None => lost_writes += 1u64,
+            }
+        }
+        vc.close()
+
+        let post_total: u64 = 0u64
+        let psk: [str] = post_status.keys_view()
+        for i in 0u64..psk.len {
+            post_total += post_status.lookup(psk[i]) ?? 0u64
+        }
+        let ok_200: u64 = post_status.lookup("200") ?? 0u64
+        let transient_errs: u64 = if post_total >= ok_200 { post_total - ok_200 } else { 0u64 }
+
+        let aff_json: Vec<std.json.Value> = []
+        for i in 0u64..affected_sorted.len() {
+            aff_json.push(json_u64(affected_sorted[i]))
+        }
+
+        .Ok(json_object([
+            ("scenario", json_str("sanguine_3node_leader_kill_failover")),
+            ("killed_leader", json_str("sanguine-${leader_id}")),
+            ("groups", json_u64(shards.len())),
+            ("groups_led_by_victim", json_list(aff_json)),
+            ("failover_mttr_ms", json_opt_f64(first_post_commit_ms)),
+            ("transient_errors_during_election", json_u64(transient_errs)),
+            ("pre_kill_answers", status_breakdown_to_json(pre_status)),
+            ("post_kill_answers", status_breakdown_to_json(post_status)),
+            ("committed_total", json_u64(committed.len())),
+            ("lost_committed_writes", json_u64(lost_writes)),
+            ("stale_reads", json_u64(stale_reads)),
+            ("pre_failover_put_latency", latency_summary_to_json(summarize_latencies_ms(pre_lats))),
+            ("post_failover_put_latency", latency_summary_to_json(summarize_latencies_ms(post_lats))),
+        ]))
+    } catch {
+        err => .Err(err),
+    }
+
+    stop_node_slots(move slots, work_dir)
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+priv struct MembershipAgg {
+    pub lats: Vec<f64>
+    pub ok_ops: u64
+    pub err_ops: u64
+    pub seen: Map<str, u64>
+    pub written_keys: Map<str, str>
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _ in 0u64..count {
+        out.push_str(s)
+    }
+    out.to_str() catch { std.Malformed { .. } => s }
+}
+
+pub fn scenario_online_membership_rotation(
+    sanguine_bin: str,
+    base_port: u16,
+) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+    let work_dir: str = new_temp_dir(.None, "sanguine-deg-memb-")?
+    let ports: Vec<u16> = [base_port, base_port + 1u16, base_port + 2u16, base_port + 3u16]
+    let hosts: Vec<str> = [
+        "127.0.0.1:${ports[0u64]}",
+        "127.0.0.1:${ports[1u64]}",
+        "127.0.0.1:${ports[2u64]}",
+        "127.0.0.1:${ports[3u64]}",
+    ]
+    let data_dirs: Vec<str> = [
+        std.path.join(work_dir, "n1"),
+        std.path.join(work_dir, "n2"),
+        std.path.join(work_dir, "n3"),
+        std.path.join(work_dir, "n4"),
+    ]
+    let log_paths: Vec<str> = [
+        std.path.join(work_dir, "n1.log"),
+        std.path.join(work_dir, "n2.log"),
+        std.path.join(work_dir, "n3.log"),
+        std.path.join(work_dir, "n4.log"),
+    ]
+    let slots: Vec<Option<ManagedChild>> = Vec.new_linear<Option<ManagedChild>>()
+
+    let res: Result<std.json.Value, Error> = try {
+        let extra_v: Map<str, str> = Map.new()
+        extra_v.insert("SANGUINE_INITIAL_VOTERS", "1,2,3")
+        let env: Map<str, str> = degraded_node_env(extra_v)
+        for idx in 1u64..=3u64 {
+            std.sys.Fs.make_dir_all(data_dirs[idx - 1u64]) catch { err => fail .Io { message: "mkdir: ${err}" } }
+            let ch: ManagedChild = spawn_sanguine_node(NodeSpawnConfig {
+                binary: sanguine_bin.clone(),
+                node_id: "sanguine-${idx}",
+                port: ports[idx - 1u64],
+                peers: peers_for_3node(ports, idx),
+                data_dir: data_dirs[idx - 1u64].clone(),
+                log_path: log_paths[idx - 1u64].clone(),
+                storage_mode: "ec",
+                ec_data: "2",
+                ec_parity: "1",
+                extra_env: env.clone(),
+                append_log: true,
+            })?
+            slots.push_linear(.Some(move ch))
+        }
+        wait_http_ready(hosts[0u64], "/healthz", { code, body =>
+            if code != 200u16 { return false }
+            if healthz_leader_id(body) is .Some(lid) { lid >= 1u64 && lid <= 3u64 } else { false }
+        }, 25000u64)?
+
+        // Boot 4th non-voter node
+        std.sys.Fs.make_dir_all(data_dirs[3u64]) catch { err => fail .Io { message: "mkdir: ${err}" } }
+        let peers4: str = "sanguine-1@${hosts[0u64]},sanguine-2@${hosts[1u64]},sanguine-3@${hosts[2u64]}"
+        let ch4: ManagedChild = spawn_sanguine_node(NodeSpawnConfig {
+            binary: sanguine_bin.clone(),
+            node_id: "sanguine-4",
+            port: ports[3u64],
+            peers: peers4,
+            data_dir: data_dirs[3u64].clone(),
+            log_path: log_paths[3u64].clone(),
+            storage_mode: "ec",
+            ec_data: "2",
+            ec_parity: "1",
+            extra_env: env.clone(),
+            append_log: true,
+        })?
+        slots.push_linear(.Some(move ch4))
+        wait_http_ready(hosts[3u64], "/healthz", { code, _body => code == 200u16 }, 25000u64)?
+
+        let setup_c: KeepAliveS3Client = KeepAliveS3Client.new(hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+        let setup_res: Result<(), Error> = try {
+            let bst: u16 = setup_c.create_bucket("memb-bench")?
+            if bst != 200u16 && bst != 409u16 {
+                fail .Http { message: "CreateBucket memb-bench failed: HTTP ${bst}" }
+            }
+            let empty_h: Map<str, str> = Map.new()
+            for i in 0u64..40u64 {
+                let seed_key: str = "seed-${pad_u64(i, 3u64)}"
+                let spr: HttpResponse = setup_c.put_object("memb-bench", seed_key, repeat_str("payload-${i}", 128u64), empty_h, false)?
+                if spr.status != 200u16 {
+                    fail .Http { message: "Membership seed PUT ${seed_key} failed: HTTP ${spr.status}" }
+                }
+            }
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        setup_c.close()
+        match setup_res {
+            .Ok(()) => {},
+            .Err(err) => fail err,
+        }
+
+        let stop_flag: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+        let agg: std.sync.Mutex<MembershipAgg> =
+            std.sync.Mutex.new<MembershipAgg>(MembershipAgg {
+                lats: [],
+                ok_ops: 0u64,
+                err_ops: 0u64,
+                seen: Map.new(),
+                written_keys: Map.new(),
+            })
+
+        let t_start: u64 = std.sys.Clock.now()
+        let st_add: u16 = 0u16
+        let add_ms: f64 = 0.0
+        let st_rem: u16 = 0u16
+        let rem_ms: f64 = 0.0
+        let admin_err: Option<Error> = .None
+
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for wid in 0u64..6u64 {
+                let t = fork {
+                    let host: str = hosts[wid % 3u64].clone()
+                    let cli_res: Result<KeepAliveS3Client, Error> = try {
+                        .Ok(KeepAliveS3Client.new(host, ACCESS_KEY, SECRET_KEY, 15000u64, true)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    match move cli_res {
+                        .Err(_) => {},
+                        .Ok(cli) => {
+                            let empty_h: Map<str, str> = Map.new()
+                            let seq: u64 = 0u64
+                            while !stop_flag.load(std.sync.Ordering.Acquire) {
+                                let t0: u64 = std.sys.Clock.now()
+                                if seq % 4u64 == 0u64 {
+                                    let k: str = "live-${wid}-${seq}"
+                                    let v: str = repeat_str("live-val-${wid}-${seq}", 64u64)
+                                    let pr: Result<HttpResponse, Error> = try {
+                                        .Ok(cli.put_object("memb-bench", k, v, empty_h, false)?)
+                                    } catch {
+                                        err => .Err(err),
+                                    }
+                                    let dt: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+                                    agg.with { mut a =>
+                                        match pr {
+                                            .Ok(r) => {
+                                                inc_counter(mut a.seen, "${r.status}")
+                                                if r.status == 200u16 {
+                                                    a.ok_ops += 1u64
+                                                    a.lats.push(dt)
+                                                    a.written_keys.insert(k.clone(), v.clone())
+                                                } else {
+                                                    a.err_ops += 1u64
+                                                }
+                                            },
+                                            .Err(_) => {
+                                                inc_counter(mut a.seen, "HttpError")
+                                                a.err_ops += 1u64
+                                            },
+                                        }
+                                    }
+                                } else {
+                                    let gr: Result<HttpResponse, Error> = try {
+                                        .Ok(cli.get_object("memb-bench", "seed-${pad_u64(seq % 40u64, 3u64)}", empty_h)?)
+                                    } catch {
+                                        err => .Err(err),
+                                    }
+                                    let dt: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0
+                                    agg.with { mut a =>
+                                        match gr {
+                                            .Ok(r) => {
+                                                inc_counter(mut a.seen, "${r.status}")
+                                                if r.status == 200u16 {
+                                                    a.ok_ops += 1u64
+                                                    a.lats.push(dt)
+                                                } else {
+                                                    a.err_ops += 1u64
+                                                }
+                                            },
+                                            .Err(_) => {
+                                                inc_counter(mut a.seen, "HttpError")
+                                                a.err_ops += 1u64
+                                            },
+                                        }
+                                    }
+                                }
+                                seq += 1u64
+                            }
+                            cli.close()
+                        },
+                    }
+                }
+                tasks.push_linear(move t)
+            }
+
+            std.sys.Clock.sleep(std.time.millis(1500i64))
+            let adm_res: Result<(), Error> = try {
+                let admin: KeepAliveS3Client = KeepAliveS3Client.new(hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+                let inner_res: Result<(), Error> = try {
+                    let ct_h: Map<str, str> = Map.new()
+                    ct_h.insert("Content-Type", "application/json")
+                    let add_body: str = "{\"action\":\"add\",\"node_id\":\"sanguine-4\",\"raft_id\":4,\"endpoint\":\"sanguine-4@${hosts[3u64]}\"}"
+                    let t_add0: u64 = std.sys.Clock.now()
+                    let r_add: HttpResponse = admin.request("POST", "/_admin/cluster/members", "", add_body, ct_h, false)?
+                    add_ms = round_decimals((std.sys.Clock.now() - t_add0).to_f64() / 1000000.0, 1u64)
+                    st_add = r_add.status
+
+                    std.sys.Clock.sleep(std.time.millis(2000i64))
+
+                    let rem_body: str = "{\"action\":\"remove\",\"node_id\":\"sanguine-4\",\"raft_id\":4}"
+                    let t_rem0: u64 = std.sys.Clock.now()
+                    let r_rem: HttpResponse = admin.request("POST", "/_admin/cluster/members", "", rem_body, ct_h, false)?
+                    rem_ms = round_decimals((std.sys.Clock.now() - t_rem0).to_f64() / 1000000.0, 1u64)
+                    st_rem = r_rem.status
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                admin.close()
+                match inner_res {
+                    .Ok(()) => .Ok(()),
+                    .Err(err) => .Err(err),
+                }
+            } catch {
+                err => .Err(err),
+            }
+            if adm_res is .Err(err) {
+                admin_err = .Some(err)
+            }
+
+            std.sys.Clock.sleep(std.time.millis(1500i64))
+            stop_flag.store(true, std.sync.Ordering.Release)
+            tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        }
+
+        let elapsed_raw: f64 = (std.sys.Clock.now() - t_start).to_f64() / 1000000000.0
+        let elapsed: f64 = if elapsed_raw < 0.001 { 0.001 } else { elapsed_raw }
+        let m_inner: MembershipAgg = std.sync.Mutex.into_inner(move agg)
+        let lats: Vec<f64> = m_inner.lats
+        let ok_ops: u64 = m_inner.ok_ops
+        let err_ops: u64 = m_inner.err_ops
+        let seen: Map<str, u64> = m_inner.seen
+        let written: Map<str, str> = m_inner.written_keys
+
+        if admin_err is .Some(err) {
+            fail err
+        }
+
+        let vc: KeepAliveS3Client = KeepAliveS3Client.new(hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+        let lost: u64 = 0u64
+        let empty_h3: Map<str, str> = Map.new()
+        let wk: [str] = written.keys_view()
+        for i in 0u64..wk.len {
+            let k: str = wk[i]
+            let exp_v: str = written.lookup(k) ?? ""
+            let gr_opt: Option<HttpResponse> = try { .Some(vc.get_object("memb-bench", k, empty_h3)?) } catch { err => { let _ = err; .None } }
+            match gr_opt {
+                .Some(gr) => {
+                    let g_opt: Option<str> = try { .Some(std.text.from_utf8(gr.body)?) } catch { std.Malformed { .. } => .None }
+                    if gr.status != 200u16 || g_opt != .Some(exp_v) {
+                        lost += 1u64
+                    }
+                },
+                .None => lost += 1u64,
+            }
+        }
+        vc.close()
+
+        .Ok(json_object([
+            ("scenario", json_str("sanguine_online_membership_3_4_3")),
+            ("add_status", json_u64(st_add.to_u64())),
+            ("add_duration_ms", json_f64(add_ms)),
+            ("remove_status", json_u64(st_rem.to_u64())),
+            ("remove_duration_ms", json_f64(rem_ms)),
+            ("foreground_ops_s", json_f64(round_decimals(ok_ops.to_f64() / elapsed, 2u64))),
+            ("foreground_ok_ops", json_u64(ok_ops)),
+            ("foreground_errors", json_u64(err_ops)),
+            ("foreground_answers", status_breakdown_to_json(seen)),
+            ("foreground_latency", latency_summary_to_json(summarize_latencies_ms(lats))),
+            ("committed_live_puts", json_u64(written.len())),
+            ("lost_writes", json_u64(lost)),
+        ]))
+    } catch {
+        err => .Err(err),
+    }
+
+    stop_node_slots(move slots, work_dir)
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn scenario_gc_churn_reclamation(
+    sanguine_bin: str,
+    base_port: u16,
+) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let work_dir: str = new_temp_dir(.None, "sanguine-deg-gc-")?
+    let ports: Vec<u16> = [base_port, base_port + 1u16, base_port + 2u16]
+    let hosts: Vec<str> = ["127.0.0.1:${ports[0u64]}", "127.0.0.1:${ports[1u64]}", "127.0.0.1:${ports[2u64]}"]
+    let data_dirs: Vec<str> = [std.path.join(work_dir, "n1"), std.path.join(work_dir, "n2"), std.path.join(work_dir, "n3")]
+    let log_paths: Vec<str> = [std.path.join(work_dir, "n1.log"), std.path.join(work_dir, "n2.log"), std.path.join(work_dir, "n3.log")]
+    let slots: Vec<Option<ManagedChild>> = Vec.new_linear<Option<ManagedChild>>()
+
+    let res: Result<std.json.Value, Error> = try {
+        let env: Map<str, str> = degraded_node_env(Map.new())
+        for idx in 1u64..=3u64 {
+            std.sys.Fs.make_dir_all(data_dirs[idx - 1u64]) catch { err => fail .Io { message: "mkdir: ${err}" } }
+            let ch: ManagedChild = spawn_sanguine_node(NodeSpawnConfig {
+                binary: sanguine_bin.clone(),
+                node_id: "sanguine-${idx}",
+                port: ports[idx - 1u64],
+                peers: peers_for_3node(ports, idx),
+                data_dir: data_dirs[idx - 1u64].clone(),
+                log_path: log_paths[idx - 1u64].clone(),
+                storage_mode: "ec",
+                ec_data: "2",
+                ec_parity: "1",
+                extra_env: env.clone(),
+                append_log: true,
+            })?
+            slots.push_linear(.Some(move ch))
+        }
+        wait_http_ready(hosts[0u64], "/healthz", { code, body =>
+            if code != 200u16 { return false }
+            if healthz_leader_id(body) is .Some(lid) { lid >= 1u64 && lid <= 3u64 } else { false }
+        }, 25000u64)?
+
+        let c: KeepAliveS3Client = KeepAliveS3Client.new(hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+        let lats: Vec<f64> = []
+        let seen: Map<str, u64> = Map.new()
+        let peak_disk_mib: f64 = 0.0
+
+        let churn_res: Result<(), Error> = try {
+            let bst: u16 = c.create_bucket("gc-churn")?
+            if bst != 200u16 && bst != 409u16 {
+                fail .Http { message: "CreateBucket gc-churn failed: HTTP ${bst}" }
+            }
+            let empty_h: Map<str, str> = Map.new()
+            for _round in 0u64..3u64 {
+                for i in 0u64..40u64 {
+                    let payload: Vec<u8> = new_random_payload(262144u64)
+                    let t0: u64 = std.sys.Clock.now()
+                    let pr: HttpResponse = c.put_object("gc-churn", "churn-${pad_u64(i, 3u64)}.bin", payload.view_of(), empty_h, false)?
+                    inc_counter(mut seen, "PUT ${pr.status}")
+                    if pr.status == 200u16 {
+                        lats.push((std.sys.Clock.now() - t0).to_f64() / 1000000.0)
+                    }
+                }
+            }
+            peak_disk_mib = round_decimals(dir_size_bytes_checked(data_dirs)?.to_f64() / 1048576.0, 2u64)
+            for i in 0u64..32u64 {
+                let dst: u16 = c.delete_object("gc-churn", "churn-${pad_u64(i, 3u64)}.bin")?
+                inc_counter(mut seen, "DELETE ${dst}")
+            }
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        c.close()
+        match churn_res {
+            .Ok(()) => {},
+            .Err(err) => fail err,
+        }
+
+        let t_del: u64 = std.sys.Clock.now()
+        std.sys.Clock.sleep(std.time.millis(3500i64))
+        let early_disk_mib: f64 = round_decimals(dir_size_bytes_checked(data_dirs)?.to_f64() / 1048576.0, 2u64)
+        let post_gc_disk_mib: f64 = early_disk_mib
+        let settled_s: f64 = 3.5
+        loop {
+            let elapsed_s: f64 = (std.sys.Clock.now() - t_del).to_f64() / 1000000000.0
+            if elapsed_s >= 30.0 || elapsed_s >= settled_s + 4.0 {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(500i64))
+            let now_mib: f64 = round_decimals(dir_size_bytes_checked(data_dirs)?.to_f64() / 1048576.0, 2u64)
+            if std.f64.abs(now_mib - post_gc_disk_mib) > 0.05 {
+                post_gc_disk_mib = now_mib
+                settled_s = round_decimals((std.sys.Clock.now() - t_del).to_f64() / 1000000000.0, 1u64)
+            }
+        }
+        let reclaimed_blobs: u64 = sum_metric(hosts, "sanguine_blob_gc_reclaimed_total").to_u64()
+        let reclaimed_pct: f64 = if peak_disk_mib > 0.0 {
+            round_decimals(((peak_disk_mib - post_gc_disk_mib) / peak_disk_mib) * 100.0, 1u64)
+        } else {
+            0.0
+        }
+
+        .Ok(json_object([
+            ("scenario", json_str("sanguine_3node_gc_churn_reclamation")),
+            ("peak_disk_mib", json_f64(peak_disk_mib)),
+            ("disk_mib_3_5s_after_deletes", json_f64(early_disk_mib)),
+            ("post_gc_disk_mib", json_f64(post_gc_disk_mib)),
+            ("gc_settled_s_after_deletes", json_f64(settled_s)),
+            ("answers", map_str_u64_to_sorted_json(seen)),
+            ("disk_reclaimed_pct", json_f64(reclaimed_pct)),
+            ("gc_blobs_reclaimed_total", json_u64(reclaimed_blobs)),
+            ("churn_put_256k_latency", latency_summary_to_json(summarize_latencies_ms(lats))),
+        ]))
+    } catch {
+        err => .Err(err),
+    }
+
+    stop_node_slots(move slots, work_dir)
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn scenario_drive_pool_degraded_drive(
+    target: str,
+    binaries: TargetBinaries,
+    base_port: u16,
+) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let running: RunningTarget = start_target(target, binaries, base_port, Map.new())?
+
+    let res: Result<std.json.Value, Error> = try {
+        let seed_c: KeepAliveS3Client = KeepAliveS3Client.new(running.hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+        let expected_digests: Map<str, [u8; 32]> = Map.new()
+        let keys: Vec<str> = []
+        let seed_res: Result<(), Error> = try {
+            let bst: u16 = seed_c.create_bucket("deg-ec")?
+            if bst != 200u16 && bst != 409u16 {
+                fail .Http { message: "${target} CreateBucket deg-ec failed: HTTP ${bst}" }
+            }
+            let empty_h: Map<str, str> = Map.new()
+            for i in 0u64..80u64 {
+                let payload: Vec<u8> = new_random_payload(65536u64)
+                let key: str = "obj-${pad_u64(i, 4u64)}.bin"
+                let pr: HttpResponse = seed_c.put_object("deg-ec", key, payload.view_of(), empty_h, false)?
+                if pr.status != 200u16 {
+                    fail .Http { message: "${target} seed PUT failed: HTTP ${pr.status}" }
+                }
+                expected_digests.insert(key.clone(), std.crypto.sha256(payload.view_of()))
+                keys.push(key)
+            }
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        seed_c.close()
+        match seed_res {
+            .Ok(()) => {},
+            .Err(err) => fail err,
+        }
+
+        let healthy: std.json.Value = measure_verified_reads(running.hosts, "deg-ec", keys, expected_digests, 6.0, 8u64)
+        let recon_before: Option<f64> = .None
+        if target == "sanguine-jbod4-ec" {
+            let .Some(mb) = scrape_prometheus_metrics(running.hosts[0u64]) else {
+                fail .Invariant { message: "${target}: failed to scrape metrics before drive loss" }
+            }
+            let .Some(rv) = mb.lookup("sanguine_ec_shards_reconstructed_total") else {
+                fail .Invariant { message: "${target}: missing sanguine_ec_shards_reconstructed_total before drive loss" }
+            }
+            recon_before = .Some(rv)
+        }
+
+        let disk3: str = running.data_dirs[running.data_dirs.len() - 1u64]
+        let pre_wipe_bytes: u64 = dir_size_bytes_checked([disk3.clone()])?
+        if pre_wipe_bytes == 0u64 {
+            fail .Invariant { message: "${target}: expected non-empty ${disk3} before drive-loss wipe, found 0 bytes" }
+        }
+        wipe_dir_contents(disk3)?
+        if dir_size_bytes_checked([disk3.clone()])? != 0u64 {
+            fail .Invariant { message: "${target}: failed to wipe ${disk3}" }
+        }
+
+        if target == "sanguine-jbod4-ec" {
+            let adm: KeepAliveS3Client = KeepAliveS3Client.new(running.hosts[0u64], ACCESS_KEY, SECRET_KEY, 5000u64, true)?
+            let adm_res: Result<(), Error> = try {
+                let ct_h: Map<str, str> = Map.new()
+                ct_h.insert("Content-Type", "application/json")
+                let off_body: str = "{\"action\":\"offline\",\"drive_index\":3,\"reason\":\"simulated_drive_loss\"}"
+                let r_off: HttpResponse = adm.request("POST", "/_admin/drives", "", off_body, ct_h, false)?
+                let empty_h: Map<str, str> = Map.new()
+                let empty_b: Vec<u8> = []
+                let r_chk: HttpResponse = adm.request("GET", "/_admin/drives", "", empty_b.view_of(), empty_h, true)?
+                if r_off.status != 200u16 || r_chk.status != 200u16 {
+                    fail .Invariant { message: "Failed to mark/verify sanguine-jbod4-ec drive 3 offline: POST=${r_off.status}, GET=${r_chk.status}" }
+                }
+                let chk_txt: str = bytes_to_str_lossy(r_chk.body.view_of())
+                let parsed: std.json.Value = std.json.Value.parse(chk_txt) catch {
+                    err => fail .Json { message: "invalid /_admin/drives JSON: ${err.format()}" },
+                }
+                let found_offline: bool = false
+                if parsed.get_view("drives") is .Some(dlist) {
+                    for di in 0u64..dlist.len() {
+                        if dlist.at_view(di) is .Some(d) {
+                            if json_get_u64(d, "index") == .Some(3u64) && json_get_str(d, "status") == .Some("offline") {
+                                found_offline = true
+                            }
+                        }
+                    }
+                }
+                if !found_offline {
+                    fail .Invariant { message: "sanguine-jbod4-ec drive 3 did not transition offline: ${chk_txt}" }
+                }
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            adm.close()
+            match adm_res {
+                .Ok(()) => {},
+                .Err(err) => fail err,
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(300i64))
+
+        let degraded: std.json.Value = measure_verified_reads(running.hosts, "deg-ec", keys, expected_digests, 6.0, 8u64)
+        let recon_delta: u64 = 0u64
+        if target == "sanguine-jbod4-ec" {
+            let .Some(ma) = scrape_prometheus_metrics(running.hosts[0u64]) else {
+                fail .Invariant { message: "${target}: failed to scrape metrics after drive loss" }
+            }
+            let .Some(after_v) = ma.lookup("sanguine_ec_shards_reconstructed_total") else {
+                fail .Invariant { message: "${target}: missing sanguine_ec_shards_reconstructed_total after drive loss" }
+            }
+            let before_v: f64 = recon_before ?? 0.0
+            recon_delta = if after_v > before_v { (after_v - before_v).to_u64() } else { 0u64 }
+            if recon_delta == 0u64 {
+                fail .Invariant { message: "${target}: expected >0 EC shard reconstructions during degraded reads, got 0" }
+            }
+        }
+
+        let vc: KeepAliveS3Client = KeepAliveS3Client.new(running.hosts[0u64], ACCESS_KEY, SECRET_KEY, 15000u64, true)?
+        let intact: u64 = 0u64
+        let empty_h2: Map<str, str> = Map.new()
+        for i in 0u64..keys.len() {
+            let k: str = keys[i]
+            let gr_opt: Option<HttpResponse> = try { .Some(vc.get_object("deg-ec", k, empty_h2)?) } catch { err => { let _ = err; .None } }
+            if gr_opt is .Some(gr) {
+                if gr.status == 200u16 && expected_digests.lookup(k) == .Some(std.crypto.sha256(gr.body.view_of())) {
+                    intact += 1u64
+                }
+            }
+        }
+        vc.close()
+
+        let data_loss: u64 = keys.len() - intact
+        let h_cor: u64 = json_get_u64(healthy, "corrupt") ?? 0u64
+        let d_cor: u64 = json_get_u64(degraded, "corrupt") ?? 0u64
+        if h_cor > 0u64 || d_cor > 0u64 || data_loss > 0u64 {
+            fail .Invariant { message: "${target}: integrity failure: healthy_corrupt=${h_cor}, degraded_corrupt=${d_cor}, data_loss=${data_loss}" }
+        }
+
+        let h_ops: f64 = json_get_f64(healthy, "ops_s") ?? 0.0
+        let d_ops: f64 = json_get_f64(degraded, "ops_s") ?? 0.0
+        let denom: f64 = if h_ops > 0.01 { h_ops } else { 0.01 }
+        let pairs: Vec<(str, std.json.Value)> = [
+            ("scenario", json_str("${target}_single_drive_loss")),
+            ("healthy_reads", healthy),
+            ("degraded_reads", degraded),
+            ("degraded_throughput_ratio", json_f64(round_decimals(d_ops / denom, 2u64))),
+            ("all_keys_intact", json_u64(intact)),
+            ("total_keys", json_u64(keys.len())),
+            ("data_loss", json_u64(data_loss)),
+        ]
+        if target == "sanguine-jbod4-ec" {
+            pairs.push(("ec_shards_reconstructed_during_degraded", json_u64(recon_delta)))
+        }
+        .Ok(json_object(pairs))
+    } catch {
+        err => .Err(err),
+    }
+
+    running.stop()
+    match res {
+        .Ok(v) => v,
+        .Err(err) => fail err,
+    }
+}
+
+pub fn run_degraded_scenario(
+    name: str,
+    binaries: TargetBinaries,
+    port: u16,
+) -> (str, str, std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    if name == "follower_kill" {
+        let r: std.json.Value = scenario_follower_kill_ec_degraded(binaries.sanguine, port)?
+        return ("sanguine_ec_follower_kill", "3-node EC (2+1): follower SIGKILL, degraded reads, restart and repair", r)
+    }
+    if name == "leader_kill" {
+        let r: std.json.Value = scenario_leader_kill_failover(binaries.sanguine, port)?
+        return ("sanguine_leader_kill", "3-node EC (2+1): leader SIGKILL, writes to the groups it led", r)
+    }
+    if name == "membership" {
+        let r: std.json.Value = scenario_online_membership_rotation(binaries.sanguine, port)?
+        return ("sanguine_membership_3_4_3", "3-node EC (2+1): online membership rotation 3 -> 4 -> 3 under load", r)
+    }
+    if name == "gc_churn" {
+        let r: std.json.Value = scenario_gc_churn_reclamation(binaries.sanguine, port)?
+        return ("sanguine_gc_churn", "3-node EC (2+1): overwrite and delete churn, background GC", r)
+    }
+    if name == "jbod4_ec" {
+        let r: std.json.Value = scenario_drive_pool_degraded_drive("sanguine-jbod4-ec", binaries, port)?
+        return ("sanguine_jbod4_ec_drive_loss", "4-drive EC (2+2): one drive lost", r)
+    }
+    if name == "rustfs_jbod4" {
+        let r: std.json.Value = scenario_drive_pool_degraded_drive("rustfs-jbod4", binaries, port)?
+        return ("rustfs_jbod4_drive_loss", "RustFS 4-drive EC: one drive lost", r)
+    }
+    if name == "minio_jbod4" {
+        let r: std.json.Value = scenario_drive_pool_degraded_drive("minio-jbod4", binaries, port)?
+        return ("minio_jbod4_drive_loss", "MinIO 4-drive EC: one drive lost", r)
+    }
+    fail .BadInput { message: "unknown degraded scenario: ${name}" }
+}
+
+pub fn fault_scenario_failures(result: std.json.Value) -> Vec<str> {
+    let issues: Vec<str> = []
+    let scenario: str = json_get_str(result, "scenario") ?? "unknown"
+    if (json_get_u64(result, "data_loss") ?? 0u64) > 0u64 {
+        issues.push("${scenario}: data_loss=${json_get_u64(result, "data_loss") ?? 0u64}")
+    }
+    if (json_get_u64(result, "lost_committed_writes") ?? 0u64) > 0u64 {
+        issues.push("${scenario}: lost_committed_writes=${json_get_u64(result, "lost_committed_writes") ?? 0u64}")
+    }
+    if (json_get_u64(result, "stale_reads") ?? 0u64) > 0u64 {
+        issues.push("${scenario}: stale_reads=${json_get_u64(result, "stale_reads") ?? 0u64}")
+    }
+    if (json_get_u64(result, "lost_writes") ?? 0u64) > 0u64 {
+        issues.push("${scenario}: lost_writes=${json_get_u64(result, "lost_writes") ?? 0u64}")
+    }
+    let read_phases: Vec<(str, bool)> = [
+        ("healthy_reads", true),
+        ("degraded_reads", false),
+        ("healing_reads", true),
+    ]
+    for pi in 0u64..read_phases.len() {
+        let (phase_name, strict_zero_errors) = read_phases[pi]
+        if result.get_view(phase_name) is .Some(phase) {
+            let corrupt: u64 = json_get_u64(phase, "corrupt") ?? 0u64
+            let ok: u64 = json_get_u64(phase, "ok") ?? 0u64
+            let errs: u64 = json_get_u64(phase, "errors") ?? 0u64
+            if corrupt > 0u64 {
+                issues.push("${scenario}.${phase_name}: corrupt=${corrupt}")
+            }
+            if ok == 0u64 {
+                issues.push("${scenario}.${phase_name}: zero successful reads")
+            }
+            if strict_zero_errors && errs > 0u64 {
+                issues.push("${scenario}.${phase_name}: errors=${errs}")
+            }
+            if strict_zero_errors {
+                if phase.get_view("answers") is .Some(ans) {
+                    let s503: u64 = json_get_u64(ans, "http_503") ?? 0u64
+                    if s503 > 0u64 {
+                        issues.push("${scenario}.${phase_name}: http_503=${s503}")
+                    }
+                }
+            }
+        }
+    }
+    if result.get_view("failover_mttr_ms") is .Some(mttr_v) {
+        if mttr_v.is_null() {
+            issues.push("${scenario}: failover_mttr_ms is null (no post-kill commit succeeded)")
+        }
+        let post_ok: u64 = match result.get_view("post_failover_put_latency") {
+            .Some(pl) => json_get_u64(pl, "count") ?? 0u64,
+            .None => 0u64,
+        }
+        if post_ok == 0u64 {
+            issues.push("${scenario}: zero post-kill committed PUTs")
+        }
+        if result.get_view("pre_kill_answers") is .Some(pre_ans) {
+            if pre_ans.get_view("by_status") is .Some(bs) {
+                let skeys: Vec<str> = json_object_keys(bs)
+                for si in 0u64..skeys.len() {
+                    if skeys[si] != "200" {
+                        issues.push("${scenario}.pre_kill_answers: status ${skeys[si]}=${json_get_u64(bs, skeys[si]) ?? 0u64}")
+                    }
+                }
+            }
+        }
+    }
+    if json_get_u64(result, "add_status") is .Some(add_st) {
+        if add_st != 200u64 {
+            issues.push("${scenario}: add_status=${add_st}")
+        }
+    }
+    if json_get_u64(result, "remove_status") is .Some(rem_st) {
+        if rem_st != 200u64 {
+            issues.push("${scenario}: remove_status=${rem_st}")
+        }
+    }
+    if (json_get_u64(result, "foreground_errors") ?? 0u64) > 0u64 {
+        issues.push("${scenario}: foreground_errors=${json_get_u64(result, "foreground_errors") ?? 0u64}")
+    }
+    if result.get_view("foreground_answers") is .Some(fg_ans) {
+        if (json_get_u64(fg_ans, "http_503") ?? 0u64) > 0u64 {
+            issues.push("${scenario}: foreground http_503=${json_get_u64(fg_ans, "http_503") ?? 0u64}")
+        }
+    }
+    if scenario.contains("gc_churn") {
+        if result.get_view("answers") is .Some(ans) {
+            let akeys: Vec<str> = json_object_keys(ans)
+            for ai in 0u64..akeys.len() {
+                let k: str = akeys[ai]
+                if k != "PUT 200" && k != "DELETE 200" && k != "DELETE 204" {
+                    issues.push("${scenario}: unexpected response '${k}'=${json_get_u64(ans, k) ?? 0u64}")
+                }
+            }
+        }
+    }
+    issues
+}
+
+pub fn command_degraded(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let all_names: Vec<str> = ["follower_kill", "leader_kill", "membership", "gc_churn", "jbod4_ec", "rustfs_jbod4", "minio_jbod4"]
+    let sanguine_bin: str = "./sanguine"
+    let rustfs_bin: str = resolve_default_rustfs()
+    let minio_bin: str = resolve_default_minio()
+    let base_port: u16 = 21300u16
+    let only_raw: Option<str> = .None
+    let out_arg: Option<str> = .None
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            println_out("Usage: sanguine-bench degraded [options]")
+            println_out("  --sanguine-bin <path>      Path to Sanguine binary (default: ./sanguine)")
+            println_out("  --rustfs-bin <path>        Path to RustFS binary")
+            println_out("  --minio-bin <path>         Path to MinIO binary")
+            println_out("  --base-port <port>         Base TCP port (default: 21300)")
+            println_out("  --only <list>              Comma-separated scenarios: ${std.text.join(all_names, ", ")}")
+            println_out("  --out <dir>                Output directory")
+            return 0u8
+        } else if i + 1u64 < args.len() {
+            let val: str = args[i + 1u64].clone()
+            if a == "--sanguine-bin" {
+                sanguine_bin = val
+            } else if a == "--rustfs-bin" {
+                rustfs_bin = val
+            } else if a == "--minio-bin" {
+                minio_bin = val
+            } else if a == "--base-port" {
+                base_port = parse_valid_base_port(val) catch {
+                    err => { std.sys.Stdio.eprintln("ERROR: ${error_message(err)}"); return 2u8 },
+                }
+            } else if a == "--only" {
+                only_raw = .Some(val)
+            } else if a == "--out" {
+                out_arg = .Some(val)
+            } else {
+                std.sys.Stdio.eprintln("ERROR: unknown argument: ${a}")
+                return 2u8
+            }
+            i += 2u64
+        } else {
+            std.sys.Stdio.eprintln("ERROR: missing value for argument: ${a}")
+            return 2u8
+        }
+    }
+
+    let explicit_only: bool = only_raw.is_some()
+    let wanted_raw: Vec<str> = match only_raw {
+        .Some(raw) => split_csv_nonempty(raw),
+        .None => all_names.clone(),
+    }
+    if wanted_raw.is_empty() {
+        std.sys.Stdio.eprintln("ERROR: --only must name at least one scenario")
+        return 2u8
+    }
+    for wi in 0u64..wanted_raw.len() {
+        if !vec_contains_str(all_names, wanted_raw[wi]) {
+            std.sys.Stdio.eprintln("ERROR: unknown scenario: ${wanted_raw[wi]}")
+            return 2u8
+        }
+    }
+
+    let sanguine_res: str = std.sys.Fs.resolve(sanguine_bin) catch { std.sys.IoError { .. } => sanguine_bin.clone() }
+    let rustfs_res: str = std.sys.Fs.resolve(rustfs_bin) catch { std.sys.IoError { .. } => rustfs_bin.clone() }
+    let minio_res: str = std.sys.Fs.resolve(minio_bin) catch { std.sys.IoError { .. } => minio_bin.clone() }
+
+    let wanted: Vec<str> = []
+    for wi in 0u64..wanted_raw.len() {
+        let n: str = wanted_raw[wi]
+        if n == "rustfs_jbod4" && !file_exists_quiet(rustfs_res) {
+            if explicit_only {
+                std.sys.Stdio.eprintln("ERROR: rustfs_jbod4 requested via --only, but RustFS binary not found at ${rustfs_res}")
+                return 2u8
+            }
+            continue
+        }
+        if n == "minio_jbod4" && !file_exists_quiet(minio_res) {
+            if explicit_only {
+                std.sys.Stdio.eprintln("ERROR: minio_jbod4 requested via --only, but MinIO binary not found at ${minio_res}")
+                return 2u8
+            }
+            continue
+        }
+        wanted.push(n.clone())
+    }
+    if wanted.is_empty() {
+        std.sys.Stdio.eprintln("ERROR: no runnable scenarios selected")
+        return 2u8
+    }
+
+    let out_dir: str = match out_arg {
+        .Some(p) => {
+            std.sys.Fs.make_dir_all(p) catch {
+                err => { std.sys.Stdio.eprintln("ERROR: mkdir ${p}: ${err}"); return 1u8 },
+            }
+            std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => p }
+        },
+        .None => new_temp_dir(.None, "sanguine-degraded-") catch {
+            err => { std.sys.Stdio.eprintln("ERROR: ${error_message(err)}"); return 1u8 },
+        },
+    }
+
+    let binaries: TargetBinaries = TargetBinaries {
+        sanguine: sanguine_res,
+        rustfs: rustfs_res,
+        minio: minio_res,
+    }
+    let results_pairs: Vec<(str, std.json.Value)> = []
+    let all_failures: Vec<str> = []
+    for idx in 0u64..wanted.len() {
+        let name: str = wanted[idx]
+        let port: u16 = base_port + (10u64 * idx).to_u16()
+        println_out("=== [${idx + 1u64}/${wanted.len()}] ${name} ===")
+        let (key, _title, rval) = run_degraded_scenario(name, binaries, port) catch {
+            err => {
+                std.sys.Stdio.eprintln("ERROR: ${error_message(err)}")
+                return 1u8
+            },
+        }
+        println_out(json_pretty(rval, 2u64))
+        let sc_fails: Vec<str> = fault_scenario_failures(rval)
+        for fi in 0u64..sc_fails.len() {
+            all_failures.push(sc_fails[fi].clone())
+        }
+        results_pairs.push((key, rval))
+    }
+
+    let out_file: str = std.path.join(out_dir, "degraded_results.json")
+    std.sys.write_text(out_file, "${json_pretty(json_object(results_pairs), 2u64)}\n") catch {
+        err => {
+            std.sys.Stdio.eprintln("ERROR: failed to write ${out_file}: ${err}")
+            return 1u8
+        },
+    }
+    println_out("\nSaved degraded resilience results to: ${out_file}")
+    if !all_failures.is_empty() {
+        std.sys.Stdio.eprintln("DEGRADED BENCHMARK FAILURES (${all_failures.len()}):")
+        for fi in 0u64..all_failures.len() {
+            std.sys.Stdio.eprintln("  - ${all_failures[fi]}")
+        }
+        return 1u8
+    }
+    0u8
+}

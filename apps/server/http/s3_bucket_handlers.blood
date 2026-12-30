@@ -533,6 +533,68 @@ priv fn shard_range_pin(sm: sanguine.raft.ShardMap, group_id: u64) -> sanguine.s
     }
 }
 
+@derive(Eq, Show)
+priv enum RestoreResult {
+    Restored,
+    Superseded,
+    Incomplete(Vec<u64>),
+}
+
+// Linear obligation tracking data-shard bucket deletions before Group 0 commits `DeleteBucket`.
+// Every exit path MUST consume it via `complete()` (after Group 0 commits) or `rollback()`.
+priv linear struct PartialBucketDelete {
+    priv bucket: str,
+    priv config: sanguine.s3.BucketConfig,
+    priv ep_before: u64,
+    priv deleted_shards: Vec<u64>,
+}
+
+priv fn PartialBucketDelete.begin(
+    bucket: str,
+    move config: sanguine.s3.BucketConfig,
+    ep_before: u64,
+) -> PartialBucketDelete {
+    PartialBucketDelete { bucket: bucket.clone(), config: move config, ep_before, deleted_shards: [] }
+}
+
+priv fn PartialBucketDelete.record_deleted(mut p: PartialBucketDelete, group_id: u64) {
+    p.deleted_shards.push(group_id)
+}
+
+priv fn PartialBucketDelete.complete(move p: PartialBucketDelete) {
+    let PartialBucketDelete { bucket: _, config: _, ep_before: _, deleted_shards: _ } = move p
+}
+
+priv fn PartialBucketDelete.rollback(
+    move p: PartialBucketDelete,
+    h: RaftHandle,
+    meta: StaticNodeInfo,
+) -> RestoreResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let PartialBucketDelete { bucket, config, ep_before, deleted_shards } = move p
+    if deleted_shards.is_empty() {
+        return .Restored
+    }
+    match h.read_linearizable(.GetBucketConfig { bucket: bucket.clone() }) {
+        .S3Error(.NoSuchBucket) => return .Superseded,
+        other => S3ReadOutcome.release(move other),
+    }
+    restore_deleted_bucket_shards(h, meta, bucket, deleted_shards, config, ep_before)
+}
+
+priv fn rollback_partial_delete(
+    move partial: PartialBucketDelete,
+    h: RaftHandle,
+    meta: StaticNodeInfo,
+    move fallback: BucketDeleteAttempt,
+    resource: str,
+    request_id: str,
+) -> BucketDeleteAttempt needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    match partial.rollback(h, meta) {
+        .Restored | .Superseded => move fallback,
+        .Incomplete(_) => .Done(s3_err_response(.ServiceUnavailable, resource, request_id)),
+    }
+}
+
 priv fn restore_deleted_bucket_shards(
     h: RaftHandle,
     meta: StaticNodeInfo,
@@ -540,9 +602,9 @@ priv fn restore_deleted_bucket_shards(
     deleted_shards: Vec<u64>,
     config: sanguine.s3.BucketConfig,
     ep_before: u64,
-) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+) -> RestoreResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     if deleted_shards.is_empty() {
-        return true
+        return .Restored
     }
     let targets: Vec<u64> = deleted_shards.clone()
     if h.shard_map_epoch() != ep_before {
@@ -606,13 +668,23 @@ priv fn restore_deleted_bucket_shards(
             }
         }
         if !saw_split && h.shard_map_epoch() == cur_ep {
-            return restored_set.len() == targets.len()
+            break
         }
         if h.shard_map_epoch() == cur_ep && pass + 1u64 < 12u64 {
             let _ = wf.wait_timeout(100_000_000u64)
         }
     }
-    restored_set.len() == targets.len()
+    let missing: Vec<u64> = []
+    for target_gid in targets {
+        if !restored_set.contains(target_gid) {
+            missing.push(target_gid)
+        }
+    }
+    if missing.is_empty() {
+        .Restored
+    } else {
+        .Incomplete(move missing)
+    }
 }
 
 priv fn try_bucket_delete_once(
@@ -624,124 +696,111 @@ priv fn try_bucket_delete_once(
     let sm: sanguine.raft.ShardMap = h.shard_map()
     let ep_before: u64 = sm.epoch()
     let g0_range: sanguine.s3.ExpectedRange = shard_range_pin(sm, 0u64)
-    let deleted_shards: Vec<u64> = []
-    let saved_cfg_opt: Option<sanguine.s3.BucketConfig> = .None
 
-    if sm.shard_count() > 1u64 {
-        // 1. Verify bucket exists and is empty on Group 0 first (handles NotLeader forwarding too).
-        let empty_out: S3ReadOutcome = h.read_linearizable(.IsBucketEmpty { bucket: context.bucket.clone(), expected_range: g0_range })
-        let empty_err: Option<BucketDeleteAttempt> = match move empty_out {
-            .BucketEmpty(b) => if b { .None } else { .Some(.Done(s3_err_response(.BucketNotEmpty, context.resource, context.request_id))) },
-            .ShardOwnershipMismatch { current_epoch: _ } => .Some(.RetryEpoch(ep_before)),
-            .S3Error(err) => .Some(.Done(s3_err_response(err, context.resource, context.request_id))),
+    if sm.shard_count() <= 1u64 {
+        return match h.propose(.DeleteBucket { bucket: context.bucket.clone(), expected_range: g0_range }) {
+            .Applied(.Ok(_)) => .Done(http.Response.no_content().with_header("x-amz-request-id", context.request_id)),
+            .ShardOwnershipMismatch { .. } => .RetryEpoch(ep_before),
+            .Applied(.Err(err)) => .Done(s3_err_response(err, context.resource, context.request_id)),
             .NotLeader { leader_hint } =>
-                .Some(.Done(maybe_forward_to_leader(h, request, context.original_host, request.body_bytes(), leader_hint, context.resource, context.request_id, false, context.principal, context.trust))),
-            other => {
-                S3ReadOutcome.release(move other)
-                .Some(.Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id)))
-            },
-        }
-        if move empty_err is .Some(early) {
-            return move early
-        }
-        // 2. Verify bucket is empty across all active Data Groups at this exact ShardMap epoch.
-        for sr in sm.shards_view() {
-            let group_id: u64 = sr.group_id
-            if group_id == 0u64 {
-                continue
-            }
-            let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
-            match shard_read_op(h, meta, group_id, .IsBucketEmpty { bucket: context.bucket.clone(), expected_range: er }) {
-                .BucketEmpty(true) => (),
-                .BucketEmpty(false) => return .Done(s3_err_response(.BucketNotEmpty, context.resource, context.request_id)),
-                .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
-                .S3Error(.NoSuchBucket) => (),
-                .S3Error(err) => return .Done(s3_err_response(err, context.resource, context.request_id)),
-                _ => return .Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id)),
-            }
-        }
-        // Snapshot full bucket config from Group 0 BEFORE mutating any data shard so rollback
-        // atomically restores versioning/CORS/policy/ACL/lock/lifecycle/notifications.
-        let config: sanguine.s3.BucketConfig = match h.read_linearizable(.GetBucketConfig { bucket: context.bucket.clone() }) {
-            .BucketConfig(c) => move c,
-            .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
-            .S3Error(err) => return .Done(s3_err_response(err, context.resource, context.request_id)),
-            .NotLeader { leader_hint } =>
-                return .Done(maybe_forward_to_leader(h, request, context.original_host, request.body_bytes(), leader_hint, context.resource, context.request_id, false, context.principal, context.trust)),
-            other => {
-                S3ReadOutcome.release(move other)
-                return .Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id))
-            },
-        }
-        if h.shard_map_epoch() != ep_before {
-            return .RetryEpoch(ep_before)
-        }
-        saved_cfg_opt = .Some(config.clone())
-        // 3. Delete bucket on all Data Groups pinned to each shard's expected_range;
-        //    atomically restore full config if any later shard fails, splits, or races.
-        for sr in sm.shards_view() {
-            let group_id: u64 = sr.group_id
-            if group_id == 0u64 {
-                continue
-            }
-            let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
-            match shard_propose_command(h, meta, group_id, .DeleteBucket { bucket: context.bucket.clone(), expected_range: er }) {
-                .AppliedOk => deleted_shards.push(group_id),
-                .S3Error(.NoSuchBucket) => (),
-                .ShardOwnershipMismatch { .. } => {
-                    let _ = restore_deleted_bucket_shards(h, meta, context.bucket, deleted_shards, config, ep_before)
-                    return .RetryEpoch(ep_before)
-                },
-                .S3Error(err) => {
-                    let _ = restore_deleted_bucket_shards(h, meta, context.bucket, deleted_shards, config, ep_before)
-                    return .Done(s3_err_response(err, context.resource, context.request_id))
-                },
-                _ => {
-                    let _ = restore_deleted_bucket_shards(h, meta, context.bucket, deleted_shards, config, ep_before)
-                    return .Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id))
-                },
-            }
-        }
-        if h.shard_map_epoch() != ep_before {
-            let _ = restore_deleted_bucket_shards(h, meta, context.bucket, deleted_shards, config, ep_before)
-            return .RetryEpoch(ep_before)
+                .Done(maybe_forward_to_leader(h, request, context.original_host, request.body_bytes(), leader_hint, context.resource, context.request_id, false, context.principal, context.trust)),
+            _ => .Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id)),
         }
     }
 
+    // 1. Verify bucket exists and is empty on Group 0 first (handles NotLeader forwarding too).
+    let empty_out: S3ReadOutcome = h.read_linearizable(.IsBucketEmpty { bucket: context.bucket.clone(), expected_range: g0_range })
+    let empty_err: Option<BucketDeleteAttempt> = match move empty_out {
+        .BucketEmpty(b) => if b { .None } else { .Some(.Done(s3_err_response(.BucketNotEmpty, context.resource, context.request_id))) },
+        .ShardOwnershipMismatch { current_epoch: _ } => .Some(.RetryEpoch(ep_before)),
+        .S3Error(err) => .Some(.Done(s3_err_response(err, context.resource, context.request_id))),
+        .NotLeader { leader_hint } =>
+            .Some(.Done(maybe_forward_to_leader(h, request, context.original_host, request.body_bytes(), leader_hint, context.resource, context.request_id, false, context.principal, context.trust))),
+        other => {
+            S3ReadOutcome.release(move other)
+            .Some(.Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id)))
+        },
+    }
+    if move empty_err is .Some(early) {
+        return move early
+    }
+    // 2. Verify bucket is empty across all active Data Groups at this exact ShardMap epoch.
+    for sr in sm.shards_view() {
+        let group_id: u64 = sr.group_id
+        if group_id == 0u64 {
+            continue
+        }
+        let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
+        match shard_read_op(h, meta, group_id, .IsBucketEmpty { bucket: context.bucket.clone(), expected_range: er }) {
+            .BucketEmpty(true) => (),
+            .BucketEmpty(false) => return .Done(s3_err_response(.BucketNotEmpty, context.resource, context.request_id)),
+            .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
+            .S3Error(.NoSuchBucket) => (),
+            .S3Error(err) => return .Done(s3_err_response(err, context.resource, context.request_id)),
+            _ => return .Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id)),
+        }
+    }
+    // Snapshot full bucket config from Group 0 BEFORE mutating any data shard so rollback
+    // atomically restores versioning/CORS/policy/ACL/lock/lifecycle/notifications.
+    let config: sanguine.s3.BucketConfig = match h.read_linearizable(.GetBucketConfig { bucket: context.bucket.clone() }) {
+        .BucketConfig(c) => move c,
+        .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
+        .S3Error(err) => return .Done(s3_err_response(err, context.resource, context.request_id)),
+        .NotLeader { leader_hint } =>
+            return .Done(maybe_forward_to_leader(h, request, context.original_host, request.body_bytes(), leader_hint, context.resource, context.request_id, false, context.principal, context.trust)),
+        other => {
+            S3ReadOutcome.release(move other)
+            return .Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id))
+        },
+    }
+    if h.shard_map_epoch() != ep_before {
+        return .RetryEpoch(ep_before)
+    }
+
+    let partial: PartialBucketDelete = PartialBucketDelete.begin(context.bucket, move config, ep_before)
+    // 3. Delete bucket on all Data Groups pinned to each shard's expected_range;
+    //    `partial` is linear, so every exit MUST either commit Group 0 or roll back.
+    for sr in sm.shards_view() {
+        let group_id: u64 = sr.group_id
+        if group_id == 0u64 {
+            continue
+        }
+        let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
+        match shard_propose_command(h, meta, group_id, .DeleteBucket { bucket: context.bucket.clone(), expected_range: er }) {
+            .AppliedOk => partial.record_deleted(group_id),
+            .S3Error(.NoSuchBucket) => (),
+            .ShardOwnershipMismatch { .. } =>
+                return rollback_partial_delete(move partial, h, meta, .RetryEpoch(ep_before), context.resource, context.request_id),
+            .S3Error(err) =>
+                return rollback_partial_delete(move partial, h, meta, .Done(s3_err_response(err, context.resource, context.request_id)), context.resource, context.request_id),
+            _ =>
+                return rollback_partial_delete(move partial, h, meta, .Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id)), context.resource, context.request_id),
+        }
+    }
+    if h.shard_map_epoch() != ep_before {
+        return rollback_partial_delete(move partial, h, meta, .RetryEpoch(ep_before), context.resource, context.request_id)
+    }
+
     match h.propose(.DeleteBucket { bucket: context.bucket.clone(), expected_range: g0_range }) {
-        .Applied(.Ok(_)) => .Done(http.Response.no_content().with_header("x-amz-request-id", context.request_id)),
-        .ShardOwnershipMismatch { .. } => {
-            if !deleted_shards.is_empty() {
-                if saved_cfg_opt is .Some(config) {
-                    let _ = restore_deleted_bucket_shards(h, meta, context.bucket, deleted_shards, config, ep_before)
-                }
-            }
-            .RetryEpoch(ep_before)
+        .Applied(.Ok(_)) => {
+            partial.complete()
+            .Done(http.Response.no_content().with_header("x-amz-request-id", context.request_id))
         },
-        .Applied(.Err(err)) => {
-            if !deleted_shards.is_empty() {
-                if saved_cfg_opt is .Some(config) {
-                    let _ = restore_deleted_bucket_shards(h, meta, context.bucket, deleted_shards, config, ep_before)
-                }
-            }
-            .Done(s3_err_response(err, context.resource, context.request_id))
-        },
-        .NotLeader { leader_hint } => {
-            if !deleted_shards.is_empty() {
-                if saved_cfg_opt is .Some(config) {
-                    let _ = restore_deleted_bucket_shards(h, meta, context.bucket, deleted_shards, config, ep_before)
-                }
-            }
-            .Done(maybe_forward_to_leader(h, request, context.original_host, request.body_bytes(), leader_hint, context.resource, context.request_id, false, context.principal, context.trust))
-        },
-        _ => {
-            if !deleted_shards.is_empty() {
-                if saved_cfg_opt is .Some(config) {
-                    let _ = restore_deleted_bucket_shards(h, meta, context.bucket, deleted_shards, config, ep_before)
-                }
-            }
-            .Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id))
-        },
+        .ShardOwnershipMismatch { .. } =>
+            rollback_partial_delete(move partial, h, meta, .RetryEpoch(ep_before), context.resource, context.request_id),
+        .Applied(.Err(err)) =>
+            rollback_partial_delete(move partial, h, meta, .Done(s3_err_response(err, context.resource, context.request_id)), context.resource, context.request_id),
+        .NotLeader { leader_hint } =>
+            rollback_partial_delete(
+                move partial,
+                h,
+                meta,
+                .Done(maybe_forward_to_leader(h, request, context.original_host, request.body_bytes(), leader_hint, context.resource, context.request_id, false, context.principal, context.trust)),
+                context.resource,
+                context.request_id,
+            ),
+        _ =>
+            rollback_partial_delete(move partial, h, meta, .Done(s3_err_response(.ServiceUnavailable, context.resource, context.request_id)), context.resource, context.request_id),
     }
 }
 

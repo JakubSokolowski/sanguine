@@ -1,0 +1,638 @@
+namespace savescum
+
+// In-process call-site and call-stack symbolizer over native stack captures + Blood `binfmt`
+// (ELF64 / Mach-O 64 `.symtab` + streaming DWARF `.debug_line`).
+//
+// Zero external dependencies, zero subprocesses, and O(1) steady-state memory:
+//   - PCs are cached in C (`savescum_wire_pc_cache_*`) so repeated failures at the same PCs
+//     never re-read the binary or re-parse DWARF.
+//   - On a cache miss, `.debug_line` is streamed one compile unit at a time via
+//     `binfmt.parse_line_program`, skipping non-v2..v4 (e.g. DWARF v5 CRT/C) units safely
+//     and stopping as soon as all missed PCs are resolved.
+
+priv const MAX_RAW_STACK_FRAMES: u64 = 32
+priv const MAX_SYMBOL_DISTANCE: u64 = 1048576
+priv const MAX_DEBUG_IMAGE_READ: u64 = 268435456
+priv const DEBUG_READ_CHUNK: u64 = 1048576
+priv const PC_FILE_BUF_CAP: u64 = 256
+priv const PC_FN_BUF_CAP: u64 = 160
+priv const ELF64_SYM_SIZE: u64 = 24
+priv const MACHO_NLIST64_SIZE: u64 = 16
+priv const MACHO_N_STAB_MASK: u8 = 0xE0
+priv const MACHO_N_TYPE_MASK: u8 = 0x0E
+priv const MACHO_N_SECT: u8 = 0x0E
+
+priv fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    if off + 2 > bytes.len() {
+        return 0
+    }
+    bytes[off].to_u16() | (bytes[off + 1].to_u16() << 8)
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    if off + 4 > bytes.len() {
+        return 0
+    }
+    bytes[off].to_u32()
+        | (bytes[off + 1].to_u32() << 8)
+        | (bytes[off + 2].to_u32() << 16)
+        | (bytes[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(bytes: [u8], off: u64) -> u64 {
+    if off + 8 > bytes.len() {
+        return 0
+    }
+    let lo = read_u32_le(bytes, off).to_u64()
+    let hi = read_u32_le(bytes, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+priv fn read_cstr(bytes: [u8], off: u64, limit: u64) -> str {
+    if off >= limit || limit > bytes.len() {
+        return ""
+    }
+    let max_end = if limit - off > MAX_PATH_BYTES { off + MAX_PATH_BYTES } else { limit }
+    let end = off
+    while end < max_end && bytes[end] != 0u8 {
+        end += 1
+    }
+    if end == off {
+        return ""
+    }
+    (try std.text.from_utf8_slice(bytes[off..end])).ok() ?? ""
+}
+
+priv fn is_lower_hex_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+}
+
+// Normalizes DWARF source paths into clean workspace-relative POSIX paths (e.g.
+// `/src/apps/server/raft/raft_engine.blood` -> `apps/server/raft/raft_engine.blood`).
+pub fn normalize_source_path(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let s: str = raw.replace("\\", "/")
+    while s.starts_with("./") {
+        let next: str = s[2..s.len()].clone()
+        s = move next
+    }
+    if s.starts_with("/src/") {
+        return s[5..s.len()].clone()
+    }
+    if s.starts_with("/") {
+        let apps_pos = (try s.find("/apps/")).ok()
+        if apps_pos is .Some(idx) {
+            return s[idx + 1..s.len()].clone()
+        }
+        let libs_pos = (try s.find("/libs/")).ok()
+        if libs_pos is .Some(idx) {
+            return s[idx + 1..s.len()].clone()
+        }
+        let std_pos = (try s.find("/std/")).ok()
+        if std_pos is .Some(idx) {
+            return s[idx + 1..s.len()].clone()
+        }
+    }
+    s
+}
+
+// Demangles Blood native symbol names:
+//   `_blood$server_sanguine.server.RaftGroupRuntime.process_step_output$abc...`
+//     -> `sanguine.server.RaftGroupRuntime.process_step_output`
+//   `blood$lint_sanguine.lint.run_cli_efe5f36f38e4337afde1b457ab7a01d1391fc$8164...`
+//     -> `sanguine.lint.run_cli`
+//   `_blood$std.Map.put_0585c938e087841b...$5f5d...`
+//     -> `std.Map.put`
+pub fn demangle_blood_symbol(raw: str) -> str {
+    if raw.is_empty() {
+        return ""
+    }
+    let s: str = if raw.starts_with("_") {
+        raw[1..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    if !s.starts_with(r"blood$") {
+        return s
+    }
+    let body: str = s[6..s.len()].clone()
+    let cut = (try body.find(r"$")).ok() ?? body.len()
+    let stem: str = body[0..cut].clone()
+    let truncated_stem = stem.len() == 64
+
+    // Non-`std.` symbols carry a `<pkg>_` prefix before the qualified Blood path.
+    let qual: str = if stem.starts_with("std.") {
+        stem.clone()
+    } else {
+        match (try stem.find("_")).ok() {
+            .Some(u) => if u + 1 < stem.len() {
+                stem[u + 1..stem.len()].clone()
+            } else {
+                stem.clone()
+            },
+            .None => stem.clone(),
+        }
+    }
+
+    // Strip specialization hash suffix:
+    // - When Blood truncated the stem to 64 bytes, the trailing `_<hex>` may be as short as 1 char
+    //   (e.g. `maybe_compact_snapshot_d` or `process_step_output_8e23`).
+    // - Otherwise require at least 16 lowercase hex chars to avoid stripping real snake_case suffixes.
+    let n = qual.len()
+    let i = n
+    while i > 0 && is_lower_hex_byte(qual.byte(i - 1)) {
+        i -= 1
+    }
+    let hex_len = n - i
+    let min_hex: u64 = if truncated_stem { 1 } else { 16 }
+    if hex_len >= min_hex && i > 1 && qual.byte(i - 1) == 95u8 {
+        return qual[0..i - 1].clone()
+    }
+    qual
+}
+
+pub fn is_internal_frame(loc: SourceLoc) -> bool {
+    if loc.file == "libs/savescum/lib.blood"
+        || loc.file == "libs/savescum/symbolize.blood"
+        || loc.file == "libs/savescum/savescum_wire.c"
+        || loc.file == "savescum_wire.c"
+        || loc.file.ends_with("/savescum_wire.c")
+    {
+        return true
+    }
+    let f = loc.function
+    if f.starts_with("savescum_wire_")
+        || f.starts_with("savescum.Wire.")
+        || f.starts_with("savescum.RawWire.")
+        || f.starts_with("savescum.AssertionHandle.")
+        || f.starts_with("savescum.emit")
+        || f.starts_with("savescum.flush_events")
+        || f.starts_with("savescum.always")
+        || f.starts_with("savescum.sometimes")
+        || f.starts_with("savescum.reachable")
+        || f.starts_with("savescum.unreachable")
+        || f.starts_with("savescum.capture_live_frames")
+        || f.starts_with("savescum.enrich_event")
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_runtime_boundary(loc: SourceLoc) -> bool {
+    loc.function.starts_with("std.rt.thread_")
+        || loc.function.starts_with("std.rt.pool_")
+        || loc.function.starts_with("std.rt.worker_")
+        || loc.function == "blood_main"
+        || loc.function == "main"
+}
+
+priv fn matches_skip_helper(loc: SourceLoc, skip_file: str, skip_fn_prefix: str) -> bool {
+    if !skip_file.is_empty() && loc.file == skip_file {
+        return true
+    }
+    if !skip_fn_prefix.is_empty() && loc.function.starts_with(skip_fn_prefix) {
+        return true
+    }
+    false
+}
+
+// Filters symbolized stack frames:
+//   - Drops empty/unresolved frames and internal `savescum` frames.
+//   - Drops leading user-wrapper frames matching `skip_file` or `skip_fn_prefix`
+//     (immune to `-O3` tail-call elimination of thin assertion wrappers).
+//   - Stops at the runtime thread/process entry trampoline once at least one user frame is captured.
+pub fn filter_call_frames(
+    raw_frames: [SourceLoc],
+    skip_file: str,
+    skip_fn_prefix: str,
+    max_frames: u32,
+) -> Vec<SourceLoc> {
+    let limit = if max_frames.to_u64() > MAX_CALL_STACK_FRAMES {
+        MAX_CALL_STACK_FRAMES
+    } else {
+        max_frames.to_u64()
+    }
+    if limit == 0 {
+        return []
+    }
+    let out: Vec<SourceLoc> = []
+    for i in 0..raw_frames.len() {
+        let loc = raw_frames[i]
+        if loc.file.is_empty() && loc.function.is_empty() {
+            continue
+        }
+        if is_internal_frame(loc) {
+            continue
+        }
+        if out.is_empty() && matches_skip_helper(loc, skip_file, skip_fn_prefix) {
+            continue
+        }
+        if !out.is_empty() && is_runtime_boundary(loc) {
+            break
+        }
+        out.push(loc.clone())
+        if out.len() >= limit {
+            break
+        }
+    }
+    out
+}
+
+// Streams DWARF `.debug_line` one compile unit at a time so DWARF v5 C/CRT units are
+// skipped gracefully and peak memory stays bounded to a single compile unit.
+priv fn resolve_lines_streaming(
+    section: [u8],
+    pcs: [u64],
+    mut files: Vec<str>,
+    mut lines: Vec<u32>,
+    mut cols: Vec<u32>,
+    mut matched: Vec<bool>,
+) {
+    let n_pcs = pcs.len()
+    let remaining = n_pcs
+    let at: u64 = 0
+    while at + 4 <= section.len() && remaining > 0 {
+        let raw_len = read_u32_le(section, at)
+        if raw_len == 0xFFFF_FFFFu32 {
+            // 64-bit DWARF unit: skip header + payload safely.
+            if at + 12 > section.len() {
+                break
+            }
+            let len64 = read_u64_le(section, at + 4)
+            if len64 > section.len() - (at + 12) {
+                break
+            }
+            at = at + 12 + len64
+            continue
+        }
+        if raw_len >= 0xFFFF_FFF0u32 {
+            break
+        }
+        let unit_len = raw_len.to_u64()
+        if unit_len > section.len() - (at + 4) {
+            break
+        }
+        let unit = section[at + 4..at + 4 + unit_len]
+        if binfmt.parse_line_program(unit) is .Some(prog) {
+            let single: Vec<binfmt.LineProgram> = [move prog]
+            for i in 0..n_pcs {
+                if matched[i] {
+                    continue
+                }
+                if binfmt.line_for_address(single, pcs[i]) is .Some(hit) {
+                    files[i] = normalize_source_path(hit.path)
+                    lines[i] = if hit.line > 0xFFFF_FFFFu64 { 0u32 } else { hit.line.to_u32() }
+                    cols[i] = if hit.column > 0xFFFF_FFFFu64 { 0u32 } else { hit.column.to_u32() }
+                    matched[i] = true
+                    remaining -= 1
+                }
+            }
+        }
+        at = at + 4 + unit_len
+    }
+}
+
+priv fn resolve_elf64_symbols(
+    image: [u8],
+    elf: binfmt.Elf64File,
+    pcs: [u64],
+    mut funcs: Vec<str>,
+) {
+    let sym_idx_opt: Option<u64> = match binfmt.find_section_by_type(elf, binfmt.SHT_SYMTAB) {
+        .Some(idx) => .Some(idx),
+        .None => binfmt.find_section_by_type(elf, binfmt.SHT_DYNSYM),
+    }
+    let .Some(sym_idx) = sym_idx_opt else { return }
+    let sym_sh = elf.shdrs[sym_idx]
+    if sym_sh.sh_entsize < ELF64_SYM_SIZE || sym_sh.sh_size == 0 {
+        return
+    }
+    let str_idx = sym_sh.sh_link.to_u64()
+    if str_idx >= elf.shdrs.len() {
+        return
+    }
+    let str_sh = elf.shdrs[str_idx]
+    if sym_sh.sh_offset > image.len() || sym_sh.sh_size > image.len() - sym_sh.sh_offset {
+        return
+    }
+    if str_sh.sh_offset > image.len() || str_sh.sh_size > image.len() - str_sh.sh_offset {
+        return
+    }
+    let str_start = str_sh.sh_offset
+    let str_end = str_sh.sh_offset + str_sh.sh_size
+
+    let n_pcs = pcs.len()
+    // Rank: 3 = exact STT_FUNC range, 2 = exact non-func range, 1 = nearest STT_FUNC <= pc, 0 = none.
+    let best_rank = Vec.filled<u8>(n_pcs, 0u8)
+    let best_addr = Vec.filled<u64>(n_pcs, 0u64)
+    let best_name_off = Vec.filled<u64>(n_pcs, 0u64)
+
+    let count = sym_sh.sh_size / sym_sh.sh_entsize
+    for s in 0..count {
+        let off = sym_sh.sh_offset + s * sym_sh.sh_entsize
+        let st_name = read_u32_le(image, off).to_u64()
+        let st_info = image[off + 4]
+        let st_shndx = read_u16_le(image, off + 6)
+        let st_value = read_u64_le(image, off + 8)
+        let st_size = read_u64_le(image, off + 16)
+        if st_shndx == 0u16 || st_value == 0 || st_name == 0 || st_name >= str_sh.sh_size {
+            continue
+        }
+        let st_type = st_info & 0x0Fu8
+        if st_type != binfmt.STT_FUNC && st_type != 0u8 {
+            continue
+        }
+        for i in 0..n_pcs {
+            let pc = pcs[i]
+            if pc < st_value {
+                continue
+            }
+            let dist = pc - st_value
+            let rank: u8 = if st_size > 0 && dist < st_size {
+                if st_type == binfmt.STT_FUNC { 3u8 } else { 2u8 }
+            } else if st_size == 0 && st_type == binfmt.STT_FUNC && dist < MAX_SYMBOL_DISTANCE {
+                1u8
+            } else {
+                0u8
+            }
+            if rank == 0u8 {
+                continue
+            }
+            if rank > best_rank[i] || (rank == best_rank[i] && st_value >= best_addr[i]) {
+                best_rank[i] = rank
+                best_addr[i] = st_value
+                best_name_off[i] = st_name
+            }
+        }
+    }
+
+    for i in 0..n_pcs {
+        if best_rank[i] > 0u8 {
+            let raw_name = read_cstr(image, str_start + best_name_off[i], str_end)
+            funcs[i] = demangle_blood_symbol(raw_name)
+        }
+    }
+}
+
+priv fn find_macho_text_section(macho: binfmt.Mach64File) -> (u8, u64, u64) {
+    for i in 0..macho.sections.len() {
+        let sec = macho.sections[i]
+        let seg_name = binfmt.macho_name(sec.segname[0..16])
+        let sec_name = binfmt.macho_name(sec.sectname[0..16])
+        if seg_name == "__TEXT" && sec_name == "__text" {
+            return ((i + 1).to_u8(), sec.addr, sec.addr + sec.size)
+        }
+    }
+    (0u8, 0u64, 0u64)
+}
+
+priv fn resolve_macho64_symbols(
+    image: [u8],
+    macho: binfmt.Mach64File,
+    pcs: [u64],
+    mut funcs: Vec<str>,
+) {
+    let .Some(st) = macho.symtab else { return }
+    let (text_sect, text_lo, text_hi) = find_macho_text_section(macho)
+    let base = macho.slice_offset
+    let sym_off = base + st.symoff.to_u64()
+    let str_off = base + st.stroff.to_u64()
+    let str_size = st.strsize.to_u64()
+    let nsyms = st.nsyms.to_u64()
+    if sym_off > image.len() || nsyms * MACHO_NLIST64_SIZE > image.len() - sym_off {
+        return
+    }
+    if str_off > image.len() || str_size > image.len() - str_off {
+        return
+    }
+    let str_end = str_off + str_size
+
+    let n_pcs = pcs.len()
+    let best_addr = Vec.filled<u64>(n_pcs, 0u64)
+    let best_strx = Vec.filled<u64>(n_pcs, 0u64)
+    let has_best = Vec.filled<bool>(n_pcs, false)
+    let saw_local_text_sym = false
+
+    for s in 0..nsyms {
+        let off = sym_off + s * MACHO_NLIST64_SIZE
+        let n_strx = read_u32_le(image, off).to_u64()
+        let n_type = image[off + 4]
+        let n_sect = image[off + 5]
+        let n_value = read_u64_le(image, off + 8)
+        if (n_type & MACHO_N_STAB_MASK) != 0u8 {
+            continue
+        }
+        if (n_type & MACHO_N_TYPE_MASK) != MACHO_N_SECT || n_sect == 0u8 {
+            continue
+        }
+        if text_sect != 0u8 && (n_sect != text_sect || n_value < text_lo || n_value >= text_hi) {
+            continue
+        }
+        if n_value == 0 || n_strx == 0 || n_strx >= str_size {
+            continue
+        }
+        if (n_type & 0x01u8) == 0u8 {
+            saw_local_text_sym = true
+        }
+        for i in 0..n_pcs {
+            let pc = pcs[i]
+            if pc < n_value {
+                continue
+            }
+            let dist = pc - n_value
+            if dist >= MAX_SYMBOL_DISTANCE {
+                continue
+            }
+            if !has_best[i] || n_value >= best_addr[i] {
+                has_best[i] = true
+                best_addr[i] = n_value
+                best_strx[i] = n_strx
+            }
+        }
+    }
+
+    if !saw_local_text_sym {
+        return
+    }
+
+    for i in 0..n_pcs {
+        if has_best[i] {
+            let raw_name = read_cstr(image, str_off + best_strx[i], str_end)
+            if raw_name == "__mh_execute_header" || raw_name == "_mh_execute_header" {
+                continue
+            }
+            funcs[i] = demangle_blood_symbol(raw_name)
+        }
+    }
+}
+
+priv fn find_macho_debug_line(image: [u8], macho: binfmt.Mach64File) -> Option<[u8]> {
+    for i in 0..macho.sections.len() {
+        let sec = macho.sections[i]
+        let seg_name = binfmt.macho_name(sec.segname[0..16])
+        let sec_name = binfmt.macho_name(sec.sectname[0..16])
+        if seg_name == "__DWARF" && sec_name == "__debug_line" {
+            let off = macho.slice_offset + sec.offset.to_u64()
+            if off <= image.len() && sec.size <= image.len() - off {
+                return .Some(image[off..off + sec.size])
+            }
+        }
+    }
+    .None
+}
+
+// Pure (`caps: []`) batch symbolizer over an ELF64 or Mach-O 64 image (including `.dSYM`).
+// Resolves `.debug_line` file:line:col and `.symtab`/`LC_SYMTAB` function names in one pass.
+pub fn symbolize_pcs_from_image(image: [u8], pcs: [u64]) -> Vec<SourceLoc> {
+    let n = pcs.len()
+    if n == 0 || image.len() < 64 {
+        return []
+    }
+    let files = Vec.filled<str>(n, "")
+    let lines = Vec.filled<u32>(n, 0u32)
+    let cols = Vec.filled<u32>(n, 0u32)
+    let matched = Vec.filled<bool>(n, false)
+    let funcs = Vec.filled<str>(n, "")
+
+    if binfmt.parse_elf64(image) is .Some(elf) {
+        if binfmt.find_section(image, elf, ".debug_line") is .Some(dl_idx) {
+            if binfmt.section_bytes(image, elf, dl_idx) is .Some(dl_bytes) {
+                resolve_lines_streaming(dl_bytes, pcs, mut files, mut lines, mut cols, mut matched)
+            }
+        }
+        resolve_elf64_symbols(image, elf, pcs, mut funcs)
+    } else if binfmt.parse_macho64(image) is .Some(macho) {
+        if find_macho_debug_line(image, macho) is .Some(dl_bytes) {
+            resolve_lines_streaming(dl_bytes, pcs, mut files, mut lines, mut cols, mut matched)
+        }
+        resolve_macho64_symbols(image, macho, pcs, mut funcs)
+    }
+
+    let out: Vec<SourceLoc> = []
+    for i in 0..n {
+        out.push(SourceLoc {
+            file: files[i].clone(),
+            line: lines[i],
+            column: cols[i],
+            function: funcs[i].clone(),
+        })
+    }
+    out
+}
+
+priv fn read_debug_image_bytes() -> Vec<u8> needs { RawWire } {
+    let raw_sz = RawWire.debug_image_size()
+    if raw_sz <= 0i64 {
+        return []
+    }
+    let total = raw_sz.to_u64()
+    if total > MAX_DEBUG_IMAGE_READ {
+        return []
+    }
+    let buf = Vec.filled<u8>(total, 0u8)
+    let off: u64 = 0
+    while off < total {
+        let want = if total - off > DEBUG_READ_CHUNK { DEBUG_READ_CHUNK } else { total - off }
+        let got = RawWire.debug_image_read(off, mut buf.items.slice_mut(off, off + want))
+        if got <= 0i64 {
+            return []
+        }
+        off += got.to_u64()
+    }
+    buf
+}
+
+priv fn pc_cache_lookup(pc: u64) -> (i32, SourceLoc) needs { RawWire } {
+    let file_buf = Vec.filled<u8>(PC_FILE_BUF_CAP, 0u8)
+    let fn_buf = Vec.filled<u8>(PC_FN_BUF_CAP, 0u8)
+    let file_len: u32 = 0u32
+    let fn_len: u32 = 0u32
+    let line: u32 = 0u32
+    let col: u32 = 0u32
+    let status = RawWire.pc_cache_get(
+        pc,
+        mut file_buf.items.slice_mut(0, PC_FILE_BUF_CAP),
+        mut file_len,
+        mut fn_buf.items.slice_mut(0, PC_FN_BUF_CAP),
+        mut fn_len,
+        mut line,
+        mut col,
+    )
+    if status <= 0i32 {
+        return (status, SourceLoc.none())
+    }
+    let fl = if file_len.to_u64() > PC_FILE_BUF_CAP { PC_FILE_BUF_CAP } else { file_len.to_u64() }
+    let nl = if fn_len.to_u64() > PC_FN_BUF_CAP { PC_FN_BUF_CAP } else { fn_len.to_u64() }
+    let file_s = if fl > 0 { (try std.text.from_utf8_slice(file_buf.view_of()[0..fl])).ok() ?? "" } else { "" }
+    let fn_s = if nl > 0 { (try std.text.from_utf8_slice(fn_buf.view_of()[0..nl])).ok() ?? "" } else { "" }
+    (1i32, SourceLoc { file: file_s, line, column: col, function: fn_s })
+}
+
+// Captures the live native call stack, symbolizes via cached PC table + `binfmt` DWARF/symtab,
+// and filters internal `savescum` frames plus leading user-wrapper frames matching
+// `skip_file` / `skip_fn_prefix`.
+@inline(never)
+pub fn capture_live_frames(
+    skip_file: str,
+    skip_fn_prefix: str,
+    max_frames: u32,
+) -> Vec<SourceLoc> needs { RawWire } {
+    if max_frames == 0u32 {
+        return []
+    }
+    let raw_pcs = Vec.filled<u64>(MAX_RAW_STACK_FRAMES, 0u64)
+    let count_i = RawWire.capture_stack(mut raw_pcs.items.slice_mut(0, MAX_RAW_STACK_FRAMES))
+    if count_i <= 0i32 {
+        return []
+    }
+    let count = if count_i.to_u64() > MAX_RAW_STACK_FRAMES {
+        MAX_RAW_STACK_FRAMES
+    } else {
+        count_i.to_u64()
+    }
+
+    let resolved_frames = Vec.filled<SourceLoc>(count, SourceLoc.none())
+    let missed_pcs: Vec<u64> = []
+    let missed_indices: Vec<u64> = []
+
+    for i in 0..count {
+        let pc = raw_pcs[i]
+        let (status, loc) = pc_cache_lookup(pc)
+        if status > 0i32 {
+            resolved_frames[i] = move loc
+        } else if status == 0i32 {
+            missed_pcs.push(pc)
+            missed_indices.push(i)
+        }
+    }
+
+    if !missed_pcs.is_empty() {
+        let image = read_debug_image_bytes()
+        if !image.is_empty() {
+            let batch = symbolize_pcs_from_image(image.view_of(), missed_pcs.view_of())
+            for m in 0..missed_pcs.len() {
+                let pc = missed_pcs[m]
+                let frame_idx = missed_indices[m]
+                if m < batch.len() {
+                    let loc = batch[m]
+                    let ok_res: i32 = if !loc.file.is_empty() || !loc.function.is_empty() { 1i32 } else { -1i32 }
+                    RawWire.pc_cache_put(pc, loc.file, loc.line, loc.column, loc.function, ok_res)
+                    if ok_res > 0i32 {
+                        resolved_frames[frame_idx] = loc.clone()
+                    }
+                } else {
+                    RawWire.pc_cache_put(pc, "", 0u32, 0u32, "", -1i32)
+                }
+            }
+        } else {
+            for m in 0..missed_pcs.len() {
+                RawWire.pc_cache_put(missed_pcs[m], "", 0u32, 0u32, "", -1i32)
+            }
+        }
+    }
+
+    filter_call_frames(resolved_frames.view_of(), skip_file, skip_fn_prefix, max_frames)
+}

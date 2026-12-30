@@ -2,18 +2,31 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__) || defined(__APPLE__)
+#include <execinfo.h>
+#endif
+#if defined(__linux__)
+#include <elf.h>
+#include <link.h>
+#endif
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#endif
 
 /*
  * Savescum Assertions v2 C11 POSIX wire transport for Blood SUT SDK (`sdk/blood`).
@@ -752,7 +765,358 @@ int32_t savescum_wire_buggify(const uint8_t *id, size_t id_len, uint32_t probabi
     return flags;
 }
 
-/* Resets cached FDs, dedup table, and swarm site cache (intended for unit tests only). */
+/* ---------------------------------------------------------------------------
+ * Native stack capture, lazy debug-image mmap, and PC->SourceLoc cache
+ * --------------------------------------------------------------------------- */
+
+#define SAVESCUM_MAX_CODE_RANGES 8u
+#define SAVESCUM_MAX_DEBUG_IMAGE_BYTES (256ULL * 1024ULL * 1024ULL)
+#define SAVESCUM_PC_CACHE_CAP 1024u
+#define SAVESCUM_PC_CACHE_MAX_LOAD 768u
+#define SAVESCUM_PC_FILE_CAP 256u
+#define SAVESCUM_PC_FN_CAP 160u
+
+typedef struct {
+    uint64_t rt_lo;
+    uint64_t rt_hi;
+} code_range_t;
+
+typedef struct {
+    uint64_t pc;
+    uint32_t line;
+    uint32_t col;
+    uint16_t file_len;
+    uint16_t fn_len;
+    uint8_t used;
+    int8_t resolved;
+    char file[SAVESCUM_PC_FILE_CAP];
+    char fn[SAVESCUM_PC_FN_CAP];
+} pc_cache_entry_t;
+
+static pthread_mutex_t g_dbg_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_code_ranges_init = 0;
+static code_range_t g_code_ranges[SAVESCUM_MAX_CODE_RANGES];
+static size_t g_code_range_count = 0;
+static int64_t g_image_slide = 0;
+
+static int g_dbg_init = 0;
+static const uint8_t *g_dbg_base = NULL;
+static size_t g_dbg_len = 0;
+
+static pthread_mutex_t g_pc_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static pc_cache_entry_t g_pc_cache[SAVESCUM_PC_CACHE_CAP];
+static size_t g_pc_cache_count = 0;
+
+#if defined(__linux__)
+static int linux_main_image_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    (void)data;
+    if (info->dlpi_name != NULL && info->dlpi_name[0] != '\0') {
+        return 0;
+    }
+    g_image_slide = (int64_t)info->dlpi_addr;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) != 0 &&
+            g_code_range_count < SAVESCUM_MAX_CODE_RANGES) {
+            uint64_t lo = (uint64_t)info->dlpi_addr + (uint64_t)ph->p_vaddr;
+            uint64_t hi = lo + (uint64_t)ph->p_memsz;
+            if (hi > lo) {
+                g_code_ranges[g_code_range_count].rt_lo = lo;
+                g_code_ranges[g_code_range_count].rt_hi = hi;
+                g_code_range_count++;
+            }
+        }
+    }
+    return 1;
+}
+#endif
+
+static void ensure_code_ranges_locked(void) {
+    if (g_code_ranges_init) {
+        return;
+    }
+    g_code_ranges_init = 1;
+    g_code_range_count = 0;
+    g_image_slide = 0;
+
+#if defined(__linux__)
+    (void)dl_iterate_phdr(linux_main_image_cb, NULL);
+#elif defined(__APPLE__)
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (mh != NULL && mh->magic == MH_MAGIC_64) {
+        g_image_slide = (int64_t)_dyld_get_image_vmaddr_slide(0);
+        const uint8_t *cmd_ptr = (const uint8_t *)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; i++) {
+            const struct load_command *lc = (const struct load_command *)cmd_ptr;
+            if (lc->cmdsize < sizeof(struct load_command)) {
+                break;
+            }
+            if (lc->cmd == LC_SEGMENT_64 && lc->cmdsize >= sizeof(struct segment_command_64)) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)cmd_ptr;
+                if (strncmp(seg->segname, "__TEXT", 16) == 0 &&
+                    g_code_range_count < SAVESCUM_MAX_CODE_RANGES) {
+                    uint64_t lo = (uint64_t)((int64_t)seg->vmaddr + g_image_slide);
+                    uint64_t hi = lo + (uint64_t)seg->vmsize;
+                    if (hi > lo) {
+                        g_code_ranges[g_code_range_count].rt_lo = lo;
+                        g_code_ranges[g_code_range_count].rt_hi = hi;
+                        g_code_range_count++;
+                    }
+                }
+            }
+            cmd_ptr += lc->cmdsize;
+        }
+    }
+#endif
+}
+
+static int open_debug_image_fd(void) {
+#if defined(__linux__)
+    return open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+#elif defined(__APPLE__)
+    char raw_exe[PATH_MAX];
+    uint32_t sz = (uint32_t)sizeof(raw_exe);
+    if (_NSGetExecutablePath(raw_exe, &sz) != 0) {
+        return -1;
+    }
+    char real_exe[PATH_MAX];
+    const char *exe = realpath(raw_exe, real_exe) != NULL ? real_exe : raw_exe;
+    const char *slash = strrchr(exe, '/');
+    const char *base = slash != NULL ? slash + 1 : exe;
+
+    char dsym_path[PATH_MAX * 2];
+    int n = snprintf(dsym_path, sizeof(dsym_path), "%s.dSYM/Contents/Resources/DWARF/%s", exe, base);
+    if (n > 0 && (size_t)n < sizeof(dsym_path)) {
+        int fd = open(dsym_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            return fd;
+        }
+    }
+    if (exe != raw_exe) {
+        const char *rslash = strrchr(raw_exe, '/');
+        const char *rbase = rslash != NULL ? rslash + 1 : raw_exe;
+        n = snprintf(dsym_path, sizeof(dsym_path), "%s.dSYM/Contents/Resources/DWARF/%s", raw_exe, rbase);
+        if (n > 0 && (size_t)n < sizeof(dsym_path)) {
+            int fd = open(dsym_path, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                return fd;
+            }
+        }
+    }
+    return open(exe, O_RDONLY | O_CLOEXEC);
+#else
+    return -1;
+#endif
+}
+
+static void ensure_debug_image_locked(void) {
+    if (g_dbg_init != 0) {
+        return;
+    }
+    int fd = open_debug_image_fd();
+    if (fd < 0) {
+        g_dbg_init = -1;
+        return;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 ||
+        (uint64_t)st.st_size > SAVESCUM_MAX_DEBUG_IMAGE_BYTES) {
+        close(fd);
+        g_dbg_init = -1;
+        return;
+    }
+    size_t map_len = (size_t)st.st_size;
+    void *mapped = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        g_dbg_init = -1;
+        return;
+    }
+    g_dbg_base = (const uint8_t *)mapped;
+    g_dbg_len = map_len;
+    g_dbg_init = 1;
+}
+
+__attribute__((noinline))
+int32_t savescum_wire_capture_stack(uint64_t *out_pcs, size_t max_pcs) {
+    if (!out_pcs || max_pcs == 0) {
+        return 0;
+    }
+#if defined(__linux__) || defined(__APPLE__)
+    pthread_mutex_lock(&g_dbg_mu);
+    ensure_code_ranges_locked();
+    code_range_t ranges[SAVESCUM_MAX_CODE_RANGES];
+    size_t range_count = g_code_range_count;
+    int64_t slide = g_image_slide;
+    if (range_count > 0) {
+        memcpy(ranges, g_code_ranges, range_count * sizeof(code_range_t));
+    }
+    pthread_mutex_unlock(&g_dbg_mu);
+
+    if (range_count == 0) {
+        return 0;
+    }
+
+    void *raw[48];
+    int n = backtrace(raw, 48);
+    if (n <= 1) {
+        return 0;
+    }
+    size_t out_n = 0;
+    for (int i = 1; i < n && out_n < max_pcs; i++) {
+        uint64_t ip = (uint64_t)(uintptr_t)raw[i];
+        int in_main = 0;
+        for (size_t r = 0; r < range_count; r++) {
+            if (ip > ranges[r].rt_lo && ip < ranges[r].rt_hi) {
+                in_main = 1;
+                break;
+            }
+        }
+        if (!in_main) {
+            continue;
+        }
+        int64_t adjusted = (int64_t)(ip - 1ULL) - slide;
+        if (adjusted < 0) {
+            continue;
+        }
+        out_pcs[out_n++] = (uint64_t)adjusted;
+    }
+    return (int32_t)out_n;
+#else
+    return 0;
+#endif
+}
+
+int64_t savescum_wire_debug_image_size(void) {
+    pthread_mutex_lock(&g_dbg_mu);
+    ensure_debug_image_locked();
+    int64_t sz = (g_dbg_init == 1) ? (int64_t)g_dbg_len : 0;
+    pthread_mutex_unlock(&g_dbg_mu);
+    return sz;
+}
+
+int64_t savescum_wire_debug_image_read(uint64_t offset, uint8_t *out, size_t len) {
+    if (!out || len == 0) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_dbg_mu);
+    ensure_debug_image_locked();
+    if (g_dbg_init != 1 || offset >= (uint64_t)g_dbg_len) {
+        pthread_mutex_unlock(&g_dbg_mu);
+        return 0;
+    }
+    size_t avail = g_dbg_len - (size_t)offset;
+    size_t take = len < avail ? len : avail;
+    memcpy(out, g_dbg_base + offset, take);
+    pthread_mutex_unlock(&g_dbg_mu);
+    return (int64_t)take;
+}
+
+static size_t pc_cache_slot(uint64_t pc) {
+    uint64_t h = pc ^ (pc >> 17) ^ (pc >> 33);
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 31;
+    return (size_t)(h & (SAVESCUM_PC_CACHE_CAP - 1u));
+}
+
+int32_t savescum_wire_pc_cache_get(
+    uint64_t pc,
+    uint8_t *out_file,
+    size_t file_cap,
+    uint32_t *out_file_len,
+    uint8_t *out_fn,
+    size_t fn_cap,
+    uint32_t *out_fn_len,
+    uint32_t *out_line,
+    uint32_t *out_col
+) {
+    if (!out_file_len || !out_fn_len || !out_line || !out_col) {
+        return 0;
+    }
+    *out_file_len = 0;
+    *out_fn_len = 0;
+    *out_line = 0;
+    *out_col = 0;
+
+    pthread_mutex_lock(&g_pc_cache_mu);
+    size_t idx = pc_cache_slot(pc);
+    for (size_t step = 0; step < SAVESCUM_PC_CACHE_CAP; step++) {
+        pc_cache_entry_t *e = &g_pc_cache[(idx + step) & (SAVESCUM_PC_CACHE_CAP - 1u)];
+        if (!e->used) {
+            pthread_mutex_unlock(&g_pc_cache_mu);
+            return 0;
+        }
+        if (e->pc == pc) {
+            int32_t res = (int32_t)e->resolved;
+            if (res > 0) {
+                size_t flen = (size_t)e->file_len;
+                if (out_file && file_cap > 0 && flen > 0) {
+                    size_t n = flen < file_cap ? flen : file_cap;
+                    memcpy(out_file, e->file, n);
+                    *out_file_len = (uint32_t)n;
+                }
+                size_t nlen = (size_t)e->fn_len;
+                if (out_fn && fn_cap > 0 && nlen > 0) {
+                    size_t n = nlen < fn_cap ? nlen : fn_cap;
+                    memcpy(out_fn, e->fn, n);
+                    *out_fn_len = (uint32_t)n;
+                }
+                *out_line = e->line;
+                *out_col = e->col;
+            }
+            pthread_mutex_unlock(&g_pc_cache_mu);
+            return res;
+        }
+    }
+    pthread_mutex_unlock(&g_pc_cache_mu);
+    return 0;
+}
+
+void savescum_wire_pc_cache_put(
+    uint64_t pc,
+    const uint8_t *file,
+    size_t file_len,
+    uint32_t line,
+    uint32_t col,
+    const uint8_t *fn,
+    size_t fn_len,
+    int32_t resolved
+) {
+    pthread_mutex_lock(&g_pc_cache_mu);
+    if (g_pc_cache_count >= SAVESCUM_PC_CACHE_MAX_LOAD) {
+        memset(g_pc_cache, 0, sizeof(g_pc_cache));
+        g_pc_cache_count = 0;
+    }
+    size_t idx = pc_cache_slot(pc);
+    for (size_t step = 0; step < SAVESCUM_PC_CACHE_CAP; step++) {
+        pc_cache_entry_t *e = &g_pc_cache[(idx + step) & (SAVESCUM_PC_CACHE_CAP - 1u)];
+        if (!e->used || e->pc == pc) {
+            if (!e->used) {
+                e->used = 1;
+                e->pc = pc;
+                g_pc_cache_count++;
+            }
+            e->resolved = resolved > 0 ? 1 : -1;
+            e->line = line;
+            e->col = col;
+            size_t fl = file ? (file_len < SAVESCUM_PC_FILE_CAP ? file_len : SAVESCUM_PC_FILE_CAP) : 0;
+            size_t nl = fn ? (fn_len < SAVESCUM_PC_FN_CAP ? fn_len : SAVESCUM_PC_FN_CAP) : 0;
+            e->file_len = (uint16_t)fl;
+            e->fn_len = (uint16_t)nl;
+            if (fl > 0) {
+                memcpy(e->file, file, fl);
+            }
+            if (nl > 0) {
+                memcpy(e->fn, fn, nl);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_pc_cache_mu);
+}
+
+/* Resets cached FDs, dedup table, PC cache, and swarm site cache (intended for unit tests only). */
 void savescum_wire_reset_for_test(void) {
     pthread_mutex_lock(&g_sock_mu);
     if (g_sock_fd >= 0) {
@@ -780,4 +1144,9 @@ void savescum_wire_reset_for_test(void) {
     memset(g_dedup, 0, sizeof(g_dedup));
     g_dedup_count = 0;
     pthread_mutex_unlock(&g_dedup_mu);
+
+    pthread_mutex_lock(&g_pc_cache_mu);
+    memset(g_pc_cache, 0, sizeof(g_pc_cache));
+    g_pc_cache_count = 0;
+    pthread_mutex_unlock(&g_pc_cache_mu);
 }

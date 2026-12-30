@@ -3,10 +3,9 @@
 Distributed S3-compatible object store in Blood (`workspace.blood`).
 
 Verify before finishing:
-- `blood check && blood test && blood run sanguine.lint.main -- --blood-lint . && blood run sanguine.lint.main -- --check .`
-- `./scripts/ci/blood_shards.sh unit --guard && ./scripts/ci/blood_shards.sh unit --guard=underflow`
-- `blood test --fuzz 3s libs/protocol libs/erasure libs/engine libs/raft`
-- `BLOOD_CPU=generic blood build sanguine.server.main -o ./sanguine`
+- Full gate: `blood run sanguine.lint.main -- --verify` (runs check, strict lint + `test_only` + architecture/naming, `verify-union`, full tests, unit `--guard`/`--guard=underflow`, `architecture.json` fuzzing, and `BLOOD_CPU=generic` server build).
+- Fast inner loop: `blood run sanguine.lint.main -- --verify-fast`.
+- Reviewing a diff or preparing a PR: run the `review` skill against [REVIEW.md](REVIEW.md) (do not load during routine implementation).
 
 Domain invariants (zero shortcuts):
 - Pre-alpha policy: do not preserve legacy on-disk/wire format versions, compat shims, or deprecated fallback paths; rewrite cleanly while preserving external S3 client protocol compatibility (AWS SDK, SigV4, S3 XML).

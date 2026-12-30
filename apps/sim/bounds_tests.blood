@@ -1,0 +1,506 @@
+namespace sanguine.sim
+
+// Deterministic simulation & `verify.breaks` mutation gates for AEZ-1322:
+// 1. O(N) incremental Raft `InstallSnapshot` reassembly + aggregate receiver byte cap
+//    (`max_snapshot_bytes`), rejecting oversized single-chunk and multi-chunk snapshots
+//    before allocation and recovering cleanly on subsequent valid transfers.
+// 2. Bounded `Node.pending_reads` under stalled quorum (`max_pending_reads`), returning
+//    `ReadRequestError.Overloaded` without unbounded memory growth and resuming once
+//    quorum heals.
+
+priv fn make_chunk_bytes(total_len: u64, seed: u8) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_len)
+    for i in 0u64..total_len {
+        b.push_byte(((i * 31u64 + seed.to_u64() * 17u64 + 7u64) & 0xffu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn run_snapshot_bounds_scenario(
+    max_snapshot_bytes: u64,
+    payload_bytes: u64,
+    chunk_bytes: u64,
+    single_chunk: bool,
+) -> verify.Check {
+    let cfg: sanguine.raft.Config = sanguine.raft.Config {
+        id: sanguine.raft.NodeId(2u64),
+        leader_stickiness: false,
+        max_snapshot_bytes,
+    }
+    let follower: sanguine.raft.Node = sanguine.raft.Node.new(cfg, [1u64, 3u64], 11u64)
+    let payload: Vec<u8> = make_chunk_bytes(payload_bytes, 5u8)
+    let membership: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
+
+    if single_chunk {
+        let ps = follower.step(sanguine.raft.Envelope {
+            from: 1u64,
+            to: 2u64,
+            message: .InstallSnapshot {
+                term: 2u64,
+                leader_id: 1u64,
+                last_included_index: 10u64,
+                last_included_term: 2u64,
+                chunk: .Final { offset: 0u64, data: payload.clone(), config: membership.clone() },
+                read_seq: 0u64,
+            },
+        })
+        let out = finish_pending(mut follower, move ps)
+        let saw_rejected: bool = for m in out.messages {
+            if m.message is .InstallSnapshotResponse { outcome: .Rejected { next_offset: 0u64, .. }, .. } {
+                break true
+            }
+        } else {
+            false
+        }
+        if saw_rejected {
+            return verify.Check.fail(
+                "raft_snapshot_oversize_rejected",
+                move verify.FailureKind.Custom("oversize_single_chunk"),
+                "single-chunk snapshot exceeded max_snapshot_bytes and was rejected",
+            )
+        }
+    } else {
+        let offset: u64 = 0u64
+        while offset < payload_bytes {
+            let remaining: u64 = payload_bytes - offset
+            let take: u64 = std.num.min<u64>(chunk_bytes, remaining)
+            let is_final: bool = offset + take == payload_bytes
+            let slice_vec: Vec<u8> = payload.slice(offset, offset + take)
+            let chunk: sanguine.raft.SnapshotChunk = if is_final {
+                .Final { offset, data: move slice_vec, config: membership.clone() }
+            } else {
+                .Partial { offset, data: move slice_vec }
+            }
+            let ps = follower.step(sanguine.raft.Envelope {
+                from: 1u64,
+                to: 2u64,
+                message: .InstallSnapshot {
+                    term: 2u64,
+                    leader_id: 1u64,
+                    last_included_index: 10u64,
+                    last_included_term: 2u64,
+                    chunk: move chunk,
+                    read_seq: 0u64,
+                },
+            })
+            let out = finish_pending(mut follower, move ps)
+            let rejected: bool = for m in out.messages {
+                if m.message is .InstallSnapshotResponse { outcome: .Rejected { next_offset: 0u64, .. }, .. } {
+                    break true
+                }
+            } else {
+                false
+            }
+            if rejected {
+                // Buffer MUST be dropped immediately on oversize rejection so memory does not leak.
+                let has_incoming: bool = match follower.role_state {
+                    .Follower(f) => f.incoming.is_some(),
+                    .Candidate(_) | .Leader(_) => false,
+                }
+                if has_incoming {
+                    return verify.Check.fail(
+                        "raft_snapshot_incoming_leaked",
+                        move verify.FailureKind.Custom("incoming_not_cleared"),
+                        "f.incoming was not cleared after oversize rejection",
+                    )
+                }
+                return verify.Check.fail(
+                    "raft_snapshot_oversize_rejected",
+                    move verify.FailureKind.Custom("oversize_multi_chunk"),
+                    "multi-chunk snapshot exceeded max_snapshot_bytes and was rejected",
+                )
+            }
+            offset += take
+        }
+    }
+
+    if follower.snapshot_index() != 10u64 {
+        return verify.Check.fail("raft_snapshot_not_installed", move verify.FailureKind.Custom("not_installed"), "snapshot not installed")
+    }
+    let installed_ok: bool = match follower.installed_snapshot {
+        .Installed { data, .. } => data == payload,
+        .Empty => false,
+    }
+    if !installed_ok {
+        return verify.Check.fail("raft_snapshot_data_mismatch", move verify.FailureKind.Custom("mismatch"), "assembled bytes differed")
+    }
+    verify.Check.Pass
+}
+
+priv fn run_stalled_quorum_read_bound_scenario(
+    max_pending_reads: u64,
+    reads_to_issue: u64,
+) -> verify.Check {
+    let nodes: Vec<sanguine.raft.Node> = []
+    for i in 0u64..3u64 {
+        let cfg: sanguine.raft.Config = sanguine.raft.Config {
+            id: node_id_for_index(i),
+            leader_stickiness: false,
+            max_pending_reads,
+        }
+        nodes.push(sanguine.raft.Node.new(cfg, new_peers(i, 3u64), i + 1u64))
+    }
+
+    // Elect node 0 as leader, then stall quorum (drop all peer replies).
+    let elect = nodes[0].trigger_election(1u64)
+    let q: Vec<sanguine.raft.Envelope> = finish_pending(mut nodes[0], move elect).messages
+    let h: u64 = 0u64
+    while h < q.len() {
+        let env: sanguine.raft.Envelope = q[h].clone()
+        h += 1u64
+        let .Some(dst) = node_index_of(env.to) else { continue }
+        let ps = nodes[dst].step(move env)
+        let out = finish_pending(mut nodes[dst], move ps)
+        for m in out.messages { q.push(m.clone()) }
+    }
+    if !nodes[0].is_leader() {
+        return verify.Check.fail("setup", move verify.FailureKind.Custom("no_leader"), "election failed")
+    }
+    let ci: u64 = nodes[0].commit_index
+    let _ = nodes[0].mark_applied(ci)
+
+    let last_msgs: Vec<sanguine.raft.Envelope> = []
+    for rid in 1u64..=reads_to_issue {
+        match nodes[0].request_read(rid) {
+            .Ok(ps) => {
+                let out = finish_pending(mut nodes[0], move ps)
+                last_msgs = move out.messages
+                if nodes[0].pending_reads_len() > max_pending_reads {
+                    return verify.Check.fail(
+                        "raft_pending_reads_exceeded_cap",
+                        move verify.FailureKind.Custom("cap_breach"),
+                        "pending_reads_len exceeded max_pending_reads",
+                    )
+                }
+            },
+            .Err(.Overloaded { pending, limit }) => {
+                if pending != max_pending_reads || limit != max_pending_reads {
+                    return verify.Check.fail(
+                        "raft_overload_bad_counts",
+                        move verify.FailureKind.Custom("bad_counts"),
+                        "unexpected pending/limit in Overloaded error",
+                    )
+                }
+                return verify.Check.fail(
+                    "raft_pending_reads_overloaded",
+                    move verify.FailureKind.Custom("overloaded"),
+                    "stalled-quorum read rejected with Overloaded",
+                )
+            },
+            .Err(.NotLeader { .. }) => {
+                return verify.Check.fail("setup", move verify.FailureKind.Custom("lost_leader"), "lost leader")
+            },
+        }
+    }
+
+    // Heal quorum by delivering the latest AppendEntries heartbeat + responses and verifying drain.
+    let q2: Vec<sanguine.raft.Envelope> = move last_msgs
+    let h2: u64 = 0u64
+    while h2 < q2.len() {
+        let env: sanguine.raft.Envelope = q2[h2].clone()
+        h2 += 1u64
+        let .Some(dst) = node_index_of(env.to) else { continue }
+        let ps = nodes[dst].step(move env)
+        let out = finish_pending(mut nodes[dst], move ps)
+        for m in out.messages { q2.push(m.clone()) }
+    }
+    if nodes[0].pending_reads_len() != 0u64 {
+        return verify.Check.fail("raft_reads_did_not_drain", move verify.FailureKind.Custom("undrained"), "reads did not drain after quorum healed")
+    }
+    verify.Check.Pass
+}
+
+test "AEZ-1322: O(N) bounded Raft snapshot reassembly and stalled-quorum ReadIndex overload gates" {
+    // 1. Clean 128-chunk (512 KiB) multi-chunk snapshot reassembly at exact cap succeeds.
+    let snap_clean = verify.simulate(
+        "raft_snapshot_512k_128chunks_ok",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt => run_snapshot_bounds_scenario(524_288u64, 524_288u64, 4_096u64, false) },
+    )
+    snap_clean.assert_ok()
+
+    // 2. Clean stalled-quorum reads at exact cap (8/8) succeed and drain on quorum heal.
+    let reads_clean = verify.simulate(
+        "raft_stalled_reads_at_cap_ok",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt => run_stalled_quorum_read_bound_scenario(8u64, 8u64) },
+    )
+    reads_clean.assert_ok()
+
+    let checks: Vec<verify.BreakVerdict> = []
+
+    let mut_snap_multi = verify.simulate(
+        "mut_raft_snapshot_oversize_multi",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt => run_snapshot_bounds_scenario(16_384u64, 16_385u64, 4_096u64, false) },
+    )
+    checks.push(verify.breaks(
+        "raft_snapshot_oversize_multi",
+        mut_snap_multi,
+        verify.BreakOptions { op: .Some("raft_snapshot_oversize_rejected") },
+    ))
+
+    let mut_snap_single = verify.simulate(
+        "mut_raft_snapshot_oversize_single",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt => run_snapshot_bounds_scenario(16_384u64, 16_385u64, 16_385u64, true) },
+    )
+    checks.push(verify.breaks(
+        "raft_snapshot_oversize_single",
+        mut_snap_single,
+        verify.BreakOptions { op: .Some("raft_snapshot_oversize_rejected") },
+    ))
+
+    let mut_read_overload = verify.simulate(
+        "mut_raft_pending_reads_overload",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt => run_stalled_quorum_read_bound_scenario(8u64, 9u64) },
+    )
+    checks.push(verify.breaks(
+        "raft_pending_reads_overload",
+        mut_read_overload,
+        verify.BreakOptions { op: .Some("raft_pending_reads_overloaded") },
+    ))
+
+    verify.assert_all_break(checks)
+}
+
+test "AEZ-1322/1321 regressions: oversized compaction retains WAL for follower catch-up, malformed AppendEntries fail at wire boundary, and term step-down drops stale snapshot buffer" {
+    // 1. Producer/receiver cap parity: leader refuses oversized compaction and lagging follower
+    // catches up cleanly via AppendEntries instead of looping on rejected InstallSnapshot.
+    let cap: u64 = 1_024u64
+    let leader_cfg: sanguine.raft.Config = sanguine.raft.Config {
+        id: sanguine.raft.NodeId(1u64),
+        leader_stickiness: false,
+        max_snapshot_bytes: cap,
+    }
+    let follower_cfg: sanguine.raft.Config = sanguine.raft.Config {
+        id: sanguine.raft.NodeId(2u64),
+        leader_stickiness: false,
+        max_snapshot_bytes: cap,
+    }
+    let peer3_cfg: sanguine.raft.Config = sanguine.raft.Config {
+        id: sanguine.raft.NodeId(3u64),
+        leader_stickiness: false,
+        max_snapshot_bytes: cap,
+    }
+    let nodes: Vec<sanguine.raft.Node> = [
+        sanguine.raft.Node.new(leader_cfg, [2u64, 3u64], 1u64),
+        sanguine.raft.Node.new(follower_cfg, [1u64, 3u64], 2u64),
+        sanguine.raft.Node.new(peer3_cfg, [1u64, 2u64], 3u64),
+    ]
+    // Partition node 1 (id 2) while node 0 and node 2 elect & commit 2 entries.
+    let el = nodes[0].trigger_election(1u64)
+    let q: Vec<sanguine.raft.Envelope> = finish_pending(mut nodes[0], move el).messages
+    let h: u64 = 0u64
+    while h < q.len() {
+        let env: sanguine.raft.Envelope = q[h].clone()
+        h += 1u64
+        if env.to == 2u64 { continue }
+        let .Some(dst) = node_index_of(env.to) else { continue }
+        let ps = nodes[dst].step(move env)
+        let out = finish_pending(mut nodes[dst], move ps)
+        for m in out.messages { q.push(m.clone()) }
+    }
+    assert nodes[0].is_leader()
+    for txt in ["a", "b"] {
+        if move nodes[0].propose(move std.bytes.of_str(txt)) is .Ok((_, pstep)) {
+            let q2: Vec<sanguine.raft.Envelope> = finish_pending(mut nodes[0], move pstep).messages
+            let h2: u64 = 0u64
+            while h2 < q2.len() {
+                let env: sanguine.raft.Envelope = q2[h2].clone()
+                h2 += 1u64
+                if env.to == 2u64 { continue }
+                let .Some(dst) = node_index_of(env.to) else { continue }
+                let ps = nodes[dst].step(move env)
+                let out = finish_pending(mut nodes[dst], move ps)
+                for m in out.messages { q2.push(m.clone()) }
+            }
+        }
+    }
+    let ci: u64 = nodes[0].commit_index
+    let _ = nodes[0].mark_applied(ci)
+    // Oversized snapshot (> cap) MUST be refused by `compact_to`, keeping WAL intact.
+    assert nodes[0].compact_to(ci, make_chunk_bytes(cap + 1u64, 9u8)).is_none()
+    assert nodes[0].snapshot_index() == 0u64
+    assert nodes[0].log.len() >= 3u64
+    // Now heal node 1 (id 2): it catches up cleanly via AppendEntries!
+    for _ in 0u64..8u64 {
+        let tp = nodes[0].tick(1u64)
+        let q3: Vec<sanguine.raft.Envelope> = finish_pending(mut nodes[0], move tp).messages
+        let h3: u64 = 0u64
+        while h3 < q3.len() {
+            let env: sanguine.raft.Envelope = q3[h3].clone()
+            h3 += 1u64
+            let .Some(dst) = node_index_of(env.to) else { continue }
+            let ps = nodes[dst].step(move env)
+            let out = finish_pending(mut nodes[dst], move ps)
+            for m in out.messages { q3.push(m.clone()) }
+        }
+    }
+    assert nodes[1].commit_index == nodes[0].commit_index
+    assert nodes[1].last_log_index() == nodes[0].last_log_index()
+
+    // 2. Malformed AppendEntries wire batches (non-contiguous index, term > rpc.term,
+    // non-monotonic entry terms) MUST fail at `decode_envelope` AND never corrupt Raft invariants.
+    let bad_envs: Vec<sanguine.raft.Envelope> = [
+        sanguine.raft.Envelope {
+            from: 1u64,
+            to: 2u64,
+            message: .AppendEntries {
+                term: 2u64,
+                leader_id: 1u64,
+                prev_log_index: 0u64,
+                prev_log_term: 0u64,
+                entries: [sanguine.raft.LogEntry.noop(2u64, 2u64)], // gap: expected index 1
+                leader_commit: 1u64,
+                read_seq: 0u64,
+            },
+        },
+        sanguine.raft.Envelope {
+            from: 1u64,
+            to: 2u64,
+            message: .AppendEntries {
+                term: 2u64,
+                leader_id: 1u64,
+                prev_log_index: 0u64,
+                prev_log_term: 0u64,
+                entries: [sanguine.raft.LogEntry.noop(1u64, 3u64)], // entry.term > rpc.term
+                leader_commit: 1u64,
+                read_seq: 0u64,
+            },
+        },
+        sanguine.raft.Envelope {
+            from: 1u64,
+            to: 2u64,
+            message: .AppendEntries {
+                term: 3u64,
+                leader_id: 1u64,
+                prev_log_index: 0u64,
+                prev_log_term: 0u64,
+                entries: [
+                    sanguine.raft.LogEntry.noop(1u64, 2u64),
+                    sanguine.raft.LogEntry.noop(2u64, 1u64), // non-monotonic term
+                ],
+                leader_commit: 2u64,
+                read_seq: 0u64,
+            },
+        },
+    ]
+    for bad in bad_envs {
+        let wire: Vec<u8> = sanguine.raft.encode_envelope(bad)
+        let decoded_rejected: bool = try {
+            let _ = sanguine.raft.decode_envelope(wire.view_of())?
+            false
+        } catch {
+            sanguine.raft.CodecError.InvalidTag => true,
+            sanguine.raft.CodecError.Truncated
+            | sanguine.raft.CodecError.BadMagic
+            | sanguine.raft.CodecError.ChecksumMismatch => false,
+        }
+        assert decoded_rejected
+
+        let f: sanguine.raft.Node = sanguine.raft.Node.new(follower_cfg.clone(), [1u64, 3u64], 2u64)
+        let ps = f.step(bad.clone())
+        let _ = finish_pending(mut f, move ps)
+        let sink: savescum.EventSink = savescum.EventSink.full()
+        f.check_invariants_into(mut sink, 0u64, 0u64, 0u64)
+        assert !sink.has_failure
+        assert f.commit_index == 0u64
+        assert f.log.is_empty()
+    }
+
+    // 3. Term increase on `step_down` drops any abandoned partial `IncomingSnapshot` buffer.
+    let f_drop: sanguine.raft.Node = sanguine.raft.Node.new(follower_cfg, [1u64, 3u64], 9u64)
+    let ps_part = f_drop.step(sanguine.raft.Envelope {
+        from: 1u64,
+        to: 2u64,
+        message: .InstallSnapshot {
+            term: 2u64,
+            leader_id: 1u64,
+            last_included_index: 5u64,
+            last_included_term: 2u64,
+            chunk: .Partial { offset: 0u64, data: make_chunk_bytes(128u64, 1u8) },
+            read_seq: 0u64,
+        },
+    })
+    let _ = finish_pending(mut f_drop, move ps_part)
+    let had_incoming: bool = match f_drop.role_state {
+        .Follower(fs) => fs.incoming.is_some(),
+        .Candidate(_) | .Leader(_) => false,
+    }
+    assert had_incoming
+    let ps_hi = f_drop.step(sanguine.raft.Envelope {
+        from: 3u64,
+        to: 2u64,
+        message: .RequestVote { term: 3u64, candidate_id: 3u64, last_log_index: 0u64, last_log_term: 0u64 },
+    })
+    let _ = finish_pending(mut f_drop, move ps_hi)
+    let still_has_incoming: bool = match f_drop.role_state {
+        .Follower(fs) => fs.incoming.is_some(),
+        .Candidate(_) | .Leader(_) => false,
+    }
+    assert !still_has_incoming
+
+    // 4. Committed-prefix conflict boundary: a follower committed through index 3 receiving a
+    // contiguous, term-monotonic higher-term AppendEntries conflicting at index 1 MUST reject
+    // before mutating its log so `CommitLteLastLog` and committed entries stay intact.
+    let f_comm: sanguine.raft.Node = sanguine.raft.Node.new(
+        sanguine.raft.Config {
+            id: sanguine.raft.NodeId(2u64),
+            leader_stickiness: false,
+            max_snapshot_bytes: cap,
+        },
+        [1u64, 3u64],
+        11u64,
+    )
+    let ps_c = f_comm.step(sanguine.raft.Envelope {
+        from: 1u64,
+        to: 2u64,
+        message: .AppendEntries {
+            term: 1u64,
+            leader_id: 1u64,
+            prev_log_index: 0u64,
+            prev_log_term: 0u64,
+            entries: [
+                sanguine.raft.LogEntry.noop(1u64, 1u64),
+                sanguine.raft.LogEntry.noop(2u64, 1u64),
+                sanguine.raft.LogEntry.noop(3u64, 1u64),
+            ],
+            leader_commit: 3u64,
+            read_seq: 0u64,
+        },
+    })
+    let _ = finish_pending(mut f_comm, move ps_c)
+    assert f_comm.commit_index == 3u64
+    assert f_comm.last_log_index() == 3u64
+
+    let ps_conflict = f_comm.step(sanguine.raft.Envelope {
+        from: 3u64,
+        to: 2u64,
+        message: .AppendEntries {
+            term: 2u64,
+            leader_id: 3u64,
+            prev_log_index: 0u64,
+            prev_log_term: 0u64,
+            entries: [sanguine.raft.LogEntry.noop(1u64, 2u64)],
+            leader_commit: 1u64,
+            read_seq: 0u64,
+        },
+    })
+    let conflict_out = finish_pending(mut f_comm, move ps_conflict)
+    let got_log_conflict: bool = for env in conflict_out.messages {
+        if env.message is .AppendEntriesResponse { outcome: .LogConflict { .. }, .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    assert got_log_conflict
+    assert f_comm.commit_index == 3u64
+    assert f_comm.last_log_index() == 3u64
+    assert f_comm.term_at(1u64) == .At(1u64)
+    let sink_c: savescum.EventSink = savescum.EventSink.full()
+    f_comm.check_invariants_into(mut sink_c, 1u64, 3u64, 0u64)
+    assert !sink_c.has_failure
+}

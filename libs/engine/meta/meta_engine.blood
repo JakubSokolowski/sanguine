@@ -1238,16 +1238,23 @@ priv fn engine_apply_lifecycle(
 
 // Streams source `MetaKv` into `[start_hash, split_hash]` (retained in place) and
 // `[split_hash + 1, end_hash]` (emitted directly into an `SS3K` snapshot payload).
-// Never constructs a full `State` in RAM.
+// Never constructs a full `State` in RAM, bounds the child snapshot to `max_snapshot_bytes`
+// before allocating past the cap, and leaves both in-memory state and `MetaKv` untouched if
+// the right-child snapshot exceeds `max_snapshot_bytes`.
 priv fn split_by_hash_range_ready(
     mut eng: ReadyEngine,
     start_hash: u64,
     split_hash: u64,
     end_hash: u64,
     applied_index: u64,
-) -> Vec<u8> needs { Kv } fails { Error } {
+    max_snapshot_bytes: u64,
+) -> BoundedSnapshotExport needs { Kv } fails { Error } {
     let drop_cors: bool = eng.state.bugs.drop_cors_on_snapshot
     let w: KvSnapshotWriter = KvSnapshotWriter.new()
+    let min_bytes: u64 = w.out.len().saturating_add(17u64)
+    if min_bytes > max_snapshot_bytes {
+        return .TooLarge { bytes: min_bytes, limit: max_snapshot_bytes }
+    }
 
     // 1. Write right-child catalog keys into SS3K stream.
     let right_authority: sanguine.s3.ShardAuthority = if split_hash < end_hash {
@@ -1255,34 +1262,69 @@ priv fn split_by_hash_range_ready(
     } else {
         .Unsharded
     }
-    w.push_entry(kv_key_version_seq().view_of(), encode_u64_le_value(eng.state.next_version_seq).view_of())
-    w.push_entry(kv_key_event_seq().view_of(), encode_u64_le_value(eng.state.next_event_seq).view_of())
-    w.push_entry(kv_key_config_revision().view_of(), encode_u64_le_value(eng.state.next_config_revision).view_of())
-    // The child goes on from the same fence, so a token granted before the split means the same there.
-    w.push_entry(kv_key_meta_gc_fence().view_of(), encode_u64_le_value(eng.state.gc_fence).view_of())
-    w.push_entry(kv_key_meta_range().view_of(), encode_authority_value(right_authority).view_of())
-    w.push_entry(kv_key_meta_applied_index().view_of(), encode_u64_le_value(0u64).view_of())
+    let meta_entries: Vec<(Vec<u8>, Vec<u8>)> = [
+        (kv_key_version_seq(), encode_u64_le_value(eng.state.next_version_seq)),
+        (kv_key_event_seq(), encode_u64_le_value(eng.state.next_event_seq)),
+        (kv_key_config_revision(), encode_u64_le_value(eng.state.next_config_revision)),
+        // The child goes on from the same fence, so a token granted before the split means the same there.
+        (kv_key_meta_gc_fence(), encode_u64_le_value(eng.state.gc_fence)),
+        (kv_key_meta_range(), encode_authority_value(right_authority)),
+        (kv_key_meta_applied_index(), encode_u64_le_value(0u64)),
+    ]
+    for (mk, mv) in move meta_entries {
+        if !w.try_push_entry(mk.view_of(), mv.view_of(), max_snapshot_bytes) {
+            return .TooLarge {
+                bytes: w.out.len().saturating_add(26u64).saturating_add(mk.len()).saturating_add(mv.len()),
+                limit: max_snapshot_bytes,
+            }
+        }
+    }
 
     let bnames: Vec<str> = eng.state.list_buckets()
     for bname in bnames {
         if eng.state.buckets.get_view(bname) is .Some(b) {
-            w.push_entry(kv_key_bucket(bname).view_of(), encode_bucket_header(b, drop_cors).view_of())
+            let bk: Vec<u8> = kv_key_bucket(bname)
+            let bv: Vec<u8> = encode_bucket_header(b, drop_cors)
+            if !w.try_push_entry(bk.view_of(), bv.view_of(), max_snapshot_bytes) {
+                return .TooLarge {
+                    bytes: w.out.len().saturating_add(26u64).saturating_add(bk.len()).saturating_add(bv.len()),
+                    limit: max_snapshot_bytes,
+                }
+            }
+            let lk: Vec<u8> = kv_key_lifecycle(bname)
             let lb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
             sanguine.codec.push_lifecycle_rules(mut lb, b.lifecycle)
-            w.push_entry(kv_key_lifecycle(bname).view_of(), lb.view_of())
+            if !w.try_push_entry(lk.view_of(), lb.view_of(), max_snapshot_bytes) {
+                return .TooLarge {
+                    bytes: w.out.len().saturating_add(26u64).saturating_add(lk.len()).saturating_add(lb.len()),
+                    limit: max_snapshot_bytes,
+                }
+            }
+            let nk: Vec<u8> = kv_key_notification(bname)
             let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
             sanguine.codec.push_notification_rules(mut nb, b.notification_rules)
-            w.push_entry(kv_key_notification(bname).view_of(), nb.view_of())
+            if !w.try_push_entry(nk.view_of(), nb.view_of(), max_snapshot_bytes) {
+                return .TooLarge {
+                    bytes: w.out.len().saturating_add(26u64).saturating_add(nk.len()).saturating_add(nb.len()),
+                    limit: max_snapshot_bytes,
+                }
+            }
         }
     }
 
     for c in eng.state.list_credentials() {
+        let ck: Vec<u8> = kv_key_credential(c.access_key)
         let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
         sanguine.codec.push_access_credential(mut cb, c)
-        w.push_entry(kv_key_credential(c.access_key).view_of(), cb.view_of())
+        if !w.try_push_entry(ck.view_of(), cb.view_of(), max_snapshot_bytes) {
+            return .TooLarge {
+                bytes: w.out.len().saturating_add(26u64).saturating_add(ck.len()).saturating_add(cb.len()),
+                limit: max_snapshot_bytes,
+            }
+        }
     }
 
-    // Partition notification outbox events.
+    // Partition notification outbox events (commit `eng.state.event_outbox` only after size check passes).
     let left_events: Vec<sanguine.protocol.NotificationEvent> = []
     let del_ops: Vec<Op> = []
     for ev in eng.state.event_outbox {
@@ -1291,17 +1333,23 @@ priv fn split_by_hash_range_ready(
             left_events.push(ev.clone())
         } else {
             if split_hash < end_hash && sanguine.shard.hash_in_range(h, split_hash + 1u64, end_hash) {
+                let ek: Vec<u8> = kv_key_event(ev.seq)
                 let eb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
                 sanguine.codec.push_notification_event(mut eb, ev)
-                w.push_entry(kv_key_event(ev.seq).view_of(), eb.view_of())
+                if !w.try_push_entry(ek.view_of(), eb.view_of(), max_snapshot_bytes) {
+                    return .TooLarge {
+                        bytes: w.out.len().saturating_add(26u64).saturating_add(ek.len()).saturating_add(eb.len()),
+                        limit: max_snapshot_bytes,
+                    }
+                }
             }
             del_ops.push(.Delete { key: kv_key_event(ev.seq) })
         }
     }
-    eng.state.event_outbox = move left_events
 
-    // 2. Stream `o/` objects in bounded batches (accumulate deletes so the entire split commits
-    // atomically alongside `m/rng` and `m/aidx` in one KV WriteBatch).
+    // 2. Stream `o/` objects in bounded batches (accumulate deletes and cache evictions so the
+    // entire split commits atomically alongside `m/rng` and `m/aidx` only if within cap).
+    let evict_objects: Vec<(str, str)> = []
     let o_pfx: Vec<u8> = kv_key_str("o/")
     let o_end: Vec<u8> = prefix_upper_bound(o_pfx.view_of())
     let o_cur: Vec<u8> = o_pfx
@@ -1317,14 +1365,16 @@ priv fn split_by_hash_range_ready(
             let h: u64 = sanguine.shard.hash_object_key(bname, okey)
             if !sanguine.shard.hash_in_range(h, start_hash, split_hash) {
                 if split_hash < end_hash && sanguine.shard.hash_in_range(h, split_hash + 1u64, end_hash) {
-                    w.push_entry(ent.key.view_of(), ent.value.view_of())
+                    if !w.try_push_entry(ent.key.view_of(), ent.value.view_of(), max_snapshot_bytes) {
+                        return .TooLarge {
+                            bytes: w.out.len().saturating_add(26u64).saturating_add(ent.key.len()).saturating_add(ent.value.len()),
+                            limit: max_snapshot_bytes,
+                        }
+                    }
                 }
                 del_ops.push(.Delete { key: ent.key })
-                if eng.object_cache.remove(bname, okey) {
-                    if eng.state.buckets.remove(bname) is .Some(b) {
-                        let _ = b.versions.remove(okey)
-                        eng.state.buckets.insert(bname.clone(), move b)
-                    }
+                if eng.object_cache.contains(bname, okey) {
+                    evict_objects.push((bname, okey))
                 }
             }
         }
@@ -1335,6 +1385,7 @@ priv fn split_by_hash_range_ready(
     }
 
     // 3. Stream `u/` multipart uploads in bounded batches.
+    let evict_uploads: Vec<(str, str)> = []
     let u_pfx: Vec<u8> = kv_key_str("u/")
     let u_end: Vec<u8> = prefix_upper_bound(u_pfx.view_of())
     let u_cur: Vec<u8> = u_pfx
@@ -1352,16 +1403,23 @@ priv fn split_by_hash_range_ready(
             if !sanguine.shard.hash_in_range(h, start_hash, split_hash) {
                 let idx_k: Vec<u8> = kv_key_upload_index(bname, up.key, uid)
                 if split_hash < end_hash && sanguine.shard.hash_in_range(h, split_hash + 1u64, end_hash) {
-                    w.push_entry(ent.key.view_of(), ent.value.view_of())
-                    w.push_entry(idx_k.view_of(), uid)
+                    if !w.try_push_entry(ent.key.view_of(), ent.value.view_of(), max_snapshot_bytes) {
+                        return .TooLarge {
+                            bytes: w.out.len().saturating_add(26u64).saturating_add(ent.key.len()).saturating_add(ent.value.len()),
+                            limit: max_snapshot_bytes,
+                        }
+                    }
+                    if !w.try_push_entry(idx_k.view_of(), uid, max_snapshot_bytes) {
+                        return .TooLarge {
+                            bytes: w.out.len().saturating_add(26u64).saturating_add(idx_k.len()).saturating_add(uid.len()),
+                            limit: max_snapshot_bytes,
+                        }
+                    }
                 }
                 del_ops.push(.Delete { key: ent.key })
                 del_ops.push(.Delete { key: move idx_k })
-                if eng.upload_cache.remove(bname, uid) {
-                    if eng.state.buckets.remove(bname) is .Some(b) {
-                        let _ = b.uploads.remove(uid)
-                        eng.state.buckets.insert(bname.clone(), move b)
-                    }
+                if eng.upload_cache.contains(bname, uid) {
+                    evict_uploads.push((bname, uid))
                 }
             }
         }
@@ -1371,26 +1429,56 @@ priv fn split_by_hash_range_ready(
         u_cur = next_key_after(last_k.view_of())
     }
 
-    // 4. Persist narrowed source authority + applied_index atomically.
-    eng.state.authority = sanguine.s3.ShardAuthority.from_range(start_hash, split_hash)
-    eng.state.applied_index = applied_index
-    del_ops.push(.Put { key: kv_key_meta_range(), value: encode_authority_value(eng.state.authority) })
+    // 4. Persist narrowed source authority + applied_index + split-applied marker atomically,
+    // then apply cached evictions. Recovery inspects `m/sp/<applied_index>` to distinguish an
+    // interrupted committed split from a rejected split (e.g. `.TooLarge` or joint config).
+    let next_authority: sanguine.s3.ShardAuthority = sanguine.s3.ShardAuthority.from_range(start_hash, split_hash)
+    del_ops.push(.Put { key: kv_key_meta_range(), value: encode_authority_value(next_authority) })
     del_ops.push(.Put { key: kv_key_meta_applied_index(), value: encode_u64_le_value(applied_index) })
+    del_ops.push(.Put { key: kv_key_meta_split_applied(applied_index), value: [1u8] })
     Kv.apply_batch(del_ops)?
 
-    w.finish()
+    eng.state.event_outbox = move left_events
+    for (bname, okey) in move evict_objects {
+        if eng.object_cache.remove(bname, okey) {
+            if eng.state.buckets.remove(bname) is .Some(b) {
+                let _ = b.versions.remove(okey)
+                eng.state.buckets.insert(bname.clone(), move b)
+            }
+        }
+    }
+    for (bname, uid) in move evict_uploads {
+        if eng.upload_cache.remove(bname, uid) {
+            if eng.state.buckets.remove(bname) is .Some(b) {
+                let _ = b.uploads.remove(uid)
+                eng.state.buckets.insert(bname.clone(), move b)
+            }
+        }
+    }
+    eng.state.authority = next_authority
+    eng.state.applied_index = applied_index
+
+    .Exported(w.finish())
 }
 
-pub fn Engine.split_by_hash_range(
+pub fn Engine.split_by_hash_range_bounded(
     mut eng: Engine,
     start_hash: u64,
     split_hash: u64,
     end_hash: u64,
     applied_index: u64,
-) -> Vec<u8> needs { Kv } fails { Error } {
+    max_snapshot_bytes: u64,
+) -> BoundedSnapshotExport needs { Kv } fails { Error } {
     let re: ReadyEngine = take_ready(mut eng)?
-    let res: Result<Vec<u8>, Error> = try {
-        .Ok(split_by_hash_range_ready(mut re, start_hash, split_hash, end_hash, applied_index)?)
+    let res: Result<BoundedSnapshotExport, Error> = try {
+        .Ok(split_by_hash_range_ready(
+            mut re,
+            start_hash,
+            split_hash,
+            end_hash,
+            applied_index,
+            max_snapshot_bytes,
+        )?)
     } catch {
         err => .Err(err),
     }
@@ -1765,8 +1853,10 @@ priv fn apply_ready(
             return .Ok(.LifecycleApplied(lres))
         },
         .SplitShard { new_epoch, new_group_id, start_hash, split_hash, end_hash, .. } => {
-            let _ = split_by_hash_range_ready(mut eng, start_hash, split_hash, end_hash, applied_index)?
-            return .Ok(.SplitCommitted { new_group_id, new_epoch })
+            match split_by_hash_range_ready(mut eng, start_hash, split_hash, end_hash, applied_index, std.u64.MAX)? {
+                .Exported(_) => return .Ok(.SplitCommitted { new_group_id, new_epoch }),
+                .TooLarge { .. } => return .Err(.InvalidRequest),
+            }
         },
         .CreateBucket { .. }
         | .PutObjectRef { .. }
@@ -2419,7 +2509,10 @@ pub fn MemEngine.try_export_snapshot(m: MemEngine) -> Result<Vec<u8>, Error> {
     defer std.sync.Shared.release_mutex<MemStore>(move kv_box)
     provide { MemKvRead(kv_box) } {
         try {
-            .Ok(export_full_snapshot()?)
+            match export_full_snapshot_bounded(std.u64.MAX)? {
+                .Exported(bytes) => .Ok(move bytes),
+                .TooLarge { .. } => .Err(.Corrupt),
+            }
         } catch {
             err => .Err(err),
         }
@@ -2525,7 +2618,10 @@ pub fn MemEngine.split_by_hash_range_bytes(
     let kv_box: std.sync.Shared<std.sync.Mutex<MemStore>> = std.sync.Shared.new_mutex<MemStore>(move owned)
     let out: Option<Vec<u8>> = provide { MemKv(kv_box), KvAsRead } {
         try {
-            .Some(m.eng.split_by_hash_range(split_min, split_hash, parent_max, idx)?)
+            match m.eng.split_by_hash_range_bounded(split_min, split_hash, parent_max, idx, std.u64.MAX)? {
+                .Exported(bytes) => .Some(move bytes),
+                .TooLarge { .. } => .None,
+            }
         } catch {
             err => {
                 let _ = err

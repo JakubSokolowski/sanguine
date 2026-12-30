@@ -61,8 +61,6 @@ priv struct CollectedMaintenanceState {
     covered: Option<sanguine.server.gc.VerifiedLiveBlobs>,
     // Fence of the very state each group's `refs` were read from.
     fences: Map<u64, u64>,
-    // Authoritative union of committed voters across every shard group.
-    cluster_voters: Vec<u64>,
     refs: Vec<str>,
     ec_manifests: Vec<sanguine.erasure.EcManifest>,
     due_notifications_by_group: Vec<(u64, Vec<sanguine.protocol.NotificationEvent>)>,
@@ -199,8 +197,6 @@ priv fn collect_maintenance_snapshots(
 ) -> CollectedMaintenanceState needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let all_snaps_ok: bool = true
     let fences: Map<u64, u64> = Map.new()
-    let voter_set: Set<u64> = Set.new()
-    let cluster_voters: Vec<u64> = []
     let union_ref_set: Set<str> = Set.new()
     let local_live_set: Set<str> = Set.new()
     let refs: Vec<str> = []
@@ -349,11 +345,6 @@ priv fn collect_maintenance_snapshots(
         if local_fresh {
             watermark.observe(group_id, maintenance_summary.applied_index, maintenance_summary.gc_fence)
             fences.insert(group_id, maintenance_summary.gc_fence)
-            for v in maintenance_summary.voters {
-                if voter_set.insert(v) {
-                    cluster_voters.push(v)
-                }
-            }
             for d in maintenance_summary.referenced_digests {
                 let _ = local_live_set.insert(d.clone())
                 if union_ref_set.insert(d.clone()) {
@@ -391,11 +382,6 @@ priv fn collect_maintenance_snapshots(
                 if fetch_remote_maintenance_state(h, static_meta, group_id, candidates) is .Some(rm) {
                     watermark.observe(group_id, rm.applied_index, rm.gc_fence)
                     fences.insert(group_id, rm.gc_fence)
-                    for v in rm.voters {
-                        if voter_set.insert(v) {
-                            cluster_voters.push(v)
-                        }
-                    }
                     // Remote `live_digests` authorize GC safety ONLY — never add them to
                     // `refs` (replication repair), because EC shards have no remote manifest
                     // here and would otherwise be replicated to every peer as regular blobs.
@@ -430,7 +416,6 @@ priv fn collect_maintenance_snapshots(
         all_snaps_ok,
         covered: move covered,
         fences: move fences,
-        cluster_voters: move cluster_voters,
         refs: move refs,
         ec_manifests: move ec_manifests,
         due_notifications_by_group: move due_notifications_by_group,
@@ -780,9 +765,6 @@ priv fn push_missing_blobs_to_peers(
 // Shortest time between two moves of a group's GC fence. Writers renew their leases once per move, so
 // a commit is refused only when it takes longer than a whole period from its last renewal.
 priv const MIN_GC_FENCE_PERIOD_NS: u64 = 1_000_000_000u64
-// Backoff after a failed fence-capability probe so one unreachable voter does not stall
-// every maintenance cycle waiting on connect/read timeouts.
-priv const PEER_FENCE_PROBE_BACKOFF_NS: u64 = 2_000_000_000u64
 // Maximum unreferenced blobs deleted per maintenance cycle (bounded in wall time below).
 priv const DEFAULT_GC_MAX_SWEEP_COUNT: u64 = 256u64
 // Wall-clock budget for blob deletions inside a single maintenance cycle so slow disk I/O
@@ -805,17 +787,10 @@ priv fn make_maintenance_gc_tracker(grace_ns: u64) -> sanguine.s3.BlobGcTracker 
 // Moves the fences on while something waits for them: leases that have to run out, or unreferenced
 // blobs this node may not judge yet because it has only just started. Any node may ask; a group moves
 // once per period however many do.
-//
-// A voter that does not know the fence would not refuse late commits, so nothing moves, and nobody here
-// collects anything new, until every voter has shown that it does.
 priv fn advance_gc_fences(
     h: RaftHandle,
-    cur_meta: NodeInfo,
     mut gate: sanguine.s3.GcReadiness,
-    mut peers_with_fences: Set<u64>,
-    mut peer_probe_retry_ns: Map<u64, u64>,
     fences: Map<u64, u64>,
-    cluster_voters: Vec<u64>,
     grace_ns: u64,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     if is_shutdown(h.shutdown) {
@@ -832,66 +807,14 @@ priv fn advance_gc_fences(
             due.push((group_id, expected))
         }
     }
-    // Probe group 0 (hosted on every node) to verify fence-protocol capability across
-    // the authoritative union of committed voters from all shard groups. Warm-probe any
-    // unconfirmed voters even before a fence advance is due so `peers_with_fences` is
-    // already populated when `due_advance` fires, and probe every voter before returning
-    // so one temporarily unreachable peer does not prevent learning about the others.
-    // Failed probes enter a short per-peer backoff so an offline peer does not stall
-    // every maintenance cycle.
-    let probe: sanguine.s3.BlobLease = sanguine.s3.BlobLease { group_id: 0u64, fence: 0u64 }
-    let eff_voters: Vec<u64> = if cluster_voters.is_empty() { h.active_voters() } else { cluster_voters }
-    let voter_peers: Vec<PeerInfo> = filter_voter_peers(cur_meta.peers, eff_voters, cur_meta.raft_id)
     if due.is_empty() {
-        for peer in voter_peers {
-            if is_shutdown(h.shutdown) {
-                return
-            }
-            if !peers_with_fences.contains(peer.id) {
-                let retry_at: u64 = peer_probe_retry_ns.lookup(peer.id) ?? 0u64
-                if std.sys.Clock.now() < retry_at {
-                    continue
-                }
-                if renew_leases_on_peer(peer, cur_meta.credentials.secret_key, probe, [], h.shutdown, h.peer_pool) is .Some(ans) {
-                    let _ = peer_probe_retry_ns.remove(peer.id)
-                    if ans.fence.is_some() {
-                        let _ = peers_with_fences.insert(peer.id)
-                    }
-                } else {
-                    peer_probe_retry_ns.insert(peer.id, std.sys.Clock.now() + PEER_FENCE_PROBE_BACKOFF_NS)
-                }
-            }
-        }
-        return
-    }
-    let all_voters_capable: bool = true
-    for peer in voter_peers {
-        if is_shutdown(h.shutdown) {
-            return
-        }
-        let retry_at: u64 = peer_probe_retry_ns.lookup(peer.id) ?? 0u64
-        if std.sys.Clock.now() >= retry_at {
-            if renew_leases_on_peer(peer, cur_meta.credentials.secret_key, probe, [], h.shutdown, h.peer_pool) is .Some(ans) {
-                let _ = peer_probe_retry_ns.remove(peer.id)
-                if ans.fence.is_some() {
-                    let _ = peers_with_fences.insert(peer.id)
-                } else {
-                    let _ = peers_with_fences.remove(peer.id)
-                }
-            } else {
-                peer_probe_retry_ns.insert(peer.id, std.sys.Clock.now() + PEER_FENCE_PROBE_BACKOFF_NS)
-            }
-        }
-        // An unreachable (or backed-off) peer keeps what it was last known to be.
-        if !peers_with_fences.contains(peer.id) {
-            all_voters_capable = false
-        }
-    }
-    if !all_voters_capable {
         return
     }
     let meta: StaticNodeInfo = std.sync.Shared.with<StaticNodeInfo, StaticNodeInfo>(h.static_meta, { m => m.clone() })
     for (group_id, expected) in due {
+        if is_shutdown(h.shutdown) {
+            return
+        }
         if shard_propose_command(h, meta, group_id, .AdvanceGcFence { expected }) is .GcFence(fence) {
             if expected == sanguine.s3.GC_FENCE_READ {
                 gate.set_base(group_id, fence)
@@ -1073,8 +996,6 @@ priv fn run_maintenance_post_collect(
     mut gc_sweep_cursor: u64,
     mut gc_delete_retry_ns: Map<str, u64>,
     mut gate: sanguine.s3.GcReadiness,
-    mut peers_with_fences: Set<u64>,
-    mut peer_probe_retry_ns: Map<u64, u64>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, savescum.Wire } {
     let ec_shard_set: Set<str> = Set.new()
     for em in state.ec_manifests {
@@ -1120,7 +1041,7 @@ priv fn run_maintenance_post_collect(
         // Never sweep without full hash-space coverage across every shard, but keep
         // advancing fences for healthy shards when leases or a closed restart gate wait.
         if !observed_group_ids.is_empty() && ((has_disk_blobs && !gate.is_open(observed_group_ids)) || h.pins.has_leases()) {
-            advance_gc_fences(h, cur_meta, mut gate, mut peers_with_fences, mut peer_probe_retry_ns, state.fences, state.cluster_voters, grace_ns)
+            advance_gc_fences(h, mut gate, state.fences, grace_ns)
         }
         return
     }
@@ -1136,7 +1057,7 @@ priv fn run_maintenance_post_collect(
         gate,
         disk_blobs_opt,
     ) {
-        advance_gc_fences(h, cur_meta, mut gate, mut peers_with_fences, mut peer_probe_retry_ns, state.fences, state.cluster_voters, grace_ns)
+        advance_gc_fences(h, mut gate, state.fences, grace_ns)
     }
 }
 
@@ -1152,8 +1073,6 @@ priv fn run_maintenance_loop(
     let gc_delete_retry_ns: Map<str, u64> = Map.new()
 
     let gate: sanguine.s3.GcReadiness = sanguine.s3.GcReadiness.new()
-    let peers_with_fences: Set<u64> = Set.new()
-    let peer_probe_retry_ns: Map<u64, u64> = Map.new()
     let idle_uploads: sanguine.protocol.IdleUploadTracker = sanguine.protocol.IdleUploadTracker.new(sanguine.protocol.IdleUploadConfig {
         ttl_ns: sanguine.protocol.saturating_secs_to_ns(config.upload_ttl_s),
         min_idle_scans: 2u64,
@@ -1246,8 +1165,6 @@ priv fn run_maintenance_loop(
             mut gc_sweep_cursor,
             mut gc_delete_retry_ns,
             mut gate,
-            mut peers_with_fences,
-            mut peer_probe_retry_ns,
         )
     }
 }

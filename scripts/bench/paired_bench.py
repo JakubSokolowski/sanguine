@@ -300,7 +300,9 @@ def main() -> int:
                         if out.has("kernels", shas[side], round_no):
                             continue
                         row = begin("kernels", side, round_no)
-                        bench_rel = "apps/bench/core_bench.blood" if (trees[side] / "apps/bench/core_bench.blood").exists() else "sanguine-core/core_bench.blood"
+                        bench_rel = "apps/bench/core_bench.blood"
+                        if not (trees[side] / bench_rel).exists():
+                            raise FileNotFoundError(f"missing {trees[side] / bench_rel}")
                         record("kernels", row, "kernels", lambda br=bench_rel: {"ns_per_iter": parse_kernels(run_limited(
                             ["blood", "bench", br, "--samples", "7", "--min-ms", "100"],
                             600.0, cwd=trees[side]))})

@@ -13,7 +13,7 @@ priv struct ShardSimNode {
     data_dir: str,
     mr: sanguine.raft.MultiNode,
     stores: Map<u64, sanguine.store.raft.LocalStore>,
-    s3_groups: Map<u64, sanguine.s3.State>,
+    s3_groups: Map<u64, sanguine.meta.MemEngine>,
     snapshots_taken: u64,
     snapshots_installed: u64,
 }
@@ -61,17 +61,17 @@ priv fn shard_sim_open_node(
     }
     let groups: Map<u64, sanguine.raft.Node> = Map.new()
     let stores: Map<u64, sanguine.store.raft.LocalStore> = Map.new()
-    let s3_groups: Map<u64, sanguine.s3.State> = Map.new()
+    let s3_groups: Map<u64, sanguine.meta.MemEngine> = Map.new()
     let voters: Vec<u64> = init_cfg.all_voters()
 
     for gid in sm.group_ids() {
         let (st, rec) = sanguine.store.raft.LocalStore.open_group(data_dir, gid)?
-        let s3_init: sanguine.s3.State = match rec.snapshot {
-            .Some(sn) => match decode_s3_snapshot_opt(sn.data.view_of()) {
+        let s3_init: sanguine.meta.MemEngine = match rec.snapshot {
+            .Some(sn) => match sanguine.meta.MemEngine.from_snapshot(sn.data.view_of(), sanguine.s3.StateBugs.none(), .Some(sn.last_included_index)) {
                 .Some(s) => move s,
-                .None => sanguine.s3.State.new(),
+                .None => fail .CorruptLog,
             },
-            .None => sanguine.s3.State.new(),
+            .None => sanguine.meta.MemEngine.new(),
         }
         let gcfg: sanguine.raft.Config = sanguine.raft.group_config(base_config, voters, gid)
         let rn: sanguine.raft.Node = try {
@@ -127,13 +127,19 @@ priv fn shard_sim_persist_and_apply(
             st.save_hard_state(hs)?
         }
         if out.install_snapshot is .Some(snap) {
+            let .Some(new_s3) = sanguine.meta.MemEngine.from_snapshot(
+                snap.data.view_of(),
+                sanguine.s3.StateBugs.none(),
+                .Some(snap.last_included_index),
+            ) else {
+                node.stores.insert(gid, move st)
+                fail .CorruptLog
+            }
             if node.mr.groups.get_view(gid) is .Some(rn) {
                 st.save_snapshot_and_compact(snap, rn.log)?
             }
-            if decode_s3_snapshot_opt(snap.data.view_of()) is .Some(new_s3) {
-                node.s3_groups.insert(gid, move new_s3)
-                node.snapshots_installed += 1u64
-            }
+            node.s3_groups.insert(gid, move new_s3)
+            node.snapshots_installed += 1u64
         } else if out.persist_log_from is .Some(from_index) {
             if node.mr.groups.get_view(gid) is .Some(rn) {
                 st.persist_log(rn.log, from_index)?
@@ -149,10 +155,14 @@ priv fn shard_sim_persist_and_apply(
                 max_idx = e.index
             }
             if e.kind != .Normal || e.data.is_empty() {
+                if node.s3_groups.remove(gid) is .Some(s3) {
+                    s3.advance_applied_index(e.index)
+                    node.s3_groups.insert(gid, move s3)
+                }
                 continue
             }
             let .Some(cmd) = decode_s3_command_opt(e.data.view_of()) else {
-                continue
+                fail .CorruptLog
             }
             match move cmd {
                 .SplitShard {
@@ -165,13 +175,21 @@ priv fn shard_sim_persist_and_apply(
                     end_hash,
                 } => {
                     if source_group_id == gid {
-                        let (left_s3, right_s3): (sanguine.s3.State, sanguine.s3.State) =
-                            if node.s3_groups.remove(gid) is .Some(src_s3) {
-                                src_s3.split_by_hash_range(start_hash, split_hash, end_hash)
-                            } else {
-                                (sanguine.s3.State.new(), sanguine.s3.State.new())
-                            }
-                        let right_snap_bytes: Vec<u8> = sanguine.codec.encode_s3_state_snapshot(right_s3)
+                        let .Some(left_s3) = node.s3_groups.remove(gid) else {
+                            fail .CorruptLog
+                        }
+                        let .Some(right_snap_bytes) = left_s3.split_by_hash_range_bytes(start_hash, split_hash, end_hash, e.index) else {
+                            node.s3_groups.insert(gid, move left_s3)
+                            fail .CorruptLog
+                        }
+                        let .Some(right_s3) = sanguine.meta.MemEngine.from_snapshot(
+                            right_snap_bytes.view_of(),
+                            sanguine.s3.StateBugs.none(),
+                            .Some(1u64),
+                        ) else {
+                            node.s3_groups.insert(gid, move left_s3)
+                            fail .CorruptLog
+                        }
                         let src_cfg: sanguine.raft.ClusterConfig = match node.mr.groups.get_view(gid) {
                             .Some(rn) => rn.committed_config.clone(),
                             .None => sanguine.raft.ClusterConfig.single([1u64, 2u64, 3u64]),
@@ -237,8 +255,12 @@ priv fn shard_sim_persist_and_apply(
                     }
                     if !in_range {
                         rejected_stale_count += 1u64
+                        if node.s3_groups.remove(gid) is .Some(s3) {
+                            s3.advance_applied_index(e.index)
+                            node.s3_groups.insert(gid, move s3)
+                        }
                     } else if node.s3_groups.remove(gid) is .Some(s3) {
-                        let _ = s3.apply(move other_cmd)
+                        let _ = s3.apply(move other_cmd, e.index)
                         node.s3_groups.insert(gid, move s3)
                     }
                 },
@@ -259,7 +281,7 @@ priv fn shard_sim_persist_and_apply(
         }
         if should_compact {
             let snap_bytes_opt: Option<Vec<u8>> = match node.s3_groups.get_view(gid) {
-                .Some(s3) => .Some(sanguine.codec.encode_s3_state_snapshot(s3)),
+                .Some(s3) => .Some(s3.export_snapshot()),
                 .None => .None,
             }
             if move snap_bytes_opt is .Some(sbytes) {
@@ -430,7 +452,7 @@ priv fn shard_sim_sync_shard_map_to_non_voters(
                         let (st, rec) = sanguine.store.raft.LocalStore.open_group(n.data_dir, gid)?
                         let _ = n.mr.spawn_group(n.base_config, init_cfg, gid, move rec.snapshot, n.id * 401u64 + gid)
                         n.stores.insert(gid, move st)
-                        n.s3_groups.insert(gid, sanguine.s3.State.new())
+                        n.s3_groups.insert(gid, sanguine.meta.MemEngine.new())
                     }
                 }
                 sanguine.store.raft.save_shard_map(n.data_dir, sm)?
@@ -462,68 +484,62 @@ test "multi-raft: hash_object_key parity and State.split_by_hash_range exact par
         assert sanguine.shard.hash_object_key(b, k) == sanguine.raft.hash_object_key(b, k)
     }
 
-    let s: sanguine.s3.State = sanguine.s3.State.new()
-    assert s.create_bucket("ver-bucket", "sanguine").is_ok()
-    assert s.put_bucket_versioning("ver-bucket", .Enabled).is_ok()
-    assert s.put_bucket_lifecycle("ver-bucket", [
-        sanguine.protocol.LifecycleRule {
-            id: "expire-old",
-            status: .Enabled,
-            filter: sanguine.protocol.LifecycleFilter { prefix: "logs/" },
-            expiration: .Some(sanguine.protocol.LifecycleExpiration { days: .Some(7u64) }),
-        },
-    ]).is_ok()
-    assert s.create_bucket("plain-bucket", "sanguine").is_ok()
+    let left: sanguine.meta.MemEngine = sanguine.meta.MemEngine.new()
+    assert left.apply(.CreateBucket { bucket: "ver-bucket", owner: "sanguine" }).is_ok()
+    assert left.apply(.PutBucketVersioning { bucket: "ver-bucket", status: .Enabled, expected_range: .Unpinned }).is_ok()
+    assert left.apply(.PutBucketLifecycle {
+        bucket: "ver-bucket",
+        rules: [
+            sanguine.protocol.LifecycleRule {
+                id: "expire-old",
+                status: .Enabled,
+                filter: sanguine.protocol.LifecycleFilter { prefix: "logs/" },
+                expiration: .Some(sanguine.protocol.LifecycleExpiration { days: .Some(7u64) }),
+            },
+        ],
+        expected_range: .Unpinned,
+    }).is_ok()
+    assert left.apply(.CreateBucket { bucket: "plain-bucket", owner: "sanguine" }).is_ok()
 
     for i in 0u64..60u64 {
         let k: str = "logs/item-$i/data"
-        let b1: Vec<u8> = std.bytes.of_str("v1-$i")
-        let d1: str = sanguine.checksum.sha256_hex(b1.view_of())
-        let e1: str = sanguine.checksum.etag_from_bytes(b1.view_of())
-        assert s.put_object_ref_full(
+        assert left.apply(put_ref_command(
             "ver-bucket",
             k,
-            d1,
-            b1.len(),
-            e1,
-            "text/plain",
-            1000u64 + i,
-            sanguine.protocol.WritePreconditions {},
-            [sanguine.protocol.ObjectTag { key: "env", value: "sim" }],
-        ).is_ok()
-        let b2: Vec<u8> = std.bytes.of_str("v2-$i")
-        let d2: str = sanguine.checksum.sha256_hex(b2.view_of())
-        let e2: str = sanguine.checksum.etag_from_bytes(b2.view_of())
-        assert s.put_object_ref_full(
+            std.bytes.of_str("v1-$i"),
+            content_type: "text/plain",
+            last_modified_s: 1000u64 + i,
+            tags: [sanguine.protocol.ObjectTag { key: "env", value: "sim" }],
+        )).is_ok()
+        assert left.apply(put_ref_command(
             "ver-bucket",
             k,
-            d2,
-            b2.len(),
-            e2,
-            "text/plain",
-            2000u64 + i,
-            sanguine.protocol.WritePreconditions {},
-            [],
-        ).is_ok()
+            std.bytes.of_str("v2-$i"),
+            content_type: "text/plain",
+            last_modified_s: 2000u64 + i,
+        )).is_ok()
         if i % 5u64 == 0u64 {
-            assert s.delete_object("ver-bucket", k).is_ok()
+            assert left.apply(.DeleteObject { bucket: "ver-bucket", key: k }).is_ok()
         }
-        assert s.put_object("plain-bucket", "p-$i", std.bytes.of_str("plain-$i"), "application/octet-stream").is_ok()
+        assert left.apply(put_ref_command("plain-bucket", "p-$i", std.bytes.of_str("plain-$i"), content_type: "application/octet-stream")).is_ok()
     }
 
     // Add 16 in-flight multipart uploads with uploaded parts.
     for i in 0u64..16u64 {
         let uk: str = "mp/upload-$i"
         let uid: str = "uid-$i"
-        assert s.create_multipart_upload(sanguine.protocol.ObjectRef { bucket: "plain-bucket", key: uk.clone() }, uid, "application/octet-stream", 1500u64).is_ok()
-        let pbody: Vec<u8> = std.bytes.of_str("part1-$i")
-        let pdig: str = sanguine.checksum.sha256_hex(pbody.view_of())
-        let petag: str = sanguine.checksum.etag_from_bytes(pbody.view_of())
-        assert s.upload_part_ref("plain-bucket", uk, uid, 1u32, pdig, pbody.len(), petag, 1501u64).is_ok()
+        assert left.apply(.CreateMultipartUpload {
+            bucket: "plain-bucket",
+            key: uk.clone(),
+            upload_id: uid.clone(),
+            content_type: "application/octet-stream",
+            initiated_s: 1500u64,
+        }).is_ok()
+        assert left.apply(upload_part_ref_command("plain-bucket", uk, uid, 1u32, std.bytes.of_str("part1-$i"), last_modified_s: 1501u64)).is_ok()
     }
 
-    let orig_refs: Set<str> = s.referenced_blob_digests()
-    let orig_seq: u64 = s.next_version_seq
+    let orig_refs: Set<str> = left.referenced_blob_digests()
+    let orig_seq: u64 = left.eng.state.next_version_seq
     let sm1: sanguine.raft.ShardMap = sanguine.raft.ShardMap.single()
     let spec: sanguine.raft.ShardSplitSpec = match sm1.plan_split(0u64) {
         .Ok(sp) => sp,
@@ -533,19 +549,26 @@ test "multi-raft: hash_object_key parity and State.split_by_hash_range exact par
         },
     }
 
-    let (left, right) = s.split_by_hash_range(spec.start_hash, spec.split_hash, spec.end_hash)
+    let .Some(right_snap) = left.split_by_hash_range_bytes(spec.start_hash, spec.split_hash, spec.end_hash) else {
+        assert false
+        return
+    }
+    let .Some(right) = sanguine.meta.MemEngine.from_snapshot(right_snap.view_of()) else {
+        assert false
+        return
+    }
     assert left.check_invariants()
     assert right.check_invariants()
-    assert left.next_version_seq == orig_seq
-    assert right.next_version_seq == orig_seq
+    assert left.eng.state.next_version_seq == orig_seq
+    assert right.eng.state.next_version_seq == orig_seq
 
     // Bucket catalog (versioning & lifecycle) preserved identically on both halves.
-    assert left.get_bucket_versioning("ver-bucket") == .Ok(.Enabled)
-    assert right.get_bucket_versioning("ver-bucket") == .Ok(.Enabled)
-    assert left.get_bucket_lifecycle("ver-bucket").is_ok()
-    assert right.get_bucket_lifecycle("ver-bucket").is_ok()
-    assert left.head_bucket("plain-bucket").is_ok()
-    assert right.head_bucket("plain-bucket").is_ok()
+    assert left.eng.state.get_bucket_versioning("ver-bucket") == .Ok(.Enabled)
+    assert right.eng.state.get_bucket_versioning("ver-bucket") == .Ok(.Enabled)
+    assert left.eng.state.get_bucket_lifecycle("ver-bucket").is_ok()
+    assert right.eng.state.get_bucket_lifecycle("ver-bucket").is_ok()
+    assert left.eng.state.head_bucket("plain-bucket").is_ok()
+    assert right.eng.state.head_bucket("plain-bucket").is_ok()
 
     // Exact disjoint key partition + preserved versions/delete markers.
     let left_cnt: u64 = 0u64
@@ -647,7 +670,7 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
                 policy,
                 3u64,
                 gid,
-                .PutObject { bucket: "bucket1", key: k.clone(), body: v.clone(), content_type: "text/plain" },
+                put_ref_command("bucket1", k, v.view_of(), content_type: "text/plain"),
                 0u64,
                 mut rejected_stale,
             )?
@@ -681,7 +704,7 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
                 policy,
                 3u64,
                 1u64,
-                .UploadPart { bucket: "bucket1", key: mk.clone(), upload_id: uid.clone(), part_number: 1u32, body: move p1 },
+                upload_part_ref_command("bucket1", mk, uid, 1u32, p1.view_of()),
                 0u64,
                 mut rejected_stale,
             )?
@@ -724,7 +747,7 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
                     policy,
                     3u64,
                     ugid,
-                    .PutObject { bucket: "bucket1", key: uk.clone(), body: uv.clone(), content_type: "text/plain" },
+                    put_ref_command("bucket1", uk, uv.view_of(), content_type: "text/plain"),
                     0u64,
                     mut rejected_stale,
                 )?
@@ -763,7 +786,7 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
             policy,
             3u64,
             1u64,
-            .PutObject { bucket: "bucket1", key: moved_key.clone(), body: new_val.clone(), content_type: "text/plain" },
+            put_ref_command("bucket1", moved_key, new_val.view_of(), content_type: "text/plain"),
             0u64,
             mut rejected_stale,
         )?
@@ -781,7 +804,7 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
             policy,
             3u64,
             child1_gid,
-            .PutObject { bucket: "bucket1", key: moved_key.clone(), body: new_val.clone(), content_type: "text/plain" },
+            put_ref_command("bucket1", moved_key, new_val.view_of(), content_type: "text/plain"),
             0u64,
             mut rejected_stale,
         )?
@@ -799,7 +822,7 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
                 policy,
                 3u64,
                 owner_gid,
-                .UploadPart { bucket: "bucket1", key: mk.clone(), upload_id: uid.clone(), part_number: 2u32, body: move p2 },
+                upload_part_ref_command("bucket1", mk, uid, 2u32, p2.view_of()),
                 0u64,
                 mut rejected_stale,
             )?
@@ -870,7 +893,7 @@ test "multi-raft: online range split with unrelated shard writes, stale-epoch re
                     let .Some(sg) = n.s3_groups.get_view(gid) else { assert false; return }
                     if gid == owner {
                         match sg.get_object("bucket1", k) {
-                            .Ok(obj) => assert obj.storage == .Inline(want.to_owned()),
+                            .Ok(obj) => assert obj.storage == .Blob(sanguine.checksum.sha256_hex(want.view_of())),
                             .Err(_) => assert false,
                         }
                     } else {
@@ -927,7 +950,7 @@ test "multi-raft: TimeoutNow leader transfer handles caught-up, lagging, and cra
             }
         }
         assert !g0_key.is_empty()
-        assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, 0u64, .PutObject { bucket: "xfer-bkt", key: g0_key, body: std.bytes.of_str("after-xfer-0"), content_type: "text/plain" }, 0u64, mut rejected_stale)?
+        assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, 0u64, put_ref_command("xfer-bkt", g0_key, std.bytes.of_str("after-xfer-0"), content_type: "text/plain"), 0u64, mut rejected_stale)?
 
         // 2. Lagging-follower transfer on Group 1: pause Node 3 while Node 2 commits 8 entries on Group 1,
         //    resume Node 3 (lagging by 8 entries), then immediately transfer leadership Node 2 -> Node 3.
@@ -940,7 +963,7 @@ test "multi-raft: TimeoutNow leader transfer handles caught-up, lagging, and cra
         for i in 0u64..40u64 {
             let lk: str = "lag-$i"
             if sm.route_key("xfer-bkt", lk) == 1u64 {
-                assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, 1u64, .PutObject { bucket: "xfer-bkt", key: lk.clone(), body: std.bytes.of_str("v-$i"), content_type: "text/plain" }, 0u64, mut rejected_stale)?
+                assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, 1u64, put_ref_command("xfer-bkt", lk, std.bytes.of_str("v-$i"), content_type: "text/plain"), 0u64, mut rejected_stale)?
                 last_lag_key = lk
                 lag_written += 1u64
                 if lag_written >= 8u64 {
@@ -995,7 +1018,7 @@ test "multi-raft: TimeoutNow leader transfer handles caught-up, lagging, and cra
             }
         }
         assert !g2_key.is_empty()
-        assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, 2u64, .PutObject { bucket: "xfer-bkt", key: g2_key, body: std.bytes.of_str("resumed"), content_type: "text/plain" }, 0u64, mut rejected_stale)?
+        assert shard_sim_propose_group(mut nodes, mut net, policy, 3u64, 2u64, put_ref_command("xfer-bkt", g2_key, std.bytes.of_str("resumed"), content_type: "text/plain"), 0u64, mut rejected_stale)?
     }
 }
 
@@ -1033,7 +1056,7 @@ test "multi-raft: shard replica-set rebalancing via Raft §6 Joint Consensus wit
                     policy,
                     4u64,
                     1u64,
-                    .PutObject { bucket: "rebal-bkt", key: k.clone(), body: std.bytes.of_str("rb-val-$i"), content_type: "text/plain" },
+                    put_ref_command("rebal-bkt", k, std.bytes.of_str("rb-val-$i"), content_type: "text/plain"),
                     10u64,
                     mut rejected_stale,
                 )?
@@ -1086,7 +1109,7 @@ test "multi-raft: shard replica-set rebalancing via Raft §6 Joint Consensus wit
             policy,
             4u64,
             1u64,
-            .PutObject { bucket: "rebal-bkt", key: post_key.clone(), body: std.bytes.of_str("written-by-node-4"), content_type: "text/plain" },
+            put_ref_command("rebal-bkt", post_key, std.bytes.of_str("written-by-node-4"), content_type: "text/plain"),
             10u64,
             mut rejected_stale,
         )?
@@ -1095,7 +1118,7 @@ test "multi-raft: shard replica-set rebalancing via Raft §6 Joint Consensus wit
             let .Some(nv) = nodes.get_view(id) else { assert false; return }
             let .Some(sg) = nv.s3_groups.get_view(1u64) else { assert false; return }
             match sg.get_object("rebal-bkt", post_key) {
-                .Ok(obj) => assert obj.storage == .Inline(std.bytes.of_str("written-by-node-4")),
+                .Ok(obj) => assert obj.storage == .Blob(sanguine.checksum.sha256_hex(std.bytes.of_str("written-by-node-4"))),
                 .Err(_) => assert false,
             }
         }
@@ -1368,56 +1391,65 @@ test "multi-raft: multi-seed chaos DST under splits, rebalances, transfers, cras
     }
 }
 
-test "State Snapshot v9 preserves owned_range and enforces zero duplicate ListObjectsV2 keys across split" {
+test "SS3K Snapshot preserves owned_range and enforces exact disjoint ListObjectsV2 keys across split" {
     let sm1: sanguine.raft.ShardMap = sanguine.raft.ShardMap.uniform(3u64)
     let src_gid: u64 = sm1.route_key("sanguine-data", "obj/k2.dat")
     let .Some(src_rng) = sm1.find_range(src_gid) else { assert false; return }
 
-    let s3: sanguine.s3.State = sanguine.s3.State.new()
-    s3.owned_range = .Some((src_rng.start_hash, src_rng.end_hash))
-    assert s3.apply(.CreateBucket { bucket: "sanguine-data", owner: "sanguine" }).is_ok()
-    for i in 0u64..16u64 {
+    let split_hash: u64 = src_rng.start_hash + (src_rng.end_hash - src_rng.start_hash) / 2u64
+    let eng_mem: sanguine.meta.MemEngine = sanguine.meta.MemEngine.new()
+    eng_mem.eng.state.owned_range = .Some((src_rng.start_hash, src_rng.end_hash))
+    assert eng_mem.apply(.CreateBucket { bucket: "sanguine-data", owner: "sanguine" }).is_ok()
+    let expected_all: Vec<str> = []
+    let expected_left: Vec<str> = []
+    let expected_right: Vec<str> = []
+    for i in 0u64..40u64 {
         let key: str = "obj/k$i.dat"
         if sm1.route_key("sanguine-data", key) == src_gid {
-            assert s3.apply(.PutObject {
-                bucket: "sanguine-data",
-                key,
-                body: std.bytes.of_str("payload-$i"),
-                content_type: "application/octet-stream",
-            }).is_ok()
+            assert eng_mem.apply(put_ref_command("sanguine-data", key, std.bytes.of_str("payload-$i"), content_type: "application/octet-stream")).is_ok()
+            expected_all.push(key.clone())
+            if sanguine.shard.hash_object_key("sanguine-data", key) <= split_hash {
+                expected_left.push(key)
+            } else {
+                expected_right.push(key)
+            }
         }
     }
+    expected_all.sort()
+    expected_left.sort()
+    expected_right.sort()
+    assert !expected_left.is_empty() && !expected_right.is_empty()
 
-    let split_hash: u64 = src_rng.start_hash + (src_rng.end_hash - src_rng.start_hash) / 2u64
-    let (left, right) = s3.split_by_hash_range(src_rng.start_hash, split_hash, src_rng.end_hash)
-    assert left.owned_range == .Some((src_rng.start_hash, split_hash))
-    assert right.owned_range == .Some((split_hash + 1u64, src_rng.end_hash))
+    let .Some(right_snap) = eng_mem.split_by_hash_range_bytes(src_rng.start_hash, split_hash, src_rng.end_hash) else { assert false; return }
+    assert eng_mem.eng.state.owned_range == .Some((src_rng.start_hash, split_hash))
 
-    // Snapshot v9 round-trip must preserve owned_range identically on both halves.
-    let left_snap: Vec<u8> = sanguine.codec.encode_s3_state_snapshot(left)
-    let right_snap: Vec<u8> = sanguine.codec.encode_s3_state_snapshot(right)
-    let left_dec: sanguine.s3.State = sanguine.codec.decode_s3_state_snapshot(left_snap.view_of())?
-    let right_dec: sanguine.s3.State = sanguine.codec.decode_s3_state_snapshot(right_snap.view_of())?
-    assert left_dec.owned_range == .Some((src_rng.start_hash, split_hash))
-    assert right_dec.owned_range == .Some((split_hash + 1u64, src_rng.end_hash))
+    // SS3K snapshot round-trip must preserve owned_range and exact disjoint key sets on both halves.
+    let .Ok(left_snap) = eng_mem.try_export_snapshot() else { assert false; return }
+    let .Some(left_dec) = sanguine.meta.MemEngine.from_snapshot(left_snap.view_of()) else { assert false; return }
+    let .Some(right_dec) = sanguine.meta.MemEngine.from_snapshot(right_snap.view_of()) else { assert false; return }
+    assert left_dec.eng.state.owned_range == .Some((src_rng.start_hash, split_hash))
+    assert right_dec.eng.state.owned_range == .Some((split_hash + 1u64, src_rng.end_hash))
+    assert left_dec.check_invariants()
+    assert right_dec.check_invariants()
 
-    // Retaining the left range on a pre-split state removes all migrated keys and updates
-    // owned_range so merging left + right produces strictly sorted, duplicate-free keys.
-    let trimmed_left: sanguine.s3.State = s3.clone()
-    trimmed_left.retain_hash_range(src_rng.start_hash, split_hash)
-    assert trimmed_left.owned_range == .Some((src_rng.start_hash, split_hash))
     let opts: sanguine.protocol.ListObjectsV2Options = sanguine.protocol.ListObjectsV2Options {
         prefix: "obj/",
         max_keys: 100u64,
     }
-    let .Ok(lp) = trimmed_left.list_objects("sanguine-data", opts) else { assert false; return }
+    let .Ok(lp) = left_dec.list_objects("sanguine-data", opts) else { assert false; return }
     let .Ok(rp) = right_dec.list_objects("sanguine-data", opts) else { assert false; return }
+    let got_left: Vec<str> = []
+    for e in lp.contents { got_left.push(e.key.clone()) }
+    let got_right: Vec<str> = []
+    for e in rp.contents { got_right.push(e.key.clone()) }
+    assert got_left == expected_left
+    assert got_right == expected_right
+
     let merged: sanguine.protocol.ListObjectsV2Result =
         sanguine.shard.merge_list_objects("sanguine-data", opts, [lp, rp])
-    assert merged.contents.len() > 0u64
-    for i in 1u64..merged.contents.len() {
-        assert merged.contents[i - 1u64].key < merged.contents[i].key
-    }
+    let got_merged: Vec<str> = []
+    for e in merged.contents { got_merged.push(e.key.clone()) }
+    assert got_merged == expected_all
 }
 
 test "DeleteBucket expected_range prevents non-empty bucket deletion across concurrent SplitShard (#84)" {
@@ -1431,24 +1463,22 @@ test "DeleteBucket expected_range prevents non-empty bucket deletion across conc
     assert guard_gid_ep2 == 3u64
     let .Some(r3_pre) = sm2.find_range(3u64) else { assert false; return }
 
-    let s3_g3: sanguine.s3.State = sanguine.s3.State.new()
-    s3_g3.owned_range = .Some((r3_pre.start_hash, r3_pre.end_hash))
-    assert s3_g3.apply(.CreateBucket { bucket: "sanguine-ephem", owner: "sanguine" }).is_ok()
-    assert s3_g3.apply(.PutObject {
-        bucket: "sanguine-ephem",
-        key: "guard-1.txt",
-        body: std.bytes.of_str("hold-bucket"),
-        content_type: "text/plain",
-    }).is_ok()
+    let s3_g3_left: sanguine.meta.MemEngine = sanguine.meta.MemEngine.new()
+    s3_g3_left.eng.state.owned_range = .Some((r3_pre.start_hash, r3_pre.end_hash))
+    assert s3_g3_left.apply(.CreateBucket { bucket: "sanguine-ephem", owner: "sanguine" }).is_ok()
+    assert s3_g3_left.apply(put_ref_command("sanguine-ephem", "guard-1.txt", std.bytes.of_str("hold-bucket"), content_type: "text/plain")).is_ok()
 
     // Concurrent split of group 3 migrates guard-1.txt to new child group 4, leaving group 3 empty.
     let .Ok(sp3) = sm2.plan_split(3u64, .None) else { assert false; return }
     let .Ok(sm3) = sm2.apply_split(sp3) else { assert false; return }
     assert sm3.epoch() == 3u64
     assert sm3.route_key("sanguine-ephem", "guard-1.txt") == sp3.new_group_id
-    let (s3_g3_left, s3_g4_right) = s3_g3.split_by_hash_range(sp3.start_hash, sp3.split_hash, sp3.end_hash)
-    assert s3_g3_left.is_bucket_empty("sanguine-ephem") == .Ok(true)
-    assert s3_g4_right.is_bucket_empty("sanguine-ephem") == .Ok(false)
+    let .Some(g4_snap) = s3_g3_left.split_by_hash_range_bytes(sp3.start_hash, sp3.split_hash, sp3.end_hash) else { assert false; return }
+    let .Some(s3_g4_right) = sanguine.meta.MemEngine.from_snapshot(g4_snap.view_of()) else { assert false; return }
+    let .Ok(left_ls) = s3_g3_left.list_objects("sanguine-ephem", sanguine.protocol.ListObjectsV2Options {}) else { assert false; return }
+    let .Ok(right_ls) = s3_g4_right.list_objects("sanguine-ephem", sanguine.protocol.ListObjectsV2Options {}) else { assert false; return }
+    assert left_ls.contents.is_empty()
+    assert !right_ls.contents.is_empty()
 
     // Stale epoch-2 DeleteBucket targeting group 3's pre-split range MUST be rejected by range check
     // (returning EpochMismatch in RaftGroupRuntime) even though group 3's left half is now empty.

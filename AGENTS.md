@@ -1,5 +1,8 @@
 This is the Sanguine Blood workspace (`workspace.blood`, pinned to Blood `0.0.26`).
 
+Pre-alpha policy (no backwards compatibility):
+- Sanguine is pre-alpha: do not preserve backwards compatibility, legacy on-disk/wire format versions, compat shims, or deprecated fallback paths. Remove or cleanly rewrite obsolete code instead of maintaining multi-version compatibility (preserve external S3 client protocol compatibility such as AWS SDK, SigV4, and S3 XML).
+
 Libraries (`libs/`, dot-chained package names):
 - `libs/savescum` (`savescum`, `caps: []`, opt-in C FFI): Deterministic simulation/oracle wire SDK.
 - `libs/checksum` (`sanguine.checksum`, `caps: []`): Pure SHA-256, CRC32/CRC32C, CRC64NVME, MD5, and streaming hashes.

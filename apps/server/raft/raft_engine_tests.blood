@@ -3468,3 +3468,492 @@ test "AEZ-1322 regressions: oversize compaction backs off across idle ticks and 
     }
 }
 
+test "AEZ-1326: resolve_ready_reads resolves mixed ready, aborted, and kept pending reads in one pass" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, savescum.Wire.Noop } {
+        let dir: str = "/data-m5-resolve-ready-reads"
+        std.sys.Fs.make_dir_all(dir)?
+        let initial_config: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64])
+        let raft_node: sanguine.raft.Node = sanguine.raft.Node.new_with_config(
+            sanguine.raft.Config { id: sanguine.raft.NodeId(1u64), bugs: sanguine.raft.NodeBugs { skip_read_index_quorum: true } },
+            initial_config,
+            1u64,
+        )
+        let p_el = raft_node.trigger_election(1u64)
+        let (ea, ed, _) = p_el.confirm(mut raft_node, sanguine.raft.DurableWalProof.from_durable_sync(raft_node.persist_point())).into_parts()
+        if move ea is .Some(p) { p.abandon() }
+        if move ed is .Some(ds) { ds.abandon() }
+
+        let permits: Vec<sanguine.raft.ReadPermit> = []
+        for rid in [10u64, 30u64] {
+            if raft_node.request_read(rid) is .Ok(ps) {
+                let (a, d, _) = ps.confirm(mut raft_node, sanguine.raft.DurableWalProof.from_durable_sync(raft_node.persist_point())).into_parts()
+                if move a is .Some(p) { p.abandon() }
+                if move d is .Some(ds) {
+                    for pm in ds.into_work().ready_reads {
+                        permits.push(pm)
+                    }
+                }
+            }
+        }
+        assert permits.len() == 2u64
+
+        let (store, _rec) = sanguine.store.raft.LocalStore.open(dir)?
+        let metrics_res: Result<Metrics, metrics.Error> = try { .Ok(Metrics.new(1u64)?) } catch { err => .Err(err) }
+        let metrics: Metrics = match move metrics_res {
+            .Ok(m) => move m,
+            .Err(err) => { store.close_quiet(); fail err },
+        }
+        let kv_dir: str = std.path.join(store.raft_dir, "meta_kv")
+        let meta_kv_res: Result<sanguine.store.meta.DiskMetaStore, sanguine.meta.Error> =
+            try { .Ok(sanguine.store.meta.DiskMetaStore.open(kv_dir)?) } catch { err => .Err(err) }
+        let meta_kv_raw: sanguine.store.meta.DiskMetaStore = match move meta_kv_res {
+            .Ok(ds) => move ds,
+            .Err(err) => { metrics.release(); store.close_quiet(); fail err },
+        }
+        let meta_kv: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> =
+            std.sync.Shared.new_mutex<sanguine.store.meta.DiskMetaStore>(move meta_kv_raw)
+        let meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
+        let lease_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                sanguine.raft.ShardMap.single(),
+                2u64,
+                .None,
+                Vec.new_linear<PeerOutbound>(),
+                .None,
+            ))
+        let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(4u64)
+        let meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> = std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
+            raft_id: 1u64,
+            config: sanguine.config.NodeConfig { node_id: "n1", port: 9001u16, peers: [], data_dir: dir.clone() },
+            blobs_dir: store.blobs_dir.clone(),
+            peers: [],
+            storage_mode: .Replicated,
+            credentials: sanguine.protocol.SigV4Credentials { access_key: "a", secret_key: "s" },
+            auth_enabled: false,
+            vhost_domains: [],
+        })
+        let status: std.sync.Shared<std.sync.Mutex<RaftStatus>> = std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+            raft_id: 1u64,
+            role: .Leader,
+            term: 1u64,
+            leader_id: .Some(1u64),
+            commit_index: 1u64,
+            applied_index: 1u64,
+            log_len: 1u64,
+            snapshot_index: 0u64,
+            snapshots_taken: 0u64,
+            snapshots_installed: 0u64,
+            is_joint: false,
+        })
+        let voters_box: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        let pins: sanguine.server.pins.PinStripes = sanguine.server.pins.PinStripes.new()
+        let pr_node: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+
+        let rt: RaftGroupRuntime = RaftGroupRuntime {
+            group_id: 0u64,
+            phase: .Some(.Serving(ServingGroup {
+                owned_range: .None,
+                raft: move raft_node,
+                lease: sanguine.raft.LeaderLease.new(),
+                store: move store,
+                meta_kv: move meta_kv,
+                backlog: .Clean,
+                pack_durable_applied_index: 0u64,
+                incarnation: 0u64,
+            })),
+            meta_engine: meta_engine.share(),
+            lease_read_until_ns: move lease_ns,
+            shard_epoch: move shard_epoch,
+            dynamic_shards: move dyn_shards,
+            shutdown: move shutdown,
+            propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
+            initial_config,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            meta: move meta,
+            dynamic_out: dyn_ch.sink(),
+            status: move status,
+            active_voters_box: move voters_box,
+            pins: move pins,
+            metrics: move metrics,
+            snapshot_threshold: 100u64,
+            snapshots_taken: 0u64,
+            snapshots_installed: 0u64,
+            prev_joint_committed: 0u64,
+            pending_writes: Vec.new_linear<PendingWrite>(),
+            pending_configs: Vec.new_linear<PendingConfigChange>(),
+            pending_reads: Vec.new_linear<PendingRead>(),
+            rng_state: 1u64,
+            last_published_status: .None,
+            last_published_voters: [],
+            pending_reads_node_count: .Some(pr_node.share()),
+            inv_prev_term: 1u64,
+            inv_prev_commit_index: 1u64,
+            inv_prev_applied_index: 1u64,
+            inv_prev_meta_applied_index: 0u64,
+        }
+
+        let ch1: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
+        let ch2: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
+        let ch3: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
+        let ch4: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
+        let .Some(slots) = PendingCounterSlot.try_reserve_batch(rt.pending_reads_node_count, 4u64, 16u64) else {
+            assert false
+            rt.release()
+            std.sync.Channel.close_drain<S3ReadOutcome>(move ch1, { move o => S3ReadOutcome.release(move o) })
+            std.sync.Channel.close_drain<S3ReadOutcome>(move ch2, { move o => S3ReadOutcome.release(move o) })
+            std.sync.Channel.close_drain<S3ReadOutcome>(move ch3, { move o => S3ReadOutcome.release(move o) })
+            std.sync.Channel.close_drain<S3ReadOutcome>(move ch4, { move o => S3ReadOutcome.release(move o) })
+            std.sync.Shared.release_atomic<u64>(move pr_node)
+            std.sync.Shared.release_mutex<sanguine.meta.Engine>(move meta_engine)
+            std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
+            return
+        }
+        let s4: PendingCounterSlot = try { slots.pop_linear()? } catch { NotFound { .. } => PendingCounterSlot.untracked() }
+        let s3: PendingCounterSlot = try { slots.pop_linear()? } catch { NotFound { .. } => PendingCounterSlot.untracked() }
+        let s2: PendingCounterSlot = try { slots.pop_linear()? } catch { NotFound { .. } => PendingCounterSlot.untracked() }
+        let s1: PendingCounterSlot = try { slots.pop_linear()? } catch { NotFound { .. } => PendingCounterSlot.untracked() }
+        slots.drain_with { move sl => sl.release() }
+        rt.pending_reads.push_linear(PendingRead { read_id: 10u64, op: .ListBuckets, reply: ch1.sink(), slot: move s1 })
+        rt.pending_reads.push_linear(PendingRead { read_id: 20u64, op: .ListBuckets, reply: ch2.sink(), slot: move s2 })
+        rt.pending_reads.push_linear(PendingRead { read_id: 30u64, op: .GetShardAppliedIndex, reply: ch3.sink(), slot: move s3 })
+        rt.pending_reads.push_linear(PendingRead { read_id: 40u64, op: .ListBuckets, reply: ch4.sink(), slot: move s4 })
+        assert std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pr_node, { a => a.load(std.sync.Ordering.Acquire) }) == 4u64
+
+        // Resolve 10 and 30 as ready, abort 20 (and include 10 in aborted to prove ready precedence),
+        // leaving 40 still pending.
+        assert rt.resolve_ready_reads(permits, [10u64, 20u64]).is_ok()
+        assert rt.pending_reads.len() == 1u64
+        assert std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pr_node, { a => a.load(std.sync.Ordering.Acquire) }) == 1u64
+
+        match ch1.try_recv() {
+            .Ok(item) => {
+                let ok: bool = item is .Buckets(_)
+                S3ReadOutcome.release(move item)
+                assert ok
+            },
+            .Err(_) => assert false,
+        }
+        match ch2.try_recv() {
+            .Ok(item) => {
+                let ok: bool = item is .NotLeader { .. }
+                S3ReadOutcome.release(move item)
+                assert ok
+            },
+            .Err(_) => assert false,
+        }
+        match ch3.try_recv() {
+            .Ok(item) => {
+                let ok: bool = item is .ShardAppliedIndex(_)
+                S3ReadOutcome.release(move item)
+                assert ok
+            },
+            .Err(_) => assert false,
+        }
+        match ch4.try_recv() {
+            .Ok(item) => {
+                S3ReadOutcome.release(move item)
+                assert false
+            },
+            .Err(_) => (),
+        }
+
+        rt.release()
+        assert std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pr_node, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64
+        std.sync.Channel.close_drain<S3ReadOutcome>(move ch1, { move o => S3ReadOutcome.release(move o) })
+        std.sync.Channel.close_drain<S3ReadOutcome>(move ch2, { move o => S3ReadOutcome.release(move o) })
+        std.sync.Channel.close_drain<S3ReadOutcome>(move ch3, { move o => S3ReadOutcome.release(move o) })
+        std.sync.Channel.close_drain<S3ReadOutcome>(move ch4, { move o => S3ReadOutcome.release(move o) })
+        std.sync.Shared.release_atomic<u64>(move pr_node)
+        std.sync.Shared.release_mutex<sanguine.meta.Engine>(move meta_engine)
+        std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
+    }
+    }
+}
+
+priv layer FailMetaReadAtFs(
+    fail_enabled: std.sync.Shared<std.sync.Atomic<bool>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+            fail_enabled,
+            { a => a.load(std.sync.Ordering.Acquire) },
+        )
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: "injected-meta-read-at-eio" }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(
+            fail_enabled,
+            { a => a.load(std.sync.Ordering.Acquire) },
+        )
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "AEZ-1326: resolve_ready_reads fails closed on primary DiskMetaStore EIO, suppresses later reads, and drains counters" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, savescum.Wire.Noop } {
+        let dir: str = "/data-m5-resolve-ready-eio"
+        std.sys.Fs.make_dir_all(dir)?
+        let initial_config: sanguine.raft.Membership = sanguine.raft.Membership.single([1u64])
+        let raft_node: sanguine.raft.Node = sanguine.raft.Node.new_with_config(
+            sanguine.raft.Config { id: sanguine.raft.NodeId(1u64), bugs: sanguine.raft.NodeBugs { skip_read_index_quorum: true } },
+            initial_config,
+            1u64,
+        )
+        let p_el = raft_node.trigger_election(1u64)
+        let (ea, ed, _) = p_el.confirm(mut raft_node, sanguine.raft.DurableWalProof.from_durable_sync(raft_node.persist_point())).into_parts()
+        if move ea is .Some(p) { p.abandon() }
+        if move ed is .Some(ds) { ds.abandon() }
+
+        let permits: Vec<sanguine.raft.ReadPermit> = []
+        for rid in [10u64, 20u64] {
+            if raft_node.request_read(rid) is .Ok(ps) {
+                let (a, d, _) = ps.confirm(mut raft_node, sanguine.raft.DurableWalProof.from_durable_sync(raft_node.persist_point())).into_parts()
+                if move a is .Some(p) { p.abandon() }
+                if move d is .Some(ds) {
+                    for pm in ds.into_work().ready_reads {
+                        permits.push(pm)
+                    }
+                }
+            }
+        }
+        assert permits.len() == 2u64
+
+        let (store, _rec) = sanguine.store.raft.LocalStore.open(dir)?
+        let metrics_res: Result<Metrics, metrics.Error> = try { .Ok(Metrics.new(1u64)?) } catch { err => .Err(err) }
+        let metrics: Metrics = match move metrics_res {
+            .Ok(m) => move m,
+            .Err(err) => { store.close_quiet(); fail err },
+        }
+        let kv_dir: str = std.path.join(store.raft_dir, "meta_kv")
+        let meta_kv_res: Result<sanguine.store.meta.DiskMetaStore, sanguine.meta.Error> =
+            try { .Ok(sanguine.store.meta.DiskMetaStore.open(kv_dir)?) } catch { err => .Err(err) }
+        let meta_kv_raw: sanguine.store.meta.DiskMetaStore = match move meta_kv_res {
+            .Ok(ds) => move ds,
+            .Err(err) => { metrics.release(); store.close_quiet(); fail err },
+        }
+        let eng: sanguine.meta.Engine = sanguine.meta.Engine.new()
+        let meta_kv_seed: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> =
+            std.sync.Shared.new_mutex<sanguine.store.meta.DiskMetaStore>(move meta_kv_raw)
+        let prep_res: Result<(), sanguine.meta.Error> = provide { sanguine.store.meta.MetaKv(meta_kv_seed) } {
+            try {
+                assert eng.apply(.CreateBucket { bucket: "eio-bucket", owner: "o" }, 1u64)?.is_ok()
+                assert eng.apply(.PutObjectRef {
+                    bucket: "eio-bucket",
+                    key: "k1",
+                    content_type: "text/plain",
+                    digest: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    size: 4u64,
+                    etag: "\"e\"",
+                    last_modified_s: 1u64,
+                }, 2u64)?.is_ok()
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+        }
+        if prep_res is .Err(err) {
+            std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move meta_kv_seed, { move ds => ds.close_quiet() })
+            metrics.release()
+            store.close_quiet()
+            fail err
+        }
+        // Flush the object row to a cold L0 SST so the primary DiskMetaStore scan must issue
+        // `std.sys.Fs.read_at` and hit `FailMetaReadAtFs`.
+        let flush_res: Result<(), sanguine.meta.Error> = std.sync.Shared.with_mutex<sanguine.store.meta.DiskMetaStore, Result<(), sanguine.meta.Error>>(
+            meta_kv_seed,
+            { mut ds =>
+                try {
+                    ds.flush()?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+            },
+        )
+        if flush_res is .Err(err) {
+            std.sync.Shared.release_mutex_with<sanguine.store.meta.DiskMetaStore>(move meta_kv_seed, { move ds => ds.close_quiet() })
+            metrics.release()
+            store.close_quiet()
+            fail err
+        }
+        let meta_kv: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> = move meta_kv_seed
+        let meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(move eng)
+        let lease_ns: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+        let shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(1u64)
+        let shutdown: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+        let dyn_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                sanguine.raft.ShardMap.single(),
+                2u64,
+                .None,
+                Vec.new_linear<PeerOutbound>(),
+                .None,
+            ))
+        let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(4u64)
+        let meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> = std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
+            raft_id: 1u64,
+            config: sanguine.config.NodeConfig { node_id: "n1", port: 9001u16, peers: [], data_dir: dir.clone() },
+            blobs_dir: store.blobs_dir.clone(),
+            peers: [],
+            storage_mode: .Replicated,
+            credentials: sanguine.protocol.SigV4Credentials { access_key: "a", secret_key: "s" },
+            auth_enabled: false,
+            vhost_domains: [],
+        })
+        let status: std.sync.Shared<std.sync.Mutex<RaftStatus>> = std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+            raft_id: 1u64,
+            role: .Leader,
+            term: 1u64,
+            leader_id: .Some(1u64),
+            commit_index: 1u64,
+            applied_index: 1u64,
+            log_len: 1u64,
+            snapshot_index: 0u64,
+            snapshots_taken: 0u64,
+            snapshots_installed: 0u64,
+            is_joint: false,
+        })
+        let voters_box: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        let pins: sanguine.server.pins.PinStripes = sanguine.server.pins.PinStripes.new()
+        let pr_node: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+
+        let rt: RaftGroupRuntime = RaftGroupRuntime {
+            group_id: 0u64,
+            phase: .Some(.Serving(ServingGroup {
+                owned_range: .None,
+                raft: move raft_node,
+                lease: sanguine.raft.LeaderLease.new(),
+                store: move store,
+                meta_kv: move meta_kv,
+                backlog: .Clean,
+                pack_durable_applied_index: 0u64,
+                incarnation: 0u64,
+            })),
+            meta_engine: meta_engine.share(),
+            lease_read_until_ns: move lease_ns,
+            shard_epoch: move shard_epoch,
+            dynamic_shards: move dyn_shards,
+            shutdown: move shutdown,
+            propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
+            initial_config,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            meta: move meta,
+            dynamic_out: dyn_ch.sink(),
+            status: move status,
+            active_voters_box: move voters_box,
+            pins: move pins,
+            metrics: move metrics,
+            snapshot_threshold: 100u64,
+            snapshots_taken: 0u64,
+            snapshots_installed: 0u64,
+            prev_joint_committed: 0u64,
+            pending_writes: Vec.new_linear<PendingWrite>(),
+            pending_configs: Vec.new_linear<PendingConfigChange>(),
+            pending_reads: Vec.new_linear<PendingRead>(),
+            rng_state: 1u64,
+            last_published_status: .None,
+            last_published_voters: [],
+            pending_reads_node_count: .Some(pr_node.share()),
+            inv_prev_term: 1u64,
+            inv_prev_commit_index: 1u64,
+            inv_prev_applied_index: 1u64,
+            inv_prev_meta_applied_index: 0u64,
+        }
+
+        // Queue:
+        //  10: ListObjectsV2 (uncached -> hits primary DiskMetaStore -> fails closed)
+        //  20: ListBuckets (cache-only -> MUST be suppressed with .Unavailable after read 10 fails)
+        //  30: ListBuckets (unresolved -> MUST be drained with .Unavailable by fail_closed_meta_kv)
+        let ch1: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
+        let ch2: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
+        let ch3: std.sync.Channel<S3ReadOutcome> = std.sync.Channel.new<S3ReadOutcome>(1u64)
+        let .Some(slots) = PendingCounterSlot.try_reserve_batch(rt.pending_reads_node_count, 3u64, 16u64) else {
+            assert false
+            rt.release()
+            std.sync.Channel.close_drain<S3ReadOutcome>(move ch1, { move o => S3ReadOutcome.release(move o) })
+            std.sync.Channel.close_drain<S3ReadOutcome>(move ch2, { move o => S3ReadOutcome.release(move o) })
+            std.sync.Channel.close_drain<S3ReadOutcome>(move ch3, { move o => S3ReadOutcome.release(move o) })
+            std.sync.Shared.release_atomic<u64>(move pr_node)
+            std.sync.Shared.release_mutex<sanguine.meta.Engine>(move meta_engine)
+            std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
+            return
+        }
+        let s3: PendingCounterSlot = try { slots.pop_linear()? } catch { NotFound { .. } => PendingCounterSlot.untracked() }
+        let s2: PendingCounterSlot = try { slots.pop_linear()? } catch { NotFound { .. } => PendingCounterSlot.untracked() }
+        let s1: PendingCounterSlot = try { slots.pop_linear()? } catch { NotFound { .. } => PendingCounterSlot.untracked() }
+        slots.drain_with { move sl => sl.release() }
+        rt.pending_reads.push_linear(PendingRead {
+            read_id: 10u64,
+            op: .ListObjectsV2 {
+                bucket: "eio-bucket",
+                options: sanguine.protocol.ListObjectsV2Options {},
+                expected_range: .Unpinned,
+            },
+            reply: ch1.sink(),
+            slot: move s1,
+        })
+        rt.pending_reads.push_linear(PendingRead { read_id: 20u64, op: .ListBuckets, reply: ch2.sink(), slot: move s2 })
+        rt.pending_reads.push_linear(PendingRead { read_id: 30u64, op: .ListBuckets, reply: ch3.sink(), slot: move s3 })
+        assert std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pr_node, { a => a.load(std.sync.Ordering.Acquire) }) == 3u64
+
+        // Primary read EIO must fail closed (entering recovery / reopen), suppress read 20, and drain read 30.
+        let fail_read_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        let resolve_res: Result<(), GroupStepFault> = provide { FailMetaReadAtFs(fail_read_flag) } {
+            rt.resolve_ready_reads(permits, [])
+        }
+        std.sync.Shared.release_atomic<bool>(move fail_read_flag)
+        assert resolve_res.is_err()
+        let healthy_after_eio: bool = if rt.take_serving() is .Some(sg) {
+            let poisoned: bool = std.sync.Shared.with_mutex<sanguine.store.meta.DiskMetaStore, bool>(sg.meta_kv, { d =>
+                d.is_poisoned()
+            })
+            let ok: bool = sg.incarnation > 0u64 && !poisoned
+            rt.put_phase(.Some(.Serving(move sg)))
+            ok
+        } else {
+            rt.is_recovering()
+        }
+        assert healthy_after_eio
+        assert rt.pending_reads.is_empty()
+        assert std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pr_node, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64
+
+        match ch1.try_recv() {
+            .Ok(item) => { let ok: bool = item is .Unavailable; S3ReadOutcome.release(move item); assert ok },
+            .Err(_) => assert false,
+        }
+        match ch2.try_recv() {
+            .Ok(item) => { let ok: bool = item is .Unavailable; S3ReadOutcome.release(move item); assert ok },
+            .Err(_) => assert false,
+        }
+        match ch3.try_recv() {
+            .Ok(item) => { let ok: bool = item is .Unavailable; S3ReadOutcome.release(move item); assert ok },
+            .Err(_) => assert false,
+        }
+
+        rt.release()
+        assert std.sync.Shared.with<std.sync.Atomic<u64>, u64>(pr_node, { a => a.load(std.sync.Ordering.Acquire) }) == 0u64
+        std.sync.Channel.close_drain<S3ReadOutcome>(move ch1, { move o => S3ReadOutcome.release(move o) })
+        std.sync.Channel.close_drain<S3ReadOutcome>(move ch2, { move o => S3ReadOutcome.release(move o) })
+        std.sync.Channel.close_drain<S3ReadOutcome>(move ch3, { move o => S3ReadOutcome.release(move o) })
+        std.sync.Shared.release_atomic<u64>(move pr_node)
+        std.sync.Shared.release_mutex<sanguine.meta.Engine>(move meta_engine)
+        std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
+    }
+    }
+}
+

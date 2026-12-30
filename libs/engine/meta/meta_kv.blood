@@ -58,6 +58,10 @@ pub service Kv {
     // The same scan over object records, projected to what listings report (`project_list_row`) while
     // the values are still borrowed from the store. Fails `Corrupt` on a malformed record.
     fn scan_list_rows(start_key: [u8], end_key: [u8], limit: u64, all_versions: bool) -> Vec<ListRow> fails { Error }
+    // Streams KV pairs into an `SS3K` snapshot, aborting BEFORE appending or hashing any entry
+    // that would push the snapshot buffer past `max_bytes` (no multi-entry batch materialization;
+    // on `DiskMetaStore`, `kv.KvDb.scan_each_while` still materializes at most one live record).
+    fn export_snapshot_bounded(max_bytes: u64) -> BoundedSnapshotExport fails { Error }
     fn clear_all() fails { Error }
 }
 
@@ -67,6 +71,7 @@ pub service KvRead {
     fn get(key: [u8]) -> Option<Vec<u8>> fails { Error }
     fn scan_range(start_key: [u8], end_key: [u8], limit: u64) -> Vec<Entry> fails { Error }
     fn scan_list_rows(start_key: [u8], end_key: [u8], limit: u64, all_versions: bool) -> Vec<ListRow> fails { Error }
+    fn export_snapshot_bounded(max_bytes: u64) -> BoundedSnapshotExport fails { Error }
 }
 
 pub layer KvAsRead: KvRead needs { Kv } {
@@ -78,6 +83,9 @@ pub layer KvAsRead: KvRead needs { Kv } {
     }
     fn scan_list_rows(start_key: [u8], end_key: [u8], limit: u64, all_versions: bool) -> Vec<ListRow> fails { Error } {
         Kv.scan_list_rows(start_key, end_key, limit, all_versions)?
+    }
+    fn export_snapshot_bounded(max_bytes: u64) -> BoundedSnapshotExport fails { Error } {
+        Kv.export_snapshot_bounded(max_bytes)?
     }
 }
 
@@ -261,6 +269,26 @@ pub fn MemStore.reset_counters(mut st: MemStore) {
     st.scan_keys_read = 0u64
 }
 
+pub fn MemStore.export_snapshot_bounded(mut st: MemStore, max_bytes: u64) -> BoundedSnapshotExport {
+    if max_bytes < KV_SNAPSHOT_MIN_BYTES {
+        return .TooLarge { bytes: KV_SNAPSHOT_MIN_BYTES, limit: max_bytes }
+    }
+    st.scan_calls += 1u64
+    let w: KvSnapshotWriter = KvSnapshotWriter.new_with_capacity(std.num.min<u64>(4096u64, max_bytes))
+    for ent in st.entries {
+        st.scan_keys_read += 1u64
+        if !w.try_push_entry(ent.key.view_of(), ent.value.view_of(), max_bytes) {
+            let needed: u64 = w.out.len()
+                .saturating_add(9u64)
+                .saturating_add(ent.key.len())
+                .saturating_add(ent.value.len())
+                .saturating_add(KV_SNAPSHOT_EOF_BYTES)
+            return .TooLarge { bytes: needed, limit: max_bytes }
+        }
+    }
+    .Exported(w.finish())
+}
+
 pub layer MemKvRead(store: std.sync.Shared<std.sync.Mutex<MemStore>>): KvRead {
     fn get(key: [u8]) -> Option<Vec<u8>> {
         std.sync.Shared.with_mutex<MemStore, Option<Vec<u8>>>(store, { mut st =>
@@ -281,6 +309,11 @@ pub layer MemKvRead(store: std.sync.Shared<std.sync.Mutex<MemStore>>): KvRead {
             .Ok(rows) => move rows,
             .Err(e) => fail e,
         }
+    }
+    fn export_snapshot_bounded(max_bytes: u64) -> BoundedSnapshotExport {
+        std.sync.Shared.with_mutex<MemStore, BoundedSnapshotExport>(store, { mut st =>
+            st.export_snapshot_bounded(max_bytes)
+        })
     }
 }
 
@@ -319,6 +352,11 @@ pub layer MemKv(store: std.sync.Shared<std.sync.Mutex<MemStore>>): Kv {
             .Ok(rows) => move rows,
             .Err(e) => fail e,
         }
+    }
+    fn export_snapshot_bounded(max_bytes: u64) -> BoundedSnapshotExport {
+        std.sync.Shared.with_mutex<MemStore, BoundedSnapshotExport>(store, { mut st =>
+            st.export_snapshot_bounded(max_bytes)
+        })
     }
     fn clear_all() {
         std.sync.Shared.with_mutex<MemStore, ()>(store, { mut st =>
@@ -361,6 +399,10 @@ pub fn kv_key_meta_applied_index() -> Vec<u8> {
 
 pub fn kv_key_meta_dirty() -> Vec<u8> {
     kv_key_str("m/dirty")
+}
+
+pub fn kv_key_meta_split_applied(applied_index: u64) -> Vec<u8> {
+    kv_key_str("m/sp/$applied_index")
 }
 
 pub fn kv_key_bucket(bucket: str) -> Vec<u8> {
@@ -856,6 +898,10 @@ pub fn write_empty_metadata_init(rebuild_id: u64) -> CompleteMetadataWrite needs
 
 pub fn is_dirty() -> bool needs { KvRead } fails { Error } {
     KvRead.get(kv_key_meta_dirty().view_of())?.is_some()
+}
+
+pub fn is_split_applied_at(applied_index: u64) -> bool needs { KvRead } fails { Error } {
+    KvRead.get(kv_key_meta_split_applied(applied_index).view_of())?.is_some()
 }
 
 pub fn kv_key_suffix_str(raw_key: [u8], prefix_len: u64) -> str fails { Error } {
@@ -1410,119 +1456,28 @@ priv fn kv_fnv_update(mut h: u64, data: [u8]) {
     }
 }
 
-pub linear struct ExportCursor {
-    priv next_key: Vec<u8>,
-    priv started: bool = false,
-    priv records_emitted: u64 = 0,
-    priv running_hash: u64 = std.hash.FNV_BASIS,
-}
-
-pub fn ExportCursor.new() -> ExportCursor {
-    ExportCursor { next_key: [] }
-}
-
-pub linear enum ExportStep {
-    More { bytes: Vec<u8>, cursor: ExportCursor },
-    Last(Vec<u8>),
-}
-
-// Public unpacker so callers outside `sanguine.meta` can step `ExportCursor`
-// without matching the sealed `More` / `Last` constructors.
-pub fn ExportStep.into_parts(move step: ExportStep) -> (Vec<u8>, Option<ExportCursor>) {
-    match move step {
-        .More { bytes, cursor } => (move bytes, .Some(move cursor)),
-        .Last(bytes) => (move bytes, .None),
-    }
-}
-
-// Exports up to `max_chunk_bytes` of an ordered `SS3K` snapshot stream in bounded RAM.
-// Returns `.More { bytes, cursor }` while more entries remain, or `.Last(bytes)` at EOF
-// (consuming the cursor so export cannot continue past EOF).
-pub fn export_snapshot_step(
-    move cur: ExportCursor,
-    max_chunk_bytes: u64,
-) -> ExportStep needs { KvRead } fails { Error } {
-    let ExportCursor { next_key, started, records_emitted, running_hash } = move cur
-    let cap: u64 = if max_chunk_bytes < 128 { 128 } else { max_chunk_bytes }
-    let out = std.bytes.Bytes.with_capacity(cap)
-
-    if !started {
-        out.push_u32_le(MAGIC_KV_SNAPSHOT)
-        out.push_u32_le(KV_SNAPSHOT_VERSION)
-        out.push_u32_le(0u32)
-        kv_fnv_update(mut running_hash, out.view_of())
-    }
-
-    let hit_eof: bool = false
-    while out.len() < cap {
-        let batch: Vec<Entry> = KvRead.scan_range(next_key.view_of(), [], 64u64)?
-        if batch.is_empty() {
-            hit_eof = true
-            break
-        }
-        let batch_len: u64 = batch.len()
-        let consumed_all: bool = for i in 0u64..batch_len {
-            let klen: u64 = batch[i].key.len()
-            let vlen: u64 = batch[i].value.len()
-            let rec_size: u64 = 1u64 + 4u64 + 4u64 + klen + vlen
-            // Always make forward progress on at least one record even if larger than `cap`.
-            if out.len() > 12u64 && out.len() + rec_size > cap {
-                break false
-            }
-            let start_pos: u64 = out.len()
-            out.push_byte(KV_REC_ENTRY)
-            out.push_u32_le(klen.to_u32())
-            out.push_u32_le(vlen.to_u32())
-            out.push_bytes(batch[i].key.view_of())
-            out.push_bytes(batch[i].value.view_of())
-            let full_view: [u8] = out.view_of()
-            kv_fnv_update(mut running_hash, full_view[start_pos..full_view.len()])
-            records_emitted += 1u64
-            next_key = next_key_after(batch[i].key.view_of())
-        } else {
-            true
-        }
-        if !consumed_all {
-            break
-        }
-        if batch_len < 64u64 {
-            hit_eof = true
-            break
-        }
-    }
-
-    if hit_eof {
-        out.push_byte(KV_REC_EOF)
-        out.push_u64_le(records_emitted)
-        out.push_u64_le(running_hash)
-        .Last(std.bytes.Bytes.into_vec(move out))
-    } else {
-        .More {
-            bytes: std.bytes.Bytes.into_vec(move out),
-            cursor: ExportCursor {
-                next_key: move next_key,
-                started: true,
-                records_emitted,
-                running_hash,
-            },
-        }
-    }
-}
-
 pub struct KvSnapshotWriter {
     pub out: std.bytes.Bytes,
     pub records_emitted: u64 = 0u64,
     pub running_hash: u64 = std.hash.FNV_BASIS,
 }
 
-pub fn KvSnapshotWriter.new() -> KvSnapshotWriter {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+pub const KV_SNAPSHOT_EOF_BYTES: u64 = 17u64
+pub const KV_SNAPSHOT_MIN_BYTES: u64 = 29u64
+
+pub fn KvSnapshotWriter.new_with_capacity(cap: u64) -> KvSnapshotWriter {
+    let init_cap: u64 = std.num.max<u64>(cap, 12u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(init_cap)
     out.push_u32_le(MAGIC_KV_SNAPSHOT)
     out.push_u32_le(KV_SNAPSHOT_VERSION)
     out.push_u32_le(0u32)
     let h: u64 = std.hash.FNV_BASIS
     kv_fnv_update(mut h, out.view_of())
     KvSnapshotWriter { out: move out, records_emitted: 0u64, running_hash: h }
+}
+
+pub fn KvSnapshotWriter.new() -> KvSnapshotWriter {
+    KvSnapshotWriter.new_with_capacity(4096u64)
 }
 
 pub fn KvSnapshotWriter.push_entry(mut w: KvSnapshotWriter, key: [u8], value: [u8]) {
@@ -1537,6 +1492,21 @@ pub fn KvSnapshotWriter.push_entry(mut w: KvSnapshotWriter, key: [u8], value: [u
     w.records_emitted += 1u64
 }
 
+pub fn KvSnapshotWriter.try_push_entry(
+    mut w: KvSnapshotWriter,
+    key: [u8],
+    value: [u8],
+    max_bytes: u64,
+) -> bool {
+    let entry_bytes: u64 = 9u64.saturating_add(key.len()).saturating_add(value.len())
+    let projected: u64 = w.out.len().saturating_add(entry_bytes).saturating_add(KV_SNAPSHOT_EOF_BYTES)
+    if projected > max_bytes {
+        return false
+    }
+    w.push_entry(key, value)
+    true
+}
+
 pub fn KvSnapshotWriter.finish(move w: KvSnapshotWriter) -> Vec<u8> {
     let KvSnapshotWriter { out, records_emitted, running_hash } = move w
     out.push_byte(KV_REC_EOF)
@@ -1545,22 +1515,14 @@ pub fn KvSnapshotWriter.finish(move w: KvSnapshotWriter) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn export_full_snapshot() -> Vec<u8> needs { KvRead } fails { Error } {
-    let cur: ExportCursor = ExportCursor.new()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    loop {
-        match export_snapshot_step(move cur, 65536u64)? {
-            .More { bytes, cursor } => {
-                out.push_bytes(bytes.view_of())
-                cur = move cursor
-            },
-            .Last(bytes) => {
-                out.push_bytes(bytes.view_of())
-                break
-            },
-        }
-    }
-    std.bytes.Bytes.into_vec(move out)
+@derive(Eq, Show)
+pub enum BoundedSnapshotExport {
+    Exported(Vec<u8>),
+    TooLarge { bytes: u64, limit: u64 },
+}
+
+pub fn export_full_snapshot_bounded(max_bytes: u64) -> BoundedSnapshotExport needs { KvRead } fails { Error } {
+    KvRead.export_snapshot_bounded(max_bytes)?
 }
 
 pub linear struct ValidatedSnapshotInstall {

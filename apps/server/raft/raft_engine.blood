@@ -487,7 +487,7 @@ pub fn RaftGroupRuntime.publish_gc_fence(rt: RaftGroupRuntime) {
     rt.pins.publish_fence(rt.group_id, fence)
 }
 
-pub fn RaftGroupRuntime.sync_fast_read_until(mut rt: RaftGroupRuntime) needs { std.sys.Fs } {
+pub fn RaftGroupRuntime.sync_lease_read_until(mut rt: RaftGroupRuntime) needs { std.sys.Fs } {
     let p_opt: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .None)
     let sg_opt: Option<ServingGroup> = match move p_opt {
         .Some(ph) => match move ph {
@@ -727,6 +727,7 @@ pub fn RaftGroupRuntime.reopen(
         },
     }
     prev_store.close_quiet()
+    recovered_raft.group_id = rt.group_id
     recovered_raft.joint_configs_committed = prev_jcc
     rt.prev_joint_committed = prev_jcc
     let next_inline_bytes: u64 = sum_log_wal_inline_bytes(recovered_raft.log)
@@ -945,14 +946,20 @@ priv fn RaftGroupRuntime.persist_pending_step(
             return .Err(rt.fail_closed_meta_kv("reopen", .FastPath))
         }
         let proof: sanguine.raft.DurableWalProof = sanguine.raft.DurableWalProof.from_durable_sync(point)
-        let (again_opt, ready_opt): (Option<sanguine.raft.PendingStep>, Option<sanguine.raft.DurableStep>) =
-            cur.confirm(mut sg.raft, proof).into_parts()
+        let (again_opt, ready_opt, err_opt): (
+            Option<sanguine.raft.PendingStep>,
+            Option<sanguine.raft.DurableStep>,
+            Option<sanguine.raft.PersistConfirmError>,
+        ) = cur.confirm(mut sg.raft, proof).into_parts()
         rt.put_phase(.Some(.Serving(move sg)))
         if move again_opt is .Some(next_step) {
-            if move ready_opt is .Some(d) { let _ = d.into_work() }
+            if move ready_opt is .Some(d) { d.abandon() }
             cur = move next_step
         } else if move ready_opt is .Some(ds) {
             return .Ok { durable_step: move ds, installed_snapshot: move installed_snapshot_opt }
+        } else if err_opt is .Some(cerr) {
+            std.sys.Stdio.eprintln("sanguine: fail-closed PersistConfirmError (group=${rt.group_id}): $cerr")
+            return .Err(rt.fail_closed_meta_kv("confirm mismatch reopen", .FastPath))
         } else {
             return .Err(.NeedsReopen)
         }
@@ -1455,7 +1462,7 @@ pub fn RaftGroupRuntime.resolve_pending_configs(mut rt: RaftGroupRuntime) {
 
 pub fn RaftGroupRuntime.resolve_ready_reads(
     mut rt: RaftGroupRuntime,
-    all_ready: Vec<sanguine.raft.ReadState>,
+    all_ready: Vec<sanguine.raft.ReadPermit>,
     aborted_reads: Vec<u64>,
 ) -> Result<(), GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let read_kv_failed: bool = false
@@ -1482,14 +1489,16 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
         }
         return .Err(.NeedsReopen)
     }
-    for rs in all_ready {
-        let permit: sanguine.raft.ReadPermit = sanguine.raft.ReadPermit.from_read_state(rs)
+    for permit in all_ready {
+        let .Some(permit_read_id) = permit.read_id() else {
+            continue
+        }
         let kept_r: Vec<PendingRead> = Vec.new_linear<PendingRead>()
         let old_r: Vec<PendingRead> =
             std.mem.replace<Vec<PendingRead>>(mut rt.pending_reads, Vec.new_linear<PendingRead>())
         for pr in move old_r {
             let PendingRead { read_id, op, reply } = move pr
-            if read_id == rs.read_id {
+            if read_id == permit_read_id {
                 let .Some((owned_rng, leader_id, applied_idx, commit_idx)) = serving_snap else {
                     match reply.try_send(.Unavailable) {
                         .Ok(_) => (),
@@ -1527,12 +1536,12 @@ pub fn RaftGroupRuntime.resolve_ready_reads(
                 } else {
                     let (res, kv_err): (S3ReadOutcome, bool) =
                         std.sync.Shared.with_mutex<sanguine.meta.Engine, (S3ReadOutcome, bool)>(rt.meta_engine, { mut eng =>
-                            let r_opt: Option<S3ReadResult> = if eval_read_op_cached(mut eng, op.clone(), permit) is .Some(cached) {
+                            let r_opt: Option<S3ReadResult> = if eval_read_op_cached(mut eng, op.clone(), rt.group_id, permit) is .Some(cached) {
                                 .Some(move cached)
                             } else {
                                 provide { sanguine.store.meta.MetaKvRead(kv_box) } {
                                     try {
-                                        .Some(eval_read_op_primary(mut eng, op, permit)?)
+                                        .Some(eval_read_op_primary(mut eng, op, rt.group_id, permit)?)
                                     } catch {
                                         err => {
                                             std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore read error (group=${rt.group_id}): $err")
@@ -1736,19 +1745,18 @@ pub fn RaftGroupRuntime.process_pending_step(
         match rt.persist_pending_step(move step) {
             .Ok { durable_step: ds, installed_snapshot: snap_opt } => (move ds, move snap_opt),
             .Err(fault) => {
-                durable_noop()
                 return fault.needs_reopen()
             },
         }
     if move installed_snapshot_opt is .Some((snapshot_index, raw_snapshot_data)) {
         if rt.install_snapshot_into_meta(snapshot_index, move raw_snapshot_data) is .Err(fault) {
-            let _ = durable_step.into_work()
+            durable_step.abandon()
             return fault.needs_reopen()
         }
     }
 
     let .Some(sg_disp) = rt.take_serving() else {
-        let _ = durable_step.into_work()
+        durable_step.abandon()
         return true
     }
     let work: sanguine.raft.ReadyWork = durable_step.dispatch(mut sg_disp.lease, sg_disp.raft, std.sys.Clock.now())
@@ -1816,9 +1824,9 @@ pub fn RaftGroupRuntime.process_pending_step(
     let .Some(sg_app) = rt.take_serving() else {
         return true
     }
-    let ready_after_apply: Vec<sanguine.raft.ReadState> = sg_app.raft.mark_applied(max_applied)
+    let ready_after_apply: Vec<sanguine.raft.ReadPermit> = sg_app.raft.mark_applied(max_applied)
     rt.put_phase(.Some(.Serving(move sg_app)))
-    let all_ready: Vec<sanguine.raft.ReadState> = work.ready_reads
+    let all_ready: Vec<sanguine.raft.ReadPermit> = work.ready_reads
     for r in ready_after_apply {
         all_ready.push(r)
     }
@@ -1849,11 +1857,9 @@ pub fn RaftGroupRuntime.process_pending_step(
         rt.inv_prev_applied_index = sg.raft.applied_index
         rt.inv_prev_meta_applied_index = meta_applied_now
     }
-    rt.sync_fast_read_until()
+    rt.sync_lease_read_until()
     false
 }
-
-priv fn durable_noop() {}
 
 priv linear struct RaftEngineStart {
     pub group_id: u64 = 0u64,
@@ -2077,6 +2083,7 @@ pub fn RaftGroupRuntime.apply_seed_snapshot(
         eng_slot = move new_eng
     })
     sg.raft = move recovered_raft
+    sg.raft.group_id = rt.group_id
     rt.inv_prev_term = sg.raft.current_term
     rt.inv_prev_commit_index = sg.raft.commit_index
     rt.inv_prev_applied_index = sg.raft.applied_index
@@ -2086,7 +2093,7 @@ pub fn RaftGroupRuntime.apply_seed_snapshot(
     let old_none: Option<GroupPhase> = std.mem.replace<Option<GroupPhase>>(mut rt.phase, .Some(.Serving(move sg)))
     if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
     rt.update_status_snapshot()
-    rt.sync_fast_read_until()
+    rt.sync_lease_read_until()
     rt.publish_gc_fence()
     true
 }
@@ -2718,6 +2725,7 @@ priv fn init_boot_group_phase(
             return (.Fenced { store: move store, cause: .RecoveryFailed(err) }, 0u64)
         },
     }
+    raft.group_id = group_id
 
     let (def_groups, cur_sm): (u64, sanguine.raft.ShardMap) =
         std.sync.Shared.with_mutex<DynamicShardRegistry, (u64, sanguine.raft.ShardMap)>(dynamic_shards, { mut reg =>
@@ -2903,7 +2911,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         }
     }
     rt.update_status_snapshot()
-    rt.sync_fast_read_until()
+    rt.sync_lease_read_until()
     if rt.is_serving() { rt.publish_gc_fence() }
 
     let batch: ProposalBatch = .Empty
@@ -3121,7 +3129,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         }
 
         rt.update_status_snapshot()
-        rt.sync_fast_read_until()
+        rt.sync_lease_read_until()
     }
 
     if rt.is_serving() && !rt.backlog().is_clean() {

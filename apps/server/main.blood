@@ -147,8 +147,15 @@ priv fn handle_admin_request(
     let request_id: str = h.next_request_id_with(meta.node_id)
     let traceparent: str = h.metrics.child_traceparent(request.header("traceparent"))
     let method: http.Method = request.method()
-    let path_str: str = std.bytes.to_str(request.path()) ?? "/_admin/cluster"
-    let query_str: str = std.bytes.to_str(request.query()) ?? ""
+    let (path_str, query_str): (str, str) = match decode_request_target(request) {
+        .Ok(pair) => move pair,
+        .Err(_) => {
+            let response: http.Response = json_error_response(400u16, "invalid_utf8_target", request_id, traceparent)
+            let el: u64 = std.sys.Clock.now()
+            h.metrics.observe_http_label(admin_op_label(rid), response.status, if el >= start_ns { el - start_ns } else { 0u64 })
+            return response
+        },
+    }
     let target_uri: str = if query_str.is_empty() { path_str.clone() } else { "$path_str?$query_str" }
 
     let verified_req: sanguine.server.trust.VerifiedRequest = match sanguine.server.trust.verify_request(
@@ -305,8 +312,17 @@ priv fn handle_worker_request_with_meta(
     let traceparent: str = h.metrics.child_traceparent(request.header("traceparent"))
     let method: http.Method = request.method()
     let is_head: bool = method == http.Method.Head
-    let path_str: str = std.bytes.to_str(request.path()) ?? "/"
-    let query_str: str = std.bytes.to_str(request.query()) ?? ""
+    let (path_str, query_str): (str, str) = match decode_request_target(request) {
+        .Ok(pair) => move pair,
+        .Err(err) => {
+            let resp: http.Response = s3_err_response(err, "/", h.next_request_id_with(meta.node_id), is_head)
+                .with_header("traceparent", traceparent)
+            let done_ns: u64 = std.sys.Clock.now()
+            let elapsed_ns: u64 = if done_ns >= request_start_ns { done_ns - request_start_ns } else { 0u64 }
+            h.metrics.observe_http(HttpMetricOp.from_method(method), resp.status, elapsed_ns)
+            return resp
+        },
+    }
     let target_uri: str = if query_str.is_empty() { path_str.clone() } else { "$path_str?$query_str" }
     let (response, reply_signer): (http.Response, Option<sanguine.server.trust.ForwardReplySigner>) = match sanguine.server.trust.verify_request(
         meta.credentials.secret_key,
@@ -327,7 +343,7 @@ priv fn handle_worker_request_with_meta(
                     .with_header("Retry-After", "0"),
                 .Some(admission) => {
                     defer { admission.release() }
-                    handle_s3_request(h, meta, request, trust)
+                    handle_s3_request(h, meta, request, trust, path_str, query_str)
                 },
             }
             (move r, move reply_signer)
@@ -347,22 +363,21 @@ priv fn handle_s3_request(
     meta: StaticNodeInfo,
     request: http.Request,
     trust: sanguine.server.trust.RequestTrust,
+    path_str: str,
+    query_str: str,
 ) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let request_id: str = h.next_request_id_with(meta.node_id)
     let method: http.Method = request.method()
     let is_head: bool = method == http.Method.Head
-    let path_str: str = std.bytes.to_str(request.path()) ?? "/"
-    let query_str: str = std.bytes.to_str(request.query()) ?? ""
     let original_host: str = trust.original_host(request)
     let resolved = try {
         sanguine.protocol.resolve_s3_target(original_host, path_str, meta.vhost_domains)?
     } catch {
         err => return s3_err_response(err, path_str, request_id),
     }
-    try {
-        validate_s3_query_params(query_str)?
-    } catch {
-        err => return s3_err_response(err, path_str, request_id, is_head),
+    let parsed_query: sanguine.server.authz.ParsedQuery = match parse_s3_query(query_str) {
+        .Ok(pq) => move pq,
+        .Err(err) => return s3_err_response(err, path_str, request_id, is_head),
     }
     let bucket: str = resolved.target.bucket() ?? ""
     let key: str = resolved.target.key() ?? ""
@@ -373,8 +388,9 @@ priv fn handle_s3_request(
     }
 
     let route: S3ParsedRoute = S3ParsedRoute {
-        path_str,
-        query_str,
+        path_str: path_str.clone(),
+        query_str: query_str.clone(),
+        parsed_query,
         original_host,
         bucket: bucket.clone(),
         key,
@@ -409,6 +425,7 @@ priv fn handle_s3_request(
 priv struct S3ParsedRoute {
     path_str: str,
     query_str: str,
+    parsed_query: sanguine.server.authz.ParsedQuery,
     original_host: str,
     bucket: str,
     key: str,
@@ -430,6 +447,7 @@ priv fn handle_s3_request_inner(
     let request_id: str = route.request_id
     let path_str: str = route.path_str
     let query_str: str = route.query_str
+    let parsed_query: sanguine.server.authz.ParsedQuery = route.parsed_query
     let original_host: str = route.original_host
     let bucket: str = route.bucket
     let key: str = route.key
@@ -437,23 +455,22 @@ priv fn handle_s3_request_inner(
     let request_content_type: str = request.header("content-type") ?? ""
     let is_presigned_post: bool = method == http.Method.Post
         && route.target is .Bucket(_)
-        && !sanguine.server.authz.query_has_key(query_str, "delete")
+        && !parsed_query.has_key("delete")
         && sanguine.protocol.is_multipart_form_data(request_content_type)
-    let has_copy_source: bool = request.header("x-amz-copy-source").is_some()
 
     // Parse method + target + query subresources ONCE into `S3Op` (D2: rejects conflicting
     // combined subresources like `?acl&retention` or `?tagging&attributes` with InvalidRequest!).
     let parse_mode: sanguine.server.authz.OpParseMode = if is_presigned_post {
         .PresignedPost
-    } else if has_copy_source {
-        .CopySource
+    } else if request.header("x-amz-copy-source") is .Some(copy_src) {
+        .CopySource(copy_src)
     } else {
         .Standard
     }
     let s3_op: sanguine.server.authz.S3Op = match sanguine.server.authz.parse_s3_op(
         method,
         route.target,
-        query_str,
+        parsed_query,
         parse_mode,
     ) {
         .Ok(op) => move op,
@@ -502,12 +519,13 @@ priv fn handle_s3_request_inner(
             key: post_key.clone(),
             op: .Put,
         }
-        let authz_post: sanguine.server.authz.Authorized = match authorize_s3_op(h, meta, request, post_auth, trust, post_op, query_str, post_gid) {
+        let authz_post: sanguine.server.authz.Authorized = match authorize_s3_op(h, meta, request, post_auth, trust, post_op, parsed_query, post_gid) {
             .Ok(a) => move a,
             .Err(aerr) => return s3_err_response(aerr, resource, request_id, false),
         }
         let post_ctx: S3RequestContext = S3RequestContext {
             query_str: query_str.clone(),
+            parsed_query: parsed_query.clone(),
             original_host: original_host.clone(),
             bucket: bucket.clone(),
             key: post_key,
@@ -559,6 +577,7 @@ priv fn handle_s3_request_inner(
     if s3_op is .Bucket { bucket: b, op: .DeleteObjects } {
         let context: S3RequestContext = S3RequestContext {
             query_str: query_str.clone(),
+            parsed_query: parsed_query.clone(),
             original_host: original_host.clone(),
             bucket: b.clone(),
             key: "",
@@ -570,7 +589,7 @@ priv fn handle_s3_request_inner(
         }
         return handle_bucket_post(h, meta, request, context, h.group_count(), move decoded_opt)
     }
-    let authorized: sanguine.server.authz.Authorized = match authorize_s3_op(h, meta, request, auth_mode, trust, s3_op, query_str, route_group_id) {
+    let authorized: sanguine.server.authz.Authorized = match authorize_s3_op(h, meta, request, auth_mode, trust, s3_op, parsed_query, route_group_id) {
         .Ok(a) => move a,
         .Err(aerr) => return s3_err_response(aerr, resource, request_id, is_head),
     }
@@ -594,6 +613,7 @@ priv fn handle_s3_request_inner(
         .Bucket { bucket: b, op: bop } => {
             let context: S3RequestContext = S3RequestContext {
                 query_str: query_str.clone(),
+                parsed_query: parsed_query.clone(),
                 original_host: original_host.clone(),
                 bucket: b,
                 key: "",
@@ -608,6 +628,7 @@ priv fn handle_s3_request_inner(
         .Object { bucket: b, key: k, op: oop } => {
             let context: S3RequestContext = S3RequestContext {
                 query_str: query_str.clone(),
+                parsed_query: parsed_query.clone(),
                 original_host: original_host.clone(),
                 bucket: b,
                 key: k,
@@ -620,31 +641,25 @@ priv fn handle_s3_request_inner(
             match move oop {
                 .CreateMultipartUpload => handle_create_multipart_upload(h, meta, request, context),
                 .CompleteMultipartUpload { upload_id } => handle_complete_multipart_upload(h, request, context, upload_id, move decoded_opt),
-                .PutRetention { .. } => handle_object_put_retention(h, meta, request, context, move decoded_opt),
-                .PutLegalHold { .. } => handle_object_put_legal_hold(h, request, context, move decoded_opt),
-                .PutAcl { .. } => handle_object_put_acl(h, request, context, move decoded_opt),
-                .PutTagging { .. } => handle_object_put_tagging(h, request, context, move decoded_opt),
+                .PutRetention { version_id } => handle_object_put_retention(h, meta, request, context, version_id, move decoded_opt),
+                .PutLegalHold { version_id } => handle_object_put_legal_hold(h, request, context, version_id, move decoded_opt),
+                .PutAcl { version_id } => handle_object_put_acl(h, request, context, version_id, move decoded_opt),
+                .PutTagging { version_id } => handle_object_put_tagging(h, request, context, version_id, move decoded_opt),
                 .UploadPart { upload_id } => handle_upload_part(h, meta, request, context, upload_id, move decoded_opt, verified_trailers, verified_body_sha256),
-                .UploadPartCopy { upload_id } => match request.header("x-amz-copy-source") {
-                    .Some(copy_src_raw) => match parse_required_part_number_query(context.query_str) {
-                        .Ok(part_number) => handle_upload_part_copy(h, meta, request, context, upload_id, part_number, copy_src_raw),
-                        .Err(err) => s3_err_response(err, context.resource, context.request_id),
-                    },
-                    .None => s3_err_response(.InvalidRequest, context.resource, context.request_id, is_head),
+                .UploadPartCopy { upload_id, copy_source } => match parse_required_part_number_from(context.parsed_query) {
+                    .Ok(part_number) => handle_upload_part_copy(h, meta, request, context, upload_id, part_number, copy_source),
+                    .Err(err) => s3_err_response(err, context.resource, context.request_id),
                 },
-                .Copy => match request.header("x-amz-copy-source") {
-                    .Some(copy_src_raw) => handle_copy_object(h, meta, request, context, copy_src_raw),
-                    .None => s3_err_response(.InvalidRequest, context.resource, context.request_id, is_head),
-                },
+                .Copy { copy_source } => handle_copy_object(h, meta, request, context, copy_source),
                 .Put => handle_put_object(h, meta, request, context, move decoded_opt, verified_trailers, verified_body_sha256),
-                .Head { .. } => handle_object_head(h, request, context),
-                .GetRetention { .. } => handle_get_object_retention(h, request, context),
-                .GetLegalHold { .. } => handle_get_object_legal_hold(h, request, context),
-                .GetAcl { .. } => handle_get_object_acl(h, request, context),
-                .GetAttributes { .. } => handle_get_object_attributes(h, request, context),
-                .GetTagging { .. } => handle_get_object_tagging(h, request, context),
+                .Head { version_id } => handle_object_head(h, request, context, version_id),
+                .GetRetention { version_id } => handle_get_object_retention(h, request, context, version_id),
+                .GetLegalHold { version_id } => handle_get_object_legal_hold(h, request, context, version_id),
+                .GetAcl { version_id } => handle_get_object_acl(h, request, context, version_id),
+                .GetAttributes { version_id } => handle_get_object_attributes(h, request, context, version_id),
+                .GetTagging { version_id } => handle_get_object_tagging(h, request, context, version_id),
                 .ListParts { upload_id } => handle_list_parts(h, request, context, upload_id),
-                .Get { .. } => handle_get_object_body(h, meta, request, context),
+                .Get { version_id } => handle_get_object_body(h, meta, request, context, version_id),
                 .Delete { version_id } => handle_delete_object(h, meta, request, context, version_id),
                 .DeleteTagging { version_id } => handle_delete_object_tagging(h, request, context, version_id),
                 .AbortMultipartUpload { upload_id } => handle_abort_multipart_upload(h, request, context, upload_id),
@@ -1128,10 +1143,7 @@ priv fn load_or_init_shard_map(
         }
         match sanguine.store.raft.load_shard_map_checked(data_dir) {
             .Present { map, all_slots_synced } => {
-                if map.validate_invariants() {
-                    return .Ok((move map, all_slots_synced))
-                }
-                last_err = "invalid shard_map invariants"
+                return .Ok((move map, all_slots_synced))
             },
             .Absent => {
                 // No `shard_map*.bin` file has ever been persisted on this node (fresh boot,

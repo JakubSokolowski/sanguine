@@ -538,3 +538,125 @@ test "dst drives admin_offline persists across power_loss crash and restart" {
         assert !(pool3.drive_health(1u64) is .Some(.Offline { cause: .OperatorPinned { .. }, .. }))
     }
 }
+
+priv layer ListResolveFaultFs(
+    list_fault_prefix: str,
+    resolve_fault_prefix: str,
+    fail_list: std.sync.Shared<std.sync.Atomic<bool>>,
+    fail_resolve: std.sync.Shared<std.sync.Atomic<bool>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if fault_matches_path(list_fault_prefix, fail_list, path) {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.list(path)?
+    }
+
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if fault_matches_path(resolve_fault_prefix, fail_resolve, path) {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.resolve(path)?
+    }
+
+    ..
+}
+
+test "dst drives list_blobs_in_drive_dirs isolates failing drive, Drives.open fences resolve faults, and Raft recovery tolerates primary blobs fault" {
+    let d2_payload: Vec<u8> = std.bytes.of_str("d2-blob")
+    let d2_digest: str = sanguine.checksum.sha256_hex(d2_payload.view_of())
+    let d2_prefix_dir: str = "/disk2/blobs/${d2_digest[0u64..2u64]}"
+    let fail_list: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let fail_resolve: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+    defer {
+        std.sync.Shared.release_atomic<bool>(move fail_list)
+        std.sync.Shared.release_atomic<bool>(move fail_resolve)
+    }
+
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        ListResolveFaultFs(d2_prefix_dir, "/disk2", fail_list, fail_resolve),
+        std.sys.Clock.Fixed,
+    } {
+        // 1. Drives.open MUST admit /disk2 as Offline (never Healthy with lexical fallback)
+        //    when canonical std.path.resolve fails on /disk2.
+        let pool: sanguine.store.blob.Drives =
+            sanguine.store.blob.Drives.open(["/disk1", "/disk2"], "/state", 10u64)
+        let h: sanguine.store.blob.DrivesHealth = pool.health()
+        assert h.drives_total == 2u64
+        assert h.drives_healthy == 1u64
+        assert h.drives_offline == 1u64
+        assert pool.drive_is_healthy(0u64)
+        assert !pool.drive_is_healthy(1u64)
+        assert pool.drive_health(1u64) is .Some(.Offline { cause: .Fault, .. })
+
+        // 2. Heal resolve and reopen both drives healthy; verify list_blobs_in_drive_dirs fails
+        //    closed with `(drive_index, .Io)` when ONLY the seeded 2-hex prefix dir fails to list,
+        //    and isolating that drive prevents probe flapping until the prefix-dir EIO clears.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_resolve, { a =>
+            a.store(false, std.sync.Ordering.Release)
+        })
+        let pool2: sanguine.store.blob.Drives =
+            sanguine.store.blob.Drives.open(["/disk1", "/disk2"], "/state", 20u64)
+        assert pool2.health().drives_healthy == 2u64
+        let _ = sanguine.store.blob.put_blob_at("/disk1/blobs", std.bytes.of_str("d1-blob").view_of())?
+        let _ = sanguine.store.blob.put_blob_at("/disk2/blobs", d2_payload.view_of())?
+        assert sanguine.store.blob.list_blobs_in_drive_dirs(pool2.healthy_drives_ordered()) is .Ok(_)
+
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_list, { a =>
+            a.store(true, std.sync.Ordering.Release)
+        })
+        // Root `/disk2/blobs` listing still succeeds; fault is confined to the prefix subdir.
+        assert !std.sys.Fs.list("/disk2/blobs")?.is_empty()
+        let list_res: Result<Vec<str>, (u64, sanguine.store.Error)> =
+            sanguine.store.blob.list_blobs_in_drive_dirs(pool2.healthy_drives_ordered())
+        match list_res {
+            .Err((bad_idx, .Io(ioe))) => {
+                assert bad_idx == 1u64
+                let _ = pool2.record_io_fault(bad_idx, ioe, 30u64)
+            },
+            _ => assert false,
+        }
+        assert !pool2.drive_is_healthy(1u64)
+        // Consecutive maintenance-cycle probe while prefix-dir listing EIO persists MUST NOT
+        // flap drive 1 back to healthy, so the next GC scan succeeds on healthy drive 0.
+        assert pool2.probe_offline_drives(false) == 0u64
+        assert !pool2.drive_is_healthy(1u64)
+        match sanguine.store.blob.list_blobs_in_drive_dirs(pool2.healthy_drives_ordered()) {
+            .Ok(ds) => assert ds.len() == 1u64,
+            .Err(_) => assert false,
+        }
+        // Once the listing fault heals, probing recovers drive 1 cleanly.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_list, { a =>
+            a.store(false, std.sync.Ordering.Release)
+        })
+        assert pool2.probe_offline_drives(false) == 1u64
+        assert pool2.drive_is_healthy(1u64)
+        match sanguine.store.blob.list_blobs_in_drive_dirs(pool2.healthy_drives_ordered()) {
+            .Ok(ds) => assert ds.len() == 2u64,
+            .Err(_) => assert false,
+        }
+    }
+
+    // 3. Degraded JBOD startup: persistent EIO confined to primary `/data/blobs` MUST NOT block
+    //    `LocalStore.open("/data")` Raft recovery, while `Drives.open` fences `/data` offline and
+    //    keeps secondary `/disk2` healthy.
+    let blobs_eio: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+    defer { std.sync.Shared.release_atomic<bool>(move blobs_eio) }
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        PerDriveFaultFs("/data/blobs", 5i32, blobs_eio),
+        std.sys.Clock.Fixed,
+    } {
+        let (st, _rec) = sanguine.store.raft.LocalStore.open("/data")?
+        defer { st.close_quiet() }
+        let degraded_pool: sanguine.store.blob.Drives =
+            sanguine.store.blob.Drives.open(["/data", "/disk2"], "/data", 40u64)
+        assert degraded_pool.health().drives_total == 2u64
+        assert degraded_pool.health().drives_healthy == 1u64
+        assert !degraded_pool.drive_is_healthy(0u64)
+        assert degraded_pool.drive_is_healthy(1u64)
+    }
+}

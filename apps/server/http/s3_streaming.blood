@@ -275,15 +275,14 @@ priv fn authenticate_streaming_upload_head(
     path_str: str,
     query_str: str,
 ) -> Result<AuthenticatedUploadHead, sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    let raw_hdr_bytes: [u8] = match validate_raw_request_headers(request) {
-        .Ok(b) => b,
-        .Err(err) => return .Err(err),
-    }
-    let params: sanguine.protocol.SigV4Params = sanguine.protocol.SigV4Params.parse_raw_headers(
-        raw_hdr_bytes,
+    let params: sanguine.protocol.SigV4Params = match sanguine.protocol.SigV4Params.parse_raw_headers(
+        raw_request_headers(request),
         request.header("host"),
         query_str,
-    )
+    ) {
+        .Ok(p) => move p,
+        .Err(err) => return .Err(err),
+    }
     if !meta.auth_enabled {
         let payload: sanguine.protocol.PayloadVerification = match sanguine.protocol.prepare_unauth_aws_chunked_streaming(
             params,
@@ -331,78 +330,141 @@ priv fn authenticate_streaming_upload_head(
     }
 }
 
+priv struct ParsedStreamUpload {
+    path_str: str,
+    query_str: str,
+    parsed_query: sanguine.server.authz.ParsedQuery,
+    s3_op: sanguine.server.authz.S3Op,
+    bucket: str,
+    key: str,
+    upload_id_opt: Option<str>,
+}
+
+priv struct ParsedStreamDownload {
+    path_str: str,
+    query_str: str,
+    parsed_query: sanguine.server.authz.ParsedQuery,
+    s3_op: sanguine.server.authz.S3Op,
+    bucket: str,
+    key: str,
+    version_id: Option<str>,
+}
+
+priv enum StreamUploadDecision {
+    NotStreaming,
+    Stream(ParsedStreamUpload),
+    Reject { err: sanguine.protocol.Error, resource: str },
+}
+
 priv fn should_stream_upload(
     request: http.Request,
     meta: StaticNodeInfo,
     rid: u32,
     chunk_size: u64,
-) -> bool {
+) -> StreamUploadDecision {
     if request.method() != http.Method.Put {
-        return false
+        return .NotStreaming
     }
     if rid != ROUTE_S3_ONE_PUT && rid != ROUTE_S3_REST_PUT {
-        return false
+        return .NotStreaming
     }
     if request.header("x-sanguine-forwarded") is .Some(_) {
-        return false
+        return .NotStreaming
     }
-    let q: str = std.bytes.to_str(request.query()) ?? ""
-    let original_host: str = request.header("host") ?? ""
-    let path_str: str = std.bytes.to_str(request.path()) ?? "/"
-    let .Some(resolved) = (try sanguine.protocol.resolve_s3_target(original_host, path_str, meta.vhost_domains)).ok() else {
-        return false
-    }
-    let has_copy: bool = request.header("x-amz-copy-source").is_some()
-    let mode: sanguine.server.authz.OpParseMode = if has_copy { .CopySource } else { .Standard }
-    let .Ok(op) = sanguine.server.authz.parse_s3_op(http.Method.Put, resolved.target, q, mode) else {
-        return false
-    }
-    if !(op is .Object { op: .Put | .UploadPart { .. }, .. }) {
-        return false
-    }
-    if request.head.chunked || request.head.content_length > chunk_size {
-        return true
-    }
+    let stream_by_size: bool = request.head.chunked || request.head.content_length > chunk_size
     // Medium bodies stream too: they are hashed while they arrive and framed without a copy, and in
     // a cluster only metadata travels to the shard leader. A header-signed request without
     // `x-amz-content-sha256` needs its whole body before the signature can be checked.
-    if request.head.content_length >= STREAM_MIN_UPLOAD_BYTES
+    let stream_medium: bool = request.head.content_length >= STREAM_MIN_UPLOAD_BYTES
         && (request.header("x-amz-content-sha256").is_some() || request.header("authorization").is_none())
-    {
-        return true
+    let stream_sigv4: bool = match request.header("x-amz-content-sha256") {
+        .Some(cs) => cs.starts_with("STREAMING-") && request.head.content_length > 1_048_576u64,
+        .None => false,
     }
-    if request.header("x-amz-content-sha256") is .Some(cs) {
-        if cs.starts_with("STREAMING-") && request.head.content_length > 1_048_576u64 {
-            return true
-        }
+    if !(stream_by_size || stream_medium || stream_sigv4) {
+        return .NotStreaming
     }
-    false
+    let (path_str, query_str): (str, str) = match decode_request_target(request) {
+        .Ok(pair) => move pair,
+        .Err(err) => return .Reject { err, resource: "/" },
+    }
+    let original_host: str = request.header("host") ?? ""
+    let resolved = try {
+        sanguine.protocol.resolve_s3_target(original_host, path_str, meta.vhost_domains)?
+    } catch {
+        err => return .Reject { err, resource: path_str },
+    }
+    if !(resolved.target is .Object { .. }) {
+        return .NotStreaming
+    }
+    let parsed_query: sanguine.server.authz.ParsedQuery = match parse_s3_query(query_str) {
+        .Ok(pq) => move pq,
+        .Err(err) => return .Reject { err, resource: path_str },
+    }
+    let mode: sanguine.server.authz.OpParseMode = match request.header("x-amz-copy-source") {
+        .Some(src) => .CopySource(src),
+        .None => .Standard,
+    }
+    let op: sanguine.server.authz.S3Op = match sanguine.server.authz.parse_s3_op(http.Method.Put, resolved.target, parsed_query, mode) {
+        .Ok(o) => move o,
+        .Err(err) => return .Reject { err, resource: path_str },
+    }
+    let (bucket, key, upload_id_opt): (str, str, Option<str>) = match op {
+        .Object { bucket: b, key: k, op: .Put } => (b.clone(), k.clone(), .None),
+        .Object { bucket: b, key: k, op: .UploadPart { upload_id } } => (b.clone(), k.clone(), .Some(upload_id.clone())),
+        _ => return .NotStreaming,
+    }
+    .Stream(ParsedStreamUpload {
+        path_str,
+        query_str,
+        parsed_query,
+        s3_op: move op,
+        bucket,
+        key,
+        upload_id_opt,
+    })
 }
 
 priv fn should_stream_download(
     request: http.Request,
     meta: StaticNodeInfo,
     rid: u32,
-) -> bool {
+) -> Option<ParsedStreamDownload> {
     if request.method() != http.Method.Get {
-        return false
+        return .None
     }
     if rid != ROUTE_S3_ONE_GET && rid != ROUTE_S3_REST_GET {
-        return false
+        return .None
     }
     if request.header("x-sanguine-forwarded") is .Some(_) {
-        return false
+        return .None
     }
-    let q: str = std.bytes.to_str(request.query()) ?? ""
+    let .Ok((path_str, query_str)) = decode_request_target(request) else {
+        return .None
+    }
+    let .Ok(parsed_query) = parse_s3_query(query_str) else {
+        return .None
+    }
     let original_host: str = request.header("host") ?? ""
-    let path_str: str = std.bytes.to_str(request.path()) ?? "/"
     let .Some(resolved) = (try sanguine.protocol.resolve_s3_target(original_host, path_str, meta.vhost_domains)).ok() else {
-        return false
+        return .None
     }
-    let .Ok(op) = sanguine.server.authz.parse_s3_op(http.Method.Get, resolved.target, q) else {
-        return false
+    let .Ok(op) = sanguine.server.authz.parse_s3_op(http.Method.Get, resolved.target, parsed_query) else {
+        return .None
     }
-    op is .Object { op: .Get { .. }, .. }
+    let (bucket, key, version_id): (str, str, Option<str>) = match op {
+        .Object { bucket: b, key: k, op: .Get { version_id } } => (b.clone(), k.clone(), version_id.clone()),
+        _ => return .None,
+    }
+    .Some(ParsedStreamDownload {
+        path_str,
+        query_str,
+        parsed_query,
+        s3_op: move op,
+        bucket,
+        key,
+        version_id,
+    })
 }
 
 priv struct StreamRequestContext {
@@ -488,14 +550,14 @@ priv fn parse_streaming_upload_spec(
     meta: StaticNodeInfo,
     request: http.Request,
     rm: StreamRequestContext,
-    query_str: str,
+    parsed_query: sanguine.server.authz.ParsedQuery,
     route_group_id: u64,
     upload_id_opt: Option<str>,
 ) -> Result<StreamingUploadSpec, sanguine.protocol.Error> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let upload_ck_algo: Option<sanguine.checksum.Algorithm> = .None
     let target: UploadTarget = match upload_id_opt {
         .Some(uid) => {
-            let part_number: sanguine.protocol.PartNumber = match parse_required_part_number_query(query_str) {
+            let part_number: sanguine.protocol.PartNumber = match parse_required_part_number_from(parsed_query) {
                 .Ok(pn) => pn,
                 .Err(err) => return .Err(err),
             }
@@ -728,6 +790,7 @@ priv fn handle_streaming_upload(
     meta: StaticNodeInfo,
     fd: std.os.Fd,
     request: http.Request,
+    parsed: ParsedStreamUpload,
     body_prefix: [u8],
     chunk_size: u64,
     max_object_bytes: u64,
@@ -740,38 +803,13 @@ priv fn handle_streaming_upload(
     let request_start_ns: u64 = std.sys.Clock.now()
     let traceparent: str = h.metrics.child_traceparent(request.header("traceparent"))
     let request_id: str = h.next_request_id_with(meta.node_id)
-    let path_str: str = std.bytes.to_str(request.path()) ?? "/"
-    let query_str: str = std.bytes.to_str(request.query()) ?? ""
-    let original_host: str = request.header("host") ?? ""
-    let (s3_op, s3_bucket, s3_key, upload_id_opt): (sanguine.server.authz.S3Op, str, str, Option<str>) = try {
-        let resolved = sanguine.protocol.resolve_s3_target(original_host, path_str, meta.vhost_domains)?
-        validate_s3_query_params(query_str)?
-        let mode: sanguine.server.authz.OpParseMode = if request.header("x-amz-copy-source").is_some() {
-            .CopySource
-        } else {
-            .Standard
-        }
-        let op = sanguine.server.authz.parse_s3_op(http.Method.Put, resolved.target, query_str, mode)?
-        match op {
-            .Object { bucket, key, op: .Put } => (op.clone(), bucket.clone(), key.clone(), .None),
-            .Object { bucket, key, op: .UploadPart { upload_id } } => (op.clone(), bucket.clone(), key.clone(), .Some(upload_id.clone())),
-            _ => fail sanguine.protocol.Error.InvalidRequest,
-        }
-    } catch {
-        err => {
-            let rm_err = StreamRequestContext {
-                bucket: "",
-                key: "",
-                resource: path_str.clone(),
-                request_id,
-                traceparent,
-                op: .Put,
-                start_ns: request_start_ns,
-            }
-            let _ = send_stream_s3_error(h, fd, mut poller_opt, err, rm_err, false)
-            return .None
-        },
-    }
+    let path_str: str = parsed.path_str
+    let query_str: str = parsed.query_str
+    let parsed_query: sanguine.server.authz.ParsedQuery = parsed.parsed_query
+    let s3_op: sanguine.server.authz.S3Op = parsed.s3_op
+    let s3_bucket: str = parsed.bucket
+    let s3_key: str = parsed.key
+    let upload_id_opt: Option<str> = parsed.upload_id_opt
     let rm: StreamRequestContext = StreamRequestContext {
         bucket: s3_bucket.clone(),
         key: s3_key.clone(),
@@ -815,14 +853,14 @@ priv fn handle_streaming_upload(
         auth_mode,
         trust,
         s3_op,
-        query_str,
+        parsed_query,
         route_group_id,
     ) is .Err(aerr) {
         let _ = send_stream_cors_error(h, meta, fd, mut poller_opt, request, http.Method.Put, s3_err_response(aerr, rm.resource, rm.request_id), rm, false)
         return .None
     }
 
-    let spec: StreamingUploadSpec = match parse_streaming_upload_spec(h, meta, request, rm, query_str, route_group_id, upload_id_opt) {
+    let spec: StreamingUploadSpec = match parse_streaming_upload_spec(h, meta, request, rm, parsed_query, route_group_id, upload_id_opt) {
         .Ok(sp) => move sp,
         .Err(err) => {
             let _ = send_stream_s3_error(h, fd, mut poller_opt, err, rm, false)
@@ -1531,6 +1569,7 @@ priv fn handle_streaming_get_object(
     meta: StaticNodeInfo,
     fd: std.os.Fd,
     request: http.Request,
+    parsed: ParsedStreamDownload,
     keep_alive: bool,
     peer_ip: Option<str>,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
@@ -1540,31 +1579,13 @@ priv fn handle_streaming_get_object(
     let request_start_ns: u64 = std.sys.Clock.now()
     let traceparent: str = h.metrics.child_traceparent(request.header("traceparent"))
     let request_id: str = h.next_request_id_with(meta.node_id)
-    let path_str: str = std.bytes.to_str(request.path()) ?? "/"
-    let query_str: str = std.bytes.to_str(request.query()) ?? ""
-    let original_host: str = request.header("host") ?? ""
-    let (s3_op, s3_bucket, s3_key, ver_opt): (sanguine.server.authz.S3Op, str, str, Option<str>) = try {
-        let resolved = sanguine.protocol.resolve_s3_target(original_host, path_str, meta.vhost_domains)?
-        validate_s3_query_params(query_str)?
-        let op = sanguine.server.authz.parse_s3_op(http.Method.Get, resolved.target, query_str)?
-        match op {
-            .Object { bucket, key, op: .Get { version_id } } => (op.clone(), bucket.clone(), key.clone(), version_id.clone()),
-            _ => fail sanguine.protocol.Error.InvalidRequest,
-        }
-    } catch {
-        err => {
-            let rm_err = StreamRequestContext {
-                bucket: "",
-                key: "",
-                resource: path_str.clone(),
-                request_id,
-                traceparent,
-                op: .Get,
-                start_ns: request_start_ns,
-            }
-            return send_stream_s3_error(h, fd, mut poller_opt, err, rm_err, keep_alive)
-        },
-    }
+    let path_str: str = parsed.path_str
+    let query_str: str = parsed.query_str
+    let parsed_query: sanguine.server.authz.ParsedQuery = parsed.parsed_query
+    let s3_op: sanguine.server.authz.S3Op = parsed.s3_op
+    let s3_bucket: str = parsed.bucket
+    let s3_key: str = parsed.key
+    let ver_opt: Option<str> = parsed.version_id
     let rm: StreamRequestContext = StreamRequestContext {
         bucket: s3_bucket.clone(),
         key: s3_key.clone(),
@@ -1600,7 +1621,7 @@ priv fn handle_streaming_get_object(
         auth.auth,
         trust,
         s3_op,
-        query_str,
+        parsed_query,
         route_group_id,
     ) is .Err(aerr) {
         return send_stream_cors_error(h, meta, fd, mut poller_opt, request, http.Method.Get, s3_err_response(aerr, rm.resource, rm.request_id), rm, keep_alive)
@@ -1612,8 +1633,8 @@ priv fn handle_streaming_get_object(
         .Ok(en) => en,
         .Err(err) => return send_stream_s3_error(h, fd, mut poller_opt, err, rm, keep_alive),
     }
-    let overrides: sanguine.protocol.ResponseHeaderOverrides = parse_response_header_overrides(query_str)
-    let part_num_opt: Option<u64> = match parse_part_number_query(query_str) {
+    let overrides: sanguine.protocol.ResponseHeaderOverrides = parse_response_header_overrides_from(parsed_query)
+    let part_num_opt: Option<u64> = match parse_part_number_from(parsed_query) {
         .Ok(p) => p,
         .Err(err) => return send_stream_s3_error(h, fd, mut poller_opt, err, rm, keep_alive),
     }

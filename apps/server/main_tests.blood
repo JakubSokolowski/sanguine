@@ -2062,3 +2062,423 @@ test "OC3: SANGUINE_AUTH_MODE=none preserves SANGUINE_SECRET_KEY as peer_secret"
     }
 }
 
+priv fn make_conditional_put_request(
+    bucket: str,
+    key: str,
+    body_s: str,
+    cond_header: str,
+) -> http.Request fails { http.Rejected } {
+    let body_v: Vec<u8> = std.bytes.of_str(body_s)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx.push_str("PUT /$bucket/$key HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n${cond_header}Content-Length: ${body_v.len()}\r\n\r\n")
+    let boff: u32 = rx.len().to_u32()
+    rx.push_bytes(body_v.view_of())
+    let hd: http.RequestHead = http.parse_head(rx.view_of(), boff.to_u64())?
+    http.Request { head: hd, body_span: std.bytes.Span { off: boff, len: body_v.len().to_u32() }, rx: move rx }
+}
+
+test "conditional PutObject contention writes zero orphan blobs for 412 losers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("sanguine-cas-no-orphan-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+        let config: sanguine.config.NodeConfig = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+            node_id: "sanguine-1",
+            port_raw: "",
+            peers_raw: "",
+            data_dir: tmp.path(),
+        })?
+        let (store, recovered) = sanguine.store.raft.LocalStore.open(config.data_dir)?
+        let blobs_dir: str = store.blobs_dir.clone()
+        let metrics_res: Result<Metrics, metrics.Error> = try { .Ok(Metrics.new(94u64)?) } catch { err => .Err(err) }
+        let metrics: Metrics = match move metrics_res {
+            .Ok(m) => move m,
+            .Err(err) => {
+                store.close_quiet()
+                fail err
+            },
+        }
+        defer { metrics.release() }
+        let pack_res: Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), sanguine.store.Error> = try {
+            .Ok(sanguine.store.blob.open_pack_store(blobs_dir)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (pack_index, pack_writer_state) = match move pack_res {
+            .Ok((pi, pw)) => (move pi, move pw),
+            .Err(err) => {
+                store.close_quiet()
+                fail err
+            },
+        }
+        let shared_pack_index: std.sync.Shared<std.sync.Mutex<sanguine.store.blob.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine.store.blob.PackIndex>(move pack_index)
+        let pack_ch: std.sync.Channel<PackWriterMessage> = std.sync.Channel.new<PackWriterMessage>(128u64)
+        let pack_tx: std.sync.Sink<PackWriterMessage> = pack_ch.sink()
+        let shared_peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>> =
+            std.sync.Shared.new_mutex<PeerConnPool>(PeerConnPool.new())
+        let inbox: std.sync.Channel<RaftEvent> = std.sync.Channel.new<RaftEvent>(256u64)
+        let tx: std.sync.Sink<RaftEvent> = inbox.sink()
+        let shared_static_meta: std.sync.Shared<StaticNodeInfo> =
+            std.sync.Shared.new<StaticNodeInfo>(StaticNodeInfo {
+                raft_id: 1u64,
+                node_id: config.node_id.clone(),
+                blobs_dir: blobs_dir.clone(),
+                wal_inline_enabled: false,
+            })
+        let shared_has_peers: std.sync.Shared<std.sync.Atomic<bool>> =
+            std.sync.Shared.new_atomic<bool>(false)
+        let shared_sigv4_key_cache: std.sync.Shared<std.sync.Mutex<Option<sanguine.protocol.SigV4CachedKey>>> =
+            std.sync.Shared.new_mutex<Option<sanguine.protocol.SigV4CachedKey>>(.None)
+        let shared_meta: std.sync.Shared<std.sync.Mutex<NodeInfo>> =
+            std.sync.Shared.new_mutex<NodeInfo>(NodeInfo {
+                raft_id: 1u64,
+                config: config.clone(),
+                blobs_dir: blobs_dir.clone(),
+                peers: [],
+            })
+        let shared_status: std.sync.Shared<std.sync.Mutex<RaftStatus>> =
+            std.sync.Shared.new_mutex<RaftStatus>(RaftStatus {
+                raft_id: 1u64,
+                role: .Follower,
+                term: 0u64,
+                commit_index: 0u64,
+                applied_index: 0u64,
+                leader_id: .None,
+            })
+        let shared_active_voters: std.sync.Shared<std.sync.Mutex<Vec<u64>>> =
+            std.sync.Shared.new_mutex<Vec<u64>>([1u64])
+        let shared_bg_stats: std.sync.Shared<std.sync.Mutex<MaintenanceStats>> =
+            std.sync.Shared.new_mutex<MaintenanceStats>(MaintenanceStats {})
+        let shared_pins: sanguine.server.pins.PinStripes = sanguine.server.pins.PinStripes.new()
+        let dyn_ch: std.sync.Channel<DynamicEnvelope> = std.sync.Channel.new<DynamicEnvelope>(8u64)
+        let dyn_sink: std.sync.Sink<DynamicEnvelope> = dyn_ch.sink()
+        let shared_req_seq: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(0u64)
+        let shared_shutdown: std.sync.Shared<std.sync.Atomic<bool>> =
+            std.sync.Shared.new_atomic<bool>(false)
+        let shared_meta_engine: std.sync.Shared<std.sync.Mutex<sanguine.meta.Engine>> =
+            std.sync.Shared.new_mutex<sanguine.meta.Engine>(sanguine.meta.Engine.new())
+        let shared_lease_read_until_ns: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(0u64)
+        let shared_shard_epoch: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(1u64)
+        let shared_dynamic_shards: std.sync.Shared<std.sync.Mutex<DynamicShardRegistry>> =
+            std.sync.Shared.new_mutex<DynamicShardRegistry>(DynamicShardRegistry.new(
+                sanguine.raft.ShardMap.single(),
+                64u64,
+                .None,
+                Vec.new_linear<PeerOutbound>(),
+                .None,
+            ))
+        let shared_direct_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(0u64)
+        let shared_total_s3_inflight: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(0u64)
+        let shared_forward_inflight: std.sync.Shared<std.sync.Atomic<u64>> =
+            std.sync.Shared.new_atomic<u64>(0u64)
+
+        let handle: RaftHandle = RaftHandle {
+            meta: shared_meta.share(),
+            static_meta: shared_static_meta.share(),
+            has_peers: shared_has_peers.share(),
+            sigv4_key_cache: shared_sigv4_key_cache.share(),
+            group0: GroupHandle {
+                group_id: 0u64,
+                tx: tx.share(),
+                status: shared_status.share(),
+                active_voters_box: shared_active_voters.share(),
+                meta_engine: shared_meta_engine.share(),
+                lease_read_until_ns: shared_lease_read_until_ns.share(),
+            },
+            maintenance_stats_shared: shared_bg_stats.share(),
+            pins: shared_pins.share(),
+            metrics: metrics.share(),
+            request_seq: shared_req_seq.share(),
+            shutdown: shared_shutdown.share(),
+            shard_epoch: shared_shard_epoch.share(),
+            dynamic_shards: shared_dynamic_shards.share(),
+            direct_s3_inflight: shared_direct_s3_inflight.share(),
+            max_direct_s3: 16u64,
+            total_s3_inflight: shared_total_s3_inflight.share(),
+            max_total_s3: 16u64,
+            forward_inflight: shared_forward_inflight.share(),
+            max_forwards: 4u64,
+            pack: PackHandle { topology: .Standalone { index: shared_pack_index.share(), tx: pack_tx.share() } },
+            peer_pool: shared_peer_pool.share(),
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+            conditional_write_gate: .Some(ConditionalWriteGate.new()),
+        }
+        let pack_start_box: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> =
+            std.sync.Shared.new_mutex<Option<PackWriterStart>>(.Some(PackWriterStart {
+                writer: move pack_writer_state,
+                index: shared_pack_index.share(),
+                rx: move pack_ch,
+                shutdown: shared_shutdown.share(),
+            }))
+        defer {
+            std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pack_start_box, { move opt =>
+                match move opt {
+                    .Some(ps) => release_pack_writer_start(move ps),
+                    .None => (),
+                }
+            })
+            handle.release()
+            std.sync.Shared.release_mutex_with<sanguine.store.blob.PackIndex>(move shared_pack_index, { move idx => idx.close() })
+            std.sync.Sink.close<PackWriterMessage>(pack_tx)
+            std.sync.Sink.release<PackWriterMessage>(move pack_tx)
+            std.sync.Shared.release_mutex_with<PeerConnPool>(move shared_peer_pool, { move cp => cp.close() })
+            std.sync.Sink.close<RaftEvent>(tx)
+            std.sync.Sink.release<RaftEvent>(move tx)
+            std.sync.Shared.release<StaticNodeInfo>(move shared_static_meta)
+            std.sync.Shared.release_atomic<bool>(move shared_has_peers)
+            std.sync.Shared.release_mutex<Option<sanguine.protocol.SigV4CachedKey>>(move shared_sigv4_key_cache)
+            std.sync.Shared.release_mutex<NodeInfo>(move shared_meta)
+            std.sync.Shared.release_mutex<RaftStatus>(move shared_status)
+            std.sync.Shared.release_mutex<Vec<u64>>(move shared_active_voters)
+            std.sync.Shared.release_mutex<MaintenanceStats>(move shared_bg_stats)
+            shared_pins.release()
+            std.sync.Sink.close<DynamicEnvelope>(dyn_sink)
+            std.sync.Sink.release<DynamicEnvelope>(move dyn_sink)
+            std.sync.Channel.release<DynamicEnvelope>(move dyn_ch)
+            std.sync.Shared.release_atomic<u64>(move shared_req_seq)
+            std.sync.Shared.release_atomic<bool>(move shared_shutdown)
+            std.sync.Shared.release_mutex<sanguine.meta.Engine>(move shared_meta_engine)
+            std.sync.Shared.release_atomic<u64>(move shared_lease_read_until_ns)
+            std.sync.Shared.release_atomic<u64>(move shared_shard_epoch)
+            std.sync.Shared.release_mutex_with<DynamicShardRegistry>(move shared_dynamic_shards, { move reg => reg.release() })
+            std.sync.Shared.release_atomic<u64>(move shared_direct_s3_inflight)
+            std.sync.Shared.release_atomic<u64>(move shared_total_s3_inflight)
+            std.sync.Shared.release_atomic<u64>(move shared_forward_inflight)
+        }
+        let raft_start_box: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> =
+            std.sync.Shared.new_mutex<Option<RaftEngineStart>>(.Some(RaftEngineStart {
+                group_id: 0u64,
+                raft_id: 1u64,
+                initial_config: sanguine.raft.Membership.single([1u64]),
+                snapshot_threshold: 64u64,
+                store: move store,
+                recovered: move recovered,
+                inbox: move inbox,
+                peers_out: [],
+                dynamic_out: dyn_sink.share(),
+                meta: shared_meta.share(),
+                status: shared_status.share(),
+                active_voters_box: shared_active_voters.share(),
+                pins: shared_pins.share(),
+                metrics: metrics.share(),
+                meta_engine: shared_meta_engine.share(),
+                lease_read_until_ns: shared_lease_read_until_ns.share(),
+                shard_epoch: shared_shard_epoch.share(),
+                dynamic_shards: shared_dynamic_shards.share(),
+                shutdown: shared_shutdown.share(),
+            }))
+        defer {
+            std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move raft_start_box, { move opt =>
+                match move opt {
+                    .Some(s) => release_raft_engine_start(move s),
+                    .None => (),
+                }
+            })
+        }
+
+        scope {
+            let pack_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let pb: std.sync.Shared<std.sync.Mutex<Option<PackWriterStart>>> = pack_start_box.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<PackWriterStart>>(move pb, { move opt =>
+                        match move opt {
+                            .Some(ps) => release_pack_writer_start(move ps),
+                            .None => (),
+                        }
+                    })
+                }
+                let ps_opt: Option<PackWriterStart> =
+                    std.sync.Shared.with_mutex<Option<PackWriterStart>, Option<PackWriterStart>>(pb, { mut slot =>
+                        std.mem.replace<Option<PackWriterStart>>(mut slot, .None)
+                    })
+                if move ps_opt is .Some(ps) {
+                    run_pack_writer(move ps)
+                }
+            }
+            let raft_task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                let rb: std.sync.Shared<std.sync.Mutex<Option<RaftEngineStart>>> = raft_start_box.share()
+                defer {
+                    std.sync.Shared.release_mutex_with<Option<RaftEngineStart>>(move rb, { move opt =>
+                        match move opt {
+                            .Some(rs) => release_raft_engine_start(move rs),
+                            .None => (),
+                        }
+                    })
+                }
+                let rs_opt: Option<RaftEngineStart> =
+                    std.sync.Shared.with_mutex<Option<RaftEngineStart>, Option<RaftEngineStart>>(rb, { mut slot =>
+                        std.mem.replace<Option<RaftEngineStart>>(mut slot, .None)
+                    })
+                if move rs_opt is .Some(rs) {
+                    run_raft_engine(move rs)
+                }
+            }
+
+            let wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
+            defer { wf.close() }
+            for _ in 0u64..100u64 {
+                if handle.status().role == .Leader {
+                    break
+                }
+                let _ = wf.wait_timeout(20_000_000u64)
+            }
+            assert handle.status().role == .Leader
+            assert handle.propose(.CreateBucket { bucket: "cas-bucket", owner: "sanguine-dev" }) is .Applied(.Ok(_))
+
+            let handle_box: std.sync.Shared<std.sync.Mutex<RaftHandle>> =
+                std.sync.Shared.new_mutex<RaftHandle>(handle.share())
+            defer {
+                std.sync.Shared.release_mutex_with<RaftHandle>(move handle_box, { move h => h.release() })
+            }
+            let meta_val: StaticNodeInfo = std.sync.Shared.with<StaticNodeInfo, StaticNodeInfo>(handle.static_meta, { m => m.clone() })
+            let workers: u64 = 16u64
+
+            // Round 1: 16 concurrent If-None-Match: * puts with distinct payloads.
+            // Exactly 1 wins (200), 15 lose (412), and ONLY 1 blob is written to disk.
+            let win_etag: str = ""
+            let r1_200: u64 = 0u64
+            let r1_412: u64 = 0u64
+            scope {
+                let tasks: Vec<std.tasks.Task<(u16, str), std.tasks.NoError>> =
+                    Vec.new_linear<std.tasks.Task<(u16, str), std.tasks.NoError>>()
+                for wi in 0u64..workers {
+                    let t: std.tasks.Task<(u16, str), std.tasks.NoError> = fork {
+                        let hb: std.sync.Shared<std.sync.Mutex<RaftHandle>> = handle_box.share()
+                        defer {
+                            std.sync.Shared.release_mutex_with<RaftHandle>(move hb, { move h => h.release() })
+                        }
+                        let hh: RaftHandle = std.sync.Shared.with_mutex<RaftHandle, RaftHandle>(hb, { mut h => h.share() })
+                        defer { hh.release() }
+                        let mm: StaticNodeInfo = meta_val.clone()
+                        let body_s: str = "CAS16-INIT|hot.dat|w=$wi"
+                        match (try make_conditional_put_request("cas-bucket", "hot.dat", body_s, "If-None-Match: *\r\n")) {
+                            .Ok(req) => {
+                                let ctx: S3RequestContext = S3RequestContext {
+                                    query_str: "",
+                                    original_host: "localhost",
+                                    bucket: "cas-bucket",
+                                    key: "hot.dat",
+                                    resource: "/cas-bucket/hot.dat",
+                                    request_id: "r1-$wi",
+                                }
+                                let resp: http.Response = handle_put_object(hh, mm, req, ctx, .None, [], .None)
+                                let et: str = resp.header("etag") ?? ""
+                                (resp.status, et)
+                            },
+                            .Err(_) => (500u16, ""),
+                        }
+                    }
+                    tasks.push_linear(move t)
+                }
+                for t in move tasks {
+                    let (st, et) = std.tasks.Task.join_ok<(u16, str)>(move t)
+                    if st == 200u16 {
+                        r1_200 += 1u64
+                        win_etag = et
+                    } else if st == 412u16 {
+                        r1_412 += 1u64
+                    }
+                }
+            }
+            assert r1_200 == 1u64
+            assert r1_412 == workers - 1u64
+            assert !win_etag.is_empty()
+            let blobs_after_r1: Vec<str> = (try pack_list_blobs(handle.pack, blobs_dir)).ok() ?? []
+            assert blobs_after_r1.len() == 1u64
+
+            // Round 2: 16 concurrent If-Match: <win_etag> puts with distinct payloads.
+            // Exactly 1 wins (200), 15 lose (412), and ONLY 1 additional blob is written (total 2).
+            let r2_200: u64 = 0u64
+            let r2_412: u64 = 0u64
+            let match_hdr: str = "If-Match: $win_etag\r\n"
+            scope {
+                let tasks: Vec<std.tasks.Task<u16, std.tasks.NoError>> =
+                    Vec.new_linear<std.tasks.Task<u16, std.tasks.NoError>>()
+                for wi in 0u64..workers {
+                    let t: std.tasks.Task<u16, std.tasks.NoError> = fork {
+                        let hb: std.sync.Shared<std.sync.Mutex<RaftHandle>> = handle_box.share()
+                        defer {
+                            std.sync.Shared.release_mutex_with<RaftHandle>(move hb, { move h => h.release() })
+                        }
+                        let hh: RaftHandle = std.sync.Shared.with_mutex<RaftHandle, RaftHandle>(hb, { mut h => h.share() })
+                        defer { hh.release() }
+                        let mm: StaticNodeInfo = meta_val.clone()
+                        let body_s: str = "CAS16-NEXT|hot.dat|w=$wi"
+                        match (try make_conditional_put_request("cas-bucket", "hot.dat", body_s, match_hdr)) {
+                            .Ok(req) => {
+                                let ctx: S3RequestContext = S3RequestContext {
+                                    query_str: "",
+                                    original_host: "localhost",
+                                    bucket: "cas-bucket",
+                                    key: "hot.dat",
+                                    resource: "/cas-bucket/hot.dat",
+                                    request_id: "r2-$wi",
+                                }
+                                let resp: http.Response = handle_put_object(hh, mm, req, ctx, .None, [], .None)
+                                resp.status
+                            },
+                            .Err(_) => 500u16,
+                        }
+                    }
+                    tasks.push_linear(move t)
+                }
+                for t in move tasks {
+                    let st: u16 = std.tasks.Task.join_ok<u16>(move t)
+                    if st == 200u16 {
+                        r2_200 += 1u64
+                    } else if st == 412u16 {
+                        r2_412 += 1u64
+                    }
+                }
+            }
+            assert r2_200 == 1u64
+            assert r2_412 == workers - 1u64
+            let blobs_after_r2: Vec<str> = (try pack_list_blobs(handle.pack, blobs_dir)).ok() ?? []
+            assert blobs_after_r2.len() == 2u64
+
+            // Round 3: If-Match on a missing key fails with 412 and writes zero blobs.
+            if (try make_conditional_put_request(
+                "cas-bucket",
+                "missing.dat",
+                "SHOULD-NOT-STORE",
+                "If-Match: \"00000000000000000000000000000000\"\r\n",
+            )).ok() is .Some(miss_req) {
+                let miss_ctx: S3RequestContext = S3RequestContext {
+                    query_str: "",
+                    original_host: "localhost",
+                    bucket: "cas-bucket",
+                    key: "missing.dat",
+                    resource: "/cas-bucket/missing.dat",
+                    request_id: "r3-miss",
+                }
+                let miss_resp: http.Response = handle_put_object(handle, meta_val, miss_req, miss_ctx, .None, [], .None)
+                assert miss_resp.status == 412u16
+            } else {
+                assert false
+            }
+            let blobs_after_r3: Vec<str> = (try pack_list_blobs(handle.pack, blobs_dir)).ok() ?? []
+            assert blobs_after_r3.len() == 2u64
+
+            match tx.try_send(.Shutdown) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => release_raft_event(move item),
+                .Err(.Closed { item }) => release_raft_event(move item),
+            }
+            std.sync.Sink.close<RaftEvent>(tx)
+            match pack_tx.try_send(.Shutdown) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => release_pack_writer_message(move item),
+                .Err(.Closed { item }) => release_pack_writer_message(move item),
+            }
+            std.sync.Sink.close<PackWriterMessage>(pack_tx)
+            std.tasks.Task.join_ok<()>(move raft_task)
+            std.tasks.Task.join_ok<()>(move pack_task)
+        }
+    }
+}
+

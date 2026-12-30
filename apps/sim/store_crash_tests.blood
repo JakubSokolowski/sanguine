@@ -1226,3 +1226,305 @@ test "LocalStore.open sweeps both raft and blob temp orphans and shares blobs ac
         assert sanguine.store.blob.get_blob_at(reopened.blobs_dir, info.digest)? == payload
     }
 }
+
+priv layer RemoveFaultFs(
+    target_path: str,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        let on: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(active, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if on && path == target_path {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.remove(path)?
+    }
+
+    ..
+}
+
+priv layer SuffixFaultFs(
+    suffix: str,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let on: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(active, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if on && (path.ends_with(suffix) || path.ends_with("${suffix}.tmp")) {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let on: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(active, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if on && path.ends_with(suffix) {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.read(path)?
+    }
+
+    ..
+}
+
+test "DST: PackStore compaction fails closed on live blob bit-rot and segment unlink EIO" {
+    // 1. Live blob bit-rot in a closed underutilized segment MUST fail closed during compaction
+    //    instead of silently dropping the live blob and unlinking the segment.
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+    } {
+        let blobs_dir: str = "/compact-rot/blobs"
+        let (idx, writer) = sanguine.store.blob.open_pack_store(blobs_dir, 8192u64)?
+        defer { writer.close() }
+        let shared: std.sync.Shared<std.sync.Mutex<sanguine.store.blob.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine.store.blob.PackIndex>(move idx)
+        defer {
+            std.sync.Shared.release_mutex_with<sanguine.store.blob.PackIndex>(move shared, { move i => i.close() })
+        }
+
+        let live_blob: Vec<u8> = Vec.filled<u8>(1500u64, 0x41u8)
+        let dead_blob: Vec<u8> = Vec.filled<u8>(5000u64, 0x42u8)
+        let rot_blob: Vec<u8> = Vec.filled<u8>(3000u64, 0x43u8)
+        let live_digest: str = sanguine.checksum.sha256_hex(live_blob.view_of())
+        let dead_digest: str = sanguine.checksum.sha256_hex(dead_blob.view_of())
+        let rot_digest: str = sanguine.checksum.sha256_hex(rot_blob.view_of())
+
+        let _ = writer.commit_batch(shared, [
+            sanguine.store.blob.PackBatchOp.PutRaw { digest: live_digest.clone(), data: live_blob.clone(), mode: .Deduplicate },
+            sanguine.store.blob.PackBatchOp.PutRaw { digest: dead_digest.clone(), data: dead_blob.clone(), mode: .Deduplicate },
+        ])?
+        assert writer.active_segment_id() == 1u64
+        // Rotate to segment 2 so segment 1 is closed with tot >= 4096.
+        let _ = writer.commit_batch(shared, [
+            sanguine.store.blob.PackBatchOp.PutRaw { digest: rot_digest.clone(), data: rot_blob.clone(), mode: .Deduplicate },
+        ])?
+        assert writer.active_segment_id() == 2u64
+
+        // Corrupt a payload byte IN PLACE inside live_blob in pack_1.bin so the cached reader fd sees bit-rot.
+        let seg1_path: str = "/compact-rot/blobs/packs/pack_1.bin"
+        let seg_bytes: Vec<u8> = std.sys.Fs.read(seg1_path)?
+        let payload_off: u64 = 20u64 + sanguine.store.blob.PACK_FRAME_HEADER_BYTES + 16u64
+        let bad_byte: Vec<u8> = [seg_bytes[payload_off] ^ 0xffu8]
+        let wfd: std.os.Fd = std.sys.Fs.open(seg1_path, .ReadWrite)?
+        {
+            defer std.sys.Fs.close_quiet(move wfd)
+            std.sys.Fs.write_at(wfd, payload_off, bad_byte.view_of())?
+            std.sys.Fs.sync(wfd, std.os.SyncMode.Stable)?
+        }
+
+        // Deleting dead_blob makes segment 1 underutilized (live_b * 2 < tot), triggering compaction.
+        let del_res: Result<Vec<bool>, sanguine.store.Error> = try {
+            .Ok(writer.commit_batch(shared, [
+                sanguine.store.blob.PackBatchOp.Delete { digest: dead_digest.clone() },
+            ])?)
+        } catch {
+            err => .Err(err),
+        }
+        assert del_res is .Err(.CorruptBlob)
+        // live_blob MUST remain indexed and pack_1.bin MUST NOT be unlinked.
+        assert index_has(shared, live_blob)
+        assert std.sys.Fs.exists(seg1_path)?
+    }
+
+    // 2. Segment unlink EIO during `commit_batch` reclaim MUST propagate `.Io` instead of
+    //    succeeding silently and dropping segment accounting.
+    let unlink_fault: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    defer { std.sync.Shared.release_atomic<bool>(move unlink_fault) }
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        RemoveFaultFs("/compact-eio/blobs/packs/pack_1.bin", unlink_fault),
+    } {
+        let blobs_dir: str = "/compact-eio/blobs"
+        let (idx, writer) = sanguine.store.blob.open_pack_store(blobs_dir, 4096u64)?
+        defer { writer.close() }
+        let shared: std.sync.Shared<std.sync.Mutex<sanguine.store.blob.PackIndex>> =
+            std.sync.Shared.new_mutex<sanguine.store.blob.PackIndex>(move idx)
+        defer {
+            std.sync.Shared.release_mutex_with<sanguine.store.blob.PackIndex>(move shared, { move i => i.close() })
+        }
+
+        let b1: Vec<u8> = rotation_blob(10u8)
+        let b2: Vec<u8> = rotation_blob(11u8)
+        let d1: str = sanguine.checksum.sha256_hex(b1.view_of())
+        assert commit_rotation_blob(mut writer, shared, b1) == .Some(true)
+        assert commit_rotation_blob(mut writer, shared, b2) == .Some(true)
+        assert writer.active_segment_id() == 2u64
+
+        // Arm EIO on unlinking pack_1.bin, then delete b1 so segment 1 becomes dead.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(unlink_fault, { a =>
+            a.store(true, std.sync.Ordering.Release)
+        })
+        let del_res: Result<Vec<bool>, sanguine.store.Error> = try {
+            .Ok(writer.commit_batch(shared, [
+                sanguine.store.blob.PackBatchOp.Delete { digest: d1.clone() },
+            ])?)
+        } catch {
+            err => .Err(err),
+        }
+        assert del_res is .Err(.Io(_))
+        assert std.sys.Fs.exists("/compact-eio/blobs/packs/pack_1.bin")?
+
+        // Clear fault and verify compaction now unlinks pack_1.bin cleanly.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(unlink_fault, { a =>
+            a.store(false, std.sync.Ordering.Release)
+        })
+        assert writer.compact_underutilized(shared)? == 1u64
+        assert !std.sys.Fs.exists("/compact-eio/blobs/packs/pack_1.bin")?
+        assert read_rotation_blob(shared, b2) == .Some(b2)
+    }
+}
+
+test "DST: loose-blob bchk sidecar I/O faults fail closed while absent or corrupt bchk falls back to SHA-256" {
+    let bchk_fault: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    defer { std.sync.Shared.release_atomic<bool>(move bchk_fault) }
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        SuffixFaultFs(".bchk", bchk_fault),
+    } {
+        let blobs_dir: str = "/bchk-dst/blobs"
+        sanguine.store.make_dir_durable(blobs_dir)?
+        let payload: Vec<u8> = Vec.zeroed_u8(70_000u64)
+        for i in 0u64..payload.len() {
+            payload[i] = ((i * 13u64 + 7u64) & 0xffu64).to_u8()
+        }
+        let digest: str = sanguine.checksum.sha256_hex(payload.view_of())
+
+        // 1. EIO writing .bchk sidecar during put_blob_at MUST fail closed with .Io AND MUST NOT
+        //    publish `final_path` before sidecar creation + directory durability barrier.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(bchk_fault, { a =>
+            a.store(true, std.sync.Ordering.Release)
+        })
+        let put_fail: Result<sanguine.store.blob.Info, sanguine.store.Error> = try {
+            .Ok(sanguine.store.blob.put_blob_at(blobs_dir, payload.view_of())?)
+        } catch {
+            err => .Err(err),
+        }
+        assert put_fail is .Err(.Io(_))
+        // Blob MUST NOT be visible for adoption before sidecar write and sync_dir complete.
+        assert !sanguine.store.blob.has_blob_at(blobs_dir, digest)?
+        std.sim.Disk.crash(4401u64)
+        assert !sanguine.store.blob.has_blob_at(blobs_dir, digest)?
+
+        // 2. Clear fault and put cleanly; .bchk sidecar is now durable on disk.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(bchk_fault, { a =>
+            a.store(false, std.sync.Ordering.Release)
+        })
+        let info: sanguine.store.blob.Info = sanguine.store.blob.put_blob_at(blobs_dir, payload.view_of())?
+        assert info.digest == digest
+        let prefix: str = digest[0u64..2u64].clone()
+        let bchk_path: str = "$blobs_dir/$prefix/$digest.bchk"
+        assert std.sys.Fs.exists(bchk_path)?
+
+        // 3. EIO reading .bchk sidecar during get_blob_range_at MUST fail closed with .Io.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(bchk_fault, { a =>
+            a.store(true, std.sync.Ordering.Release)
+        })
+        let rng_fail: Result<Vec<u8>, sanguine.store.Error> = try {
+            .Ok(sanguine.store.blob.get_blob_range_at(blobs_dir, digest, 100u64, 256u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        assert rng_fail is .Err(.Io(_))
+
+        // 4. Absent .bchk (.NotFound) falls back to full-blob SHA-256 verification and succeeds.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(bchk_fault, { a =>
+            a.store(false, std.sync.Ordering.Release)
+        })
+        std.sys.Fs.remove(bchk_path)?
+        let got_missing: Vec<u8> = sanguine.store.blob.get_blob_range_at(blobs_dir, digest, 100u64, 256u64)?
+        assert got_missing == payload.slice(100u64, 356u64)
+
+        // 5. Corrupt .bchk falls back to full-blob SHA-256 verification (succeeds for intact blob,
+        //    and rejects a bit-rotted payload even when the corrupted byte lies outside the range).
+        std.sys.Fs.write(bchk_path, std.bytes.of_str("corrupt-bchk-bytes"))?
+        let got_corrupt_bchk: Vec<u8> = sanguine.store.blob.get_blob_range_at(blobs_dir, digest, 100u64, 256u64)?
+        assert got_corrupt_bchk == payload.slice(100u64, 356u64)
+
+        let blob_path: str = "$blobs_dir/$prefix/$digest"
+        let bad_payload: Vec<u8> = payload.clone()
+        bad_payload[50_000u64] = bad_payload[50_000u64] ^ 0xffu8
+        std.sys.Fs.write(blob_path, bad_payload)?
+        let rot_res: Result<Vec<u8>, sanguine.store.Error> = try {
+            .Ok(sanguine.store.blob.get_blob_range_at(blobs_dir, digest, 100u64, 256u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        assert rot_res is .Err(.CorruptBlob)
+    }
+}
+
+priv layer TargetRenameFaultFs(
+    target_to: str,
+    active: std.sync.Shared<std.sync.Atomic<bool>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let on: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(active, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if on && to == target_to {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: to.clone() }
+        }
+        std.sys.Fs.rename(from, to)?
+    }
+
+    ..
+}
+
+test "DST: failed payload rename after sidecar staging leaves no orphan bchk or blob" {
+    let payload: Vec<u8> = Vec.filled<u8>(70_000u64, 0x5au8)
+    let digest: str = sanguine.checksum.sha256_hex(payload.view_of())
+    let prefix: str = digest[0u64..2u64].clone()
+    let blobs_dir: str = "/rename-fail/blobs"
+    let final_path: str = "$blobs_dir/$prefix/$digest"
+    let bchk_path: str = "$blobs_dir/$prefix/$digest.bchk"
+
+    let rename_fault: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+    defer { std.sync.Shared.release_atomic<bool>(move rename_fault) }
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        TargetRenameFaultFs(final_path, rename_fault),
+    } {
+        sanguine.store.make_dir_durable(blobs_dir)?
+        let res: Result<sanguine.store.blob.Info, sanguine.store.Error> = try {
+            .Ok(sanguine.store.blob.put_blob_at(blobs_dir, payload.view_of())?)
+        } catch {
+            err => .Err(err),
+        }
+        assert res is .Err(.Io(_))
+        // Neither final blob nor orphan `.bchk` nor lingering `.tmp` may remain on disk.
+        assert !std.sys.Fs.exists(final_path)?
+        assert !std.sys.Fs.exists(bchk_path)?
+        let shard_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("$blobs_dir/$prefix")?
+        assert shard_entries.is_empty()
+    }
+
+    // Case 2: sidecar rename failure AFTER payload rename MUST still sync the prefix directory
+    // before returning `.Io` so the already-published payload survives power loss intact.
+    let bchk_rename_fault: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+    defer { std.sync.Shared.release_atomic<bool>(move bchk_rename_fault) }
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        TargetRenameFaultFs(bchk_path, bchk_rename_fault),
+    } {
+        sanguine.store.make_dir_durable(blobs_dir)?
+        let res2: Result<sanguine.store.blob.Info, sanguine.store.Error> = try {
+            .Ok(sanguine.store.blob.put_blob_at(blobs_dir, payload.view_of())?)
+        } catch {
+            err => .Err(err),
+        }
+        assert res2 is .Err(.Io(_))
+        assert !std.sys.Fs.exists(bchk_path)?
+        // Simulate abrupt power loss: the published payload MUST survive intact because `sync_dir` ran.
+        std.sim.Disk.crash(4402u64)
+        assert sanguine.store.blob.get_blob_at(blobs_dir, digest)? == payload
+    }
+}

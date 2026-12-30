@@ -320,6 +320,7 @@ pub linear struct RaftGroupRuntime {
     inv_prev_commit_index: u64 = 0u64,
     inv_prev_applied_index: u64 = 0u64,
     inv_prev_meta_applied_index: u64 = 0u64,
+    inv_raft_lifecycle_bits: u8 = 0u8,
     oversize_compaction_retry_after_applied: u64 = 0u64,
 }
 
@@ -829,6 +830,7 @@ pub fn RaftGroupRuntime.release(move rt: RaftGroupRuntime) needs { std.sys.Fs } 
         inv_prev_commit_index: _,
         inv_prev_applied_index: _,
         inv_prev_meta_applied_index: _,
+        inv_raft_lifecycle_bits: _,
         oversize_compaction_retry_after_applied: _,
     } = move rt
     set_wal_inline_ready(wal_inline_ready, false)
@@ -1052,6 +1054,7 @@ pub fn RaftGroupRuntime.install_snapshot_into_meta(
     // at `snapshot_index` (e.g., if a restarted follower had fast-loaded metadata ahead of a
     // delayed same-term snapshot while Raft's volatile commit_index was still below it).
     rt.inv_prev_meta_applied_index = snapshot_index
+    rt.inv_raft_lifecycle_bits = rt.inv_raft_lifecycle_bits | RAFT_BIT_SNAPSHOT
     rt.oversize_compaction_retry_after_applied = 0u64
     sg.sync_inline_log_bytes(rt.wal_inline_bytes)
     rt.put_phase(.Some(.Serving(move sg)))
@@ -1720,7 +1723,9 @@ pub fn RaftGroupRuntime.maybe_compact_snapshot(
     let count_trigger: bool = rt.snapshot_threshold > 0u64
         && sg.raft.log.len() >= rt.snapshot_threshold
         && (sg.raft.applied_index - cur_snap_idx) >= rt.snapshot_threshold
-    if !force && !count_trigger {
+    let buggify_compact: bool = !force && !count_trigger
+        && savescum.buggify("sanguine_raft_compact_early", 25u32)
+    if !force && !count_trigger && !buggify_compact {
         rt.put_phase(.Some(.Serving(move sg)))
         return .Ok(())
     }
@@ -1820,6 +1825,7 @@ pub fn RaftGroupRuntime.maybe_compact_snapshot(
             return .Err(rt.fail_closed_meta_kv("compaction memory mismatch", .FastPath))
         }
         rt.oversize_compaction_retry_after_applied = 0u64
+        rt.inv_raft_lifecycle_bits = rt.inv_raft_lifecycle_bits | RAFT_BIT_SNAPSHOT
         sg.sync_inline_log_bytes(rt.wal_inline_bytes)
         rt.snapshots_taken += 1u64
         observe_snapshot_compaction_invariant(
@@ -1950,10 +1956,31 @@ pub fn RaftGroupRuntime.process_pending_step(
     if rt.maybe_compact_snapshot() is .Err(fault) {
         return fault.needs_reopen()
     }
-    let meta_applied_now: u64 = std.sync.Shared.with_mutex<sanguine.meta.Engine, u64>(rt.meta_engine, { mut eng =>
-        eng.applied_index() ?? 0u64
-    })
+    if savescum.buggify("sanguine_meta_cache_evict_early", 50u32) {
+        let evicted: bool = std.sync.Shared.with_mutex<sanguine.meta.Engine, bool>(rt.meta_engine, { mut eng =>
+            eng.evict_one_cached_entry()
+        })
+        if evicted {
+            observe_meta_cache_evicted()
+        }
+    }
+    let (meta_applied_now, meta_cache_stats): (u64, Option<(u64, u64, u64, u64)>) =
+        std.sync.Shared.with_mutex<sanguine.meta.Engine, (u64, Option<(u64, u64, u64, u64)>)>(rt.meta_engine, { mut eng =>
+            (eng.applied_index() ?? 0u64, eng.cache_usage_and_limits())
+        })
+    let node_inline_now: u64 = match rt.wal_inline_bytes {
+        .Some(a) => std.sync.Shared.with<std.sync.Atomic<u64>, u64>(a, { atom =>
+            atom.load(std.sync.Ordering.Acquire)
+        }),
+        .None => 0u64,
+    }
     if rt.phase is .Some(.Serving(sg)) {
+        let role_bit: u8 = match sg.raft.role() {
+            .Follower => RAFT_BIT_FOLLOWER,
+            .Candidate => RAFT_BIT_CANDIDATE,
+            .Leader => RAFT_BIT_LEADER,
+        }
+        rt.inv_raft_lifecycle_bits = rt.inv_raft_lifecycle_bits | role_bit
         enforce_raft_step_invariants(
             sg.raft,
             rt.inv_prev_term,
@@ -1965,6 +1992,11 @@ pub fn RaftGroupRuntime.process_pending_step(
             rt.max_pending_reads_per_group,
             rt.pending_writes.len(),
             rt.max_pending_writes_per_group,
+            meta_cache_stats,
+            sg.meta_kv,
+            sg.backlog.log_bytes(),
+            node_inline_now,
+            rt.inv_raft_lifecycle_bits,
         )
         rt.inv_prev_term = sg.raft.current_term
         rt.inv_prev_commit_index = sg.raft.commit_index
@@ -2254,49 +2286,46 @@ pub fn RaftGroupRuntime.upload_still_idle_for_abort(
     upload_id: str,
     expected_fingerprint: u64,
     batch: ProposalBatch,
-) -> bool needs { std.sys.Fs } {
+) -> Result<bool, sanguine.meta.Error> needs { std.sys.Fs } {
     let .Some(.Serving(sg)) = rt.phase else {
-        return false
+        return .Ok(false)
     }
     if !sg.raft.is_leader() {
-        return false
+        return .Ok(false)
     }
     if batch.touches_upload(bucket, upload_id) {
-        return false
+        return .Ok(false)
     }
     for e in sg.raft.log {
         if e.index > sg.raft.applied_index {
             if e.payload is .App(data) {
                 if command_bytes_touches_upload(data.view_of(), bucket, upload_id) {
-                    return false
+                    return .Ok(false)
                 }
             }
         }
     }
     let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> = sg.meta_kv
-    std.sync.Shared.with_mutex<sanguine.meta.Engine, bool>(rt.meta_engine, { eng =>
+    std.sync.Shared.with_mutex<sanguine.meta.Engine, Result<bool, sanguine.meta.Error>>(rt.meta_engine, { eng =>
         provide { sanguine.store.meta.MetaKvRead(kv_box) } {
             try {
-                eng.upload_fingerprint(bucket, upload_id)? == .Some(expected_fingerprint)
+                .Ok(eng.upload_fingerprint(bucket, upload_id)? == .Some(expected_fingerprint))
             } catch {
-                err => {
-                    let _ = err
-                    false
-                },
+                err => .Err(err),
             }
         }
     })
 }
 
 pub fn RaftGroupRuntime.handle_propose_abort_if_idle(
-    rt: RaftGroupRuntime,
+    mut rt: RaftGroupRuntime,
     bucket: str,
     key: str,
     upload_id: str,
     expected_fingerprint: u64,
     mut batch: ProposalBatch,
     move reply: std.sync.Sink<ProposeOutcome>,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let (is_ldr, leader_hint): (bool, Option<u64>) = match rt.phase {
         .Some(.Serving(sg)) => (sg.raft.is_leader(), sg.raft.leader_id()),
         _ => {
@@ -2308,19 +2337,30 @@ pub fn RaftGroupRuntime.handle_propose_abort_if_idle(
     if !is_ldr {
         let _ = reply.try_send(.NotLeader { leader_hint })
         std.sync.Sink.release<ProposeOutcome>(move reply)
-    } else if !rt.upload_still_idle_for_abort(bucket, upload_id, expected_fingerprint, batch) {
-        let _ = reply.try_send(.Applied(.Ok(.Unit)))
-        std.sync.Sink.release<ProposeOutcome>(move reply)
-    } else {
-        let command_bytes: Vec<u8> = sanguine.codec.encode_s3_command(.AbortMultipartUpload {
-            bucket: bucket.clone(),
-            key: key.clone(),
-            upload_id: upload_id.clone(),
-        })
-        batch.push_proposal(
-            Proposal { command_bytes: move command_bytes, reply: move reply, inline_res: .None },
-            std.sys.Clock.now(),
-        )
+        return
+    }
+    match rt.upload_still_idle_for_abort(bucket, upload_id, expected_fingerprint, batch) {
+        .Ok(false) => {
+            let _ = reply.try_send(.Applied(.Ok(.Unit)))
+            std.sync.Sink.release<ProposeOutcome>(move reply)
+        },
+        .Ok(true) => {
+            let command_bytes: Vec<u8> = sanguine.codec.encode_s3_command(.AbortMultipartUpload {
+                bucket: bucket.clone(),
+                key: key.clone(),
+                upload_id: upload_id.clone(),
+            })
+            batch.push_proposal(
+                Proposal { command_bytes: move command_bytes, reply: move reply, inline_res: .None },
+                std.sys.Clock.now(),
+            )
+        },
+        .Err(err) => {
+            std.sys.Stdio.eprintln("sanguine: abort_if_idle meta_kv read error on group ${rt.group_id}: $err")
+            let _ = rt.fail_closed_meta_kv("abort_if_idle meta_kv reopen")
+            let _ = reply.try_send(.Unavailable)
+            std.sync.Sink.release<ProposeOutcome>(move reply)
+        },
     }
 }
 

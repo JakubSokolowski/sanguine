@@ -426,10 +426,24 @@ priv fn fetch_verified_blob_from_peer(
     .None
 }
 
+// Sealed HMAC-authenticated peer range response bound at the RPC boundary (`fetch_verified_blob_range_from_peer`).
+priv struct VerifiedPeerRange {
+    priv bytes: Vec<u8>,
+    priv digest: str,
+    priv offset: u64,
+    priv peer_id: u64,
+    priv verified_crc32c: u32,
+}
+
+priv enum VerifiedShardRange {
+    Local(sanguine.store.blob.VerifiedLocalRange),
+    Peer(VerifiedPeerRange),
+}
+
 // Fetches an exact CRC32C-verified sub-range `[offset..offset+len)` of a blob from a peer over
 // `GET /_internal/blob/{digest}?range={offset}-{len}` (range authenticated inside the signed
 // target URL by `sign_internal_rpc_headers_with_session`), verifying the end-to-end HMAC
-// response signature (`Content-Range` + exact payload bytes) before returning.
+// response signature (`Content-Range` + exact payload bytes) before returning a sealed `VerifiedPeerRange`.
 priv fn fetch_verified_blob_range_from_peer(
     p: PeerInfo,
     secret_key: str,
@@ -440,8 +454,8 @@ priv fn fetch_verified_blob_range_from_peer(
     read_ms: u64,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
-) -> Option<Vec<u8>> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
-    if is_shutdown(shutdown) || len == 0u64 || offset > std.u64.MAX - (len - 1u64) {
+) -> Option<VerifiedPeerRange> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if is_shutdown(shutdown) || p.id == 0u64 || len == 0u64 || offset > std.u64.MAX - (len - 1u64) {
         return .None
     }
     let target: str = "/_internal/blob/$digest?range=$offset-$len"
@@ -475,7 +489,14 @@ priv fn fetch_verified_blob_range_from_peer(
             {
                 if session.verify(secret_key, response.status, move response.headers, move response.body) is .Some(verified) {
                     if move verified.body is .Bytes(bytes) {
-                        return .Some(move bytes)
+                        let crc: u32 = sanguine.checksum.crc32c_u32(bytes.view_of())
+                        return .Some(VerifiedPeerRange {
+                            bytes: move bytes,
+                            digest: digest.clone(),
+                            offset,
+                            peer_id: p.id,
+                            verified_crc32c: crc,
+                        })
                     }
                 }
             }
@@ -495,24 +516,24 @@ priv fn fetch_verified_shard_range_readonly(
     len: u64,
     shutdown: std.sync.Shared<std.sync.Atomic<bool>>,
     peer_pool: std.sync.Shared<std.sync.Mutex<PeerConnPool>>,
-) -> Option<sanguine.store.blob.Slice> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+) -> Option<VerifiedShardRange> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     if !sanguine.checksum.is_valid_digest(digest) || len == 0u64 {
         return .None
     }
-    let local_res: Result<sanguine.store.blob.Slice, sanguine.store.Error> = try {
+    let local_res: Result<sanguine.store.blob.VerifiedLocalRange, sanguine.store.Error> = try {
         .Ok(pack_get_blob_range(pack, blobs_dir, digest, offset, len)?)
     } catch {
         err => .Err(err),
     }
-    if move local_res is .Ok(bytes) {
-        if bytes.len() == len {
-            return .Some(move bytes)
+    if move local_res is .Ok(vlr) {
+        if vlr.len() == len {
+            return .Some(.Local(move vlr))
         }
     }
     if preferred_peer_id is .Some(pref_id) {
         if find_peer_info(peers, pref_id) is .Some(p) {
-            if fetch_verified_blob_range_from_peer(p, secret_key, digest, offset, len, 400u64, 2000u64, shutdown, peer_pool) is .Some(bytes) {
-                return .Some(sanguine.store.blob.Slice.whole(move bytes))
+            if fetch_verified_blob_range_from_peer(p, secret_key, digest, offset, len, 400u64, 2000u64, shutdown, peer_pool) is .Some(vpr) {
+                return .Some(.Peer(move vpr))
             }
         }
     }
@@ -523,11 +544,212 @@ priv fn fetch_verified_shard_range_readonly(
         if is_shutdown(shutdown) {
             return .None
         }
-        if fetch_verified_blob_range_from_peer(p, secret_key, digest, offset, len, 400u64, 2000u64, shutdown, peer_pool) is .Some(bytes) {
-            return .Some(sanguine.store.blob.Slice.whole(move bytes))
+        if fetch_verified_blob_range_from_peer(p, secret_key, digest, offset, len, 400u64, 2000u64, shutdown, peer_pool) is .Some(vpr) {
+            return .Some(.Peer(move vpr))
         }
     }
     .None
+}
+
+// Sealed partial-stripe accumulator bound to one `EcManifest` and byte range `[offset..offset+slice_len)`.
+// Accepts ONLY sealed `VerifiedShardRange` values (`sanguine.store.blob.VerifiedLocalRange` from
+// `PackReadHandle`/loose verification or HMAC-authenticated `VerifiedPeerRange`). Full-shard reads
+// ALWAYS pass through `sanguine.erasure.VerifiedShardSlice.from_full_shard` (full SHA-256).
+priv struct VerifiedEcRangeStripe {
+    priv manifest: sanguine.erasure.EcManifest,
+    priv offset: u64,
+    priv slice_len: u64,
+    priv present: Vec<Option<Vec<u8>>>,
+    priv valid_count: u64,
+}
+
+priv fn new_verified_ec_range_stripe(
+    manifest: sanguine.erasure.EcManifest,
+    offset: u64,
+    slice_len: u64,
+) -> Result<VerifiedEcRangeStripe, sanguine.erasure.Error> {
+    if offset > manifest.shard_size() || slice_len > manifest.shard_size() - offset {
+        return .Err(.SizeMismatch)
+    }
+    let total: u64 = manifest.total_shards()
+    let present: Vec<Option<Vec<u8>>> = Vec.with_capacity<Option<Vec<u8>>>(total)
+    for _ in 0u64..total {
+        present.push(.None)
+    }
+    .Ok(VerifiedEcRangeStripe {
+        manifest: manifest.clone(),
+        offset,
+        slice_len,
+        present: move present,
+        valid_count: 0u64,
+    })
+}
+
+priv fn VerifiedEcRangeStripe.valid_count(s: VerifiedEcRangeStripe) -> u64 {
+    s.valid_count
+}
+
+priv fn add_verified_ec_range(
+    mut stripe: VerifiedEcRangeStripe,
+    shard_index: u64,
+    move source: VerifiedShardRange,
+) -> Result<(), sanguine.erasure.Error> {
+    if shard_index >= stripe.manifest.total_shards() {
+        return .Err(.InvalidParams)
+    }
+    let offset: u64 = stripe.offset
+    let expected_len: u64 = stripe.slice_len
+    let is_full_shard: bool = offset == 0u64 && expected_len == stripe.manifest.shard_size()
+    let verified_bytes: Vec<u8> = if is_full_shard {
+        let raw_bytes: Vec<u8> = match move source {
+            .Local(vlr) => vlr.into_vec(),
+            .Peer(vpr) => {
+                let VerifiedPeerRange { bytes, digest: _, offset: _, peer_id: _, verified_crc32c: _ } = move vpr
+                move bytes
+            },
+        }
+        let vsl: sanguine.erasure.VerifiedShardSlice =
+            sanguine.erasure.VerifiedShardSlice.from_full_shard(stripe.manifest, shard_index, move raw_bytes)?
+        vsl.into_bytes()
+    } else {
+        match move source {
+            .Local(vlr) => {
+                sanguine.erasure.accept_verified_shard_range_meta(
+                    stripe.manifest,
+                    shard_index,
+                    offset,
+                    expected_len,
+                    vlr.digest(),
+                    vlr.offset(),
+                    vlr.len(),
+                    vlr.verified_crc_blocks(),
+                    vlr.is_full_sha256(),
+                )?
+                let expected_crc: u32 = vlr.verified_crc32c()
+                let bytes: Vec<u8> = vlr.into_vec()
+                if sanguine.checksum.crc32c_u32(bytes.view_of()) != expected_crc {
+                    return .Err(.CorruptShard)
+                }
+                move bytes
+            },
+            .Peer(vpr) => {
+                let VerifiedPeerRange { bytes, digest, offset: pr_off, peer_id, verified_crc32c } = move vpr
+                if peer_id == 0u64 {
+                    return .Err(.CorruptShard)
+                }
+                sanguine.erasure.accept_verified_shard_range_meta(
+                    stripe.manifest,
+                    shard_index,
+                    offset,
+                    expected_len,
+                    digest,
+                    pr_off,
+                    bytes.len(),
+                    0u64,
+                    true,
+                )?
+                if sanguine.checksum.crc32c_u32(bytes.view_of()) != verified_crc32c {
+                    return .Err(.CorruptShard)
+                }
+                move bytes
+            },
+        }
+    }
+    if stripe.present[shard_index].is_none() {
+        stripe.valid_count += 1u64
+    }
+    stripe.present[shard_index] = .Some(move verified_bytes)
+    .Ok(())
+}
+
+priv fn reconstruct_verified_ec_range(
+    stripe: VerifiedEcRangeStripe,
+    target_shard: u64,
+) -> Result<Vec<u8>, sanguine.erasure.Error> {
+    if stripe.valid_count < stripe.manifest.data_shards().to_u64() {
+        return .Err(.InsufficientShards)
+    }
+    let rebuilt: Vec<u8> = sanguine.erasure.reconstruct_partial_stripe_raw(
+        stripe.manifest.layout(),
+        stripe.slice_len,
+        stripe.present,
+        target_shard,
+    )?
+    // When degraded recovery reconstructs a full shard, ALWAYS verify full SHA-256 against the
+    // target manifest digest before returning bytes.
+    if stripe.offset == 0u64 && stripe.slice_len == stripe.manifest.shard_size() {
+        let checked: sanguine.erasure.VerifiedShardSlice =
+            sanguine.erasure.VerifiedShardSlice.from_full_shard(stripe.manifest, target_shard, move rebuilt)?
+        return .Ok(checked.into_bytes())
+    }
+    .Ok(move rebuilt)
+}
+
+// Validates a healthy direct EC shard range read before returning it: full-shard reads ALWAYS pass
+// through `VerifiedShardSlice.from_full_shard` (enforcing full SHA-256 recomputation against the
+// manifest); partial reads preserve zero-copy `Slice` delivery while strictly checking sealed provenance.
+priv fn verify_direct_ec_shard_range(
+    manifest: sanguine.erasure.EcManifest,
+    shard_index: u64,
+    offset: u64,
+    expected_len: u64,
+    move source: VerifiedShardRange,
+) -> Result<sanguine.store.blob.Slice, sanguine.erasure.Error> {
+    if shard_index >= manifest.total_shards() {
+        return .Err(.InvalidParams)
+    }
+    if offset > manifest.shard_size() || expected_len > manifest.shard_size() - offset {
+        return .Err(.SizeMismatch)
+    }
+    if offset == 0u64 && expected_len == manifest.shard_size() {
+        let raw_bytes: Vec<u8> = match move source {
+            .Local(vlr) => vlr.into_vec(),
+            .Peer(vpr) => {
+                let VerifiedPeerRange { bytes, digest: _, offset: _, peer_id: _, verified_crc32c: _ } = move vpr
+                move bytes
+            },
+        }
+        let vsl: sanguine.erasure.VerifiedShardSlice =
+            sanguine.erasure.VerifiedShardSlice.from_full_shard(manifest, shard_index, move raw_bytes)?
+        return .Ok(sanguine.store.blob.Slice.whole(vsl.into_bytes()))
+    }
+    match move source {
+        .Local(vlr) => {
+            sanguine.erasure.accept_verified_shard_range_meta(
+                manifest,
+                shard_index,
+                offset,
+                expected_len,
+                vlr.digest(),
+                vlr.offset(),
+                vlr.len(),
+                vlr.verified_crc_blocks(),
+                vlr.is_full_sha256(),
+            )?
+            .Ok(vlr.into_slice())
+        },
+        .Peer(vpr) => {
+            let VerifiedPeerRange { bytes, digest, offset: pr_off, peer_id, verified_crc32c } = move vpr
+            if peer_id == 0u64 {
+                return .Err(.CorruptShard)
+            }
+            sanguine.erasure.accept_verified_shard_range_meta(
+                manifest,
+                shard_index,
+                offset,
+                expected_len,
+                digest,
+                pr_off,
+                bytes.len(),
+                0u64,
+                true,
+            )?
+            if verified_crc32c != sanguine.checksum.crc32c_u32(bytes.view_of()) {
+                return .Err(.CorruptShard)
+            }
+            .Ok(sanguine.store.blob.Slice.whole(move bytes))
+        },
+    }
 }
 
 priv enum ReadRepairOutcome {
@@ -1229,20 +1451,23 @@ priv fn fetch_ec_range_with_repair(
             sh_len,
             shutdown,
             peer_pool,
-        ) is .Some(direct_slice) {
-            if first_sh == last_sh {
-                return .Ok((move direct_slice, false))
+        ) is .Some(direct_src) {
+            if verify_direct_ec_shard_range(manifest, shard_index, sh_lo, sh_len, move direct_src) is .Ok(direct_slice) {
+                if first_sh == last_sh {
+                    return .Ok((move direct_slice, false))
+                }
+                out.push_bytes(direct_slice.view_of())
+                continue
             }
-            out.push_bytes(direct_slice.view_of())
-            continue
         }
 
         // Degraded partial-stripe RS recovery: fetch aligned `[sh_lo..sh_lo+sh_len)` from any `k`
         // surviving shards (data + parity) and reconstruct ONLY this sub-slice via sealed types.
-        let verified_slices: Vec<sanguine.erasure.VerifiedShardSlice> =
-            Vec.with_capacity<sanguine.erasure.VerifiedShardSlice>(k)
+        let .Ok(verified_stripe) = new_verified_ec_range_stripe(manifest, sh_lo, sh_len) else {
+            return .Err(.InternalError)
+        }
         for s in 0u64..total {
-            if verified_slices.len() >= k {
+            if verified_stripe.valid_count() >= k {
                 break
             }
             if s == shard_index {
@@ -1263,17 +1488,11 @@ priv fn fetch_ec_range_with_repair(
                 sh_len,
                 shutdown,
                 peer_pool,
-            ) is .Some(sl) {
-                let .Ok(vsl) = sanguine.erasure.VerifiedShardSlice.new(manifest, s, sh_lo, sl.into_vec()) else {
-                    return .Err(.InternalError)
-                }
-                verified_slices.push(move vsl)
+            ) is .Some(src) {
+                let _ = add_verified_ec_range(mut verified_stripe, s, move src)
             }
         }
-        let .Ok(aligned_stripe) = sanguine.erasure.AlignedStripe.new(manifest, sh_lo, sh_len, move verified_slices) else {
-            return .Err(.ServiceUnavailable)
-        }
-        match sanguine.erasure.reconstruct_range_slice(aligned_stripe, shard_index) {
+        match reconstruct_verified_ec_range(verified_stripe, shard_index) {
             .Ok(rebuilt) => {
                 used_parity = true
                 out.push_bytes(rebuilt.view_of())
@@ -1831,7 +2050,7 @@ priv fn fetch_blob_or_ec_range_bytes(
             }
         } else {
             let local_opt: Option<sanguine.store.blob.Slice> = try {
-                .Some(pack_get_blob_range(pack, blobs_dir, digest, lo, len)?)
+                .Some(pack_get_blob_range(pack, blobs_dir, digest, lo, len)?.into_slice())
             } catch {
                 err => {
                     let _ = err

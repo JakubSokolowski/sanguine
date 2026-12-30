@@ -383,3 +383,123 @@ test "A1 regression: two damaged WAL reads followed by two clean reads never dis
         assert rec_reopen.log == full_log
     }
 }
+
+priv layer FailFileWriteFs(
+    target_substr: str,
+    fail_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fail_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if should_fail && to.to_str_lossy().contains(target_substr) {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: to.to_str_lossy() }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "OA5 regression: load_shard_map_checked heals all stale slots and reports unsynced when healing fails" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir: str = "/data-oa5"
+        let sm1: sanguine.raft.ShardMap = sanguine.raft.ShardMap.single()
+        let .Ok(spec) = sm1.plan_split(0u64) else { assert false; return }
+        let .Ok(sm2) = sm1.apply_split(spec) else { assert false; return }
+
+        // Save sm1 to all 3 slots, then write sm2 ONLY to slot2 (simulating partial save crash).
+        save_shard_map(dir, sm1)?
+        let enc2: Vec<u8> = sanguine.raft.encode_shard_map(sm2)
+        sanguine.store.write_durable_stable(shard_map_slot_path(dir, .SecondBackup), enc2.view_of())?
+
+        // If healing Backup fails with EIO, status MUST report all_slots_synced == false!
+        let fail_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+        defer { std.sync.Shared.release_atomic<bool>(move fail_flag) }
+        let loaded_degraded: LoadedShardMap = provide { FailFileWriteFs("shard_map.slot1.bin", fail_flag) } {
+            load_shard_map_checked(dir)
+        }
+        assert loaded_degraded == .Present { map: sm2.clone(), all_slots_synced: false }
+
+        // Once I/O recovers, load_shard_map_checked heals ALL 3 slots and reports all_slots_synced == true.
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_flag, { a => a.store(false, std.sync.Ordering.Release) })
+        let loaded_healed: LoadedShardMap = load_shard_map_checked(dir)
+        assert loaded_healed == .Present { map: sm2.clone(), all_slots_synced: true }
+        for slot in MirrorSlot.all() {
+            let raw: Vec<u8> = std.sys.Fs.read(shard_map_slot_path(dir, slot))?
+            assert sanguine.raft.decode_shard_map(raw.view_of())? == sm2
+        }
+    }
+}
+
+test "OA6 regression: rewrite_wal_only after failed compaction never loses acknowledged entries" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir: str = "/data-oa6"
+        let (store, _) = LocalStore.open_group(dir, 0u64)?
+        let e1: sanguine.raft.LogEntry = sanguine.raft.LogEntry.app(1u64, 1u64, std.bytes.of_str("e1"))
+        let e2: sanguine.raft.LogEntry = sanguine.raft.LogEntry.app(2u64, 1u64, std.bytes.of_str("e2"))
+        let e3: sanguine.raft.LogEntry = sanguine.raft.LogEntry.app(3u64, 1u64, std.bytes.of_str("e3"))
+        let full_log: Vec<sanguine.raft.LogEntry> = [e1.clone(), e2.clone(), e3.clone()]
+        let run_res: Result<(), sanguine.store.Error> = try {
+            let log: Vec<sanguine.raft.LogEntry> = [e1.clone(), e2.clone()]
+            store.compact_log(log)?
+
+            // Trigger a partial compaction failure where checkpoint.bak2 advances to seq 2 while checkpoint.bak fails.
+            let snap: sanguine.raft.Snapshot = sanguine.raft.Snapshot {
+                last_included_index: 1u64,
+                last_included_term: 1u64,
+                data: std.bytes.of_str("snap-1"),
+                config: sanguine.raft.Membership.single([1u64]),
+            }
+            let fail_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(true)
+            defer { std.sync.Shared.release_atomic<bool>(move fail_flag) }
+            let failed: bool = provide { FailFileWriteFs("checkpoint.bak", fail_flag) } {
+                try {
+                    store.save_snapshot_and_compact(snap, [e2.clone()])?
+                    false
+                } catch {
+                    sanguine.store.Error.Io(_) => true,
+                    sanguine.store.Error.CorruptHardState
+                    | sanguine.store.Error.CorruptLog
+                    | sanguine.store.Error.InvalidDigest
+                    | sanguine.store.Error.BlobNotFound
+                    | sanguine.store.Error.CorruptBlob
+                    | sanguine.store.Error.DigestMismatch => false,
+                }
+            }
+            assert failed
+
+            // Clear fault, call rewrite_wal_only with full live log (including e3), then reopen!
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_flag, { a => a.store(false, std.sync.Ordering.Release) })
+            store.rewrite_wal_only(full_log)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        store.close_quiet()
+        run_res?
+
+        let (st2, rec) = LocalStore.open_group(dir, 0u64)?
+        st2.close_quiet()
+        assert rec.log == full_log
+    }
+}
+
+test "OA3 regression: LocalStore.durable_wal_proof reflects persisted hard state, index, term, and snapshot" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let (store, _) = LocalStore.open_group("/data-oa3-proof", 7u64)?
+        defer { store.close_quiet() }
+        let hs: sanguine.raft.HardState = sanguine.raft.HardState { current_term: 4u64, voted_for: .Some(2u64) }
+        store.save_hard_state(hs)?
+        let log: Vec<sanguine.raft.LogEntry> = [
+            sanguine.raft.LogEntry.app(1u64, 2u64, [1u8]),
+            sanguine.raft.LogEntry.app(2u64, 4u64, [2u8]),
+        ]
+        store.persist_log(log, 1u64)?
+        let proof: sanguine.raft.DurableWalProof = store.durable_wal_proof(7u64)
+        assert proof.group_id() == 7u64
+        assert proof.index() == 2u64
+        assert proof.term() == 4u64
+        assert proof.snapshot_index() == 0u64
+        assert proof.hard_state() == hs
+    }
+}

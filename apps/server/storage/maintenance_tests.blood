@@ -1374,10 +1374,10 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
         assert fp0 != 0u64
         let empty_batch: ProposalBatch = .Empty
         defer { release_proposal_batch(move empty_batch) }
-        assert rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, empty_batch)
+        assert rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, empty_batch) == .Ok(true)
 
         // 2. Stale/mismatched fingerprint -> refused!
-        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0 + 1u64, empty_batch)
+        assert rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0 + 1u64, empty_batch) == .Ok(false)
 
         // 3. Pending UploadPartRef in current ProposalBatch -> refused!
         let part_cmd: Vec<u8> = sanguine.codec.encode_s3_command(.UploadPartRef {
@@ -1395,7 +1395,7 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
         let part_batch: ProposalBatch = .Empty
         defer { release_proposal_batch(move part_batch) }
         part_batch.push_proposal(Proposal { command_bytes: part_cmd.clone(), reply: part_ch.sink(), inline_res: .None }, std.sys.Clock.now())
-        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, part_batch)
+        assert rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, part_batch) == .Ok(false)
         part_batch.refuse(.Unavailable)
 
         // 4. Uncommitted UploadPartRef in Raft log (index > applied_index) -> refused!
@@ -1403,7 +1403,7 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
             sg.raft.log.push(sanguine.raft.LogEntry.app(3u64, 2u64, move part_cmd))
             rt.put_phase(.Some(.Serving(move sg)))
         }
-        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, empty_batch)
+        assert rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, empty_batch) == .Ok(false)
         if rt.take_serving() is .Some(sg) {
             let pop_ok: bool = try {
                 let _ = sg.raft.log.pop()?
@@ -1417,7 +1417,7 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
         }
 
         // 5. Non-leader -> refused!
-        assert !rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, empty_batch)
+        assert rt.upload_still_idle_for_abort("b-cas", "u-cas", fp0, empty_batch) == .Ok(false)
 
         // 6. Direct handler test:
         if rt.take_serving() is .Some(sg) {
@@ -1479,7 +1479,109 @@ test "Defect #42 MF2/MF3: upload_still_idle_for_abort guards applied fingerprint
             return
         }
         assert !msnap_out.is_committed_voter
+
+        // 10. Read-EIO on DiskMetaStore during `handle_propose_abort_if_idle` MUST fail closed
+        // (reply `.Unavailable` and run `fail_closed_meta_kv` to replace the poisoned store or
+        // enter `.Recovering`) rather than swallowing the error and leaving a poisoned store
+        // in `.Serving` to crash on the next tick!
+        let fail_read_flag: std.sync.Shared<std.sync.Atomic<bool>> =
+            std.sync.Shared.new_atomic<bool>(false)
+        defer { std.sync.Shared.release_atomic<bool>(move fail_read_flag) }
+        let prev_incarnation: u64 = 0u64
+        if rt.take_serving() is .Some(sg) {
+            prev_incarnation = sg.incarnation
+            sg.raft.role_state = .Leader(sanguine.raft.LeaderState {
+                recent_acks: Set.new(),
+                peers: Map.new(),
+                noop_index: 1u64,
+                transfer: .Idle,
+            })
+            // Flush memtable to a cold L0 SST (no reopen scan), so `upload_fingerprint` must
+            // read from the SST file via `std.sys.Fs` and hit `AbortIdleFailReadFs`.
+            let kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>> = sg.meta_kv
+            let flush_ok: bool = std.sync.Shared.with_mutex<sanguine.store.meta.DiskMetaStore, bool>(kv_box, { mut d =>
+                try { d.flush()?; true } catch { err => { let _ = err; false } }
+            })
+            assert flush_ok
+            rt.put_phase(.Some(.Serving(move sg)))
+        }
+        let eio_ch: std.sync.Channel<ProposeOutcome> = std.sync.Channel.new<ProposeOutcome>(1u64)
+        defer { std.sync.Channel.release<ProposeOutcome>(move eio_ch) }
+        let eio_batch: ProposalBatch = .Empty
+        defer { release_proposal_batch(move eio_batch) }
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_read_flag, { a =>
+            a.store(true, std.sync.Ordering.Release)
+        })
+        provide { AbortIdleFailReadFs(fail_read_flag) } {
+            rt.handle_propose_abort_if_idle("b-cas", "k-cas", "u-cas", fp0, mut eio_batch, eio_ch.sink())
+        }
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(fail_read_flag, { a =>
+            a.store(false, std.sync.Ordering.Release)
+        })
+        assert eio_batch.is_empty()
+        assert eio_ch.recv_timeout(1_000_000_000u64) is .Ok(.Unavailable)
+        // Must NOT leave the poisoned DiskMetaStore in `.Serving`: either entered `.Recovering`
+        // or cleanly reopened a new incarnation with an unpoisoned DiskMetaStore.
+        let healthy_after_eio: bool = if rt.take_serving() is .Some(sg) {
+            let poisoned: bool = std.sync.Shared.with_mutex<sanguine.store.meta.DiskMetaStore, bool>(sg.meta_kv, { d =>
+                d.is_poisoned()
+            })
+            let ok: bool = sg.incarnation > prev_incarnation && !poisoned
+            rt.put_phase(.Some(.Serving(move sg)))
+            ok
+        } else {
+            true
+        }
+        assert healthy_after_eio
+        // Next Raft step/tick MUST survive without tripping `NotPoisonedWhileServing`!
+        let _ = rt.process_pending_step(sanguine.raft.PendingStep.empty())
     }
+}
+
+priv layer AbortIdleFailReadFs(
+    fail_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fail_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: "injected-abort-idle-read-eio" }
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fail_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.read(path)?
+    }
+
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fail_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.read_into(path, mut into)?
+    }
+
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        let should_fail: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(fail_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: "injected-abort-idle-mmap-eio" }
+        }
+        std.sys.Fs.mmap_ro_fd(fd)?
+    }
+
+    ..
 }
 
 test "Defect #42/#94 E2E reaper, upload_cursor persistence, timeout retention, and repair decoupling when all_snaps_ok is false" {

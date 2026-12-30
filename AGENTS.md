@@ -3,7 +3,7 @@
 Distributed S3-compatible object store in Blood (`workspace.blood`).
 
 Verify before finishing:
-- `blood check && blood test && ./scripts/ci/blood_lint_strict.sh && blood run sanguine.lint.main -- --check .`
+- `blood check && blood test && blood run sanguine.lint.main -- --blood-lint . && blood run sanguine.lint.main -- --check .`
 - `./scripts/ci/blood_shards.sh unit --guard && ./scripts/ci/blood_shards.sh unit --guard=underflow`
 - `blood test --fuzz 3s libs/protocol libs/erasure libs/engine libs/raft`
 - `BLOOD_CPU=generic blood build sanguine.server.main -o ./sanguine`

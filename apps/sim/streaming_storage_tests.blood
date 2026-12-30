@@ -290,6 +290,7 @@ priv fn sync_disk_kv_from_snapshot(
     slot: std.sync.Shared<std.sync.Mutex<ActiveKvSlot>>,
     kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
     snap_bytes: [u8],
+    authoritative_applied_index: Option<u64>,
 ) -> bool needs { std.sys.Fs, sanguine.meta.Kv } {
     set_active_kv(slot, kv_box)
     let ap: sanguine.meta.KvSnapshotApplier = sanguine.meta.KvSnapshotApplier.new()
@@ -313,7 +314,7 @@ priv fn sync_disk_kv_from_snapshot(
     }
     try {
         let validated: sanguine.meta.ValidatedSnapshotInstall = ap.take_validated()?
-        validated.publish(.None)?
+        validated.publish(authoritative_applied_index)?
         true
     } catch {
         err => {
@@ -325,12 +326,13 @@ priv fn sync_disk_kv_from_snapshot(
 
 priv fn persist_and_apply_with_kv(
     mut node: sanguine.raft.Node,
-    mut s3: sanguine.s3.State,
+    mut eng: sanguine.meta.Engine,
     mut store: sanguine.store.raft.LocalStore,
     slot: std.sync.Shared<std.sync.Mutex<ActiveKvSlot>>,
     kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
     mut out: sanguine.raft.StepOutput,
-) -> Option<str> needs { std.sys.Fs, sanguine.meta.Kv } {
+    mut committed_cmds: Map<u64, sanguine.s3.Command>,
+) -> Option<str> needs { std.sys.Fs, sanguine.meta.Kv, sanguine.meta.KvRead } {
     loop {
         let point: sanguine.raft.PersistPoint = node.persist_point()
         if out.persist_hard_state is .Some(hs) {
@@ -338,14 +340,8 @@ priv fn persist_and_apply_with_kv(
             if r is .Err(e) { return .Some("save_hard_state: $e") }
         }
         if out.install_snapshot is .Some(snap) {
-            let dec_res: Result<sanguine.s3.State, sanguine.codec.SnapshotError> = try {
-                .Ok(sanguine.codec.decode_s3_state_snapshot(snap.data.view_of())?)
-            } catch {
-                err => .Err(err),
-            }
-            let new_s3: sanguine.s3.State = match move dec_res {
-                .Ok(s) => move s,
-                .Err(e) => return .Some("decode_s3_state_snapshot failed ($e, len=${snap.data.len()}, idx=${snap.last_included_index}, term=${snap.last_included_term})"),
+            if !sanguine.meta.validate_kv_snapshot(snap.data.view_of()) {
+                return .Some("validate_kv_snapshot failed (len=${snap.data.len()}, idx=${snap.last_included_index}, term=${snap.last_included_term})")
             }
             let save_res: Result<(), sanguine.store.Error> = try {
                 store.save_snapshot_and_compact(snap, node.log)?
@@ -354,10 +350,19 @@ priv fn persist_and_apply_with_kv(
                 err => .Err(err),
             }
             if save_res is .Err(e) { return .Some("save_snapshot_and_compact: $e") }
-            if !sync_disk_kv_from_snapshot(slot, kv_box, snap.data.view_of()) {
+            if !sync_disk_kv_from_snapshot(slot, kv_box, snap.data.view_of(), .Some(snap.last_included_index)) {
                 return .Some("sync_disk_kv_from_snapshot failed (len=${snap.data.len()})")
             }
-            s3 = move new_s3
+            set_active_kv(slot, kv_box)
+            let load_res: Result<sanguine.meta.Engine, sanguine.meta.Error> = try {
+                .Ok(sanguine.meta.Engine.load_catalog_from_kv()?)
+            } catch {
+                err => .Err(err),
+            }
+            match move load_res {
+                .Ok(reloaded) => eng = move reloaded,
+                .Err(e) => return .Some("load_catalog_from_kv after snapshot failed: $e"),
+            }
         } else if out.persist_log_from is .Some(from_index) {
             let r: Result<(), sanguine.store.Error> = try { store.persist_log(node.log, from_index)?; .Ok(()) } catch { err => .Err(err) }
             if r is .Err(e) { return .Some("persist_log: $e") }
@@ -368,31 +373,45 @@ priv fn persist_and_apply_with_kv(
     }
 
     let max_app: u64 = node.applied_index
-    let cmds: Vec<sanguine.s3.Command> = []
+    let cmds: Vec<(u64, sanguine.s3.Command)> = []
     for ce in out.committed_entries {
         if ce.index > max_app { max_app = ce.index }
         if ce.kind == .Normal && !ce.data.is_empty() {
-            if decode_s3_command_opt(ce.data.view_of()) is .Some(cmd) {
-                let _ = s3.apply(cmd.clone())
-                cmds.push(move cmd)
+            let .Some(cmd) = decode_s3_command_opt(ce.data.view_of()) else {
+                return .Some("decode_s3_command failed at index ${ce.index}")
             }
+            committed_cmds.insert(ce.index, cmd.clone())
+            cmds.push((ce.index, move cmd))
         }
     }
-    let _ = node.mark_applied(max_app)
     if !cmds.is_empty() {
         set_active_kv(slot, kv_box)
-        for cmd in cmds {
+        for (cidx, cmd) in cmds {
             let r: Result<(), sanguine.meta.Error> = try {
-                sanguine.meta.sync_command_delta(s3, cmd)?
+                let _ = eng.apply(cmd.clone(), cidx)?
                 .Ok(())
             } catch {
                 err => .Err(err),
             }
             if r is .Err(e) {
-                return .Some("meta_kv_sync_command_delta: $e")
+                return .Some("engine_apply: $e")
             }
         }
     }
+    if max_app > eng.state.applied_index {
+        set_active_kv(slot, kv_box)
+        let adv_res: Result<(), sanguine.meta.Error> = try {
+            sanguine.meta.set_applied_index(max_app)?
+            .Ok(())
+        } catch {
+            err => .Err(err),
+        }
+        if adv_res is .Err(e) {
+            return .Some("set_applied_index($max_app): $e")
+        }
+        eng.state.applied_index = max_app
+    }
+    let _ = node.mark_applied(max_app)
     .None
 }
 
@@ -416,12 +435,10 @@ priv fn send_envelopes_chaotic(
     )
 }
 
-priv fn verify_kv_matches_state(
+priv fn verify_disk_kv_fsck(
     node_index: u64,
-    s3: sanguine.s3.State,
-    slot: std.sync.Shared<std.sync.Mutex<ActiveKvSlot>>,
     kv_box: std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>,
-) -> Option<str> needs { std.sys.Fs, sanguine.meta.KvRead } {
+) -> Option<str> needs { std.sys.Fs } {
     let fsck_ok: bool = std.sync.Shared.with_mutex<sanguine.store.meta.DiskMetaStore, bool>(kv_box, { mut ds =>
         try {
             ds.fsck()?
@@ -435,82 +452,6 @@ priv fn verify_kv_matches_state(
     })
     if !fsck_ok {
         return .Some("node $node_index DiskMetaStore fsck failed")
-    }
-
-    set_active_kv(slot, kv_box)
-    let bk_res: Result<Vec<str>, sanguine.meta.Error> = try {
-        .Ok(sanguine.meta.list_buckets()?)
-    } catch {
-        err => .Err(err),
-    }
-    match bk_res {
-        .Ok(got_b) => {
-            if got_b != s3.list_buckets() {
-                return .Some("node $node_index bucket list mismatch vs DiskMetaStore")
-            }
-        },
-        .Err(_) => return .Some("node $node_index meta_kv_list_buckets failed"),
-    }
-
-    let buckets: Vec<str> = [STREAM_BUCKET_VERSIONED, STREAM_BUCKET_PLAIN]
-    for b in buckets {
-        let l_opts: Vec<sanguine.protocol.ListObjectsV2Options> = [
-            sanguine.protocol.ListObjectsV2Options { max_keys: 50u64 },
-            sanguine.protocol.ListObjectsV2Options { delimiter: "/", max_keys: 8u64 },
-            sanguine.protocol.ListObjectsV2Options { prefix: "dirA/", max_keys: 12u64 },
-        ]
-        for opt in l_opts {
-            let want = s3.list_objects(b, opt.clone())
-            let got_r: Result<Result<sanguine.protocol.ListObjectsV2Result, sanguine.protocol.Error>, sanguine.meta.Error> = try {
-                .Ok(sanguine.meta.list_objects(b, opt)?)
-            } catch {
-                err => .Err(err),
-            }
-            match got_r {
-                .Ok(got) => {
-                    if got != want {
-                        return .Some("node $node_index ListObjectsV2 mismatch on $b")
-                    }
-                },
-                .Err(_) => return .Some("node $node_index meta_kv_list_objects error on $b"),
-            }
-        }
-
-        let v_opt: sanguine.protocol.ListObjectVersionsOptions = sanguine.protocol.ListObjectVersionsOptions {
-            max_keys: 60u64,
-        }
-        let want_v = s3.list_object_versions(b, v_opt)
-        let got_vr: Result<Result<sanguine.protocol.ListObjectVersionsResult, sanguine.protocol.Error>, sanguine.meta.Error> = try {
-            .Ok(sanguine.meta.list_object_versions(b, v_opt)?)
-        } catch {
-            err => .Err(err),
-        }
-        match got_vr {
-            .Ok(got_v) => {
-                if got_v != want_v {
-                    return .Some("node $node_index ListObjectVersions mismatch on $b")
-                }
-            },
-            .Err(_) => return .Some("node $node_index meta_kv_list_object_versions error on $b"),
-        }
-
-        let mp_opt: sanguine.protocol.ListMultipartUploadsOptions = sanguine.protocol.ListMultipartUploadsOptions {
-            max_uploads: 40u64,
-        }
-        let want_mp = s3.list_multipart_uploads(b, mp_opt)
-        let got_mpr: Result<Result<sanguine.protocol.ListMultipartUploadsResult, sanguine.protocol.Error>, sanguine.meta.Error> = try {
-            .Ok(sanguine.meta.list_multipart_uploads(b, mp_opt)?)
-        } catch {
-            err => .Err(err),
-        }
-        match got_mpr {
-            .Ok(got_mp) => {
-                if got_mp != want_mp {
-                    return .Some("node $node_index ListMultipartUploads mismatch on $b")
-                }
-            },
-            .Err(_) => return .Some("node $node_index meta_kv_list_multipart_uploads error on $b"),
-        }
     }
     .None
 }
@@ -534,7 +475,7 @@ priv fn run_streaming_cluster_chaos_trial(
 
     let init_cfg: sanguine.raft.ClusterConfig = sanguine.raft.ClusterConfig.single([0u64, 1u64, 2u64])
     let nodes: Vec<sanguine.raft.Node> = []
-    let states: Vec<sanguine.s3.State> = []
+    let states: Vec<sanguine.meta.Engine> = []
     let stores: Vec<sanguine.store.raft.LocalStore> = []
     let kv_boxes: Vec<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>> =
         Vec.new_linear<std.sync.Shared<std.sync.Mutex<sanguine.store.meta.DiskMetaStore>>>()
@@ -577,12 +518,13 @@ priv fn run_streaming_cluster_chaos_trial(
             bugs: raft_bugs,
         }
         nodes.push(sanguine.raft.Node.new_with_config(raft_config, init_cfg, mix_seed(seed, i + 17u64)))
-        states.push(sanguine.s3.State.new())
+        states.push(sanguine.meta.Engine.new())
         stores.push(move st)
         kv_boxes.push_linear(std.sync.Shared.new_mutex<sanguine.store.meta.DiskMetaStore>(move ds))
     }
 
     let term_leaders: Map<u64, u64> = Map.new()
+    let committed_cmds: Map<u64, sanguine.s3.Command> = Map.new()
     let recv_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
     let durable_chunks: Set<str> = Set.new()
     let active_uploads: Vec<(str, str, Vec<(u32, str)>)> = []
@@ -594,7 +536,7 @@ priv fn run_streaming_cluster_chaos_trial(
 
     let e0: sanguine.raft.StepOutput = nodes[0u64].trigger_election(mix_seed(seed, 7u64))
     let msgs0: Vec<sanguine.raft.Envelope> = e0.messages.clone()
-    if persist_and_apply_with_kv(mut nodes[0u64], mut states[0u64], mut stores[0u64], slot, kv_boxes[0u64], mut e0) is .Some(err_m) {
+    if persist_and_apply_with_kv(mut nodes[0u64], mut states[0u64], mut stores[0u64], slot, kv_boxes[0u64], mut e0, mut committed_cmds) is .Some(err_m) {
         return verify.Check.fail("stream_init_elect", move verify.FailureKind.Custom("io"), "initial election persist failed: $err_m")
     }
     send_envelopes_chaotic(socks, 0u64, msgs0, crashed, isolated_node, 0u64, mut rng)
@@ -648,19 +590,35 @@ priv fn run_streaming_cluster_chaos_trial(
                     let .Ok((fresh_store, rec)) = move open_res else {
                         return verify.Check.fail("stream_recover_open", move verify.FailureKind.Custom("corrupt_store"), "LocalStore recovery failed")
                     }
-                    let restored_s3: sanguine.s3.State = match rec.snapshot.clone() {
+                    let restored_eng: sanguine.meta.Engine = match rec.snapshot.clone() {
                         .Some(sn) => {
-                            let dres: Result<sanguine.s3.State, sanguine.codec.SnapshotError> = try {
-                                .Ok(sanguine.codec.decode_s3_state_snapshot(sn.data.view_of())?)
+                            if !sync_disk_kv_from_snapshot(slot, kv_boxes[i], sn.data.view_of(), .Some(sn.last_included_index)) {
+                                return verify.Check.fail("stream_recover_snap", move verify.FailureKind.Custom("corrupt_snap"), "SS3K snapshot install failed on recovery")
+                            }
+                            set_active_kv(slot, kv_boxes[i])
+                            let load_r: Result<sanguine.meta.Engine, sanguine.meta.Error> = try {
+                                .Ok(sanguine.meta.Engine.load_catalog_from_kv()?)
                             } catch {
                                 err => .Err(err),
                             }
-                            let .Ok(s) = move dres else {
-                                return verify.Check.fail("stream_recover_snap", move verify.FailureKind.Custom("corrupt_snap"), "SS3K snapshot decode failed on recovery")
+                            let .Ok(re) = move load_r else {
+                                return verify.Check.fail("stream_recover_kv", move verify.FailureKind.Custom("kv_err"), "DiskMetaStore recovery load failed")
                             }
-                            move s
+                            move re
                         },
-                        .None => sanguine.s3.State.new(),
+                        .None => {
+                            set_active_kv(slot, kv_boxes[i])
+                            let clr: Result<(), sanguine.meta.Error> = try {
+                                sanguine.meta.Kv.clear_all()?
+                                .Ok(())
+                            } catch {
+                                err => .Err(err),
+                            }
+                            if clr.is_err() {
+                                return verify.Check.fail("stream_recover_kv", move verify.FailureKind.Custom("kv_err"), "DiskMetaStore clear failed")
+                            }
+                            sanguine.meta.Engine.new()
+                        },
                     }
                     let raft_config: sanguine.raft.Config = sanguine.raft.Config {
                         id: i,
@@ -685,20 +643,9 @@ priv fn run_streaming_cluster_chaos_trial(
                         sanguine.raft.RecoveryError.CorruptConfigEntry { .. }
                         | sanguine.raft.RecoveryError.LogIndexGap { .. } => return verify.Check.fail("raft_recover", move verify.FailureKind.Custom("recovery_error"), "raft recovery error"),
                     }
-                    states[i] = move restored_s3
+                    states[i] = move restored_eng
                     stores[i] = move fresh_store
                     last_compacted[i] = nodes[i].snapshot_index
-
-                    set_active_kv(slot, kv_boxes[i])
-                    let kv_r: Result<(), sanguine.meta.Error> = try {
-                        sanguine.meta.sync_from_state(states[i])?
-                        .Ok(())
-                    } catch {
-                        err => .Err(err),
-                    }
-                    if kv_r.is_err() {
-                        return verify.Check.fail("stream_recover_kv", move verify.FailureKind.Custom("kv_err"), "DiskMetaStore recovery sync failed")
-                    }
                     crashed[i] = false
                 }
             }
@@ -708,7 +655,7 @@ priv fn run_streaming_cluster_chaos_trial(
         for i in 0u64..5u64 {
             if crashed[i] { continue }
             let out: sanguine.raft.StepOutput = nodes[i].tick(mix_seed(seed, step * 31u64 + i * 13u64))
-            if persist_and_apply_with_kv(mut nodes[i], mut states[i], mut stores[i], slot, kv_boxes[i], mut out) is .Some(err_m) {
+            if persist_and_apply_with_kv(mut nodes[i], mut states[i], mut stores[i], slot, kv_boxes[i], mut out, mut committed_cmds) is .Some(err_m) {
                 return verify.Check.fail("stream_persist_tick", move verify.FailureKind.Custom("persist_fail"), "persist failed on tick: $err_m")
             }
             send_envelopes_chaotic(socks, i, out.messages, crashed, isolated_node, drop_pct, mut rng)
@@ -724,7 +671,7 @@ priv fn run_streaming_cluster_chaos_trial(
                     .Message(e) => move e,
                 }
                 let out: sanguine.raft.StepOutput = nodes[i].step(move env)
-                if persist_and_apply_with_kv(mut nodes[i], mut states[i], mut stores[i], slot, kv_boxes[i], mut out) is .Some(err_m) {
+                if persist_and_apply_with_kv(mut nodes[i], mut states[i], mut stores[i], slot, kv_boxes[i], mut out, mut committed_cmds) is .Some(err_m) {
                     return verify.Check.fail("stream_persist_step", move verify.FailureKind.Custom("persist_fail"), "persist failed on step: $err_m")
                 }
                 send_envelopes_chaotic(socks, i, out.messages, crashed, isolated_node, drop_pct, mut rng)
@@ -782,7 +729,7 @@ priv fn run_streaming_cluster_chaos_trial(
                     let wire: Vec<u8> = sanguine.codec.encode_s3_command(cmd)
                     match nodes[lid].propose(move wire) {
                         .Ok((_, out)) => {
-                            if persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out) is .Some(err_m) {
+                            if persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out, mut committed_cmds) is .Some(err_m) {
                                 return verify.Check.fail("stream_boot_persist", move verify.FailureKind.Custom("io"), "boot persist failed: $err_m")
                             }
                             send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, drop_pct, mut rng)
@@ -797,19 +744,19 @@ priv fn run_streaming_cluster_chaos_trial(
                 // reconfig proposal was lost to leader deposition).
                 if reconfig_stage == 0u64 && step >= 30u64 && step < heal_start && !nodes[lid].config.is_joint() {
                     if nodes[lid].propose_config_change([0u64, 1u64, 2u64, 3u64, 4u64]) is .Ok((_, out)) {
-                        let _ = persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out)
+                        let _ = persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out, mut committed_cmds)
                         send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, drop_pct, mut rng)
                         reconfig_stage = 1u64
                     }
                 } else if reconfig_stage == 1u64 && step >= 95u64 && step < heal_start && !nodes[lid].config.is_joint() {
                     if nodes[lid].propose_config_change([1u64, 2u64, 3u64, 4u64]) is .Ok((_, out)) {
-                        let _ = persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out)
+                        let _ = persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out, mut committed_cmds)
                         send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, drop_pct, mut rng)
                         reconfig_stage = 2u64
                     }
                 } else if step >= heal_start + 5u64 && (step % 15u64) == 0u64 && !nodes[lid].config.is_joint() && nodes[lid].config.all_voters().len() < 5u64 {
                     if nodes[lid].propose_config_change([0u64, 1u64, 2u64, 3u64, 4u64]) is .Ok((_, out)) {
-                        let _ = persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out)
+                        let _ = persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out, mut committed_cmds)
                         send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, 0u64, mut rng)
                         reconfig_stage = 3u64
                     }
@@ -909,7 +856,7 @@ priv fn run_streaming_cluster_chaos_trial(
                     if move cmd_opt is .Some(cmd) {
                         let wire: Vec<u8> = sanguine.codec.encode_s3_command(cmd)
                         if nodes[lid].propose(move wire) is .Ok((_, out)) {
-                            if persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out) is .Some(err_m) {
+                            if persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], mut out, mut committed_cmds) is .Some(err_m) {
                                 return verify.Check.fail("stream_prop_persist", move verify.FailureKind.Custom("io"), "propose persist failed: $err_m")
                             }
                             send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, drop_pct, mut rng)
@@ -923,29 +870,50 @@ priv fn run_streaming_cluster_chaos_trial(
             return verify.Check.fail("stream_election_safety", move verify.FailureKind.Custom("split_brain"), "multiple leaders in same term")
         }
         for i in 0u64..5u64 {
-            if !crashed[i] && !states[i].check_invariants() {
+            if !crashed[i] && !states[i].state.check_invariants() {
                 return verify.Check.fail("stream_s3_invariants", move verify.FailureKind.Custom("s3_inv"), "S3State invariant broken on node $i")
             }
         }
     }
 
-    // Final post-heal audit across ALL 5 nodes.
-    let ref_s3: sanguine.s3.State = states[0u64].clone()
-    let ref_b: Vec<str> = ref_s3.list_buckets()
-    let ref_v_objs = ref_s3.list_objects(STREAM_BUCKET_VERSIONED, sanguine.protocol.ListObjectsV2Options { max_keys: 200u64 })
-    let ref_p_objs = ref_s3.list_objects(STREAM_BUCKET_PLAIN, sanguine.protocol.ListObjectsV2Options { max_keys: 200u64 })
-    let ref_v_vers = ref_s3.list_object_versions(STREAM_BUCKET_VERSIONED, sanguine.protocol.ListObjectVersionsOptions { max_keys: 200u64 })
-    let ref_mp = ref_s3.list_multipart_uploads(STREAM_BUCKET_VERSIONED, sanguine.protocol.ListMultipartUploadsOptions { max_uploads: 200u64 })
-
+    // Final post-heal audit across ALL 5 nodes directly via DiskMetaStore + Engine.
+    set_active_kv(slot, kv_boxes[0u64])
+    let ref_b: Vec<str> = states[0u64].state.list_buckets()
     if !bootstrapped || ref_b.len() < 2u64 {
         return verify.Check.fail("stream_no_progress", move verify.FailureKind.Custom("no_progress"), "cluster failed to bootstrap buckets")
     }
-
-    let refs: Set<str> = ref_s3.referenced_blob_digests()
-    for dg in refs.items_view() {
+    let ref_snap_res: Result<Vec<u8>, sanguine.meta.Error> = try {
+        .Ok(sanguine.meta.export_full_snapshot()?)
+    } catch {
+        err => .Err(err),
+    }
+    let .Ok(ref_snap) = move ref_snap_res else {
+        return verify.Check.fail("stream_ref_snap", move verify.FailureKind.Custom("kv_err"), "node 0 export_full_snapshot failed")
+    }
+    let mscan_res: Result<sanguine.meta.MaintenanceScan, sanguine.meta.Error> = try {
+        .Ok(states[0u64].maintenance_scan(0u64, 0u64, true)?)
+    } catch {
+        err => .Err(err),
+    }
+    let .Ok(mscan) = move mscan_res else {
+        return verify.Check.fail("stream_mscan", move verify.FailureKind.Custom("kv_err"), "node 0 maintenance_scan failed")
+    }
+    for dg in mscan.referenced_digests {
         if !durable_chunks.contains(dg) {
-            return verify.Check.fail("stream_dangling_chunk", move verify.FailureKind.Custom("dangling_ref"), "committed S3State references non-durable chunk $dg")
+            return verify.Check.fail("stream_dangling_chunk", move verify.FailureKind.Custom("dangling_ref"), "committed Engine references non-durable chunk $dg")
         }
+    }
+
+    // Rebuild independent reference model from committed commands `1..=applied_index` so any
+    // deterministic omission shared across all 5 DiskMetaStore replicas is caught!
+    let ref_model: sanguine.s3.State = sanguine.s3.State.new()
+    for cidx in 1u64..=nodes[0u64].applied_index {
+        if committed_cmds.lookup(cidx) is .Some(cmd) {
+            let _ = ref_model.apply(move cmd)
+        }
+    }
+    if ref_model.list_buckets() != ref_b {
+        return verify.Check.fail("stream_ref_buckets", move verify.FailureKind.Custom("bucket_mismatch"), "DiskMetaStore buckets diverged from independent committed-command model")
     }
 
     for i in 0u64..5u64 {
@@ -964,23 +932,77 @@ priv fn run_streaming_cluster_chaos_trial(
                 diag,
             )
         }
-        if states[i].list_buckets() != ref_b
-            || states[i].list_objects(STREAM_BUCKET_VERSIONED, sanguine.protocol.ListObjectsV2Options { max_keys: 200u64 }) != ref_v_objs
-            || states[i].list_objects(STREAM_BUCKET_PLAIN, sanguine.protocol.ListObjectsV2Options { max_keys: 200u64 }) != ref_p_objs
-            || states[i].list_object_versions(STREAM_BUCKET_VERSIONED, sanguine.protocol.ListObjectVersionsOptions { max_keys: 200u64 }) != ref_v_vers
-            || states[i].list_multipart_uploads(STREAM_BUCKET_VERSIONED, sanguine.protocol.ListMultipartUploadsOptions { max_uploads: 200u64 }) != ref_mp
-        {
-            return verify.Check.fail(
-                "stream_state_divergence",
-                move verify.FailureKind.Custom("state_diverged"),
-                "node $i S3State diverged from node 0 after chunked snapshot chaos",
-            )
-        }
-        if verify_kv_matches_state(i, states[i], slot, kv_boxes[i]) is .Some(err_msg) {
+        if verify_disk_kv_fsck(i, kv_boxes[i]) is .Some(err_msg) {
             return verify.Check.fail(
                 "stream_kv_divergence",
                 move verify.FailureKind.Custom("kv_diverged"),
                 err_msg,
+            )
+        }
+        set_active_kv(slot, kv_boxes[i])
+        let kv_aidx_res: Result<u64, sanguine.meta.Error> = try {
+            .Ok(sanguine.meta.get_applied_index()?)
+        } catch {
+            err => .Err(err),
+        }
+        let .Ok(kv_aidx) = kv_aidx_res else {
+            return verify.Check.fail("stream_meta_aidx_read", move verify.FailureKind.Custom("kv_err"), "node $i get_applied_index failed")
+        }
+        if states[i].state.applied_index != nodes[i].applied_index || kv_aidx != nodes[i].applied_index {
+            return verify.Check.fail(
+                "stream_meta_aidx_mismatch",
+                move verify.FailureKind.Custom("aidx_mismatch"),
+                "node $i metadata applied_index (eng=${states[i].state.applied_index}, kv=$kv_aidx) != raft applied_index (${nodes[i].applied_index})",
+            )
+        }
+        // Compare production paginated ListObjectsV2 against the independent reference model.
+        for bname in ref_b {
+            let .Ok(want_full) = ref_model.list_objects(bname, sanguine.protocol.ListObjectsV2Options { max_keys: 1000u64 }) else {
+                return verify.Check.fail("stream_ref_list", move verify.FailureKind.Custom("ref_list"), "reference list_objects failed")
+            }
+            let got_keys: Vec<str> = []
+            let tok: str = ""
+            for _ in 0u64..200u64 {
+                let page_res: Result<Result<sanguine.protocol.ListObjectsV2Result, sanguine.protocol.Error>, sanguine.meta.Error> = try {
+                    .Ok(states[i].list_objects(bname, sanguine.protocol.ListObjectsV2Options { max_keys: 2u64, continuation_token: tok.clone() })?)
+                } catch {
+                    err => .Err(err),
+                }
+                let .Ok(.Ok(page)) = move page_res else {
+                    return verify.Check.fail("stream_node_list", move verify.FailureKind.Custom("kv_err"), "node $i paginated list_objects failed")
+                }
+                for ent in page.contents {
+                    got_keys.push(ent.key.clone())
+                }
+                if !page.is_truncated {
+                    break
+                }
+                let .Some(nt) = page.next_continuation_token else {
+                    return verify.Check.fail("stream_node_list_tok", move verify.FailureKind.Custom("bad_tok"), "missing next_continuation_token")
+                }
+                tok = nt
+            }
+            let want_keys: Vec<str> = []
+            for ent in want_full.contents {
+                want_keys.push(ent.key.clone())
+            }
+            if got_keys != want_keys {
+                return verify.Check.fail("stream_list_divergence", move verify.FailureKind.Custom("list_diverged"), "node $i paginated listing diverged from independent committed-command model on bucket $bname")
+            }
+        }
+        let nsnap_res: Result<Vec<u8>, sanguine.meta.Error> = try {
+            .Ok(sanguine.meta.export_full_snapshot()?)
+        } catch {
+            err => .Err(err),
+        }
+        let .Ok(nsnap) = move nsnap_res else {
+            return verify.Check.fail("stream_node_snap", move verify.FailureKind.Custom("kv_err"), "node $i export_full_snapshot failed")
+        }
+        if nsnap != ref_snap {
+            return verify.Check.fail(
+                "stream_state_divergence",
+                move verify.FailureKind.Custom("state_diverged"),
+                "node $i DiskMetaStore SS3K snapshot diverged from node 0 after chunked snapshot chaos",
             )
         }
     }
@@ -1379,7 +1401,7 @@ priv fn run_drives_pack_chaos_trial(
         subsector_tear: false,
     })
     let rng: u64 = seed ^ 0x4b0d9a1c55551234u64
-    let pool: sanguine.store.blob.Drives = sanguine.store.blob.Drives.open(prefixes, 100u64, bugs)
+    let pool: sanguine.store.blob.Drives = sanguine.store.blob.Drives.open(prefixes, "/jbod-sim-$seed", 100u64, bugs)
     let packs: Vec<SimDrivePack> = open_sim_drive_packs(pool, 65_536u64)
     defer {
         packs.drain_with { move p => p.close() }

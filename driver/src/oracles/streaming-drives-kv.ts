@@ -21,7 +21,8 @@ import { buildSigV4Headers } from "../sigv4";
 
 const STREAM_KV_BUCKET = "sanguine-stream-kv";
 let streamKvBucketReady = false;
-let streamSeq = 0;
+let streamPutSeq = 0;
+let streamMpuSeq = 0;
 let driveFaultSeq = 0;
 let kvSeq = 0;
 
@@ -60,17 +61,17 @@ async function ensureStreamKvBucket(node: NodeTarget): Promise<boolean> {
 }
 
 /**
- * Streaming Large-Object Oracle: chunked PutObject, GetObject, cross-chunk Range,
- * multipart/byteranges, and chunked UploadPart + CompleteMultipartUpload.
- * Payload sizes (1.1 MiB single PUT, 2x 320 KiB parts) span 5+ chunks under
- * SANGUINE_CHUNK_SIZE=262144 while staying safely within Savescum's 96 MiB volume cap.
+ * Streaming Large-Object PUT/GET/Range Oracle: chunked PutObject, HeadObject, GetObject,
+ * cross-chunk Range, and cross-chunk multipart/byteranges.
+ * Payload size (1.1 MiB single PUT) spans 5+ chunks under SANGUINE_CHUNK_SIZE=262144
+ * while staying safely within Savescum's 96 MiB volume cap.
  */
-export async function doStreamingLargeObjectOracle(): Promise<void> {
+export async function doStreamingPutAndRangeOracle(): Promise<void> {
   const [n1, n2, n3] = pickThreeNodes();
-  streamSeq += 1;
-  const key = `stream-io/chunked-${streamSeq}.bin`;
+  streamPutSeq += 1;
+  const key = `stream-io/chunked-${streamPutSeq}.bin`;
   const payloadSize = 1_150_000; // > 4 chunks at 256 KiB
-  const payload = makeDeterministicPayload(payloadSize, 0x12150000 + streamSeq);
+  const payload = makeDeterministicPayload(payloadSize, 0x12150000 + streamPutSeq);
   const wantSha = sha256Hex(payload);
   const wantEtag = md5Etag(payload);
 
@@ -195,15 +196,31 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
     if (isMultipart && hasAllRanges) savescum.reachable("streaming_multirange_ok");
   }
 
-  // 6. Streaming chunked UploadPart + CompleteMultipartUpload (2 parts > 256 KiB each).
-  // Alternate ChecksumAlgorithm=SHA256 without per-part ChecksumSHA256 headers so non-leader
-  // followers streaming >256 KiB parts must resolve the upload's checksum algorithm cleanly.
-  const mpKey = `stream-io/mpu-${streamSeq}.bin`;
-  const part1 = makeDeterministicPayload(320_000, 0x1215a000 + streamSeq);
-  const part2 = makeDeterministicPayload(310_000, 0x1215b000 + streamSeq);
+  // Clean up large test object so crash volumes stay lean across long runs.
+  try {
+    await n1.client.send(new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: key }), {
+      abortSignal: abortSignal(5000),
+    });
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+/**
+ * Independent Streaming Chunked Multipart Oracle: 2 parts > 256 KiB each, alternating
+ * ChecksumAlgorithm=SHA256 without per-part ChecksumSHA256 headers so non-leader followers
+ * streaming >256 KiB parts must resolve the upload's checksum algorithm cleanly.
+ * Decoupled from `doStreamingPutAndRangeOracle` so stage-6 MPU is never starved by slice caps.
+ */
+export async function doStreamingMultipartOracle(): Promise<void> {
+  const [n1, n2, n3] = pickThreeNodes();
+  streamMpuSeq += 1;
+  const mpKey = `stream-io/mpu-${streamMpuSeq}.bin`;
+  const part1 = makeDeterministicPayload(320_000, 0x1215a000 + streamMpuSeq);
+  const part2 = makeDeterministicPayload(310_000, 0x1215b000 + streamMpuSeq);
   const combined = Buffer.concat([part1, part2]);
   const wantMpSha = sha256Hex(combined);
-  const useStreamChecksum = streamSeq % 2 === 1;
+  const useStreamChecksum = streamMpuSeq % 2 === 1;
   const p1Sha = useStreamChecksum ? sha256Base64(part1) : undefined;
   const p2Sha = useStreamChecksum ? sha256Base64(part2) : undefined;
   const wantCompSha = useStreamChecksum ? compositeSha256Base64([part1, part2]) : undefined;
@@ -291,15 +308,12 @@ export async function doStreamingLargeObjectOracle(): Promise<void> {
     assertAllowedHttpStatus("Multipart(stream-io)", n2, st, err);
   }
 
-  // Clean up large test objects so crash volumes stay lean across long runs.
-  for (const delKey of [key, mpKey]) {
-    try {
-      await n1.client.send(new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: delKey }), {
-        abortSignal: abortSignal(5000),
-      });
-    } catch {
-      // Best-effort cleanup.
-    }
+  try {
+    await n1.client.send(new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: mpKey }), {
+      abortSignal: abortSignal(5000),
+    });
+  } catch {
+    // Best-effort cleanup.
   }
 }
 

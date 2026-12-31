@@ -15,7 +15,7 @@ import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
 import { activeNodes, activeVoterIds, nodes, pickNode, type NodeTarget } from "../cluster";
 import { md5Etag } from "../crypto";
-import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError, rawHttpRequest } from "../http-raw";
+import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError, rawHttpRequest, signedRawRequest } from "../http-raw";
 import { buildPayload, verifyPayloadFraming } from "../payload";
 import { buildSigV4Headers } from "../sigv4";
 
@@ -38,8 +38,9 @@ interface ShardsResponseJson {
 let shardOpSeq = 0;
 let crossShardListSeq = 0;
 let rollbackBucketSeq = 0;
+let configFanoutSeq = 0;
 
-function validateShardCoverage(shards: ShardEntryJson[]): boolean {
+export function validateShardCoverage(shards: ShardEntryJson[]): boolean {
   if (shards.length === 0) return false;
   const maxU64 = (1n << 64n) - 1n;
   let expect = 0n;
@@ -116,6 +117,8 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
     return;
   }
   savescum.reachable("admin_shards_inspected");
+  savescum.explore("shard_count", String(shards.length));
+  savescum.maximize("shard_count", shards.length);
 
   // 2. Alternate between TimeoutNow leader transfer and online range split (bounded to 5 shards).
   const doSplit = shards.length < 5 && savescum.randomInt(2) === 0;
@@ -1030,6 +1033,266 @@ export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
   }
 
   // Best-effort cleanup so ephemeral buckets don't accumulate.
+  try {
+    const lv = await n1.client.send(new ListObjectVersionsCommand({ Bucket: bucket }), {
+      abortSignal: abortSignal(2000),
+    });
+    for (const v of lv.Versions ?? []) {
+      if (v.Key) {
+        await n1.client.send(
+          new DeleteObjectCommand({ Bucket: bucket, Key: v.Key, VersionId: v.VersionId }),
+          { abortSignal: abortSignal(1500) }
+        );
+      }
+    }
+    for (const dm of lv.DeleteMarkers ?? []) {
+      if (dm.Key) {
+        await n1.client.send(
+          new DeleteObjectCommand({ Bucket: bucket, Key: dm.Key, VersionId: dm.VersionId }),
+          { abortSignal: abortSignal(1500) }
+        );
+      }
+    }
+    await n1.client.send(new DeleteBucketCommand({ Bucket: bucket }), {
+      abortSignal: abortSignal(2000),
+    });
+  } catch {
+    // Best-effort cleanup under faults.
+  }
+}
+
+/**
+ * Partial Bucket-Config Fan-Out Consistency Oracle (B1):
+ * `propose_bucket_config_and_sync` commits policy/versioning updates to Group 0 and then
+ * fans out `RestoreBucketConfig` to data shards. If fan-out fails partway (e.g., returns 503)
+ * and Group 0 already committed the stricter config, `GetBucketPolicy` / `GetBucketVersioning`
+ * reports the new Group 0 config while a missed data shard can still enforce the stale config
+ * (allowing explicitly denied anonymous reads or dropping VersionIds).
+ *
+ * Fault soundness:
+ * - Only asserts cross-shard enforcement AFTER `PutBucketPolicy` / `PutBucketVersioning`
+ *   returned an explicit HTTP status (`204`/`200` or `503`), proving the server handler has
+ *   already finished (no race against an in-flight fan-out), AND Group 0 confirms the new config.
+ * - Uses a fresh bucket per sequence and never re-sends `CreateBucket` (which would mask drift).
+ */
+export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
+  const n1 = pickNode();
+  const n2 = pickNode(n1.index);
+
+  // Only meaningful once >= 2 shards exist; skip cheaply on single-shard topology.
+  const shardRes = await signedRawRequest({
+    node: n1,
+    method: "GET",
+    path: "/_admin/cluster/shards",
+    timeoutMs: 2000,
+  });
+  if (shardRes === null || shardRes.status !== 200) return;
+  let shardCount = 1;
+  try {
+    const parsed = JSON.parse(shardRes.body.toString("utf8")) as ShardsResponseJson;
+    const arr = Array.isArray(parsed.shards) ? parsed.shards : [];
+    shardCount = arr.length;
+  } catch {
+    return;
+  }
+  if (shardCount < 2) return;
+
+  savescum.reachable("b1_multishard_fanout_probed");
+  configFanoutSeq += 1;
+  const seq = configFanoutSeq;
+  const bucket = `sanguine-b1-${seq}`;
+  const keys = Array.from({ length: 8 }, (_, i) => `b1-k-${seq}-${i}.txt`);
+
+  // Create fresh bucket ONCE (never retry CreateBucket on 409, which repairs shards).
+  const mk = await signedRawRequest({
+    node: n1,
+    method: "PUT",
+    path: `/${bucket}`,
+    timeoutMs: 2500,
+  });
+  if (mk === null || mk.status !== 200) return;
+
+  // Seed 8 objects spanning multiple shards so data shards hold real keys.
+  const seededKeys: string[] = [];
+  await Promise.all(
+    keys.map(async (k, idx) => {
+      const target = idx % 2 === 0 ? n1 : n2;
+      const put = await signedRawRequest({
+        node: target,
+        method: "PUT",
+        path: `/${bucket}/${k}`,
+        body: Buffer.from(`b1-seed-${seq}-${idx}`, "utf8"),
+        timeoutMs: 2500,
+      });
+      if (put !== null && put.status === 200) {
+        seededKeys.push(k);
+      }
+    })
+  );
+  if (seededKeys.length < 4) return;
+
+  // Install an initial permissive anonymous-read policy across all shards.
+  const allowPolicy = Buffer.from(
+    JSON.stringify({
+      Version: "2012-10-17",
+      Statement: [
+        {
+          Sid: "AllowAnonInitial",
+          Effect: "Allow",
+          Principal: "*",
+          Action: "s3:GetObject",
+          Resource: `arn:aws:s3:::${bucket}/*`,
+        },
+      ],
+    }),
+    "utf8"
+  );
+  const initPol = await signedRawRequest({
+    node: n1,
+    method: "PUT",
+    path: `/${bucket}`,
+    query: "policy=",
+    body: allowPolicy,
+    timeoutMs: 2500,
+  });
+  if (initPol === null || initPol.status !== 204) return;
+
+  // 1. Tighten policy to explicit Deny. Check enforcement whether the server returns 204 OR 503
+  //    (503 after Group 0 commit is the exact partial fan-out window!).
+  const denyPolicy = Buffer.from(
+    JSON.stringify({
+      Version: "2012-10-17",
+      Statement: [
+        {
+          Sid: "AllowAnonInitial",
+          Effect: "Allow",
+          Principal: "*",
+          Action: "s3:GetObject",
+          Resource: `arn:aws:s3:::${bucket}/*`,
+        },
+        {
+          Sid: "DenyAllAfterTighten",
+          Effect: "Deny",
+          Principal: "*",
+          Action: "s3:GetObject",
+          Resource: `arn:aws:s3:::${bucket}/*`,
+        },
+      ],
+    }),
+    "utf8"
+  );
+  const tightenRes = await signedRawRequest({
+    node: n2,
+    method: "PUT",
+    path: `/${bucket}`,
+    query: "policy=",
+    body: denyPolicy,
+    timeoutMs: 2500,
+  });
+  if (tightenRes !== null) {
+    assertAllowedHttpStatus("PutBucketPolicy(b1-deny)", n2, tightenRes.status, tightenRes.body.toString("utf8"));
+    if (tightenRes.status === 503) {
+      savescum.reachable("b1_policy_fanout_503_observed");
+    }
+    if (tightenRes.status === 204 || tightenRes.status === 503) {
+      const getPol = await signedRawRequest({
+        node: n1,
+        method: "GET",
+        path: `/${bucket}`,
+        query: "policy=",
+        timeoutMs: 2500,
+      });
+      if (getPol !== null && getPol.status === 200 && getPol.body.toString("utf8").includes("DenyAllAfterTighten")) {
+        const pool = activeNodes();
+        await Promise.all(
+          seededKeys.map(async (k, idx) => {
+            const checkNode = pool[idx % pool.length] ?? n1;
+            const anon = await rawHttpRequest({
+              host: checkNode.host,
+              port: checkNode.port,
+              method: "GET",
+              target: `/${bucket}/${k}`,
+              headers: { Host: checkNode.hostHeader },
+              timeoutMs: 2500,
+            });
+            if (anon !== null && anon.status !== 503) {
+              const denied = anon.status === 403;
+              savescum.always("s3_b1_policy_fanout_deny_enforced", denied, {
+                node: checkNode.nodeId,
+                bucket,
+                key: k,
+                putPolicyStatus: tightenRes.status,
+                anonStatus: anon.status,
+                shardCount,
+              });
+              if (denied) savescum.reachable("s3_b1_policy_fanout_deny_ok");
+            }
+          })
+        );
+      }
+    }
+  }
+
+  // 2. Enable versioning and verify every shard enforces VersionId generation once Group 0
+  //    reports Versioning=Enabled (even if PutBucketVersioning returned 503 mid-fan-out!).
+  const verXml = Buffer.from(
+    `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`,
+    "utf8"
+  );
+  const putVer = await signedRawRequest({
+    node: n1,
+    method: "PUT",
+    path: `/${bucket}`,
+    query: "versioning=",
+    body: verXml,
+    timeoutMs: 2500,
+  });
+  if (putVer !== null) {
+    assertAllowedHttpStatus("PutBucketVersioning(b1)", n1, putVer.status, putVer.body.toString("utf8"));
+    if (putVer.status === 503) {
+      savescum.reachable("b1_versioning_fanout_503_observed");
+    }
+    if (putVer.status === 200 || putVer.status === 503) {
+      const getVer = await signedRawRequest({
+        node: n2,
+        method: "GET",
+        path: `/${bucket}`,
+        query: "versioning=",
+        timeoutMs: 2500,
+      });
+      if (getVer !== null && getVer.status === 200 && getVer.body.toString("utf8").includes("<Status>Enabled</Status>")) {
+        const pool = activeNodes();
+        const verKeys = Array.from({ length: 8 }, (_, i) => `b1-ver-${seq}-${i}.txt`);
+        await Promise.all(
+          verKeys.map(async (vk, idx) => {
+            const target = pool[idx % pool.length] ?? n2;
+            const r = await signedRawRequest({
+              node: target,
+              method: "PUT",
+              path: `/${bucket}/${vk}`,
+              body: Buffer.from(`b1-ver-body-${idx}`, "utf8"),
+              timeoutMs: 2500,
+            });
+            if (r !== null && r.status === 200) {
+              const vid = r.headers["x-amz-version-id"] ?? "";
+              const hasVer = vid.length > 0 && vid !== "null";
+              savescum.always("s3_b1_versioning_fanout_enforced", hasVer, {
+                node: target.nodeId,
+                bucket,
+                key: vk,
+                putVerStatus: putVer.status,
+                versionId: vid || null,
+                shardCount,
+              });
+              if (hasVer) savescum.reachable("s3_b1_versioning_fanout_ok");
+            }
+          })
+        );
+      }
+    }
+  }
+
+  // Best-effort cleanup so ephemeral buckets do not accumulate across long runs.
   try {
     const lv = await n1.client.send(new ListObjectVersionsCommand({ Bucket: bucket }), {
       abortSignal: abortSignal(2000),

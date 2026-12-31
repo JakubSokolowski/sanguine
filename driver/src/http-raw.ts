@@ -502,3 +502,279 @@ export function assertAllowedHttpStatus(op: string, node: NodeTarget, status: nu
     },
   });
 }
+
+export interface ParsedHttpFrame {
+  result: RawHttpResult;
+  bytesConsumed: number;
+}
+
+/**
+ * Pure incremental HTTP/1.1 response frame parser for `Connection: keep-alive` sockets.
+ * Returns `null` when more bytes are needed, `"invalid"` on malformed framing, or the
+ * parsed `RawHttpResult` with exact `bytesConsumed` so the next response on the same
+ * socket starts cleanly at `buf.subarray(bytesConsumed)`.
+ */
+export function tryConsumeHttpResponseFrame(
+  buf: Buffer,
+  method: string
+): ParsedHttpFrame | "invalid" | null {
+  let start = 0;
+  while (true) {
+    const hdrEnd = buf.indexOf(CRLF2, start);
+    if (hdrEnd === -1) return null;
+    const headText = buf.subarray(start, hdrEnd).toString("latin1");
+    const lines = headText.split("\r\n");
+    const statusLine = lines[0] ?? "";
+    const m = /^HTTP\/1\.[01]\s+(\d{3})(?:\s+(.*))?$/.exec(statusLine);
+    if (!m) return "invalid";
+    const status = Number(m[1]);
+    const reason = (m[2] ?? "").trim();
+    if (status >= 100 && status < 200) {
+      start = hdrEnd + 4;
+      continue;
+    }
+    const headers: Record<string, string> = {};
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i]!;
+      const c = line.indexOf(":");
+      if (c <= 0) continue;
+      const hk = line.slice(0, c).trim().toLowerCase();
+      const hv = line.slice(c + 1).trim();
+      headers[hk] = hk in headers ? `${headers[hk]}, ${hv}` : hv;
+    }
+    const bodyOffset = hdrEnd + 4;
+    const noBody = method.toUpperCase() === "HEAD" || status === 204 || status === 304;
+    if (noBody) {
+      return {
+        result: { status, reason, headers, body: Buffer.alloc(0) },
+        bytesConsumed: bodyOffset,
+      };
+    }
+    const te = (headers["transfer-encoding"] ?? "").toLowerCase();
+    if (te.includes("chunked")) {
+      const out: Buffer[] = [];
+      let off = bodyOffset;
+      while (true) {
+        const lineEnd = buf.indexOf(CRLF, off);
+        if (lineEnd === -1) return null;
+        const sizeLine = buf.subarray(off, lineEnd).toString("ascii").split(";")[0]!.trim();
+        if (sizeLine.length === 0 || !/^[0-9a-fA-F]+$/.test(sizeLine)) return "invalid";
+        const chunkLen = parseInt(sizeLine, 16);
+        off = lineEnd + 2;
+        if (chunkLen === 0) {
+          if (buf.length < off + 2) return null;
+          if (buf[off] === 13 && buf[off + 1] === 10) {
+            return {
+              result: { status, reason, headers, body: Buffer.concat(out) },
+              bytesConsumed: off + 2,
+            };
+          }
+          const trailerEnd = buf.indexOf(CRLF2, off);
+          if (trailerEnd === -1) return null;
+          return {
+            result: { status, reason, headers, body: Buffer.concat(out) },
+            bytesConsumed: trailerEnd + 4,
+          };
+        }
+        if (buf.length < off + chunkLen + 2) return null;
+        out.push(buf.subarray(off, off + chunkLen));
+        off += chunkLen;
+        if (buf[off] !== 13 || buf[off + 1] !== 10) return "invalid";
+        off += 2;
+      }
+    }
+    if ("content-length" in headers) {
+      const clRaw = headers["content-length"]!.trim();
+      if (!/^\d+$/.test(clRaw)) return "invalid";
+      const expectedLen = Number(clRaw);
+      if (buf.length < bodyOffset + expectedLen) return null;
+      return {
+        result: {
+          status,
+          reason,
+          headers,
+          body: Buffer.from(buf.subarray(bodyOffset, bodyOffset + expectedLen)),
+        },
+        bytesConsumed: bodyOffset + expectedLen,
+      };
+    }
+    return "invalid";
+  }
+}
+
+/**
+ * Sends a deliberately truncated upload over raw TCP (`partialBody.length < declaredLength`)
+ * and forcefully closes the socket mid-stream to exercise server upload-budget cleanup.
+ */
+export function rawTruncatedUpload(opts: {
+  host: string;
+  port: number;
+  method: string;
+  target: string;
+  headers: Record<string, string>;
+  declaredLength: number;
+  partialBody: Buffer;
+  timeoutMs?: number;
+}): Promise<boolean> {
+  return new Promise((resolve) => {
+    const headerLines: string[] = [`${opts.method.toUpperCase()} ${opts.target} HTTP/1.1`];
+    let hasHost = false;
+    for (const [k, v] of Object.entries(opts.headers)) {
+      const kl = k.toLowerCase();
+      if (kl === "connection" || kl === "content-length") continue;
+      if (kl === "host") hasHost = true;
+      headerLines.push(`${k}: ${v}`);
+    }
+    if (!hasHost) headerLines.push(`Host: ${opts.host}:${opts.port}`);
+    headerLines.push("Connection: close");
+    headerLines.push(`Content-Length: ${opts.declaredLength}`);
+    const reqHead = Buffer.from(`${headerLines.join("\r\n")}\r\n\r\n`, "latin1");
+
+    const sock = net.createConnection({ host: opts.host, port: opts.port });
+    let settled = false;
+    const finish = (ok: boolean, reset = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (reset && typeof (sock as { resetAndDestroy?: () => void }).resetAndDestroy === "function") {
+        (sock as { resetAndDestroy: () => void }).resetAndDestroy();
+      } else {
+        sock.destroy();
+      }
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), opts.timeoutMs ?? REQUEST_TIMEOUT_MS);
+
+    sock.on("connect", () => {
+      if (settled) return;
+      sock.write(reqHead);
+      sock.write(opts.partialBody, () => {
+        // Brief pause so server reads into streaming upload pipeline before aborting the socket.
+        setTimeout(() => finish(true, true), 25);
+      });
+    });
+    sock.on("error", () => finish(false));
+    sock.on("close", () => finish(false));
+  });
+}
+
+export interface KeepAliveStepRequest {
+  method: string;
+  target: string;
+  headers: Record<string, string>;
+  body?: Buffer;
+}
+
+export type KeepAliveSequenceResult =
+  | { kind: "ok"; responses: RawHttpResult[] }
+  | { kind: "transport" }
+  | { kind: "framing_violation"; step: number; reason: string; preview: string };
+
+/**
+ * Executes a sequential (non-pipelined) series of HTTP/1.1 requests over ONE persistent
+ * `Connection: keep-alive` TCP socket, distinguishing transport faults (`transport`) from
+ * HTTP framing violations (`framing_violation`, including malformed headers or unexpected
+ * surplus bytes after a completed response such as a stray HEAD body).
+ */
+export function rawKeepAliveSequence(opts: {
+  host: string;
+  port: number;
+  requests: readonly KeepAliveStepRequest[];
+  timeoutMs?: number;
+}): Promise<KeepAliveSequenceResult> {
+  return new Promise((resolve) => {
+    if (opts.requests.length === 0) {
+      resolve({ kind: "ok", responses: [] });
+      return;
+    }
+
+    const sock = net.createConnection({ host: opts.host, port: opts.port });
+    let settled = false;
+    let stepIdx = 0;
+    let recvBuf: Buffer = Buffer.alloc(0);
+    const results: RawHttpResult[] = [];
+
+    const finish = (res: KeepAliveSequenceResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      sock.destroy();
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => finish({ kind: "transport" }), opts.timeoutMs ?? REQUEST_TIMEOUT_MS * 2);
+
+    const sendCurrentStep = () => {
+      const req = opts.requests[stepIdx]!;
+      const body = req.body ?? Buffer.alloc(0);
+      const isLast = stepIdx + 1 === opts.requests.length;
+      const lines: string[] = [`${req.method.toUpperCase()} ${req.target} HTTP/1.1`];
+      let hasHost = false;
+      let hasCl = false;
+      for (const [k, v] of Object.entries(req.headers)) {
+        const kl = k.toLowerCase();
+        if (kl === "connection") continue;
+        if (kl === "host") hasHost = true;
+        if (kl === "content-length") hasCl = true;
+        lines.push(`${k}: ${v}`);
+      }
+      if (!hasHost) lines.push(`Host: ${opts.host}:${opts.port}`);
+      lines.push(isLast ? "Connection: close" : "Connection: keep-alive");
+      if (!hasCl) lines.push(`Content-Length: ${body.length}`);
+      const head = Buffer.from(`${lines.join("\r\n")}\r\n\r\n`, "latin1");
+      sock.write(head);
+      if (body.length > 0) sock.write(body);
+    };
+
+    sock.on("connect", () => {
+      if (!settled) sendCurrentStep();
+    });
+
+    sock.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      recvBuf = recvBuf.length === 0 ? chunk : Buffer.concat([recvBuf, chunk]);
+      const req = opts.requests[stepIdx]!;
+      const parsed = tryConsumeHttpResponseFrame(recvBuf, req.method);
+      if (parsed === null) return;
+      if (parsed === "invalid") {
+        finish({
+          kind: "framing_violation",
+          step: stepIdx,
+          reason: "malformed_http_frame",
+          preview: recvBuf.subarray(0, 120).toString("latin1"),
+        });
+        return;
+      }
+      results.push(parsed.result);
+      recvBuf = recvBuf.subarray(parsed.bytesConsumed);
+      // Because requests are sent strictly sequentially (non-pipelined), any leftover bytes
+      // already sitting in `recvBuf` right after a completed response indicate framing desync
+      // (e.g. stray body emitted on HEAD or surplus bytes past Content-Length).
+      if (recvBuf.length > 0) {
+        finish({
+          kind: "framing_violation",
+          step: stepIdx,
+          reason: "unexpected_trailing_bytes",
+          preview: recvBuf.subarray(0, 120).toString("latin1"),
+        });
+        return;
+      }
+      stepIdx += 1;
+      if (stepIdx >= opts.requests.length) {
+        finish({ kind: "ok", responses: results });
+        return;
+      }
+      const connHdr = (parsed.result.headers["connection"] ?? "").toLowerCase();
+      if (connHdr.includes("close")) {
+        // Server legitimately closed connection (e.g. during 503/shutdown); treat as transport inconclusive.
+        finish({ kind: "transport" });
+        return;
+      }
+      sendCurrentStep();
+    });
+
+    sock.on("end", () => finish({ kind: "transport" }));
+    sock.on("error", () => finish({ kind: "transport" }));
+    sock.on("close", () => finish({ kind: "transport" }));
+  });
+}

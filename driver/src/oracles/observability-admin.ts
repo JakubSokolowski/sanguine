@@ -1,6 +1,12 @@
 import { GetObjectCommand } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
-import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
+import {
+  DATA_BUCKET,
+  EXPECTED_STORAGE_MODE,
+  MIN_EXPECTED_VOTERS,
+  SENTINEL_BODY,
+  SENTINEL_KEY,
+} from "../config";
 import { nodes, setActiveVoterIds, type NodeTarget } from "../cluster";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers } from "../sigv4";
@@ -116,8 +122,9 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
       const votersArr = Array.isArray(parsed.voters)
         ? parsed.voters.filter((x): x is number => typeof x === "number")
         : [];
-      const votersOk = votersArr.length >= 3 && votersArr.length <= nodes.length;
-      const modeOk = parsed.storage_mode === "ec-2+1";
+      const votersOk =
+        votersArr.length >= MIN_EXPECTED_VOTERS && votersArr.length <= nodes.length;
+      const modeOk = parsed.storage_mode === EXPECTED_STORAGE_MODE;
       savescum.always("admin_cluster_json_valid", votersOk && modeOk, {
         node: node.nodeId,
         parsed,
@@ -312,28 +319,39 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
             }
             const survivor = nodes.find((n) => newVoters.includes(n.index));
             if (survivor) {
-              try {
-                const got = await survivor.client.send(
-                  new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
-                  { abortSignal: abortSignal() }
-                );
-                const txt = (await got.Body?.transformToString()) ?? "";
-                savescum.always("s3_post_remove_linearizable_get", txt === SENTINEL_BODY, {
-                  node: survivor.nodeId,
-                  removed: victim.nodeId,
-                  got: txt,
-                });
-                if (txt === SENTINEL_BODY) {
-                  savescum.reachable("s3_post_remove_served");
-                }
-              } catch (err) {
-                const st = httpStatusOf(err);
-                assertAllowedHttpStatus("GetObject(post-remove)", survivor, st, err);
-                if (st === 404) {
-                  savescum.always("s3_post_remove_durable", false, {
+              // Leader self-removal triggers a brief election handoff; retry transient 503s
+              // so `s3_post_remove_linearizable_get` / `s3_post_remove_served` are exercised cleanly.
+              for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                  const got = await survivor.client.send(
+                    new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
+                    { abortSignal: abortSignal() }
+                  );
+                  const txt = (await got.Body?.transformToString()) ?? "";
+                  savescum.always("s3_post_remove_linearizable_get", txt === SENTINEL_BODY, {
                     node: survivor.nodeId,
                     removed: victim.nodeId,
+                    got: txt,
                   });
+                  if (txt === SENTINEL_BODY) {
+                    savescum.reachable("s3_post_remove_served");
+                  }
+                  break;
+                } catch (err) {
+                  const st = httpStatusOf(err);
+                  assertAllowedHttpStatus("GetObject(post-remove)", survivor, st, err);
+                  if (st === 404) {
+                    savescum.always("s3_post_remove_durable", false, {
+                      node: survivor.nodeId,
+                      removed: victim.nodeId,
+                    });
+                    break;
+                  }
+                  if (st === 503 && attempt < 2) {
+                    await Bun.sleep(150);
+                    continue;
+                  }
+                  break;
                 }
               }
             }

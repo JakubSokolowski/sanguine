@@ -205,20 +205,14 @@ priv linear enum RaftEvent {
     SeedSnapshot { snapshot: sanguine.raft.Snapshot, reply: std.sync.Sink<bool> },
     Propose { command_bytes: Vec<u8>, reply: std.sync.Sink<ProposeOutcome> },
     ProposeAbortIfUploadIdle {
-        bucket: str,
-        key: str,
-        upload_id: str,
-        expected_fingerprint: u64,
+        probe: sanguine.protocol.IdleUploadProbe,
         reply: std.sync.Sink<ProposeOutcome>,
     },
     ProposeConfigChange { new_voters: Vec<u64>, reply: std.sync.Sink<ConfigChangeOutcome> },
     TransferLeader { target_id: u64, reply: std.sync.Sink<TransferLeaderOutcome> },
     Read { op: S3ReadOp, reply: std.sync.Sink<S3ReadOutcome> },
     GetMaintenanceState {
-        now_ms: u64,
-        lifecycle_day_ms: u64,
-        collect_active_uploads: bool,
-        upload_cursor: Vec<u8>,
+        request: sanguine.meta.MaintenanceScanRequest,
         reply: std.sync.Sink<MaintenanceSummary>,
     },
     GetClusterInfo { reply: std.sync.Sink<ClusterInfo> },
@@ -236,7 +230,7 @@ priv fn release_raft_event(move ev: RaftEvent) {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release(move reply)
         },
-        .ProposeAbortIfUploadIdle { bucket: _, key: _, upload_id: _, expected_fingerprint: _, reply } => {
+        .ProposeAbortIfUploadIdle { probe: _, reply } => {
             let _ = reply.try_send(.Unavailable)
             std.sync.Sink.release(move reply)
         },
@@ -256,7 +250,7 @@ priv fn release_raft_event(move ev: RaftEvent) {
             }
             std.sync.Sink.release(move reply)
         },
-        .GetMaintenanceState { now_ms: _, lifecycle_day_ms: _, collect_active_uploads: _, upload_cursor: _, reply } => {
+        .GetMaintenanceState { request: _, reply } => {
             std.sync.Sink.release(move reply)
         },
         .GetClusterInfo { reply } => {
@@ -814,6 +808,31 @@ pub linear struct RaftHandle {
     pub conditional_write_gate: Option<ConditionalWriteGate> = .None,
 }
 
+// Borrowed pair of the node's Raft handle and immutable static configuration.
+// Strictly two fields: never add request-scoped, mutable, or cluster-peer fields here.
+@derive(Copy)
+pub struct RuntimeRef {
+    pub handle: view RaftHandle,
+    pub static_info: view StaticNodeInfo,
+}
+
+pub fn RuntimeRef.transport(server: RuntimeRef) -> PeerTransport from { server } {
+    PeerTransport {
+        secret_key: server.static_info.credentials.secret_key,
+        shutdown: server.handle.shutdown,
+        peer_pool: server.handle.peer_pool,
+    }
+}
+
+pub fn RuntimeRef.blob_node(server: RuntimeRef) -> BlobNodeRef from { server } {
+    BlobNodeRef {
+        pack: server.handle.pack,
+        self_id: server.static_info.raft_id,
+        blobs_dir: server.static_info.blobs_dir,
+        transport: server.transport(),
+    }
+}
+
 pub fn RaftHandle.share(h: RaftHandle) -> RaftHandle {
     let gen_sh: Option<Shared<Atomic<u64>>> = match h.sigv4_cache_gen {
         .Some(g) => .Some(g.share()),
@@ -1041,25 +1060,24 @@ pub enum WalInlineEligibility {
 // Distinguishes genuinely eligible writes falling back due to `WAL_INLINE_NODE_FALLBACK_BYTES` or
 // group readiness from structurally ineligible writes (EC, large body, peers, multi-drive, unhealthy
 // drive) so fallback coverage witnesses only fire when an eligible write actually falls back.
-pub fn RaftHandle.wal_inline_eligibility(
-    h: RaftHandle,
-    meta: StaticNodeInfo,
+pub fn RuntimeRef.wal_inline_eligibility(
+    server: RuntimeRef,
     group_id: u64,
     body_len: u64,
 ) -> WalInlineEligibility {
-    if !meta.wal_inline_enabled
-        || meta.storage_mode != .Replicated
+    if !server.static_info.wal_inline_enabled
+        || server.static_info.storage_mode != .Replicated
         || body_len > sanguine.s3.WAL_INLINE_MAX_BYTES
     {
         return .Ineligible
     }
-    let any_peers = Shared.with(h.has_peers, { a =>
+    let any_peers = Shared.with(server.handle.has_peers, { a =>
         a.load(std.sync.Ordering.Acquire)
     })
-    if any_peers || h.pack.is_multi_drive() || !is_single_drive_healthy(h.pack) {
+    if any_peers || server.handle.pack.is_multi_drive() || !is_single_drive_healthy(server.handle.pack) {
         return .Ineligible
     }
-    if h.wal_inline_bytes is .Some(b) {
+    if server.handle.wal_inline_bytes is .Some(b) {
         let used = Shared.with(b, { atom =>
             atom.load(std.sync.Ordering.Acquire)
         })
@@ -1068,14 +1086,14 @@ pub fn RaftHandle.wal_inline_eligibility(
         }
     }
     let ready = if group_id == 0u64 {
-        match h.group0.wal_inline_ready {
+        match server.handle.group0.wal_inline_ready {
             .Some(a) => Shared.with(a, { atom =>
                 atom.load(std.sync.Ordering.Acquire)
             }),
             .None => false,
         }
     } else {
-        Shared.with_mutex(h.dynamic_shards, { mut reg =>
+        Shared.with_mutex(server.handle.dynamic_shards, { mut reg =>
             for g in reg.groups {
                 if g.group_id == group_id {
                     return match g.wal_inline_ready {
@@ -1185,24 +1203,25 @@ priv fn RaftHandle.store_cached_sigv4_key(h: RaftHandle, cur_gen: u64, dk: sangu
 
 pub fn RaftHandle.verify_sigv4_cached(
     h: RaftHandle,
-    method: str,
-    raw_path: str,
-    raw_query: str,
+    target: sanguine.protocol.HttpRequestTarget,
     params: sanguine.protocol.SigV4Params,
     body_bytes: [u8],
-    credentials: sanguine.protocol.SigV4Credentials,
-    now_unix_s: u64,
+    verify: sanguine.protocol.SigV4VerifyContext,
 ) -> Result<sanguine.protocol.SigV4Verified, sanguine.protocol.Error> {
     let (cached, cur_gen) = h.load_cached_sigv4_key()
-    let res = sanguine.protocol.verify_sigv4_params(
-        method,
-        raw_path,
-        raw_query,
+    let cached_view: Option<view sanguine.protocol.SigV4CachedKey> = match cached {
+        .Some(k) => .Some(k),
+        .None => .None,
+    }
+    let res: Result<sanguine.protocol.SigV4Verified, sanguine.protocol.Error> = sanguine.protocol.verify_sigv4_params(
+        target,
         params,
         body_bytes,
-        credentials,
-        now_unix_s,
-        cached,
+        sanguine.protocol.SigV4VerifyContext {
+            credentials: verify.credentials,
+            now_unix_s: verify.now_unix_s,
+            cached_key: cached_view,
+        },
     )
     if res is .Ok(v) {
         if v.derived_key is .Some(dk) {
@@ -1214,22 +1233,23 @@ pub fn RaftHandle.verify_sigv4_cached(
 
 pub fn RaftHandle.verify_sigv4_streaming_cached(
     h: RaftHandle,
-    method: str,
-    raw_path: str,
-    raw_query: str,
+    target: sanguine.protocol.HttpRequestTarget,
     params: sanguine.protocol.SigV4Params,
-    credentials: sanguine.protocol.SigV4Credentials,
-    now_unix_s: u64,
+    verify: sanguine.protocol.SigV4VerifyContext,
 ) -> Result<sanguine.protocol.StreamingSigV4Head, sanguine.protocol.Error> {
     let (cached, cur_gen) = h.load_cached_sigv4_key()
-    let res = sanguine.protocol.verify_sigv4_headers_streaming(
-        method,
-        raw_path,
-        raw_query,
+    let cached_view: Option<view sanguine.protocol.SigV4CachedKey> = match cached {
+        .Some(k) => .Some(k),
+        .None => .None,
+    }
+    let res: Result<sanguine.protocol.StreamingSigV4Head, sanguine.protocol.Error> = sanguine.protocol.verify_sigv4_headers_streaming(
+        target,
         params,
-        credentials,
-        now_unix_s,
-        cached,
+        sanguine.protocol.SigV4VerifyContext {
+            credentials: verify.credentials,
+            now_unix_s: verify.now_unix_s,
+            cached_key: cached_view,
+        },
     )
     if res is .Ok(vh) {
         if vh.derived_key is .Some(dk) {
@@ -1308,14 +1328,11 @@ priv fn load_shard_epoch(atom: Shared<Atomic<u64>>) -> u64 {
 
 priv fn get_maintenance_on_sink(
     tx: std.sync.Sink<RaftEvent>,
-    now_ms: u64,
-    lifecycle_day_ms: u64,
-    collect_active_uploads: bool,
-    upload_cursor: Vec<u8>,
+    request: sanguine.meta.MaintenanceScanRequest,
 ) -> Option<MaintenanceSummary> {
     let ch = std.sync.Channel.new<MaintenanceSummary>(1u64)
     defer { std.sync.Channel.release(move ch) }
-    if !try_send_raft_event(tx, .GetMaintenanceState { now_ms, lifecycle_day_ms, collect_active_uploads, upload_cursor: upload_cursor.clone(), reply: ch.sink() }) {
+    if !try_send_raft_event(tx, .GetMaintenanceState { request: request.clone(), reply: ch.sink() }) {
         return .None
     }
     match ch.recv_timeout(200_000_000u64) {
@@ -1326,18 +1343,12 @@ priv fn get_maintenance_on_sink(
 
 priv fn propose_abort_if_idle_on_sink(
     tx: std.sync.Sink<RaftEvent>,
-    bucket: str,
-    key: str,
-    upload_id: str,
-    expected_fingerprint: u64,
+    probe: sanguine.protocol.IdleUploadProbe,
 ) -> ProposeOutcome {
     let ch = std.sync.Channel.new<ProposeOutcome>(1u64)
     defer { std.sync.Channel.release(move ch) }
     if !try_send_raft_event(tx, .ProposeAbortIfUploadIdle {
-        bucket: bucket.clone(),
-        key: key.clone(),
-        upload_id: upload_id.clone(),
-        expected_fingerprint,
+        probe: probe.clone(),
         reply: ch.sink(),
     }) {
         return .Unavailable
@@ -1533,7 +1544,7 @@ pub fn RaftHandle.effective_leader_hint(h: RaftHandle, group_id: u64) -> Option<
     h.cached_leader_hint(group_id)
 }
 
-pub fn RaftHandle.route_key(h: RaftHandle, bucket: str, key: str) -> u64 {
+pub fn RaftHandle.route_key(h: RaftHandle, bucket: view str, key: view str) -> u64 {
     if h.shard_map_epoch() <= 1u64 {
         return Shared.with(h.static_meta, { m =>
             if m.shard_map.shard_count() <= 1u64 {
@@ -1591,14 +1602,11 @@ pub fn RaftHandle.transfer_leader_for(
 pub fn RaftHandle.get_maintenance_summary_for(
     h: RaftHandle,
     group_id: u64,
-    now_ms: u64,
-    lifecycle_day_ms: u64,
-    collect_active_uploads: bool,
-    upload_cursor: Vec<u8> = [],
+    request: sanguine.meta.MaintenanceScanRequest,
 ) -> Option<MaintenanceSummary> {
     if find_group(h, group_id) is .Some(g) {
         defer { g.release() }
-        return get_maintenance_on_sink(g.tx, now_ms, lifecycle_day_ms, collect_active_uploads, upload_cursor)
+        return get_maintenance_on_sink(g.tx, request)
     }
     .None
 }
@@ -1606,14 +1614,11 @@ pub fn RaftHandle.get_maintenance_summary_for(
 pub fn RaftHandle.propose_abort_if_upload_idle_for(
     h: RaftHandle,
     group_id: u64,
-    bucket: str,
-    key: str,
-    upload_id: str,
-    expected_fingerprint: u64,
+    probe: sanguine.protocol.IdleUploadProbe,
 ) -> ProposeOutcome {
     if find_group(h, group_id) is .Some(g) {
         defer { g.release() }
-        return propose_abort_if_idle_on_sink(g.tx, bucket, key, upload_id, expected_fingerprint)
+        return propose_abort_if_idle_on_sink(g.tx, probe)
     }
     .Unavailable
 }
@@ -1633,9 +1638,7 @@ pub fn RaftHandle.next_request_id_with(h: RaftHandle, node_id: str) -> str {
 pub fn RaftHandle.local_upload_checksum_algorithm(
     h: RaftHandle,
     group_id: u64,
-    bucket: str,
-    key: str,
-    upload_id: str,
+    target: sanguine.protocol.MultipartUploadRef,
 ) -> Option<Option<sanguine.checksum.Algorithm>> {
     let .Some(g) = find_group(h, group_id) else {
         return .None
@@ -1645,14 +1648,14 @@ pub fn RaftHandle.local_upload_checksum_algorithm(
         g.meta_engine,
         { mut eng =>
             eng.with_ready_mut({ mut re =>
-                if !re.state.buckets.contains(bucket) {
+                if !re.state.buckets.contains(target.bucket) {
                     return Option.None
                 }
-                if !re.upload_cache.touch(bucket, upload_id) {
+                if !re.upload_cache.touch(target.bucket, target.upload_id) {
                     return Option.None
                 }
                 re.cache_hits += 1u64
-                if re.state.get_multipart_upload_checksum_algorithm(bucket, key, upload_id) is .Ok(algorithm) {
+                if re.state.get_multipart_upload_checksum_algorithm(target) is .Ok(algorithm) {
                     .Some(algorithm)
                 } else {
                     Option.None

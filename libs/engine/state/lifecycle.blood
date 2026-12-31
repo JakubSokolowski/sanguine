@@ -138,6 +138,189 @@ pub struct LifecycleClock {
     pub now_s: u64
 }
 
+@derive(Copy)
+priv enum CurrentExpirationOutcome {
+    Unchanged,
+    Modified,
+    DeleteKey,
+}
+
+priv fn apply_current_expiration(
+    mut s: State,
+    b: BucketEntry,
+    k: str,
+    mut stack: VersionStack,
+    rule: sanguine.protocol.LifecycleRule,
+    clock: LifecycleClock,
+    mut res: sanguine.protocol.LifecycleApplyResult,
+) -> CurrentExpirationOutcome {
+    let .Some(exp) = rule.expiration else {
+        return .Unchanged
+    }
+    let latest_ref: view ObjectEntry = stack.current()
+    match latest_ref.content {
+        .DeleteMarker => {
+            if exp is .ExpiredDeleteMarker && stack.older_view().is_empty() && rule.filter.tags.is_empty() {
+                res.expired_delete_markers += 1u64
+                return .DeleteKey
+            }
+            .Unchanged
+        },
+        .Live(live) => {
+            if !tags_match_filter(live.tags, rule.filter.tags)
+                || !entry_expired_by(latest_ref.clone(), exp, clock.now_ms, clock.effective_day_ms)
+            {
+                return .Unchanged
+            }
+            let expired_size = live.size
+            let expired_etag = live.etag.clone()
+            res.expired_current += 1u64
+            match b.protection {
+                .Unversioned => {
+                    s.enqueue_bucket_event(
+                        b,
+                        sanguine.protocol.NotificationEmitInput {
+                            event_name: "s3:LifecycleExpiration:Delete",
+                            key: k.clone(),
+                            size: expired_size,
+                            etag: expired_etag,
+                            version_id: .None,
+                            event_time_s: clock.now_s,
+                        },
+                    )
+                    .DeleteKey
+                },
+                .Versioned | .ObjectLocked(_) => {
+                    let marker_vid = s.alloc_version_id(b.name, k)
+                    let marker_vid_str = marker_vid.wire_str()
+                    let marker = make_delete_marker_entry(k, marker_vid, clock.now_s)
+                    stack.push_new(move marker, clock.now_s)
+                    s.enqueue_bucket_event(
+                        b,
+                        sanguine.protocol.NotificationEmitInput {
+                            event_name: "s3:LifecycleExpiration:DeleteMarkerCreated",
+                            key: k.clone(),
+                            size: 0u64,
+                            etag: "",
+                            version_id: .Some(marker_vid_str),
+                            event_time_s: clock.now_s,
+                        },
+                    )
+                    .Modified
+                },
+                .Suspended => {
+                    let marker = make_delete_marker_entry(k, .Null, clock.now_s)
+                    stack.push_suspended(move marker, clock.now_s)
+                    s.enqueue_bucket_event(
+                        b,
+                        sanguine.protocol.NotificationEmitInput {
+                            event_name: "s3:LifecycleExpiration:DeleteMarkerCreated",
+                            key: k.clone(),
+                            size: 0u64,
+                            etag: "",
+                            version_id: .Some("null"),
+                            event_time_s: clock.now_s,
+                        },
+                    )
+                    .Modified
+                },
+            }
+        },
+    }
+}
+
+priv fn apply_noncurrent_expiration(
+    mut s: State,
+    b: BucketEntry,
+    k: str,
+    move stack: VersionStack,
+    rule: sanguine.protocol.LifecycleRule,
+    clock: LifecycleClock,
+    mut res: sanguine.protocol.LifecycleApplyResult,
+) -> (VersionStack, bool) {
+    let .Some(nce) = rule.noncurrent_expiration else {
+        return (move stack, false)
+    }
+    if stack.older_view().is_empty() {
+        return (move stack, false)
+    }
+    let changed = false
+    let (latest_item, older_list): (ObjectEntry, Vec<OlderVersion>) = stack.into_parts()
+    let kept_rev: Vec<OlderVersion> = []
+    let newer_noncurrent = 0u64
+    let index = older_list.len()
+    while index > 0u64 {
+        index -= 1u64
+        let nc = older_list[index].clone()
+        let tag_ok = match nc.entry.content {
+            .DeleteMarker => rule.filter.tags.is_empty(),
+            .Live(live) => tags_match_filter(live.tags, rule.filter.tags),
+        }
+        let drop_it = tag_ok
+            && noncurrent_expired_by(nc.noncurrent_since_s, newer_noncurrent, nce, clock.now_ms, clock.effective_day_ms)
+            && !is_version_lifecycle_worm_locked(nc.entry, clock.now_s, s.bugs)
+        if drop_it {
+            res.expired_noncurrent += 1u64
+            changed = true
+            if nc.entry.content is .Live(live) {
+                s.enqueue_bucket_event(
+                    b,
+                    sanguine.protocol.NotificationEmitInput {
+                        event_name: "s3:LifecycleExpiration:Delete",
+                        key: k.clone(),
+                        size: live.size,
+                        etag: live.etag.clone(),
+                        version_id: .Some(nc.entry.version_id_str()),
+                        event_time_s: clock.now_s,
+                    },
+                )
+            }
+        } else {
+            kept_rev.push(move nc)
+        }
+        newer_noncurrent += 1u64
+    }
+    let rebuilt: Vec<OlderVersion> = []
+    let ri = kept_rev.len()
+    while ri > 0u64 {
+        ri -= 1u64
+        rebuilt.push(kept_rev[ri].clone())
+    }
+    (VersionStack.from_parts(move latest_item, move rebuilt), changed)
+}
+
+priv fn abort_incomplete_uploads_for_rule(
+    mut b: BucketEntry,
+    rule: sanguine.protocol.LifecycleRule,
+    clock: LifecycleClock,
+) -> u64 {
+    let .Some(days) = rule.abort_incomplete_multipart_days else {
+        return 0u64
+    }
+    if !rule.filter.tags.is_empty() {
+        return 0u64
+    }
+    let uids: Vec<str> = []
+    for uid in b.uploads.keys_view() {
+        uids.push(uid.clone())
+    }
+    uids.sort()
+    let aborted = 0u64
+    for uid in uids {
+        let .Some(up) = b.uploads.get_view(uid) else {
+            continue
+        }
+        let prefix_ok = rule.filter.prefix.is_empty() || up.key.starts_with(rule.filter.prefix)
+        if !prefix_ok || clock.now_ms < up.initiated_s * 1000u64 + days * clock.effective_day_ms {
+            continue
+        }
+        if b.uploads.remove(uid).is_some() {
+            aborted += 1u64
+        }
+    }
+    aborted
+}
+
 // Applies a single enabled lifecycle rule to one object's non-empty version stack.
 pub fn lifecycle_apply_rule_to_stack(
     mut s: State,
@@ -148,133 +331,25 @@ pub fn lifecycle_apply_rule_to_stack(
     clock: LifecycleClock,
     mut res: sanguine.protocol.LifecycleApplyResult,
 ) -> StackChange {
-    let changed = false
-
-    if rule.expiration is .Some(exp) {
-        let latest_ref: view ObjectEntry = stack.current()
-        match latest_ref.content {
-            .DeleteMarker => {
-                if exp is .ExpiredDeleteMarker && stack.older_view().is_empty() && rule.filter.tags.is_empty() {
-                    res.expired_delete_markers += 1u64
-                    return .DeleteKey
-                }
-            },
-            .Live(live) => {
-                if tags_match_filter(live.tags, rule.filter.tags) {
-                    if entry_expired_by(latest_ref.clone(), exp, clock.now_ms, clock.effective_day_ms) {
-                        let expired_size = live.size
-                        let expired_etag = live.etag.clone()
-                        res.expired_current += 1u64
-                        changed = true
-                        match b.protection {
-                            .Unversioned => {
-                                s.enqueue_bucket_event(
-                                    b,
-                                    sanguine.protocol.NotificationEmitInput {
-                                        event_name: "s3:LifecycleExpiration:Delete",
-                                        key: k.clone(),
-                                        size: expired_size,
-                                        etag: expired_etag,
-                                        version_id: .None,
-                                        event_time_s: clock.now_s,
-                                    },
-                                )
-                                return .DeleteKey
-                            },
-                            .Versioned | .ObjectLocked(_) => {
-                                let marker_vid = s.alloc_version_id(b.name, k)
-                                let marker_vid_str = marker_vid.wire_str()
-                                let marker = make_delete_marker_entry(k, marker_vid, clock.now_s)
-                                stack.push_new(move marker, clock.now_s)
-                                s.enqueue_bucket_event(
-                                    b,
-                                    sanguine.protocol.NotificationEmitInput {
-                                        event_name: "s3:LifecycleExpiration:DeleteMarkerCreated",
-                                        key: k.clone(),
-                                        size: 0u64,
-                                        etag: "",
-                                        version_id: .Some(marker_vid_str),
-                                        event_time_s: clock.now_s,
-                                    },
-                                )
-                            },
-                            .Suspended => {
-                                let marker = make_delete_marker_entry(k, .Null, clock.now_s)
-                                stack.push_suspended(move marker, clock.now_s)
-                                s.enqueue_bucket_event(
-                                    b,
-                                    sanguine.protocol.NotificationEmitInput {
-                                        event_name: "s3:LifecycleExpiration:DeleteMarkerCreated",
-                                        key: k.clone(),
-                                        size: 0u64,
-                                        etag: "",
-                                        version_id: .Some("null"),
-                                        event_time_s: clock.now_s,
-                                    },
-                                )
-                            },
-                        }
-                    }
-                }
-            },
-        }
+    let changed = match apply_current_expiration(mut s, b, k, mut stack, rule, clock, mut res) {
+        .DeleteKey => return .DeleteKey,
+        .Modified => true,
+        .Unchanged => false,
     }
 
-    if rule.noncurrent_expiration is .Some(nce) {
-        if !stack.older_view().is_empty() {
-            let (latest_item, older_list): (ObjectEntry, Vec<OlderVersion>) = stack.into_parts()
-            let kept_rev: Vec<OlderVersion> = []
-            let newer_noncurrent = 0u64
-            let index = older_list.len()
-            while index > 0u64 {
-                index -= 1u64
-                let nc = older_list[index].clone()
-                let tag_ok = match nc.entry.content {
-                    .DeleteMarker => rule.filter.tags.is_empty(),
-                    .Live(live) => tags_match_filter(live.tags, rule.filter.tags),
-                }
-                let drop_it = tag_ok
-                    && noncurrent_expired_by(nc.noncurrent_since_s, newer_noncurrent, nce, clock.now_ms, clock.effective_day_ms)
-                    && !is_version_lifecycle_worm_locked(nc.entry, clock.now_s, s.bugs)
-                if drop_it {
-                    res.expired_noncurrent += 1u64
-                    changed = true
-                    if nc.entry.content is .Live(live) {
-                        s.enqueue_bucket_event(
-                            b,
-                            sanguine.protocol.NotificationEmitInput {
-                                event_name: "s3:LifecycleExpiration:Delete",
-                                key: k.clone(),
-                                size: live.size,
-                                etag: live.etag.clone(),
-                                version_id: .Some(nc.entry.version_id_str()),
-                                event_time_s: clock.now_s,
-                            },
-                        )
-                    }
-                } else {
-                    kept_rev.push(move nc)
-                }
-                newer_noncurrent += 1u64
-            }
-            let rebuilt: Vec<OlderVersion> = []
-            let ri = kept_rev.len()
-            while ri > 0u64 {
-                ri -= 1u64
-                rebuilt.push(kept_rev[ri].clone())
-            }
-            stack = VersionStack.from_parts(move latest_item, move rebuilt)
-        }
+    let (next_stack, nc_changed) = apply_noncurrent_expiration(mut s, b, k, move stack, rule, clock, mut res)
+    stack = move next_stack
+    if nc_changed {
+        changed = true
     }
 
-    if rule.expiration is .Some(.ExpiredDeleteMarker) {
-        if rule.filter.tags.is_empty()
-            && stack.older_view().is_empty()
-            && stack.current().is_delete_marker()
-        {
-            res.expired_delete_markers += 1u64
-            return .DeleteKey
-        }
+    if rule.expiration is .Some(.ExpiredDeleteMarker)
+        && rule.filter.tags.is_empty()
+        && stack.older_view().is_empty()
+        && stack.current().is_delete_marker()
+    {
+        res.expired_delete_markers += 1u64
+        return .DeleteKey
     }
 
     if changed {
@@ -308,28 +383,7 @@ pub fn State.apply_lifecycle_expiration(
                 continue
             }
 
-            if rule.abort_incomplete_multipart_days is .Some(days) {
-                if rule.filter.tags.is_empty() {
-                    let uids: Vec<str> = []
-                    for uid in b.uploads.keys_view() {
-                        uids.push(uid.clone())
-                    }
-                    uids.sort()
-                    for uid in uids {
-                        let should_abort = if b.uploads.get_view(uid) is .Some(up) {
-                            (rule.filter.prefix.is_empty() || up.key.starts_with(rule.filter.prefix))
-                                && now_ms >= up.initiated_s * 1000u64 + days * eff_day_ms
-                        } else {
-                            false
-                        }
-                        if should_abort {
-                            if b.uploads.remove(uid).is_some() {
-                                res.aborted_uploads += 1u64
-                            }
-                        }
-                    }
-                }
-            }
+            res.aborted_uploads += abort_incomplete_uploads_for_rule(mut b, rule, clock)
 
             if rule.expiration.is_none() && rule.noncurrent_expiration.is_none() {
                 continue

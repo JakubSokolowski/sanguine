@@ -18,14 +18,10 @@ priv fn record_replication_success(mut n: Node, from: u64, match_index: u64, mut
     let rs = std.mem.replace(mut n.role_state, .Follower(FollowerState.empty()))
     match move rs {
         .Leader(ls) => {
-            let prev_match = match ls.peers.lookup(from) {
-                .Some(rp) => rp.match_index(),
-                .None => 0u64,
-            }
-            let prev_next = match ls.peers.lookup(from) {
-                .Some(.Log { next_index, .. }) => next_index,
-                .Some(.Snapshot { .. }) => 1u64,
-                .None => 1u64,
+            let (prev_match, prev_next) = match ls.peers.lookup(from) {
+                .Some(.Log { next_index, match_index: pm }) => (pm, next_index),
+                .Some(.Snapshot { match_index: pm, .. }) => (pm, 1u64),
+                .None => (0u64, 1u64),
             }
             new_match = std.num.max(prev_match, match_index)
             new_next = std.num.max(prev_next, new_match + 1u64)
@@ -47,28 +43,27 @@ priv fn record_replication_success(mut n: Node, from: u64, match_index: u64, mut
         out.work.messages.push(build_append_entries(n, from))
     }
 
-    if new_match >= n.last_log_index() {
-        let rs2 = std.mem.replace(mut n.role_state, .Follower(FollowerState.empty()))
-        match move rs2 {
-            .Leader(ls) => {
-                if ls.transfer.target() == .Some(from) {
-                    let el = match ls.transfer {
-                        .CatchingUp { elapsed, .. } => elapsed,
-                        .TimeoutSent { elapsed, .. } => elapsed,
-                        .Idle => 0u64,
-                    }
-                    ls.transfer = .TimeoutSent { target: from, elapsed: el }
+    if new_match < n.last_log_index() {
+        return
+    }
+    let rs2 = std.mem.replace(mut n.role_state, .Follower(FollowerState.empty()))
+    match move rs2 {
+        .Leader(ls) => {
+            match ls.transfer {
+                .CatchingUp { target, elapsed } | .TimeoutSent { target, elapsed } if target == from => {
+                    ls.transfer = .TimeoutSent { target: from, elapsed }
                     out.work.messages.push(Envelope {
                         group_id: n.group_id,
                         from: n.node_config.id,
                         to: from,
                         message: .TimeoutNow { term: n.current_term },
                     })
-                }
-                n.role_state = .Leader(move ls)
-            },
-            other => { n.role_state = move other },
-        }
+                },
+                .Idle | .CatchingUp { .. } | .TimeoutSent { .. } => (),
+            }
+            n.role_state = .Leader(move ls)
+        },
+        other => { n.role_state = move other },
     }
 }
 
@@ -206,6 +201,183 @@ priv fn set_follower_leader(mut n: Node, leader_id: NodeId) {
     }
 }
 
+priv fn push_append_response(
+    n: Node,
+    to: u64,
+    outcome: AppendOutcome,
+    read_seq: u64,
+    ack_term: Option<u64>,
+    mut out: StepBuilder,
+) {
+    out.work.messages.push(Envelope {
+        group_id: n.group_id,
+        from: n.node_config.id,
+        to,
+        message: .AppendEntriesResponse {
+            term: n.current_term,
+            outcome,
+            read_seq,
+            ack_term,
+        },
+    })
+}
+
+priv fn push_snapshot_response(
+    n: Node,
+    to: u64,
+    outcome: SnapshotOutcome,
+    read_seq: u64,
+    ack_term: Option<u64>,
+    mut out: StepBuilder,
+) {
+    out.work.messages.push(Envelope {
+        group_id: n.group_id,
+        from: n.node_config.id,
+        to,
+        message: .InstallSnapshotResponse {
+            term: n.current_term,
+            outcome,
+            read_seq,
+            ack_term,
+        },
+    })
+}
+
+priv fn conflicts_with_committed_prefix(n: Node, entries: [LogEntry], snapshot_index: u64) -> bool {
+    let last_index = n.last_log_index()
+    for entry in entries {
+        let e_idx = entry.index
+        if e_idx > n.commit_index {
+            break
+        }
+        if e_idx <= snapshot_index || e_idx > last_index {
+            continue
+        }
+        let offset = e_idx - snapshot_index - 1u64
+        if n.log[offset].term != entry.term {
+            return true
+        }
+    }
+    false
+}
+
+priv fn log_suffix_has_config(log: [LogEntry], offset: u64) -> bool {
+    for k in offset..log.len() {
+        if log[k].payload.is_config() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn merge_incoming_entries(
+    mut n: Node,
+    move entries: Vec<LogEntry>,
+    snapshot_index: u64,
+    mut out: StepBuilder,
+) -> bool {
+    let config_affected = false
+    for entry in move entries {
+        let e_idx = entry.index
+        if e_idx <= snapshot_index {
+            continue
+        }
+        if e_idx <= n.last_log_index() {
+            let offset = e_idx - snapshot_index - 1u64
+            if n.log[offset].term == entry.term {
+                continue
+            }
+            if log_suffix_has_config(n.log.view_of(), offset) || entry.payload.is_config() {
+                config_affected = true
+            }
+            let truncated = n.log.slice(0u64, offset)
+            n.log = move truncated
+            n.log.push(move entry)
+            mark_log_dirty(mut n, mut out, e_idx)
+        } else if e_idx == n.last_log_index() + 1u64 {
+            if entry.payload.is_config() {
+                config_affected = true
+            }
+            n.log.push(move entry)
+            mark_log_dirty(mut n, mut out, e_idx)
+        }
+    }
+    config_affected
+}
+
+priv fn compute_conflict_next_index(
+    n: Node,
+    conflict_index: u64,
+    conflict_term: Option<u64>,
+) -> u64 {
+    let fallback = if conflict_index > 0u64 { conflict_index } else { 1u64 }
+    let .Some(ct) = conflict_term else {
+        return fallback
+    }
+    let i = n.log.len()
+    while i > 0u64 {
+        if n.log[i - 1u64].term == ct {
+            return n.log[i - 1u64].index + 1u64
+        }
+        i -= 1u64
+    }
+    if n.snapshot_index() > 0u64 && n.snapshot_term() == ct {
+        return n.snapshot_index() + 1u64
+    }
+    fallback
+}
+
+priv fn snapshot_keep_suffix(
+    n: Node,
+    last_included_index: u64,
+    last_included_term: u64,
+    snapshot_index: u64,
+) -> Vec<LogEntry> {
+    let .Some(existing) = n.entry_at(last_included_index) else {
+        return []
+    }
+    if existing.term != last_included_term {
+        return []
+    }
+    let drop_n = last_included_index - snapshot_index
+    if drop_n >= n.log.len() {
+        return []
+    }
+    n.log.slice(drop_n, n.log.len())
+}
+
+priv fn update_peer_snapshot_offset(
+    mut n: Node,
+    from: u64,
+    next_offset: u64,
+    snapshot_len: u64,
+    allow_rewind: bool,
+    mut out: StepBuilder,
+) {
+    let clamped_off = if next_offset > snapshot_len { 0u64 } else { next_offset }
+    let send_next = false
+    let rs = std.mem.replace(mut n.role_state, .Follower(FollowerState.empty()))
+    match move rs {
+        .Leader(ls) => {
+            let (prev_match, cur_off) = match ls.peers.lookup(from) {
+                .Some(.Snapshot { next_offset: o, match_index: pm }) => (pm, o),
+                .Some(.Log { match_index: pm, .. }) => (pm, 0u64),
+                .None => (0u64, 0u64),
+            }
+            let should_update = if allow_rewind { clamped_off != cur_off } else { clamped_off > cur_off }
+            if should_update {
+                ls.peers.insert(from, .Snapshot { next_offset: clamped_off, match_index: prev_match })
+                send_next = true
+            }
+            n.role_state = .Leader(move ls)
+        },
+        other => { n.role_state = move other },
+    }
+    if send_next {
+        out.work.messages.push(build_append_entries(n, from))
+    }
+}
+
 priv fn handle_append_entries(
     mut n: Node,
     from: u64,
@@ -225,17 +397,9 @@ priv fn handle_append_entries(
         return
     }
     if term < n.current_term {
-        out.work.messages.push(Envelope {
-            group_id: n.group_id,
-            from: n.node_config.id,
-            to: from,
-            message: .AppendEntriesResponse {
-                term: n.current_term,
-                outcome: .TermRejected,
-                read_seq: if n.node_config.bugs.ack_refused_leader { read_seq } else { 0u64 },
-                ack_term: if n.node_config.bugs.ack_refused_leader { .Some(n.current_term) } else { .None },
-            },
-        })
+        let refused_read_seq = if n.node_config.bugs.ack_refused_leader { read_seq } else { 0u64 }
+        let refused_ack_term: Option<u64> = if n.node_config.bugs.ack_refused_leader { .Some(n.current_term) } else { .None }
+        push_append_response(n, from, .TermRejected, refused_read_seq, refused_ack_term, mut out)
         return
     }
 
@@ -247,17 +411,14 @@ priv fn handle_append_entries(
     n.election_elapsed = 0u64
 
     if prev_log_index > n.last_log_index() {
-        out.work.messages.push(Envelope {
-            group_id: n.group_id,
-            from: n.node_config.id,
-            to: from,
-            message: .AppendEntriesResponse {
-                term: n.current_term,
-                outcome: .LogConflict { conflict_index: n.last_log_index() + 1u64, conflict_term: .None },
-                read_seq,
-                ack_term: .Some(term),
-            },
-        })
+        push_append_response(
+            n,
+            from,
+            .LogConflict { conflict_index: n.last_log_index() + 1u64, conflict_term: .None },
+            read_seq,
+            .Some(term),
+            mut out,
+        )
         return
     }
 
@@ -270,32 +431,19 @@ priv fn handle_append_entries(
             if safe_c > n.commit_index {
                 n.commit_index = safe_c
             }
-            out.work.messages.push(Envelope {
-                group_id: n.group_id,
-                from: n.node_config.id,
-                to: from,
-                message: .AppendEntriesResponse {
-                    term: n.current_term,
-                    outcome: .Accepted { match_index: snap_idx },
-                    read_seq,
-                    ack_term: .Some(term),
-                },
-            })
+            push_append_response(n, from, .Accepted { match_index: snap_idx }, read_seq, .Some(term), mut out)
             return
         }
         let snap_offset = snap_idx - prev_log_index - 1u64
         if snap_offset >= entries.len() || entries[snap_offset].term != snap_term {
-            out.work.messages.push(Envelope {
-                group_id: n.group_id,
-                from: n.node_config.id,
-                to: from,
-                message: .AppendEntriesResponse {
-                    term: n.current_term,
-                    outcome: .LogConflict { conflict_index: snap_idx + 1u64, conflict_term: .None },
-                    read_seq,
-                    ack_term: .Some(term),
-                },
-            })
+            push_append_response(
+                n,
+                from,
+                .LogConflict { conflict_index: snap_idx + 1u64, conflict_term: .None },
+                read_seq,
+                .Some(term),
+                mut out,
+            )
             return
         }
     } else if prev_log_index > 0u64 && !n.term_at(prev_log_index).matches_term(prev_log_term) {
@@ -310,82 +458,33 @@ priv fn handle_append_entries(
                 c_idx -= 1u64
             }
         }
-        out.work.messages.push(Envelope {
-            group_id: n.group_id,
-            from: n.node_config.id,
-            to: from,
-            message: .AppendEntriesResponse {
-                term: n.current_term,
-                outcome: .LogConflict { conflict_index: c_idx, conflict_term: c_term_opt },
-                read_seq,
-                ack_term: .Some(term),
-            },
-        })
+        push_append_response(
+            n,
+            from,
+            .LogConflict { conflict_index: c_idx, conflict_term: c_term_opt },
+            read_seq,
+            .Some(term),
+            mut out,
+        )
         return
     }
 
     // Boundary safety (Raft §5.3 / Leader Completeness): reject any incoming batch that
     // conflicts with an already-committed log prefix before mutating `n.log`.
-    for entry in entries {
-        let e_idx = entry.index
-        if e_idx > n.commit_index {
-            break
-        }
-        if e_idx > snap_idx && e_idx <= n.last_log_index() {
-            let offset = e_idx - snap_idx - 1u64
-            if n.log[offset].term != entry.term {
-                out.work.messages.push(Envelope {
-                    group_id: n.group_id,
-                    from: n.node_config.id,
-                    to: from,
-                    message: .AppendEntriesResponse {
-                        term: n.current_term,
-                        outcome: .LogConflict {
-                            conflict_index: n.commit_index + 1u64,
-                            conflict_term: .None,
-                        },
-                        read_seq,
-                        ack_term: .Some(term),
-                    },
-                })
-                return
-            }
-        }
+    if conflicts_with_committed_prefix(n, entries.view_of(), snap_idx) {
+        push_append_response(
+            n,
+            from,
+            .LogConflict { conflict_index: n.commit_index + 1u64, conflict_term: .None },
+            read_seq,
+            .Some(term),
+            mut out,
+        )
+        return
     }
 
     // Raft §5.3: only truncate when an existing entry has a conflicting term.
-    let config_affected = false
-    for entry in move entries {
-        let e_idx = entry.index
-        if e_idx <= snap_idx {
-            continue
-        }
-        if e_idx <= n.last_log_index() {
-            let offset = e_idx - snap_idx - 1u64
-            if n.log[offset].term != entry.term {
-                for k in offset..n.log.len() {
-                    if n.log[k].payload.is_config() {
-                        config_affected = true
-                        break
-                    }
-                }
-                let truncated = n.log.slice(0u64, offset)
-                n.log = move truncated
-                if entry.payload.is_config() {
-                    config_affected = true
-                }
-                n.log.push(move entry)
-                mark_log_dirty(mut n, mut out, e_idx)
-            }
-        } else if e_idx == n.last_log_index() + 1u64 {
-            if entry.payload.is_config() {
-                config_affected = true
-            }
-            n.log.push(move entry)
-            mark_log_dirty(mut n, mut out, e_idx)
-        }
-    }
-    if config_affected {
+    if merge_incoming_entries(mut n, move entries, snap_idx, mut out) {
         recompute_active_config(mut n)
     }
 
@@ -395,17 +494,7 @@ priv fn handle_append_entries(
         check_committed_config_transitions(mut n, mut out)
     }
 
-    out.work.messages.push(Envelope {
-        group_id: n.group_id,
-        from: n.node_config.id,
-        to: from,
-        message: .AppendEntriesResponse {
-            term: n.current_term,
-            outcome: .Accepted { match_index: match_end },
-            read_seq,
-            ack_term: .Some(term),
-        },
-    })
+    push_append_response(n, from, .Accepted { match_index: match_end }, read_seq, .Some(term), mut out)
 }
 
 priv fn handle_append_entries_response(
@@ -433,30 +522,8 @@ priv fn handle_append_entries_response(
             record_replication_success(mut n, from, match_index, mut out)
         },
         .LogConflict { conflict_index, conflict_term } => {
-            let new_next = 1u64
-            if conflict_term is .Some(ct) {
-                let found_last = 0u64
-                let i = n.log.len()
-                while i > 0u64 {
-                    if n.log[i - 1u64].term == ct {
-                        found_last = n.log[i - 1u64].index
-                        break
-                    }
-                    i -= 1u64
-                }
-                if found_last == 0u64 && n.snapshot_index() > 0u64 && n.snapshot_term() == ct {
-                    found_last = n.snapshot_index()
-                }
-                if found_last > 0u64 {
-                    new_next = found_last + 1u64
-                } else if conflict_index > 0u64 {
-                    new_next = conflict_index
-                }
-            } else if conflict_index > 0u64 {
-                new_next = conflict_index
-            }
-            let max_next = n.last_log_index() + 1u64
-            let clamped = std.num.clamp(new_next, 1u64, max_next)
+            let new_next = compute_conflict_next_index(n, conflict_index, conflict_term)
+            let clamped = std.num.clamp(new_next, 1u64, n.last_log_index() + 1u64)
             let rs = std.mem.replace(mut n.role_state, .Follower(FollowerState.empty()))
             match move rs {
                 .Leader(ls) => {
@@ -490,17 +557,16 @@ priv fn handle_install_snapshot(
         return
     }
     if term < n.current_term {
-        out.work.messages.push(Envelope {
-            group_id: n.group_id,
-            from: n.node_config.id,
-            to: from,
-            message: .InstallSnapshotResponse {
-                term: n.current_term,
-                outcome: .Rejected { match_index: n.snapshot_index(), next_offset: 0u64 },
-                read_seq: if n.node_config.bugs.ack_refused_leader { read_seq } else { 0u64 },
-                ack_term: if n.node_config.bugs.ack_refused_leader { .Some(n.current_term) } else { .None },
-            },
-        })
+        let refused_read_seq = if n.node_config.bugs.ack_refused_leader { read_seq } else { 0u64 }
+        let refused_ack_term: Option<u64> = if n.node_config.bugs.ack_refused_leader { .Some(n.current_term) } else { .None }
+        push_snapshot_response(
+            n,
+            from,
+            .Rejected { match_index: n.snapshot_index(), next_offset: 0u64 },
+            refused_read_seq,
+            refused_ack_term,
+            mut out,
+        )
         return
     }
 
@@ -514,17 +580,14 @@ priv fn handle_install_snapshot(
     let snap_idx = n.snapshot_index()
     if last_included_index == 0u64 || last_included_index <= n.commit_index || last_included_index <= snap_idx {
         let ack_idx = std.num.max(n.commit_index, snap_idx)
-        out.work.messages.push(Envelope {
-            group_id: n.group_id,
-            from: n.node_config.id,
-            to: from,
-            message: .InstallSnapshotResponse {
-                term: n.current_term,
-                outcome: .Installed { match_index: ack_idx, next_offset: 0u64 },
-                read_seq,
-                ack_term: .Some(term),
-            },
-        })
+        push_snapshot_response(
+            n,
+            from,
+            .Installed { match_index: ack_idx, next_offset: 0u64 },
+            read_seq,
+            .Some(term),
+            mut out,
+        )
         return
     }
 
@@ -550,17 +613,14 @@ priv fn handle_install_snapshot(
     if offset > max_snap_bytes || data.len() > max_snap_bytes || data.len() > max_snap_bytes - offset {
         f.incoming = .None
         n.role_state = .Follower(move f)
-        out.work.messages.push(Envelope {
-            group_id: n.group_id,
-            from: n.node_config.id,
-            to: from,
-            message: .InstallSnapshotResponse {
-                term: n.current_term,
-                outcome: .Rejected { match_index: snap_idx, next_offset: 0u64 },
-                read_seq,
-                ack_term: .Some(term),
-            },
-        })
+        push_snapshot_response(
+            n,
+            from,
+            .Rejected { match_index: snap_idx, next_offset: 0u64 },
+            read_seq,
+            .Some(term),
+            mut out,
+        )
         return
     }
 
@@ -580,17 +640,14 @@ priv fn handle_install_snapshot(
                     let expect_off = existing.buffer.len()
                     f.incoming = .Some(move existing)
                     n.role_state = .Follower(move f)
-                    out.work.messages.push(Envelope {
-                        group_id: n.group_id,
-                        from: n.node_config.id,
-                        to: from,
-                        message: .InstallSnapshotResponse {
-                            term: n.current_term,
-                            outcome: .Rejected { match_index: snap_idx, next_offset: expect_off },
-                            read_seq,
-                            ack_term: .Some(term),
-                        },
-                    })
+                    push_snapshot_response(
+                        n,
+                        from,
+                        .Rejected { match_index: snap_idx, next_offset: expect_off },
+                        read_seq,
+                        .Some(term),
+                        mut out,
+                    )
                     return
                 }
                 move existing
@@ -598,17 +655,14 @@ priv fn handle_install_snapshot(
             .Some(_) | .None => {
                 if offset != 0u64 && !n.node_config.bugs.skip_snapshot_offset_check {
                     n.role_state = .Follower(move f)
-                    out.work.messages.push(Envelope {
-                        group_id: n.group_id,
-                        from: n.node_config.id,
-                        to: from,
-                        message: .InstallSnapshotResponse {
-                            term: n.current_term,
-                            outcome: .Rejected { match_index: snap_idx, next_offset: 0u64 },
-                            read_seq,
-                            ack_term: .Some(term),
-                        },
-                    })
+                    push_snapshot_response(
+                        n,
+                        from,
+                        .Rejected { match_index: snap_idx, next_offset: 0u64 },
+                        read_seq,
+                        .Some(term),
+                        mut out,
+                    )
                     return
                 }
                 IncomingSnapshot {
@@ -624,17 +678,14 @@ priv fn handle_install_snapshot(
         if cur_len > max_snap_bytes || data.len() > max_snap_bytes - cur_len {
             f.incoming = .None
             n.role_state = .Follower(move f)
-            out.work.messages.push(Envelope {
-                group_id: n.group_id,
-                from: n.node_config.id,
-                to: from,
-                message: .InstallSnapshotResponse {
-                    term: n.current_term,
-                    outcome: .Rejected { match_index: snap_idx, next_offset: 0u64 },
-                    read_seq,
-                    ack_term: .Some(term),
-                },
-            })
+            push_snapshot_response(
+                n,
+                from,
+                .Rejected { match_index: snap_idx, next_offset: 0u64 },
+                read_seq,
+                .Some(term),
+                mut out,
+            )
             return
         }
         // Amortized O(1) geometric growth in `std.bytes.Bytes` avoids O(N^2) prefix recopying.
@@ -644,17 +695,7 @@ priv fn handle_install_snapshot(
             let next_off = inc.buffer.len()
             f.incoming = .Some(move inc)
             n.role_state = .Follower(move f)
-            out.work.messages.push(Envelope {
-                group_id: n.group_id,
-                from: n.node_config.id,
-                to: from,
-                message: .InstallSnapshotResponse {
-                    term: n.current_term,
-                    outcome: .NeedMore { next_offset: next_off },
-                    read_seq,
-                    ack_term: .Some(term),
-                },
-            })
+            push_snapshot_response(n, from, .NeedMore { next_offset: next_off }, read_seq, .Some(term), mut out)
             return
         }
 
@@ -666,15 +707,7 @@ priv fn handle_install_snapshot(
         return
     }
 
-    let keep_suffix: Vec<LogEntry> = []
-    if n.entry_at(last_included_index) is .Some(existing) {
-        if existing.term == last_included_term {
-            let drop_n = last_included_index - snap_idx
-            if drop_n < n.log.len() {
-                keep_suffix = n.log.slice(drop_n, n.log.len())
-            }
-        }
-    }
+    let keep_suffix = snapshot_keep_suffix(n, last_included_index, last_included_term, snap_idx)
 
     let final_len = final_data.len()
     n.log = move keep_suffix
@@ -705,17 +738,14 @@ priv fn handle_install_snapshot(
     })
     mark_log_dirty(mut n, mut out, last_included_index + 1u64)
 
-    out.work.messages.push(Envelope {
-        group_id: n.group_id,
-        from: n.node_config.id,
-        to: from,
-        message: .InstallSnapshotResponse {
-            term: n.current_term,
-            outcome: .Installed { match_index: last_included_index, next_offset: final_len },
-            read_seq,
-            ack_term: .Some(term),
-        },
-    })
+    push_snapshot_response(
+        n,
+        from,
+        .Installed { match_index: last_included_index, next_offset: final_len },
+        read_seq,
+        .Some(term),
+        mut out,
+    )
 }
 
 priv fn handle_install_snapshot_response(
@@ -745,56 +775,10 @@ priv fn handle_install_snapshot_response(
             record_replication_success(mut n, from, match_index, mut out)
         },
         .NeedMore { next_offset } => {
-            let clamped_off = if next_offset > snap_len { 0u64 } else { next_offset }
-            let send_next = false
-            let rs = std.mem.replace(mut n.role_state, .Follower(FollowerState.empty()))
-            match move rs {
-                .Leader(ls) => {
-                    let prev_match = match ls.peers.lookup(from) {
-                        .Some(rp) => rp.match_index(),
-                        .None => 0u64,
-                    }
-                    let cur_off = match ls.peers.lookup(from) {
-                        .Some(.Snapshot { next_offset: o, .. }) => o,
-                        .Some(.Log { .. }) | .None => 0u64,
-                    }
-                    if clamped_off > cur_off {
-                        ls.peers.insert(from, .Snapshot { next_offset: clamped_off, match_index: prev_match })
-                        send_next = true
-                    }
-                    n.role_state = .Leader(move ls)
-                },
-                other => { n.role_state = move other },
-            }
-            if send_next {
-                out.work.messages.push(build_append_entries(n, from))
-            }
+            update_peer_snapshot_offset(mut n, from, next_offset, snap_len, false, mut out)
         },
         .Rejected { next_offset, .. } | .Installed { next_offset, .. } => {
-            let clamped_off = if next_offset > snap_len { 0u64 } else { next_offset }
-            let send_next = false
-            let rs = std.mem.replace(mut n.role_state, .Follower(FollowerState.empty()))
-            match move rs {
-                .Leader(ls) => {
-                    let prev_match = match ls.peers.lookup(from) {
-                        .Some(rp) => rp.match_index(),
-                        .None => 0u64,
-                    }
-                    let cur_off = match ls.peers.lookup(from) {
-                        .Some(.Snapshot { next_offset: o, .. }) => o,
-                        .Some(.Log { .. }) | .None => 0u64,
-                    }
-                    if clamped_off != cur_off {
-                        ls.peers.insert(from, .Snapshot { next_offset: clamped_off, match_index: prev_match })
-                        send_next = true
-                    }
-                    n.role_state = .Leader(move ls)
-                },
-                other => { n.role_state = move other },
-            }
-            if send_next {
-                out.work.messages.push(build_append_entries(n, from))
-            }
+            update_peer_snapshot_offset(mut n, from, next_offset, snap_len, true, mut out)
         },
     }
 }

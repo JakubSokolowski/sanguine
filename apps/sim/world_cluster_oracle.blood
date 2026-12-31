@@ -1,0 +1,410 @@
+namespace sanguine.sim
+
+// WorldSim safety oracles, invariant sinks, and cross-layer convergence checks.
+
+pub fn world_drain_sink(
+    move sink: savescum.EventSink,
+    mut all_events: Vec<savescum.AssertEvent>,
+) -> Option<(str, str)> {
+    let first_fail: Option<(str, str)> = .None
+    for ev in sink.events {
+        if ev.is_failing() && first_fail is .None {
+            first_fail = .Some((ev.id.clone(), ev.message.clone()))
+        }
+        all_events.push(ev.clone())
+    }
+    first_fail
+}
+
+pub fn world_observe_node_invariants(
+    mut node: WorldNode,
+    io: WorldNodeIo,
+    mut all_events: Vec<savescum.AssertEvent>,
+) -> Option<(str, str)> {
+    let .Some(meta_applied_now) = node.meta_eng.applied_index() else {
+        return .Some(("meta_engine_poisoned", "Engine entered poisoned state on node ${node.id}"))
+    }
+    let sink = savescum.EventSink.full()
+    node.raft.check_invariants_into(
+        mut sink,
+        sanguine.raft.NodeInvariantBaseline {
+            prev_term: node.prev_term,
+            prev_commit_index: node.prev_commit_index,
+            prev_applied_index: node.prev_applied_index,
+        },
+    )
+    sanguine.s3.check_meta_invariants_into(
+        mut sink,
+        sanguine.s3.MetaInvariantIndices {
+            meta_applied_index: meta_applied_now,
+            prev_meta_applied_index: node.prev_meta_applied_index,
+            raft_snapshot_index: node.raft.snapshot_index(),
+            raft_applied_index: node.raft.applied_index,
+            raft_commit_index: node.raft.commit_index,
+            raft_last_log_index: node.raft.last_log_index(),
+        },
+    )
+    if node.meta_eng.cache_usage_and_limits() is .Some(usage) {
+        sanguine.s3.check_meta_cache_invariants_into(mut sink, usage)
+    }
+    if io.meta_kv is .Some(kv_box) {
+        Shared.with_mutex(kv_box, { mut ds =>
+            ds.check_invariants_into(mut sink)
+        })
+    }
+    if io.pack_index is .Some(pidx) {
+        Shared.with_mutex(pidx, { mut idx =>
+            idx.check_invariants_into(mut sink)
+        })
+    }
+    if world_drain_sink(move sink, mut all_events) is .Some(fail) {
+        return .Some(fail)
+    }
+    node.prev_term = node.raft.current_term
+    node.prev_commit_index = node.raft.commit_index
+    node.prev_applied_index = node.raft.applied_index
+    node.prev_meta_applied_index = meta_applied_now
+    .None
+}
+
+priv fn canonical_raft_payload(payload: sanguine.raft.EntryPayload) -> sanguine.raft.EntryPayload {
+    match payload {
+        .App(data) if !data.is_empty() => {
+            if sanguine.codec.strip_wal_inline_command_to_ref(data.view_of()) is .Some(ref_bytes) {
+                .App(move ref_bytes)
+            } else {
+                .App(data.clone())
+            }
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn canonical_app_bytes(payload: sanguine.raft.EntryPayload) -> Vec<u8> {
+    match canonical_raft_payload(payload) {
+        .App(d) => move d,
+        .NoOp | .Config(_) => [],
+    }
+}
+
+priv fn world_check_pair_log_matching(nodes: Vec<WorldNode>, i: u64, j: u64) -> Option<(str, str)> {
+    let lo = std.num.max(nodes[i].raft.snapshot_index(), nodes[j].raft.snapshot_index()) + 1u64
+    let hi = std.num.min(nodes[i].raft.last_log_index(), nodes[j].raft.last_log_index())
+    if lo > hi {
+        return .None
+    }
+    for idx in lo..=hi {
+        let .Some(ei) = nodes[i].raft.entry_at(idx) else { continue }
+        let .Some(ej) = nodes[j].raft.entry_at(idx) else { continue }
+        if ei.term == ej.term && canonical_raft_payload(ei.payload) != canonical_raft_payload(ej.payload) {
+            return .Some(("raft_log_matching", "nodes $i and $j diverged at index $idx term ${ei.term}"))
+        }
+    }
+    .None
+}
+
+priv fn world_check_node_committed_entries(
+    node: WorldNode,
+    mut oracle: WorldSafetyOracle,
+) -> Option<(str, str)> {
+    let lo = node.raft.snapshot_index() + 1u64
+    let hi = std.num.min(node.raft.commit_index, node.raft.last_log_index())
+    if lo > hi {
+        return .None
+    }
+    for idx in lo..=hi {
+        let .Some(e) = node.raft.entry_at(idx) else { continue }
+        let e_data = canonical_app_bytes(e.payload)
+        if oracle.committed_term_by_index.lookup(idx) is .Some(prev_term) {
+            let prev_data = oracle.committed_data_by_index.lookup(idx) ?? []
+            if prev_term != e.term || prev_data != e_data {
+                return .Some(("raft_state_machine_safety", "conflicting committed entries at index $idx"))
+            }
+        } else {
+            oracle.committed_term_by_index.insert(idx, e.term)
+            oracle.committed_data_by_index.insert(idx, move e_data)
+            oracle.committed_at_term.insert(idx, node.raft.current_term)
+        }
+    }
+    .None
+}
+
+pub fn world_check_cluster_safety(
+    mut nodes: Vec<WorldNode>,
+    ios: Vec<WorldNodeIo>,
+    mut oracle: WorldSafetyOracle,
+    mut all_events: Vec<savescum.AssertEvent>,
+) -> Option<(str, str)> {
+    let n = nodes.len()
+    for i in 0u64..n {
+        if nodes[i].alive {
+            if world_observe_node_invariants(mut nodes[i], ios[i], mut all_events) is .Some(fail) {
+                return .Some(fail)
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        if !nodes[i].alive || !nodes[i].raft.is_leader() {
+            continue
+        }
+        let t = nodes[i].raft.current_term
+        let nid = nodes[i].id + 1u64
+        if oracle.leaders_by_term.lookup(t) is .Some(prev) {
+            if prev != nid {
+                return .Some(("raft_election_safety", "two leaders ($prev and $nid) in term $t"))
+            }
+        } else {
+            oracle.leaders_by_term.insert(t, nid)
+        }
+    }
+
+    for i in 0u64..n {
+        if !nodes[i].alive { continue }
+        for j in (i + 1u64)..n {
+            if !nodes[j].alive { continue }
+            if world_check_pair_log_matching(nodes, i, j) is .Some(fail) {
+                return .Some(fail)
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        if !nodes[i].alive { continue }
+        if world_check_node_committed_entries(nodes[i], mut oracle) is .Some(fail) {
+            return .Some(fail)
+        }
+    }
+
+    for i in 0u64..n {
+        if !nodes[i].alive || !nodes[i].raft.is_leader() { continue }
+        let l_term = nodes[i].raft.current_term
+        let l_snap = nodes[i].raft.snapshot_index()
+        for idx in oracle.committed_term_by_index.keys_view() {
+            if idx <= l_snap {
+                continue
+            }
+            let ct = oracle.committed_at_term.lookup(idx) ?? 0u64
+            if l_term >= ct {
+                let want_term = oracle.committed_term_by_index.lookup(idx) ?? 0u64
+                match nodes[i].raft.entry_at(idx) {
+                    .Some(le) if le.term == want_term => (),
+                    _ => return .Some(("raft_leader_completeness", "leader $i in term $l_term missing committed index $idx")),
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn world_verify_acked_local_blob(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    node_index: u64,
+    io: WorldNodeIo,
+    digest: str,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    set_active_chaos_disk(disks, node_index)
+    let .Some(pidx_ack) = io.pack_index else {
+        return .Some(("convergence_missing_pack_index", "node $node_index missing PackIndex handle"))
+    }
+    let ah_opt = Shared.with_mutex(pidx_ack, { mut idx => idx.lookup_read_handle(digest) })
+    let .Some(ah) = move ah_opt else {
+        return .Some(("acknowledged_blob_lost", "node $node_index acknowledged Stable blob $digest but lost it without wipe/bitrot"))
+    }
+    let loc_info = "${ah.location()}"
+    let local_ack_err: Option<str> = try {
+        let vr = sanguine.store.blob.read_packed_blob_verified_with_handle(move ah)?
+        if sanguine.checksum.sha256_hex(vr.into_vec().view_of()) == digest {
+            .None
+        } else {
+            .Some("sha256_mismatch")
+        }
+    } catch {
+        err => .Some("$err")
+    }
+    if local_ack_err is .Some(err_s) {
+        return .Some(("acknowledged_blob_lost", "node $node_index acknowledged Stable blob $digest failed local verification without bitrot at $loc_info: $err_s"))
+    }
+    .None
+}
+
+priv fn world_verify_live_object_on_node(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    net: ChaosNet,
+    node_key: (u64, str),
+    mut nodes: Vec<WorldNode>,
+    mut ios: Vec<WorldNodeIo>,
+    mut telemetry: WorldTelemetry,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let (node_index, key) = node_key
+    let .Some(kv_box) = ios[node_index].meta_kv else {
+        return .Some(("convergence_missing_kv", "alive node $node_index missing DiskMetaStore handle"))
+    }
+    let obj_opt: Option<sanguine.s3.ObjectEntry> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+        try {
+            match nodes[node_index].meta_eng.get_object(WORLD_SIM_BUCKET, key)? {
+                .Ok(o) => .Some(move o),
+                .Err(_) => .None,
+            }
+        } catch {
+            sanguine.meta.Error.Io { .. }
+            | sanguine.meta.Error.Corrupt
+            | sanguine.meta.Error.Poisoned => .None,
+        }
+    }
+    let .Some(entry) = move obj_opt else {
+        return .Some(("convergence_get_failed", "listed key $key disappeared on node $node_index"))
+    }
+    let digest = match entry.content {
+        .Live(live) => match live.storage {
+            .Blob(d) => d,
+            _ => "",
+        },
+        .DeleteMarker => "",
+    }
+    if digest.is_empty() {
+        return .None
+    }
+    // If this replica acknowledged a `.Stable` write for `digest` and was neither
+    // wiped nor injected with bit-rot, it MUST still hold valid local bytes — never
+    // mask a lost acknowledged blob with silent peer repair!
+    if nodes[node_index].acked_blobs.contains(digest) && !nodes[node_index].bitrot_injected {
+        if world_verify_acked_local_blob(disks, node_index, ios[node_index], digest) is .Some(fail) {
+            return .Some(fail)
+        }
+    }
+    let q = WorldReadQuery { node_index, enforce_net: false, digest: digest.clone() }
+    let bytes = match world_read_blob_with_repair(disks, net, q, nodes, mut ios, mut telemetry) {
+        .Ok(b) => move b,
+        .RepairIoFault => return .Some(("dangling_meta_blob_ref", "node $node_index key $key: repair I/O fault during clean convergence")),
+        .TemporarilyUnavailable => return .Some(("dangling_meta_blob_ref", "node $node_index key $key: replica unavailable during clean convergence")),
+        .MissingOrCorrupt(msg) => return .Some(("dangling_meta_blob_ref", "node $node_index key $key: $msg")),
+    }
+    if bytes.len() <= 24u64 {
+        return .None
+    }
+    set_active_chaos_disk(disks, node_index)
+    let .Some(pidx) = ios[node_index].pack_index else {
+        return .Some(("convergence_missing_pack_index", "node $node_index missing PackIndex handle"))
+    }
+    let h_opt = Shared.with_mutex(pidx, { mut idx => idx.lookup_read_handle(digest) })
+    let .Some(rh) = move h_opt else {
+        return .Some(("convergence_missing_local_handle", "local PackIndex missing handle for $digest on node $node_index after repair"))
+    }
+    let range_ok = try {
+        let vr = sanguine.store.blob.read_packed_blob_range_with_handle(move rh, 7u64, 16u64)?
+        vr.into_vec() == bytes.slice(7u64, 23u64)
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    if !range_ok {
+        return .Some(("pack_range_read_mismatch", "partial pread mismatch for $digest on node $node_index"))
+    }
+    .None
+}
+
+pub fn world_verify_cross_layer_convergence(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    net: ChaosNet,
+    mut nodes: Vec<WorldNode>,
+    mut ios: Vec<WorldNodeIo>,
+    mut telemetry: WorldTelemetry,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let ref_snap: Option<Vec<u8>> = .None
+    let ref_applied: Option<u64> = .None
+
+    for i in 0u64..nodes.len() {
+        if !nodes[i].alive {
+            return .Some(("convergence_node_not_recovered", "node $i is still dead at convergence"))
+        }
+        set_active_chaos_disk(disks, i)
+        let .Some(kv_box) = ios[i].meta_kv else {
+            return .Some(("convergence_missing_kv", "alive node $i missing DiskMetaStore handle"))
+        }
+        let fsck_ok = Shared.with_mutex(kv_box, { mut ds =>
+            try { ds.fsck()?; true } catch { err => { let _ = err; false } }
+        })
+        if !fsck_ok {
+            return .Some(("disk_meta_fsck_failed", "DiskMetaStore.fsck failed on node $i"))
+        }
+
+        let aidx = nodes[i].raft.applied_index
+        if ref_applied is .Some(want_aidx) {
+            if aidx != want_aidx {
+                return .Some(("replica_applied_divergence", "node $i applied=$aidx != ref=$want_aidx"))
+            }
+        } else {
+            ref_applied = .Some(aidx)
+        }
+
+        let snap_opt: Option<Vec<u8>> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+            try {
+                match sanguine.meta.export_full_snapshot_bounded(std.u64.MAX)? {
+                    .Exported(raw) => .Some(move raw),
+                    .TooLarge { .. } => .None,
+                }
+            } catch {
+                sanguine.meta.Error.Io { .. }
+                | sanguine.meta.Error.Corrupt
+                | sanguine.meta.Error.Poisoned => .None,
+            }
+        }
+        let .Some(cur_snap) = move snap_opt else {
+            return .Some(("convergence_export_failed", "SS3K snapshot export failed on node $i"))
+        }
+        if ref_snap is .Some(want_snap) {
+            if cur_snap != want_snap {
+                return .Some(("replica_snapshot_divergence", "node $i SS3K metadata snapshot differs from replica 0"))
+            }
+        } else {
+            ref_snap = .Some(move cur_snap)
+        }
+
+        let list_opt: Option<Vec<str>> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+            try {
+                match nodes[i].meta_eng.list_objects(WORLD_SIM_BUCKET, sanguine.protocol.ListObjectsV2Options { max_keys: 64u64 })? {
+                    .Ok(lr) => {
+                        let ks: Vec<str> = []
+                        for c in lr.contents { ks.push(c.key.clone()) }
+                        .Some(move ks)
+                    },
+                    .Err(_) => .Some([]),
+                }
+            } catch {
+                sanguine.meta.Error.Io { .. }
+                | sanguine.meta.Error.Corrupt
+                | sanguine.meta.Error.Poisoned => .None,
+            }
+        }
+        let .Some(keys) = move list_opt else {
+            return .Some(("convergence_list_failed", "list_objects failed on node $i"))
+        }
+        for k in keys {
+            if world_verify_live_object_on_node(disks, net, (i, k.clone()), mut nodes, mut ios, mut telemetry) is .Some(fail) {
+                return .Some(fail)
+            }
+        }
+    }
+    .None
+}
+
+pub fn world_fail_outcome(
+    op: str,
+    detail: str,
+    tracker: WorldClientTracker,
+    banner: str,
+) -> WorldRunOutcome {
+    WorldRunOutcome {
+        ok: false,
+        fail_op: op.clone(),
+        fail_detail: "$detail ($banner)",
+        telemetry: tracker.telemetry.clone(),
+        calls: tracker.calls.clone(),
+        invariant_events: tracker.all_events.clone(),
+        banner: banner.clone(),
+    }
+}

@@ -542,6 +542,39 @@ priv enum PackReplay {
     CorruptFrame { valid_end: u64 },
 }
 
+priv fn decode_verified_pack_record_digest(
+    raw: [u8],
+    pos: u64,
+    data_len: u64,
+    is_put_crc: bool,
+    body_end: u64,
+) -> Option<str> {
+    let expected_hash = std.bytes.load_u64_le(raw, body_end)
+    let frame_slice: [u8] = raw[pos + 4u64..body_end]
+    if expected_hash != std.hash.xxh64(frame_slice, 0u64) {
+        return .None
+    }
+    let digest_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(raw[pos + 9u64..pos + PACK_FRAME_HEADER_BYTES])?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(digest) = move digest_opt else {
+        return .None
+    }
+    if !sanguine.checksum.is_valid_digest(digest) {
+        return .None
+    }
+    if is_put_crc {
+        let data_offset = pos + PACK_FRAME_HEADER_BYTES
+        let payload: [u8] = raw[data_offset..data_offset + data_len]
+        if !sanguine.checksum.sha256_matches_hex(payload, digest) {
+            return .None
+        }
+    }
+    .Some(move digest)
+}
+
 priv fn replay_pack_segment(
     raw: [u8],
     expected_segment_id: u64,
@@ -590,30 +623,7 @@ priv fn replay_pack_segment(
         let has_next_rec = !is_active_segment
             || (rec_end + 4u64 <= raw.len() && std.bytes.load_u32_le(raw, rec_end) == MAGIC_PACK_REC)
 
-        let expected_hash = std.bytes.load_u64_le(raw, body_end)
-        let frame_slice: [u8] = raw[pos + 4u64..body_end]
-        if expected_hash != std.hash.xxh64(frame_slice, 0u64) {
-            if has_next_rec {
-                skipped += 1u64
-                pos = rec_end
-                continue
-            }
-            return if is_active_segment { .TornTail { valid_end: pos } } else { .Clean { valid_end: pos } }
-        }
-        let dig_opt: Option<str> = try {
-            .Some(std.text.from_utf8_slice(raw[pos + 9u64..pos + PACK_FRAME_HEADER_BYTES])?)
-        } catch {
-            std.Malformed { .. } => .None,
-        }
-        let .Some(digest) = dig_opt else {
-            if has_next_rec {
-                skipped += 1u64
-                pos = rec_end
-                continue
-            }
-            return if is_active_segment { .TornTail { valid_end: pos } } else { .Clean { valid_end: pos } }
-        }
-        if !sanguine.checksum.is_valid_digest(digest) {
+        let .Some(digest) = decode_verified_pack_record_digest(raw, pos, dlen, is_put_crc, body_end) else {
             if has_next_rec {
                 skipped += 1u64
                 pos = rec_end
@@ -623,22 +633,12 @@ priv fn replay_pack_segment(
         }
 
         if is_put_crc {
-            let data_off = pos + PACK_FRAME_HEADER_BYTES
-            let payload: [u8] = raw[data_off..data_off + dlen]
-            if !sanguine.checksum.sha256_matches_hex(payload, digest) {
-                if has_next_rec {
-                    skipped += 1u64
-                    pos = rec_end
-                    continue
-                }
-                return if is_active_segment { .TornTail { valid_end: pos } } else { .Clean { valid_end: pos } }
-            }
             if entries.lookup(digest) is .Some(prev_location) {
                 dec_segment_live(mut segment_live, mut segment_live_bytes, prev_location)
             }
             let new_loc = PackLocation {
                 segment_id: expected_segment_id,
-                data_offset: data_off,
+                data_offset: pos + PACK_FRAME_HEADER_BYTES,
                 data_len: dlen,
             }
             entries.insert(move digest, new_loc)
@@ -1775,6 +1775,152 @@ pub fn PackWriterState.commit_batch_with_sync(
     results
 }
 
+priv fn PackWriterState.reclaim_closed_segments(
+    mut w: PackWriterState,
+    index_shared: Shared<Mutex<PackIndex>>,
+    segment_ids: Vec<u64>,
+    active_segment_id: u64,
+    quarantined_snapshot: Set<u64>,
+    lifecycle_bit: u8,
+) -> u64 needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let reclaimed: Vec<u64> = []
+    for sid in segment_ids {
+        let .Some(recl) = ReclaimableSegment.try_issue(sid, .Some(active_segment_id), quarantined_snapshot, 0u64) else {
+            continue
+        }
+        reclaim_segment(w.packs_dir, recl)?
+        reclaimed.push(sid)
+        let d = std.mem.replace(mut w.sync_debt, .Faulted { failed_segment: 0u64, pending: Set.new() })
+        w.sync_debt = d.clear_segment(sid)
+    }
+    if reclaimed.is_empty() {
+        return 0u64
+    }
+    w.compaction_lifecycle_bits = w.compaction_lifecycle_bits | lifecycle_bit
+    w.last_compaction_ran = true
+    let reclaimed_count = reclaimed.len()
+    Shared.with_mutex(index_shared, { mut index =>
+        for sid in reclaimed {
+            let _ = index.segment_total_bytes.remove(sid)
+            let _ = index.segment_live_bytes.remove(sid)
+        }
+    })
+    reclaimed_count
+}
+
+priv fn PackWriterState.relocate_victim_segments(
+    mut w: PackWriterState,
+    index_shared: Shared<Mutex<PackIndex>>,
+    victim_segments: Vec<u64>,
+    live_to_move: Vec<(str, PackLocation)>,
+    quarantined_snapshot: Set<u64>,
+) -> u64 needs { std.sys.Fs } fails { sanguine.store.Error } {
+    w.last_compaction_ran = true
+    let payloads: Vec<(str, PackLocation, Vec<u8>)> = []
+    for (dg, old_loc) in live_to_move {
+        let h_opt = Shared.with_mutex(index_shared, { mut index => index.lookup_read_handle(dg) })
+        let .Some(handle) = move h_opt else { continue }
+        if handle.location() != old_loc {
+            handle.close()
+            continue
+        }
+        let bytes = read_packed_blob_with_handle(move handle)?
+        payloads.push((dg.clone(), old_loc, move bytes))
+    }
+
+    // Append relocated live blobs into the active segment (rotating if needed) with Stable sync.
+    // Track updated total_bytes for EVERY relocation destination segment (including any segment
+    // rotated mid-loop) so `segment_live_bytes <= segment_total_bytes` holds across rotations.
+    let moved_locs: Vec<(str, PackLocation, PackLocation)> = []
+    let dest_totals: Map<u64, u64> = Map.new()
+    for (dg, old_loc, bytes) in move payloads {
+        let need_bytes = pack_put_frame_bytes(bytes.len())
+        let need_rot = match w.cursor {
+            .NeedsRotation { .. } => true,
+            .Open { offset, .. } => offset > sanguine.store.SEGMENT_HEADER_LEN && offset + need_bytes > w.max_segment_bytes,
+            .Offline => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() }),
+        }
+        if need_rot {
+            w.rotate_segment(index_shared)?
+        }
+        let c_now = std.mem.replace(mut w.cursor, .Offline)
+        let (aid, aoff, afd): (u64, u64, std.os.Fd) = match move c_now {
+            .Open { id, offset, fd } => (id, offset, move fd),
+            .NeedsRotation { last_id } => {
+                let prev_c = std.mem.replace(mut w.cursor, .NeedsRotation { last_id })
+                prev_c.close()
+                fail .CorruptLog
+            },
+            .Offline => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() }),
+        }
+        let frame_buf = std.bytes.Bytes.with_capacity(need_bytes)
+        let data_off = aoff + PACK_FRAME_HEADER_BYTES
+        let dlen = bytes.len()
+        push_pack_put_frame(mut frame_buf, dg, bytes.view_of())
+        let wr: Result<(), sanguine.store.Error> = try {
+            std.sys.Fs.write_all(afd, frame_buf.view_of())?
+            std.sys.Fs.sync(afd, std.os.SyncMode.Stable)?
+            .Ok(())
+        } catch {
+            err => .Err(.Io(err)),
+        }
+        if wr is .Err(err) {
+            std.sys.Fs.close_quiet(move afd)
+            let prev_debt = std.mem.replace(mut w.sync_debt, .Faulted { failed_segment: 0u64, pending: Set.new() })
+            w.sync_debt = prev_debt.mark_faulted(aid)
+            let prev_c = std.mem.replace(mut w.cursor, .NeedsRotation { last_id: aid })
+            prev_c.close()
+            fail err
+        }
+        let new_off = aoff + need_bytes
+        dest_totals.insert(aid, new_off)
+        let prev_c = std.mem.replace(
+            mut w.cursor,
+            .Open { id: aid, offset: new_off, fd: move afd },
+        )
+        prev_c.close()
+        let new_loc = PackLocation {
+            segment_id: aid,
+            data_offset: data_off,
+            data_len: dlen,
+        }
+        moved_locs.push((dg, old_loc, new_loc))
+    }
+
+    let to_unlink: Vec<u64> = []
+    let final_active_id = w.active_segment_id()
+    let final_active_off = w.active_offset()
+    Shared.with_mutex(index_shared, { mut index =>
+        for dsid in dest_totals.keys_view() {
+            if dest_totals.lookup(dsid) is .Some(doff) {
+                index.segment_total_bytes.insert(dsid, doff)
+            }
+        }
+        index.segment_total_bytes.insert(final_active_id, final_active_off)
+        for (dg, old_loc, new_loc) in move moved_locs {
+            if index.entries.lookup(dg) == .Some(old_loc) {
+                dec_segment_live(mut index.segment_live, mut index.segment_live_bytes, old_loc)
+                index.entries.insert(move dg, new_loc)
+                inc_segment_live(mut index.segment_live, mut index.segment_live_bytes, new_loc)
+            }
+        }
+        for vsid in victim_segments {
+            if vsid != final_active_id && (index.segment_live.lookup(vsid) ?? 0u64) == 0u64 {
+                index.remove_reader(vsid)
+                to_unlink.push(vsid)
+            }
+        }
+    })
+
+    w.reclaim_closed_segments(
+        index_shared,
+        to_unlink,
+        final_active_id,
+        quarantined_snapshot,
+        PACK_BIT_COMPACTED,
+    )?
+}
+
 // Crash-safe PackStore segment compaction:
 // 1. If the active segment has >= PACK_COMPACT_MIN_BYTES and >50% dead bytes, rotates it first
 //    so it becomes an immutable closed segment eligible for compaction.
@@ -1822,10 +1968,8 @@ pub fn PackWriterState.compact_underutilized(
         }
         if !victim_segs.is_empty() {
             for k in index.entries.keys_view() {
-                if index.entries.lookup(k) is .Some(location) {
-                    if victim_segs.contains(location.segment_id) {
-                        live_to_move.push((k.clone(), location))
-                    }
+                if index.entries.lookup(k) is .Some(location) && victim_segs.contains(location.segment_id) {
+                    live_to_move.push((k.clone(), location))
                 }
             }
         }
@@ -1837,146 +1981,20 @@ pub fn PackWriterState.compact_underutilized(
         }
     })
 
-    let reclaimed_segs = 0u64
-    let reclaimed_empty: Vec<u64> = []
-    for esid in empty_segs {
-        if ReclaimableSegment.try_issue(esid, .Some(cur_active_id), quarantined_snap, 0u64) is .Some(recl) {
-            reclaim_segment(w.packs_dir, recl)?
-            reclaimed_segs += 1u64
-            reclaimed_empty.push(esid)
-            let d = std.mem.replace(mut w.sync_debt, .Faulted { failed_segment: 0u64, pending: Set.new() })
-            w.sync_debt = d.clear_segment(esid)
-        }
-    }
-    if !reclaimed_empty.is_empty() {
-        w.compaction_lifecycle_bits = w.compaction_lifecycle_bits | PACK_BIT_EMPTY_RECLAIMED
-        w.last_compaction_ran = true
-        Shared.with_mutex(index_shared, { mut index =>
-            for esid in reclaimed_empty {
-                let _ = index.segment_total_bytes.remove(esid)
-                let _ = index.segment_live_bytes.remove(esid)
-            }
-        })
-    }
-
+    let reclaimed_segs = w.reclaim_closed_segments(
+        index_shared,
+        empty_segs,
+        cur_active_id,
+        quarantined_snap,
+        PACK_BIT_EMPTY_RECLAIMED,
+    )?
     if !victim_segs.is_empty() {
-        w.last_compaction_ran = true
-        let payloads: Vec<(str, PackLocation, Vec<u8>)> = []
-        for (dg, old_loc) in live_to_move {
-            let h_opt = Shared.with_mutex(index_shared, { mut index => index.lookup_read_handle(dg) })
-            let .Some(handle) = move h_opt else { continue }
-            if handle.location() != old_loc {
-                handle.close()
-                continue
-            }
-            let bytes = read_packed_blob_with_handle(move handle)?
-            payloads.push((dg.clone(), old_loc, move bytes))
-        }
-
-        // Append relocated live blobs into the active segment (rotating if needed) with Stable sync.
-        // Track updated total_bytes for EVERY relocation destination segment (including any segment
-        // rotated mid-loop) so `segment_live_bytes <= segment_total_bytes` holds across rotations.
-        let moved_locs: Vec<(str, PackLocation, PackLocation)> = []
-        let dest_totals: Map<u64, u64> = Map.new()
-        for (dg, old_loc, bytes) in move payloads {
-            let need_bytes = pack_put_frame_bytes(bytes.len())
-            let need_rot = match w.cursor {
-                .NeedsRotation { .. } => true,
-                .Open { offset, .. } => offset > sanguine.store.SEGMENT_HEADER_LEN && offset + need_bytes > w.max_segment_bytes,
-                .Offline => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() }),
-            }
-            if need_rot {
-                w.rotate_segment(index_shared)?
-            }
-            let c_now = std.mem.replace(mut w.cursor, .Offline)
-            let (aid, aoff, afd): (u64, u64, std.os.Fd) = match move c_now {
-                .Open { id, offset, fd } => (id, offset, move fd),
-                .NeedsRotation { last_id } => {
-                    let prev_c = std.mem.replace(mut w.cursor, .NeedsRotation { last_id })
-                    prev_c.close()
-                    fail .CorruptLog
-                },
-                .Offline => fail .Io(std.sys.IoError { kind: .Other { code: 5i32 }, path: w.packs_dir.clone() }),
-            }
-            let frame_buf = std.bytes.Bytes.with_capacity(need_bytes)
-            let data_off = aoff + PACK_FRAME_HEADER_BYTES
-            let dlen = bytes.len()
-            push_pack_put_frame(mut frame_buf, dg, bytes.view_of())
-            let wr: Result<(), sanguine.store.Error> = try {
-                std.sys.Fs.write_all(afd, frame_buf.view_of())?
-                std.sys.Fs.sync(afd, std.os.SyncMode.Stable)?
-                .Ok(())
-            } catch {
-                err => .Err(.Io(err)),
-            }
-            if wr is .Err(err) {
-                std.sys.Fs.close_quiet(move afd)
-                let prev_debt = std.mem.replace(mut w.sync_debt, .Faulted { failed_segment: 0u64, pending: Set.new() })
-                w.sync_debt = prev_debt.mark_faulted(aid)
-                let prev_c = std.mem.replace(mut w.cursor, .NeedsRotation { last_id: aid })
-                prev_c.close()
-                fail err
-            }
-            let new_off = aoff + need_bytes
-            cur_active_id = aid
-            dest_totals.insert(aid, new_off)
-            let prev_c = std.mem.replace(
-                mut w.cursor,
-                .Open { id: aid, offset: new_off, fd: move afd },
-            )
-            prev_c.close()
-            let new_loc = PackLocation {
-                segment_id: aid,
-                data_offset: data_off,
-                data_len: dlen,
-            }
-            moved_locs.push((dg, old_loc, new_loc))
-        }
-
-        let to_unlink: Vec<u64> = []
-        let final_active_id = w.active_segment_id()
-        let final_active_off = w.active_offset()
-        Shared.with_mutex(index_shared, { mut index =>
-            for dsid in dest_totals.keys_view() {
-                if dest_totals.lookup(dsid) is .Some(doff) {
-                    index.segment_total_bytes.insert(dsid, doff)
-                }
-            }
-            index.segment_total_bytes.insert(final_active_id, final_active_off)
-            for (dg, old_loc, new_loc) in move moved_locs {
-                if index.entries.lookup(dg) == .Some(old_loc) {
-                    dec_segment_live(mut index.segment_live, mut index.segment_live_bytes, old_loc)
-                    index.entries.insert(move dg, new_loc)
-                    inc_segment_live(mut index.segment_live, mut index.segment_live_bytes, new_loc)
-                }
-            }
-            for vsid in victim_segs {
-                if vsid != final_active_id && (index.segment_live.lookup(vsid) ?? 0u64) == 0u64 {
-                    index.remove_reader(vsid)
-                    to_unlink.push(vsid)
-                }
-            }
-        })
-
-        let reclaimed_victims: Vec<u64> = []
-        for usid in to_unlink {
-            if ReclaimableSegment.try_issue(usid, .Some(final_active_id), quarantined_snap, 0u64) is .Some(recl) {
-                reclaim_segment(w.packs_dir, recl)?
-                reclaimed_segs += 1u64
-                reclaimed_victims.push(usid)
-                let d = std.mem.replace(mut w.sync_debt, .Faulted { failed_segment: 0u64, pending: Set.new() })
-                w.sync_debt = d.clear_segment(usid)
-            }
-        }
-        if !reclaimed_victims.is_empty() {
-            w.compaction_lifecycle_bits = w.compaction_lifecycle_bits | PACK_BIT_COMPACTED
-            Shared.with_mutex(index_shared, { mut index =>
-                for usid in reclaimed_victims {
-                    let _ = index.segment_total_bytes.remove(usid)
-                    let _ = index.segment_live_bytes.remove(usid)
-                }
-            })
-        }
+        reclaimed_segs += w.relocate_victim_segments(
+            index_shared,
+            victim_segs,
+            live_to_move,
+            quarantined_snap,
+        )?
     }
 
     if reclaimed_segs > 0u64 {

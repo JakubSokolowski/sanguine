@@ -2,6 +2,7 @@ import {
   CompleteMultipartUploadCommand,
   CopyObjectCommand,
   CreateMultipartUploadCommand,
+  DeleteObjectCommand,
   GetObjectCommand,
   GetObjectTaggingCommand,
   PutObjectCommand,
@@ -13,11 +14,13 @@ import { activeNodes, nodes, pickNode } from "../cluster";
 import { md5Etag } from "../crypto";
 import { probeHealthz } from "../health";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError } from "../http-raw";
+import { checkRegisterLinearizability, type RegisterHistoryOp } from "../linearizability";
 import { buildPayload, verifyPayloadFraming } from "../payload";
 
 let casSeq = 0;
 let casC16Seq = 0;
 let concurrentLinearizabilitySeq = 0;
+let wingGongLinearizabilitySeq = 0;
 let selfCopySeq = 0;
 
 export async function doConditionalCasRace(): Promise<void> {
@@ -824,5 +827,301 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
       assertAllowedHttpStatus("GetObject(cas-c16-verify)", reader, httpStatusOf(err), err);
       break;
     }
+  }
+}
+
+/**
+ * Exact Wing-Gong single-key register linearizability oracle across 3 overlapping waves
+ * (12 ops total) mixing `If-None-Match: *`, `If-Match`, unconditional `PutObject`,
+ * `DeleteObject`, and `GetObject` across active nodes.
+ *
+ * Catches read-to-read inversions (including those involving indeterminate writes),
+ * stale reads after DELETE/PUT, double-winner CAS, and bogus 412 rejections.
+ */
+export async function doWingGongLinearizabilityCheck(): Promise<void> {
+  wingGongLinearizabilitySeq += 1;
+  const seq = wingGongLinearizabilitySeq;
+  const key = `wg-lin/reg-${seq}.dat`;
+  const pool = activeNodes();
+  if (pool.length === 0) return;
+
+  const ops: RegisterHistoryOp[] = [];
+  let nextOpId = 0;
+  let lastKnownWrite: { token: string; etag: string } | null = null;
+
+  const makeValue = (opId: number): { token: string; body: string; etag: string } => {
+    const token = `${seq}-${opId}`;
+    const body = buildPayload(key, seq * 100 + opId, 4 + (opId % 5));
+    return { token, body, etag: md5Etag(body) };
+  };
+
+  const tokenFromBody = (body: string): string | null => {
+    const parts = body.split("|");
+    const num = Number(parts[2] ?? "-1");
+    if (!Number.isInteger(num) || num < seq * 100) return null;
+    return `${seq}-${num - seq * 100}`;
+  };
+
+  const runPut = async (nodeIdx: number): Promise<void> => {
+    const id = ++nextOpId;
+    const node = pool[nodeIdx % pool.length]!;
+    const v = makeValue(id);
+    const inv = Bun.nanoseconds();
+    try {
+      const res = await node.client.send(
+        new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: v.body }),
+        { abortSignal: abortSignal() }
+      );
+      const done = Bun.nanoseconds();
+      savescum.always("s3_wg_put_etag_exact", (res.ETag ?? "") === v.etag, {
+        node: node.nodeId,
+        key,
+        got: res.ETag ?? null,
+        want: v.etag,
+      });
+      lastKnownWrite = { token: v.token, etag: v.etag };
+      ops.push({
+        id,
+        clientId: node.nodeId,
+        kind: "put",
+        outcome: "ok",
+        value: v.token,
+        invokeNs: inv,
+        completeNs: done,
+      });
+    } catch (err) {
+      const done = Bun.nanoseconds();
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("PutObject(wg-lin)", node, st, err);
+      const indeterminate = st === undefined || st >= 500;
+      ops.push({
+        id,
+        clientId: node.nodeId,
+        kind: "put",
+        outcome: indeterminate ? "indeterminate" : "fail",
+        value: v.token,
+        invokeNs: inv,
+        completeNs: done,
+      });
+    }
+  };
+
+  const runCasCreate = async (nodeIdx: number): Promise<void> => {
+    const id = ++nextOpId;
+    const node = pool[nodeIdx % pool.length]!;
+    const v = makeValue(id);
+    const inv = Bun.nanoseconds();
+    try {
+      const res = await node.client.send(
+        new PutObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: key,
+          Body: v.body,
+          IfNoneMatch: "*",
+        }),
+        { abortSignal: abortSignal() }
+      );
+      const done = Bun.nanoseconds();
+      savescum.always("s3_wg_put_etag_exact", (res.ETag ?? "") === v.etag, {
+        node: node.nodeId,
+        key,
+        got: res.ETag ?? null,
+        want: v.etag,
+      });
+      lastKnownWrite = { token: v.token, etag: v.etag };
+      ops.push({
+        id,
+        clientId: node.nodeId,
+        kind: "cas_create",
+        outcome: "ok",
+        value: v.token,
+        invokeNs: inv,
+        completeNs: done,
+      });
+    } catch (err) {
+      const done = Bun.nanoseconds();
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("PutObject(wg-lin-inm)", node, st, err);
+      const outcome =
+        st === 412 ? "precondition_failed" : st === undefined || st >= 500 ? "indeterminate" : "fail";
+      ops.push({
+        id,
+        clientId: node.nodeId,
+        kind: "cas_create",
+        outcome,
+        value: v.token,
+        invokeNs: inv,
+        completeNs: done,
+      });
+    }
+  };
+
+  const runCasUpdate = async (
+    nodeIdx: number,
+    expected: { token: string; etag: string }
+  ): Promise<void> => {
+    const id = ++nextOpId;
+    const node = pool[nodeIdx % pool.length]!;
+    const v = makeValue(id);
+    const inv = Bun.nanoseconds();
+    try {
+      const res = await node.client.send(
+        new PutObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: key,
+          Body: v.body,
+          IfMatch: expected.etag,
+        }),
+        { abortSignal: abortSignal() }
+      );
+      const done = Bun.nanoseconds();
+      savescum.always("s3_wg_put_etag_exact", (res.ETag ?? "") === v.etag, {
+        node: node.nodeId,
+        key,
+        got: res.ETag ?? null,
+        want: v.etag,
+      });
+      lastKnownWrite = { token: v.token, etag: v.etag };
+      ops.push({
+        id,
+        clientId: node.nodeId,
+        kind: "cas_update",
+        outcome: "ok",
+        expectedValue: expected.token,
+        value: v.token,
+        invokeNs: inv,
+        completeNs: done,
+      });
+    } catch (err) {
+      const done = Bun.nanoseconds();
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("PutObject(wg-lin-ifmatch)", node, st, err);
+      const outcome =
+        st === 412 ? "precondition_failed" : st === undefined || st >= 500 ? "indeterminate" : "fail";
+      ops.push({
+        id,
+        clientId: node.nodeId,
+        kind: "cas_update",
+        outcome,
+        expectedValue: expected.token,
+        value: v.token,
+        invokeNs: inv,
+        completeNs: done,
+      });
+    }
+  };
+
+  const runDelete = async (nodeIdx: number): Promise<void> => {
+    const id = ++nextOpId;
+    const node = pool[nodeIdx % pool.length]!;
+    const inv = Bun.nanoseconds();
+    try {
+      await node.client.send(
+        new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+        { abortSignal: abortSignal() }
+      );
+      const done = Bun.nanoseconds();
+      ops.push({
+        id,
+        clientId: node.nodeId,
+        kind: "delete",
+        outcome: "ok",
+        invokeNs: inv,
+        completeNs: done,
+      });
+    } catch (err) {
+      const done = Bun.nanoseconds();
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("DeleteObject(wg-lin)", node, st, err);
+      const indeterminate = st === undefined || st >= 500;
+      ops.push({
+        id,
+        clientId: node.nodeId,
+        kind: "delete",
+        outcome: indeterminate ? "indeterminate" : "fail",
+        invokeNs: inv,
+        completeNs: done,
+      });
+    }
+  };
+
+  const runGet = async (nodeIdx: number): Promise<void> => {
+    const id = ++nextOpId;
+    const node = pool[nodeIdx % pool.length]!;
+    const inv = Bun.nanoseconds();
+    try {
+      const got = await node.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+        { abortSignal: abortSignal() }
+      );
+      const body = (await got.Body?.transformToString()) ?? "";
+      const done = Bun.nanoseconds();
+      const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
+      savescum.always("s3_wg_no_torn_read", framed, {
+        node: node.nodeId,
+        key,
+        gotEtag: got.ETag ?? null,
+      });
+      const tok = framed ? tokenFromBody(body) : null;
+      if (tok !== null) {
+        ops.push({
+          id,
+          clientId: node.nodeId,
+          kind: "get",
+          outcome: "ok",
+          observedValue: tok,
+          invokeNs: inv,
+          completeNs: done,
+        });
+      }
+    } catch (err) {
+      const done = Bun.nanoseconds();
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("GetObject(wg-lin)", node, st, err);
+      if (st === 404 && !isClockSkewError(err)) {
+        ops.push({
+          id,
+          clientId: node.nodeId,
+          kind: "get",
+          outcome: "ok",
+          observedValue: null,
+          invokeNs: inv,
+          completeNs: done,
+        });
+      }
+    }
+  };
+
+  // Wave 1: concurrent If-None-Match race + unconditional PUT + GET.
+  await Promise.all([runCasCreate(0), runCasCreate(1), runPut(2), runGet(3)]);
+
+  // Wave 2: concurrent If-Match (if a prior value is known) + DELETE + PUT + GET.
+  const targetForCas = lastKnownWrite;
+  await Promise.all([
+    targetForCas !== null ? runCasUpdate(1, targetForCas) : runPut(1),
+    runDelete(2),
+    runPut(0),
+    runGet(3),
+  ]);
+
+  // Wave 3: post-wave cross-node GETs + fresh If-None-Match probe.
+  await Promise.all([runGet(0), runGet(1), runCasCreate(2), runGet(3)]);
+
+  const result = checkRegisterLinearizability(ops, { initialValue: null, maxSteps: 50_000 });
+  if (result.kind === "budget_exceeded") {
+    savescum.reachable("s3_wg_register_budget_exceeded");
+    return;
+  }
+
+  const ok = result.kind === "ok";
+  savescum.always("s3_wg_register_linearizable", ok, {
+    key,
+    checkedOps: result.checkedOps,
+    steps: result.steps,
+    reason: ok ? "ok" : result.reason,
+    ops: ok ? undefined : ops,
+  });
+  if (ok && result.checkedOps >= 6) {
+    savescum.reachable("s3_wg_register_lin_verified");
   }
 }

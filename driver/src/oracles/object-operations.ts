@@ -10,10 +10,10 @@ import {
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
 import { DATA_BUCKET, EPHEMERAL_BUCKET, KEY_SLOTS } from "../config";
-import { type NodeTarget } from "../cluster";
-import { md5Etag } from "../crypto";
+import { pickNode, type NodeTarget } from "../cluster";
+import { md5Etag, sha256Hex } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, errorNameOf, httpStatusOf, isClockSkewError } from "../http-raw";
-import { buildPayload, verifyPayloadFraming } from "../payload";
+import { BOUNDARY_PAYLOAD_SIZES, buildExactBytes, buildPayload, verifyPayloadFraming } from "../payload";
 
 export type KeyValState =
   | { kind: "absent" }
@@ -62,6 +62,7 @@ for (let i = 0; i < KEY_SLOTS; i++) {
 }
 
 let writeSeq = 0;
+let boundarySeq = 0;
 let ephemeralBucketExists: "absent" | "present" | "indeterminate" = "absent";
 
 export function pickCleanPresentKey(): { key: string; payload: string; etag: string } | null {
@@ -71,6 +72,151 @@ export function pickCleanPresentKey(): { key: string; payload: string; etag: str
     }
   }
   return null;
+}
+
+/**
+ * Picks a confirmed-present key when one exists so DELETE rounds reliably exercise
+ * live-key deletion and `s3_delete_verified_404`, falling back to any slot otherwise.
+ */
+export function pickKeyPreferPresent(): string {
+  const present: string[] = [];
+  for (const [k, t] of keyTrackers.entries()) {
+    if (t.confirmed.kind === "present") {
+      present.push(k);
+    }
+  }
+  if (present.length > 0) {
+    return present[savescum.randomInt(present.length)]!;
+  }
+  return keyNames[savescum.randomInt(keyNames.length)]!;
+}
+
+/**
+ * Sweeps explicit Sanguine size boundaries (0 B, 1 B, 16 KiB±1 WAL-inline, 64 KiB±1 CRC32C block,
+ * 128 KiB±1 EC 2+1 64 KiB shard, 256 KiB±1 streaming chunk) with cross-node PUT, HEAD, GET,
+ * and cross-boundary Range verification.
+ */
+export async function doBoundarySizeRoundtrip(): Promise<void> {
+  boundarySeq += 1;
+  const size = BOUNDARY_PAYLOAD_SIZES[savescum.randomInt(BOUNDARY_PAYLOAD_SIZES.length)]!;
+  const key = `boundary/b-${boundarySeq}-${size}.bin`;
+  const payload = buildExactBytes(size, 0x0b000000 + boundarySeq * 31 + size);
+  const wantEtag = md5Etag(payload);
+  const wantSha = sha256Hex(payload);
+  const writer = pickNode();
+  const reader = pickNode(writer.index);
+
+  try {
+    const put = await writer.client.send(
+      new PutObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: key,
+        Body: payload,
+        ContentType: "application/octet-stream",
+      }),
+      { abortSignal: abortSignal(size >= 131_072 ? 5000 : undefined) }
+    );
+    savescum.always("s3_boundary_put_etag_exact", (put.ETag ?? "") === wantEtag, {
+      node: writer.nodeId,
+      key,
+      size,
+      got: put.ETag ?? null,
+      want: wantEtag,
+    });
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(boundary)", writer, httpStatusOf(err), err);
+    return;
+  }
+
+  try {
+    const hd = await reader.client.send(
+      new HeadObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+      { abortSignal: abortSignal() }
+    );
+    savescum.always(
+      "s3_boundary_head_exact",
+      hd.ContentLength === size && hd.ETag === wantEtag,
+      { node: reader.nodeId, key, size, gotLen: hd.ContentLength ?? null, gotEtag: hd.ETag ?? null }
+    );
+  } catch (err) {
+    assertAllowedHttpStatus("HeadObject(boundary)", reader, httpStatusOf(err), err);
+  }
+
+  try {
+    const got = await reader.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+      { abortSignal: abortSignal(size >= 131_072 ? 5000 : undefined) }
+    );
+    const bytes = Buffer.from(await got.Body!.transformToByteArray());
+    const exact = bytes.length === size && sha256Hex(bytes) === wantSha && got.ETag === wantEtag;
+    savescum.always("s3_boundary_get_exact", exact, {
+      node: reader.nodeId,
+      key,
+      size,
+      gotLen: bytes.length,
+      gotEtag: got.ETag ?? null,
+    });
+    if (exact) {
+      savescum.reachable("s3_boundary_size_roundtrip_ok");
+      savescum.explore("boundary_size", String(size));
+    }
+  } catch (err) {
+    const st = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(boundary)", reader, st, err);
+    if (st === 404) {
+      savescum.always("s3_boundary_get_exact", false, {
+        node: reader.nodeId,
+        key,
+        size,
+        reason: "Boundary object returned 404 after confirmed PUT",
+      });
+    }
+  }
+
+  // Exercise a partial Range read straddling the middle / block boundary on non-empty payloads.
+  if (size >= 2) {
+    const mid = Math.floor(size / 2);
+    const rStart = Math.max(0, mid - 32);
+    const rEnd = Math.min(size - 1, mid + 31);
+    const rngReader = pickNode(reader.index);
+    try {
+      const rRes = await rngReader.client.send(
+        new GetObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: key,
+          Range: `bytes=${rStart}-${rEnd}`,
+        }),
+        { abortSignal: abortSignal() }
+      );
+      const gotSlice = Buffer.from(await rRes.Body!.transformToByteArray());
+      const wantSlice = payload.subarray(rStart, rEnd + 1);
+      const rngOk = gotSlice.equals(wantSlice);
+      savescum.always("s3_boundary_range_exact", rngOk, {
+        node: rngReader.nodeId,
+        key,
+        size,
+        rStart,
+        rEnd,
+        gotLen: gotSlice.length,
+        wantLen: wantSlice.length,
+      });
+      if (rngOk) savescum.reachable("s3_boundary_range_ok");
+    } catch (err) {
+      assertAllowedHttpStatus("GetObject(boundary-range)", rngReader, httpStatusOf(err), err);
+    }
+  }
+
+  // Clean up >= 16 KiB boundary objects so crash volumes stay lean.
+  if (size >= 16_383) {
+    try {
+      await writer.client.send(
+        new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
+        { abortSignal: abortSignal() }
+      );
+    } catch {
+      // Best-effort cleanup.
+    }
+  }
 }
 
 export async function doPutObject(node: NodeTarget, key: string): Promise<boolean> {

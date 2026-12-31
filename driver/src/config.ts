@@ -28,3 +28,8 @@ export const endpoints = rawEndpoints
 if (endpoints.length === 0) {
   throw new Error("SANGUINE_ENDPOINTS must contain at least one endpoint");
 }
+
+export const SINGLE_NODE_MODE = endpoints.length === 1;
+export const MIN_EXPECTED_VOTERS = SINGLE_NODE_MODE ? 1 : 3;
+export const EXPECTED_STORAGE_MODE =
+  process.env.SANGUINE_EXPECTED_STORAGE_MODE ?? (SINGLE_NODE_MODE ? "replicated" : "ec-2+1");

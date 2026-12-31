@@ -4,8 +4,11 @@ import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "./config";
 import { nodes, type NodeTarget } from "./cluster";
 import { abortSignal, httpStatusOf, rawHttpRequest } from "./http-raw";
 
+export type ClusterHealthStatus = "healthy" | "degraded" | "unavailable";
+
 export interface HealthzInfo {
   ok: boolean;
+  clusterHealth?: ClusterHealthStatus;
   role?: string;
   leaderId?: number | null;
   term?: number;
@@ -24,6 +27,24 @@ export interface HealthzInfo {
   isJoint?: boolean;
   jointConfigsCommitted?: number;
   lifecycleExpired?: number;
+  drivesTotal?: number;
+  drivesHealthy?: number;
+  drivesOffline?: number;
+  driveFaults?: number;
+}
+
+export function parseClusterHealthHeader(raw: string | undefined): ClusterHealthStatus | undefined {
+  if (raw === "healthy" || raw === "degraded" || raw === "unavailable") {
+    return raw;
+  }
+  return undefined;
+}
+
+export function milestoneBucket(value: number, low: number, high: number): string {
+  if (value <= 0) return "0";
+  if (value < low) return `1_to_${low - 1}`;
+  if (value < high) return `${low}_to_${high - 1}`;
+  return `${high}_plus`;
 }
 
 export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true): Promise<HealthzInfo> {
@@ -76,6 +97,10 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
       is_joint?: unknown;
       joint_configs_committed?: unknown;
       lifecycle_expired?: unknown;
+      drives_total?: unknown;
+      drives_healthy?: unknown;
+      drives_offline?: unknown;
+      drive_faults?: unknown;
     };
     const valid =
       body.status === "ok" &&
@@ -94,8 +119,10 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
         },
       });
     }
+    const clusterHealth = parseClusterHealthHeader(res.headers["x-sanguine-health"]);
     const info: HealthzInfo = {
       ok: valid,
+      clusterHealth,
       role: typeof body.role === "string" ? body.role : undefined,
       leaderId: typeof body.leader_id === "number" ? body.leader_id : null,
       term: typeof body.term === "number" ? body.term : undefined,
@@ -116,8 +143,26 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
         typeof body.joint_configs_committed === "number" ? body.joint_configs_committed : 0,
       lifecycleExpired:
         typeof body.lifecycle_expired === "number" ? body.lifecycle_expired : 0,
+      drivesTotal: typeof body.drives_total === "number" ? body.drives_total : 0,
+      drivesHealthy: typeof body.drives_healthy === "number" ? body.drives_healthy : 0,
+      drivesOffline: typeof body.drives_offline === "number" ? body.drives_offline : 0,
+      driveFaults: typeof body.drive_faults === "number" ? body.drive_faults : 0,
     };
     if (valid && recordPostSetupAssertions) {
+      // Independent low-cardinality state-space signals for frontier scheduling.
+      if (clusterHealth !== undefined) {
+        savescum.explore("cluster_health", clusterHealth);
+      }
+      if ((info.voterCount ?? 0) > 0) {
+        savescum.explore("voter_topology", `${info.voterCount}_${info.isJoint ? "joint" : "single"}`);
+      }
+      if ((info.drivesTotal ?? 0) > 0) {
+        savescum.explore("drives_offline", String(Math.min(info.drivesOffline ?? 0, 2)));
+      }
+      savescum.explore("ec_recon_bucket", milestoneBucket(info.ecReconstructed ?? 0, 2, 6));
+      savescum.explore("gc_reclaim_bucket", milestoneBucket(info.gcReclaimed ?? 0, 2, 10));
+      savescum.explore("snap_inst_bucket", milestoneBucket(info.snapshotsInstalled ?? 0, 2, 4));
+
       if ((info.lifecycleExpired ?? 0) > 0) {
         savescum.reachable("s3_lifecycle_sweeper_expired");
       }

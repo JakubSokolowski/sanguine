@@ -43,12 +43,13 @@ export function buildSigV4Headers(opts: {
   sessionToken?: string;
   extraHeaders?: Record<string, string>;
   omitFromSignedHeaders?: string[];
+  unsignedPayload?: boolean;
 }): Record<string, string> {
   const ak = opts.accessKey ?? ACCESS_KEY;
   const sk = opts.secretKey ?? SECRET_KEY;
   const body = opts.body ?? Buffer.alloc(0);
   const { amzDate, dateStamp } = formatAmzDate(opts.date);
-  const payloadHash = sha256Hex(body);
+  const payloadHash = opts.unsignedPayload ? "UNSIGNED-PAYLOAD" : sha256Hex(body);
   const canonUri = sigv4Encode(opts.path, false);
   const canonQuery = opts.query ?? "";
   const lowerMap: Record<string, string> = {

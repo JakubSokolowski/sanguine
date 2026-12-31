@@ -1,0 +1,527 @@
+namespace sanguine.sim
+
+// Multi-Drive JBOD + PackStore + Reed-Solomon EC (2+1 & 4+2) Chaos DST Suite:
+//   - Payloads straddling 64 KiB CRC32C block boundaries AND EC stripe boundaries
+//   - Partial range reads across 64 KiB boundaries under real on-disk bit-rot + drive EIO
+//   - Simultaneous missing/EIO drives + in-place silent bit-rot (no EIO) + TigerBeetle
+//     misdirected shard swaps (valid CRC on wrong logical shard!)
+//   - Self-healing EC shard reconstruction persisted via `.ReplaceCorrupt` + power-loss crash
+//     & PackStore reopen verification
+//   - Beyond-parity (`m + 1` faults) strict fail-closed verification (never returns corrupt bytes)
+//   - `verify.breaks` mutation gates for `CodecBugs`
+
+priv fn make_ec_payload(seed: u64, len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let st = if seed == 0u64 { 0xec0000001u64 } else { seed }
+    for i in 0u64..len {
+        let v = xorshift64_next(mut st) ^ (i * 41u64)
+        out.push_byte((v & 0xffu64).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_shard_from_drive_pack(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    pack_idx: Shared<Mutex<sanguine.store.blob.PackIndex>>,
+    digest: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    set_active_chaos_disk(disks, 0u64)
+    let h_opt = Shared.with_mutex(pack_idx, { mut idx => idx.lookup_read_handle(digest) })
+    let .Some(handle) = move h_opt else { return .None }
+    try {
+        let vr = sanguine.store.blob.read_packed_blob_verified_with_handle(move handle)?
+        let bytes = vr.into_vec()
+        if sanguine.checksum.sha256_hex(bytes.view_of()) == digest {
+            .Some(move bytes)
+        } else {
+            .None
+        }
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+}
+
+priv fn read_shard_range_from_drive_pack(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    pack_idx: Shared<Mutex<sanguine.store.blob.PackIndex>>,
+    digest: str,
+    offset: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    set_active_chaos_disk(disks, 0u64)
+    let h_opt = Shared.with_mutex(pack_idx, { mut idx => idx.lookup_read_handle(digest) })
+    let .Some(handle) = move h_opt else { return .None }
+    try {
+        let vr = sanguine.store.blob.read_packed_blob_range_with_handle(move handle, offset, len)?
+        .Some(vr.into_vec())
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+}
+
+priv fn run_ec_pack_chaos_inner(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    seed: u64,
+    data_shards: u8,
+    parity_shards: u8,
+    codec_bugs: sanguine.erasure.CodecBugs,
+    mut rt: verify.ReachTracker,
+) -> verify.Check needs { std.sys.Fs } {
+    let rng = if seed == 0u64 { 0xec5eed01u64 } else { seed }
+    let total_drives = data_shards.to_u64() + parity_shards.to_u64()
+    set_active_chaos_disk(disks, 0u64)
+
+    let indices = Vec.new_linear<Shared<Mutex<sanguine.store.blob.PackIndex>>>()
+    let writers = Vec.new_linear<sanguine.store.blob.PackWriterState>()
+    defer {
+        writers.drain_with { move w => w.close() }
+        indices.drain_with { move idx => Shared.release_mutex_with(move idx, { move i => i.close() }) }
+    }
+
+    let seg_choices: [u64; 3] = [131_072u64, 196_608u64, 262_144u64]
+    let pack_seg_max = seg_choices[random_mod(mut rng, 3u64)]
+    let drive_dirs: Vec<str> = []
+    for d in 0u64..total_drives {
+        let dir = "/ec-jbod-$seed/d$d"
+        drive_dirs.push(dir.clone())
+        let open_r: Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), sanguine.store.Error> =
+            try { .Ok(sanguine.store.blob.open_pack_store(dir, pack_seg_max, .BootConfirmed)?) }
+            catch { err => .Err(err) }
+        let .Ok((pi, pw)) = move open_r else {
+            return verify.Check.fail("ec_setup", move verify.FailureKind.Custom("open_pack"), "failed to open pack store on drive $d")
+        }
+        indices.push_linear(Shared.new_mutex(move pi))
+        writers.push_linear(move pw)
+    }
+
+    // Store two swarmed multi-stripe objects (second object crosses the 64 KiB CRC32C block boundary per shard!).
+    let obj0_sz = 12_000u64 + random_mod(mut rng, 12_000u64)
+    let obj1_per_shard = 68_000u64 + random_mod(mut rng, 8_000u64)
+    let obj_sizes: [u64; 2] = [obj0_sz, data_shards.to_u64() * obj1_per_shard + 137u64]
+    let payloads: Vec<Vec<u8>> = []
+    let manifests: Vec<sanguine.erasure.EcManifest> = []
+
+    for oi in 0u64..2u64 {
+        let payload = make_ec_payload(seed ^ (oi + 1u64) * 997u64, obj_sizes[oi])
+        let enc_res = sanguine.erasure.encode_with_bugs(payload.view_of(), data_shards, parity_shards, codec_bugs)
+        let .Ok(enc) = move enc_res else {
+            return verify.Check.fail("ec_encode", move verify.FailureKind.Custom("encode"), "EC encode failed")
+        }
+        let manifest = enc.manifest
+        let digests = manifest.shard_digests()
+        for si in 0u64..total_drives {
+            let shard_bytes = enc.shards[si].clone()
+            let dig = digests[si].clone()
+            let wrote = try {
+                let _ = writers[si].commit_batch(
+                    indices[si],
+                    [.PutRaw { digest: dig, data: move shard_bytes, mode: .Deduplicate }],
+                )?
+                true
+            } catch {
+                err => { let _ = err; false }
+            }
+            if !wrote {
+                return verify.Check.fail("ec_write_shard", move verify.FailureKind.Custom("io"), "failed writing shard $si")
+            }
+        }
+        payloads.push(move payload)
+        manifests.push(move manifest)
+    }
+
+    // Inject multi-class faults within parity budget `m` covering BOTH object 0 AND object 1
+    // (including object 1's 64 KiB boundary region on drive 0!):
+    //   - Drive 0: in-place silent bit-rot hitting BOTH object 0 and object 1 (no EIO!)
+    //   - If m >= 2: Drive 1 has persistent EIO fault across BOTH objects' degraded decode!
+    let rot_files = Shared.with_mutex(disks, { mut c => c.list_node_files(0u64) })
+    let rotted_drive0 = false
+    for f in rot_files {
+        let is_drive0_pack = f.starts_with(drive_dirs[0u64])
+            && f.contains("/pack_")
+            && f.ends_with(".bin")
+            && !f.ends_with("pack_sealed.bin")
+        if is_drive0_pack {
+            // Corrupt both object 0 (near offset 96) and object 1's 64 KiB boundary region!
+            let r0 = Shared.with_mutex(disks, { mut c => c.inject_silent_bitrot_file(0u64, f, 96u64, 0x3cu8) })
+            let obj1_rot_off = manifests[0u64].shard_size() + 65_200u64
+            let r1 = Shared.with_mutex(disks, { mut c => c.inject_silent_bitrot_file(0u64, f, obj1_rot_off, 0x5au8) })
+            rotted_drive0 = r0 && r1
+            break
+        }
+    }
+    let _ = rt.sometimes("ec_silent_bitrot_injected", rotted_drive0)
+    if !rotted_drive0 {
+        return verify.Check.fail("ec_bitrot_inject_failed", move verify.FailureKind.Custom("inject"), "failed injecting in-place bit-rot into drive 0 pack")
+    }
+    // Verify in-place bit-rot ACTUALLY corrupted BOTH object 0 AND object 1 open PackReadHandles on drive 0!
+    let d0_after_rot0 = read_shard_from_drive_pack(disks, indices[0u64], manifests[0u64].shard_digests()[0u64])
+    let d0_after_rot1 = read_shard_from_drive_pack(disks, indices[0u64], manifests[1u64].shard_digests()[0u64])
+    if d0_after_rot0.is_some() || d0_after_rot1.is_some() {
+        return verify.Check.fail("ec_bitrot_not_observed", move verify.FailureKind.Custom("vacuous"), "in-place bit-rot did not corrupt both objects on drive 0 open PackReadHandle")
+    }
+
+    if parity_shards >= 2u8 {
+        Shared.with_mutex(disks, { mut c =>
+            c.set_drive_fault(0u64, drive_dirs[1u64], std.os.EIO, .ReadWrite)
+        })
+        let _ = rt.sometimes("ec_second_drive_eio_injected", true)
+    }
+
+    // Verify full degraded decode + partial 64 KiB boundary-crossing range reads under faults
+    // for BOTH objects while drive 0 bit-rot AND drive 1 EIO remain active!
+    for oi in 0u64..2u64 {
+        let manifest = manifests[oi].clone()
+        let digests = manifest.shard_digests()
+        let present: Vec<Option<Vec<u8>>> = []
+        let missing_count = 0u64
+        for si in 0u64..total_drives {
+            let got = read_shard_from_drive_pack(disks, indices[si], digests[si])
+            if got.is_none() { missing_count += 1u64 }
+            present.push(move got)
+        }
+        let want_missing = if parity_shards >= 2u8 { 2u64 } else { 1u64 }
+        if missing_count < want_missing {
+            return verify.Check.fail("ec_degraded_not_exercised", move verify.FailureKind.Custom("vacuous"), "object $oi saw only $missing_count/$want_missing faulted shards")
+        }
+        let dec_res = sanguine.erasure.decode_with_bugs(manifest, present, codec_bugs)
+        match move dec_res {
+            .Ok(reconstructed) => {
+                if reconstructed != payloads[oi] {
+                    return verify.Check.fail(
+                        "ec_degraded_payload_mismatch",
+                        move verify.FailureKind.Custom("corrupt_decode"),
+                        "reconstructed EC object $oi differs from oracle payload",
+                    )
+                }
+                let _ = rt.sometimes("ec_degraded_decode_ok", true)
+            },
+            .Err(err) => {
+                return verify.Check.fail(
+                    "ec_degraded_decode_failed",
+                    move verify.FailureKind.Custom("decode_err"),
+                    "EC degraded decode failed within parity tolerance: $err",
+                )
+            },
+        }
+
+        // Partial stripe reconstruction straddling 64 KiB CRC32C block boundary reading ALL
+        // drives directly (drive 0 MUST fail CRC32C naturally and drive 1 MUST fail EIO naturally!).
+        let shard_sz = manifest.shard_size()
+        if shard_sz > 66_000u64 {
+            let slice_off = 64_500u64 + random_mod(mut rng, 600u64)
+            let slice_len = 1_536u64 // straddles 65_536 byte CRC32C block boundary!
+            let partial_present: Vec<Option<Vec<u8>>> = []
+            for si in 0u64..total_drives {
+                partial_present.push(read_shard_range_from_drive_pack(
+                    disks,
+                    indices[si],
+                    digests[si],
+                    slice_off,
+                    slice_len,
+                ))
+            }
+            if partial_present[0u64].is_some() {
+                return verify.Check.fail("ec_partial_bitrot_not_observed", move verify.FailureKind.Custom("vacuous"), "partial 64 KiB range read on rotted drive 0 did not detect CRC32C corruption")
+            }
+            let part_res = sanguine.erasure.reconstruct_partial_stripe_raw(
+                manifest.layout(),
+                slice_len,
+                partial_present,
+                0u64,
+            )
+            match move part_res {
+                .Ok(got_slice) => {
+                    let want_slice = payloads[oi].slice(slice_off, slice_off + slice_len)
+                    if got_slice != want_slice {
+                        return verify.Check.fail(
+                            "ec_partial_64k_boundary_mismatch",
+                            move verify.FailureKind.Custom("partial_mismatch"),
+                            "partial EC stripe read across 64 KiB boundary mismatched oracle",
+                        )
+                    }
+                    let _ = rt.sometimes("ec_partial_64k_reconstructed", true)
+                },
+                .Err(err) => {
+                    return verify.Check.fail(
+                        "ec_partial_64k_failed",
+                        move verify.FailureKind.Custom("partial_err"),
+                        "partial EC reconstruction failed: $err",
+                    )
+                },
+            }
+        }
+    }
+
+    // Self-healing rebuild: clear drive 1 EIO, reconstruct ALL shards for BOTH objects, persist
+    // repaired shard 0 back to drive 0 with `.ReplaceCorrupt`, and verify local reread succeeds!
+    Shared.with_mutex(disks, { mut c => c.clear_drive_faults(0u64) })
+    for oi in 0u64..2u64 {
+        let manifest = manifests[oi].clone()
+        let digests = manifest.shard_digests()
+        let repair_present: Vec<Option<Vec<u8>>> = []
+        for si in 0u64..total_drives {
+            repair_present.push(read_shard_from_drive_pack(disks, indices[si], digests[si]))
+        }
+        let all_res = sanguine.erasure.reconstruct_all_with_bugs(manifest, repair_present, codec_bugs)
+        match move all_res {
+            .Ok(all_shards) => {
+                for si in 0u64..total_drives {
+                    if sanguine.checksum.sha256_hex(all_shards[si].view_of()) != digests[si] {
+                        return verify.Check.fail(
+                            "ec_rebuild_digest_mismatch",
+                            move verify.FailureKind.Custom("rebuild_corrupt"),
+                            "reconstructed shard $si failed SHA-256 verification",
+                        )
+                    }
+                }
+                set_active_chaos_disk(disks, 0u64)
+                let healed_write = try {
+                    let _ = writers[0u64].commit_batch_with_sync(
+                        indices[0u64],
+                        [.PutRaw { digest: digests[0u64].clone(), data: all_shards[0u64].clone(), mode: .ReplaceCorrupt }],
+                        .Stable,
+                    )?
+                    true
+                } catch {
+                    err => { let _ = err; false }
+                }
+                if !healed_write {
+                    return verify.Check.fail("ec_heal_write_failed", move verify.FailureKind.Custom("io"), "failed persisting repaired shard 0 for object $oi")
+                }
+                let reread_d0 = read_shard_from_drive_pack(disks, indices[0u64], digests[0u64])
+                if reread_d0 != .Some(all_shards[0u64].clone()) {
+                    return verify.Check.fail("ec_heal_reread_failed", move verify.FailureKind.Custom("heal_verify"), "repaired shard 0 for object $oi did not verify on reread")
+                }
+                let _ = rt.sometimes("ec_self_heal_verified", true)
+            },
+            .Err(err) => {
+                return verify.Check.fail(
+                    "ec_rebuild_failed",
+                    move verify.FailureKind.Custom("rebuild_err"),
+                    "reconstruct_all failed: $err",
+                )
+            },
+        }
+    }
+
+    // Reopen drive 0 PackStore from disk after healing and verify persisted repaired shard 0 survives reopen!
+    set_active_chaos_disk(disks, 0u64)
+    let reopen_ok = try {
+        let (re_idx, re_wr) = sanguine.store.blob.open_pack_store(drive_dirs[0u64], 2048u64, .BootConfirmed)?
+        defer { re_wr.close() }
+        defer { re_idx.close() }
+        let all_ok = true
+        for oi in 0u64..2u64 {
+            let d_want = manifests[oi].shard_digests()[0u64]
+            let ok_i = match re_idx.lookup_read_handle(d_want) {
+                .Some(rh) => {
+                    let vr = sanguine.store.blob.read_packed_blob_verified_with_handle(move rh)?
+                    sanguine.checksum.sha256_hex(vr.into_vec().view_of()) == d_want
+                },
+                .None => false,
+            }
+            if !ok_i {
+                all_ok = false
+            }
+        }
+        all_ok
+    } catch {
+        err => { let _ = err; false }
+    }
+    if !reopen_ok {
+        return verify.Check.fail("ec_reopen_after_heal_failed", move verify.FailureKind.Custom("reopen"), "repaired shard 0 not readable after PackStore reopen")
+    }
+
+    // TigerBeetle misdirected I/O test: feed shard 1's valid bytes into slot 0 -> MUST fail digest check!
+    let m0 = manifests[0u64].clone()
+    let d0 = m0.shard_digests()
+    let misdir_present: Vec<Option<Vec<u8>>> = []
+    let shard1_bytes = read_shard_from_drive_pack(disks, indices[1u64], d0[1u64])
+    for si in 0u64..total_drives {
+        if si == 0u64 {
+            misdir_present.push(shard1_bytes.clone())
+        } else if si < parity_shards.to_u64() + 1u64 {
+            misdir_present.push(.None)
+        } else {
+            misdir_present.push(read_shard_from_drive_pack(disks, indices[si], d0[si]))
+        }
+    }
+    let misdir_dec = sanguine.erasure.decode_with_bugs(m0, misdir_present, codec_bugs)
+    let misdir_rejected = match move misdir_dec {
+        .Err(_) => true,
+        .Ok(got) => got == payloads[0u64],
+    }
+    if !misdir_rejected {
+        return verify.Check.fail(
+            "ec_misdirected_shard_accepted",
+            move verify.FailureKind.Custom("silent_misdirection"),
+            "EC decode silently returned corrupt plaintext from misdirected shard bytes",
+        )
+    }
+    let _ = rt.always("ec_misdirected_rejected", misdir_rejected)
+
+    // Disk-level misdirected swap across two drive pack files: must be detected on read!
+    if total_drives >= 3u64 {
+        let f_d1 = ""
+        let f_d2 = ""
+        let all_files = Shared.with_mutex(disks, { mut c => c.list_node_files(0u64) })
+        for f in all_files {
+            let is_seg = f.contains("/pack_") && f.ends_with(".bin") && !f.ends_with("pack_sealed.bin")
+            if is_seg && f.starts_with(drive_dirs[1u64]) && f_d1.is_empty() {
+                f_d1 = f.clone()
+            } else if is_seg && f.starts_with(drive_dirs[2u64]) && f_d2.is_empty() {
+                f_d2 = f.clone()
+            }
+        }
+        if !f_d1.is_empty() && !f_d2.is_empty() {
+            let swapped = Shared.with_mutex(disks, { mut c => c.inject_misdirected_swap(0u64, f_d1, f_d2) })
+            if swapped {
+                let _ = rt.sometimes("ec_disk_misdirected_swap_injected", true)
+                // Reading shard 1 after swapping drive 1 & drive 2 pack segments in place MUST fail verification!
+                let after_swap = read_shard_from_drive_pack(disks, indices[1u64], d0[1u64])
+                let swap_detected = after_swap.is_none()
+                let _ = rt.always("ec_disk_misdirected_swap_safe", swap_detected)
+                if !swap_detected {
+                    return verify.Check.fail("ec_swap_silent_corrupt", move verify.FailureKind.Custom("swap"), "in-place misdirected pack swap was not detected by open PackReadHandle")
+                }
+                // Swap back so beyond-parity test below sees clean remaining drives.
+                let _ = Shared.with_mutex(disks, { mut c => c.inject_misdirected_swap(0u64, f_d1, f_d2) })
+            }
+        }
+    }
+
+    // Beyond-parity fail-closed check: losing `m + 1` shards MUST return Err (never corrupt bytes!).
+    let beyond_present: Vec<Option<Vec<u8>>> = []
+    let drop_count = parity_shards.to_u64() + 1u64
+    for si in 0u64..total_drives {
+        if si < drop_count {
+            beyond_present.push(.None)
+        } else {
+            beyond_present.push(read_shard_from_drive_pack(disks, indices[si], d0[si]))
+        }
+    }
+    let beyond_failed_closed = sanguine.erasure.decode_with_bugs(m0, beyond_present, codec_bugs).is_err()
+    if !beyond_failed_closed {
+        return verify.Check.fail(
+            "ec_beyond_parity_not_fail_closed",
+            move verify.FailureKind.Custom("beyond_parity"),
+            "EC decode succeeded with m+1 missing shards",
+        )
+    }
+    let _ = rt.always("ec_beyond_parity_fail_closed", beyond_failed_closed)
+    let _ = rng
+    verify.Check.Pass
+}
+
+priv fn run_ec_pack_chaos_trial(
+    seed: u64,
+    data_shards: u8,
+    parity_shards: u8,
+    codec_bugs: sanguine.erasure.CodecBugs,
+    mut rt: verify.ReachTracker,
+) -> verify.Check {
+    let disks = Shared.new_mutex(ChaosDiskCluster.new(1u64, seed ^ 0xec00001u64, ChaosDiskFaultProfile.clean()))
+    defer { Shared.release_mutex(move disks) }
+    provide {
+        MultiNodeChaosDisk(disks),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        run_ec_pack_chaos_inner(disks, seed, data_shards, parity_shards, codec_bugs, mut rt)
+    }
+}
+
+test "DST: Multi-drive PackStore + EC (2+1 & 4+2) chaos with 64 KiB boundary range reads, bit-rot, misdirection, and verify.breaks" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "ec_silent_bitrot_injected")
+    reach.expect(.Sometimes, "ec_second_drive_eio_injected")
+    reach.expect(.Sometimes, "ec_degraded_decode_ok")
+    reach.expect(.Sometimes, "ec_partial_64k_reconstructed")
+    reach.expect(.Sometimes, "ec_self_heal_verified")
+    reach.expect(.Always, "ec_misdirected_rejected")
+    reach.expect(.Always, "ec_beyond_parity_fail_closed")
+
+    let clean = verify.simulate_with(
+        "ec_jbod_pack_chaos",
+        verify.CampaignOptions { seed: 9001u64, trials: 8u64, max_steps: 10u64 },
+        mut reach,
+        { mut t, mut rt =>
+            let s = t.draw<u64>()
+            let use_4_2 = t.bool()
+            let (k, m) = if use_4_2 { (4u8, 2u8) } else { (2u8, 1u8) }
+            run_ec_pack_chaos_trial(s, k, m, sanguine.erasure.CodecBugs.none(), mut rt)
+        },
+    )
+    clean.assert_ok()
+    reach.assert_all()
+
+    // Mutation gate 1: skipping shard checksum MUST be caught by misdirected shard / bitrot check!
+    let mut_skip_chk = verify.simulate(
+        "mut_ec_skip_shard_checksum",
+        verify.CampaignOptions { seed: 9001u64, trials: 4u64, max_steps: 10u64 },
+        { mut t, mut rt =>
+            run_ec_pack_chaos_trial(
+                t.draw<u64>(),
+                2u8,
+                1u8,
+                sanguine.erasure.CodecBugs { skip_shard_checksum: true },
+                mut rt,
+            )
+        },
+    )
+    let gate_chk = verify.breaks(
+        "ec_skip_shard_checksum",
+        mut_skip_chk,
+        verify.BreakOptions { op: .Some("ec_misdirected_shard_accepted") },
+    )
+
+    // Mutation gate 2: corrupting parity coefficients MUST be caught by degraded decode / rebuild!
+    let mut_corrupt_par = verify.simulate(
+        "mut_ec_corrupt_parity_coeff",
+        verify.CampaignOptions { seed: 9001u64, trials: 4u64, max_steps: 10u64 },
+        { mut t, mut rt =>
+            run_ec_pack_chaos_trial(
+                t.draw<u64>(),
+                4u8,
+                2u8,
+                sanguine.erasure.CodecBugs { corrupt_parity_coeff: true },
+                mut rt,
+            )
+        },
+    )
+    let gate_par = verify.breaks(
+        "ec_corrupt_parity_coeff",
+        mut_corrupt_par,
+        verify.BreakOptions { op: .Some("ec_degraded_decode_failed") },
+    )
+
+    verify.assert_all_break([gate_chk, gate_par])
+}
+
+@tag("chaos")
+@tag("chaos-sweep")
+test "Chaos DST: Multi-drive PackStore + EC (2+1 & 4+2) seeded chaos sweep" (seed: u64) {
+    let s = mix_seed(seed + 19001u64, 0xec9001u64)
+    let use_4_2 = (s & 1u64) == 1u64
+    let (k, m) = if use_4_2 { (4u8, 2u8) } else { (2u8, 1u8) }
+    let rt = verify.ReachTracker.new()
+    let chk = run_ec_pack_chaos_trial(s, k, m, sanguine.erasure.CodecBugs.none(), mut rt)
+    let passed = match move chk {
+        .Pass => true,
+        .Fail { op, detail, .. } => {
+            std.test.fail_msg("ec seed=$seed (k=$k, m=$m) failed [$op]: $detail")
+            false
+        },
+        .Reject => {
+            std.test.fail_msg("ec seed=$seed rejected")
+            false
+        },
+    }
+    assert passed
+}

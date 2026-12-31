@@ -74,7 +74,7 @@ priv fn leader_note_ack(mut n: Node, from: u64, ack_term: Option<u64>) {
             if ack_term == .Some(n.current_term) {
                 let _ = ls.recent_acks.insert(from)
             }
-            if n.config.has_quorum(ls.recent_acks, n.node_config.bugs) {
+            if n.config.has_check_quorum(ls.recent_acks) {
                 n.election_elapsed = 0u64
                 ls.recent_acks = self_acks_set(n)
             }
@@ -195,6 +195,11 @@ priv fn set_follower_leader(mut n: Node, leader_id: NodeId) {
     match move rs {
         .Follower(f) => {
             f.leader_id = .Known(leader_id)
+            // Cancel any in-flight PreVote round once a valid leader's AppendEntries or
+            // InstallSnapshot is accepted, preventing delayed PreVote responses from
+            // starting an election that violates the leader's lease.
+            f.pre_votes_granted = Set.new()
+            f.pre_vote_seed = 0u64
             n.role_state = .Follower(move f)
         },
         other => { n.role_state = move other },
@@ -819,6 +824,112 @@ priv fn handle_timeout_now(mut n: Node, term: u64, mut out: StepBuilder) {
     start_election_internal(mut n, rand_seed, true, mut out)
 }
 
+// Raft §9.6 PreVote handler: strictly read-only — never increments `current_term`,
+// never changes `voted_for`, never steps down, and never resets `election_elapsed`.
+priv fn handle_pre_vote(
+    n: Node,
+    from: u64,
+    term: u64,
+    candidate_id: u64,
+    last_log_index: u64,
+    last_log_term: u64,
+    mut out: StepBuilder,
+) {
+    if n.config.is_passive() {
+        return
+    }
+    let .Some(_) = NodeId.check(candidate_id) else {
+        return
+    }
+    let holdoff = match n.role_state {
+        .Follower(f) => f.vote_holdoff_ticks,
+        .Candidate(_) | .Leader(_) => 0u64,
+    }
+    let has_active_leader = n.leader_id().is_some() && n.election_elapsed < n.node_config.election_timeout_min
+    let non_voter_disrupts_leader = !n.config.contains_voter(candidate_id) && (n.is_leader() || has_active_leader)
+    let sticky_leader_protects = n.node_config.leader_stickiness && (holdoff > 0u64 || has_active_leader)
+    if non_voter_disrupts_leader || sticky_leader_protects {
+        out.work.messages.push(Envelope {
+            group_id: n.group_id,
+            from: n.node_config.id,
+            to: from,
+            message: .PreVoteResponse { term: n.current_term, vote_granted: false },
+        })
+        return
+    }
+    let my_last_term = n.last_log_term()
+    let my_last_idx = n.last_log_index()
+    let up_to_date = last_log_term > my_last_term
+        || (last_log_term == my_last_term && last_log_index >= my_last_idx)
+    let can_vote_in_same_term = n.voted_for.is_none() || n.voted_for == .Some(candidate_id)
+    let term_eligible = term > n.current_term || (term == n.current_term && can_vote_in_same_term)
+    let grant = term_eligible && up_to_date
+    let resp_term = if grant { term } else { n.current_term }
+    out.work.messages.push(Envelope {
+        group_id: n.group_id,
+        from: n.node_config.id,
+        to: from,
+        message: .PreVoteResponse { term: resp_term, vote_granted: grant },
+    })
+}
+
+@overflow(wrap)
+priv fn mix_election_seed(seed: u64, node_id: u64) -> u64 {
+    let z = (seed + 0x9e3779b97f4a7c15u64) ^ node_id
+    let z1 = (z ^ (z >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31u64)
+}
+
+priv fn handle_pre_vote_response(
+    mut n: Node,
+    from: u64,
+    term: u64,
+    vote_granted: bool,
+    mut out: StepBuilder,
+) {
+    // Discard responses belonging to canceled or inactive PreVote rounds (e.g. after accepting
+    // a leader heartbeat or InstallSnapshot) so delayed responses cannot disrupt active leases.
+    let pre_vote_active = match n.role_state {
+        .Follower(f) => !f.pre_votes_granted.is_empty(),
+        .Candidate(_) | .Leader(_) => false,
+    }
+    if !pre_vote_active {
+        return
+    }
+    if !vote_granted {
+        if term > n.current_term && term < std.u64.MAX - 1u64 {
+            let _ = step_down(mut n, term, .Unknown, mut out)
+        }
+        return
+    }
+    if n.current_term >= std.u64.MAX - 1u64 || term != n.current_term + 1u64 {
+        return
+    }
+    let won_pre_vote = false
+    let election_seed = 0u64
+    let rs = std.mem.replace(mut n.role_state, .Follower(FollowerState.empty()))
+    match move rs {
+        .Follower(f) => {
+            if !f.pre_votes_granted.is_empty() && n.config.contains_voter(from) {
+                let _ = f.pre_votes_granted.insert(from)
+                if n.config.has_quorum(f.pre_votes_granted, n.node_config.bugs) {
+                    won_pre_vote = true
+                    election_seed = f.pre_vote_seed
+                }
+            }
+            n.role_state = .Follower(move f)
+        },
+        other => {
+            n.role_state = move other
+        },
+    }
+    if won_pre_vote {
+        let mixed_seed = mix_election_seed(election_seed, n.node_config.id)
+        start_election_internal(mut n, mixed_seed, false, mut out)
+    }
+}
+
 pub fn Node.step(mut n: Node, move env: Envelope) -> PendingStep {
     let out = step_builder_empty()
     if env.to != n.node_config.id {
@@ -892,6 +1003,20 @@ pub fn Node.step(mut n: Node, move env: Envelope) -> PendingStep {
         },
         .TimeoutNow { term } => {
             handle_timeout_now(mut n, term, mut out)
+        },
+        .PreVote { term, candidate_id, last_log_index, last_log_term } => {
+            handle_pre_vote(
+                n,
+                from,
+                term,
+                candidate_id,
+                last_log_index,
+                last_log_term,
+                mut out,
+            )
+        },
+        .PreVoteResponse { term, vote_granted } => {
+            handle_pre_vote_response(mut n, from, term, vote_granted, mut out)
         },
     }
     flush_committed(mut n, mut out)

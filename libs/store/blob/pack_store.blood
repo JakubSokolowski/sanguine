@@ -171,6 +171,11 @@ pub linear struct PackIndex {
     pub segment_total_bytes: Map<u64, u64>,
     quarantined: Set<u64>,
     readers: Vec<PackReaderEntry>,
+    priv skipped_corrupt_records: u64 = 0u64,
+}
+
+pub fn PackIndex.skipped_corrupt_records(index: PackIndex) -> u64 {
+    index.skipped_corrupt_records
 }
 
 pub linear enum SegmentCursor {
@@ -579,6 +584,7 @@ priv fn replay_pack_segment(
     raw: [u8],
     expected_segment_id: u64,
     is_active_segment: bool,
+    allow_torn_tail: bool,
     mut entries: Map<str, PackLocation>,
     mut segment_live: Map<u64, u64>,
     mut segment_live_bytes: Map<u64, u64>,
@@ -594,11 +600,11 @@ priv fn replay_pack_segment(
     let skipped = 0u64
     while pos < raw.len() {
         if pos + PACK_REC_OVERHEAD_BYTES > raw.len() {
-            return if is_active_segment { .TornTail { valid_end: pos } } else { .CorruptFrame { valid_end: pos } }
+            return if allow_torn_tail { .TornTail { valid_end: pos } } else { .CorruptFrame { valid_end: pos } }
         }
         let rec_magic = std.bytes.load_u32_le(raw, pos)
         if rec_magic != MAGIC_PACK_REC {
-            return if is_active_segment { .TornTail { valid_end: pos } } else { .CorruptFrame { valid_end: pos } }
+            return if allow_torn_tail { .TornTail { valid_end: pos } } else { .CorruptFrame { valid_end: pos } }
         }
         let kind = raw[pos + 4u64]
         let dlen = std.bytes.load_u32_le(raw, pos + 5u64).to_u64()
@@ -614,13 +620,15 @@ priv fn replay_pack_segment(
         let body_end = pos + PACK_FRAME_HEADER_BYTES + dlen + crc_tbl_bytes
         let rec_end = body_end + 8u64
         if rec_end > raw.len() {
-            return if is_active_segment { .TornTail { valid_end: pos } } else { .CorruptFrame { valid_end: pos } }
+            return if allow_torn_tail { .TornTail { valid_end: pos } } else { .CorruptFrame { valid_end: pos } }
         }
 
         // Distinguish mid-segment bit-rot from a trailing crash-torn record at EOF:
-        // On a closed historical segment (or when another valid `MAGIC_PACK_REC` immediately
+        // On a sealed closed segment (or when another valid `MAGIC_PACK_REC` immediately
         // follows `rec_end`), skip ONLY the damaged record and preserve all subsequent blobs!
-        let has_next_rec = !is_active_segment
+        // On an unsealed segment (`allow_torn_tail`), a damaged trailing record at EOF is a
+        // torn write (e.g. short write followed by rotation) and must be truncated + resealed.
+        let has_next_rec = !allow_torn_tail
             || (rec_end + 4u64 <= raw.len() && std.bytes.load_u32_le(raw, rec_end) == MAGIC_PACK_REC)
 
         let .Some(digest) = decode_verified_pack_record_digest(raw, pos, dlen, is_put_crc, body_end) else {
@@ -629,7 +637,7 @@ priv fn replay_pack_segment(
                 pos = rec_end
                 continue
             }
-            return if is_active_segment { .TornTail { valid_end: pos } } else { .Clean { valid_end: pos } }
+            return if allow_torn_tail { .TornTail { valid_end: pos } } else { .Clean { valid_end: pos } }
         }
 
         if is_put_crc {
@@ -670,6 +678,7 @@ pub fn PackIndex.close(move index: PackIndex) needs { std.sys.Fs } {
         segment_total_bytes: _,
         quarantined: _,
         readers,
+        skipped_corrupt_records: _,
     } = move index
     readers.drain_with { move r =>
         let PackReaderEntry { segment_id: _, fd } = move r
@@ -1089,6 +1098,7 @@ priv fn confirm_pack_segment_read(
     path: str,
     sid: u64,
     is_active_segment: bool,
+    allow_torn_tail: bool,
     policy: sanguine.store.TruncationPolicy,
     allow_confirmed_skips: bool = false,
 ) -> (Vec<u8>, bool, bool, bool) needs { std.sys.Fs } fails { sanguine.store.Error } {
@@ -1113,6 +1123,7 @@ priv fn confirm_pack_segment_read(
             raw.view_of(),
             sid,
             is_active_segment,
+            allow_torn_tail,
             mut tmp_entries,
             mut tmp_live,
             mut tmp_live_bytes,
@@ -1218,9 +1229,10 @@ priv fn open_pack_store_internal(
     for si in 0u64..n_segs {
         let sid = seg_ids[si]
         let is_active_segment = (si + 1u64) == n_segs
+        let allow_torn_tail = is_active_segment || sid > sealed_up_to
         let path = pack_segment_path(packs_dir, sid)
         let (raw, header_ok, _confirmed_torn, confirmed_skips) =
-            confirm_pack_segment_read(path, sid, is_active_segment, policy, allow_confirmed_skips)?
+            confirm_pack_segment_read(path, sid, is_active_segment, allow_torn_tail, policy, allow_confirmed_skips)?
         if !header_ok && !is_active_segment {
             // Quarantine closed segments with persistently invalid headers: never unlink them!
             let _ = index.quarantined.insert(sid)
@@ -1240,14 +1252,21 @@ priv fn open_pack_store_internal(
             raw.view_of(),
             sid,
             is_active_segment,
+            allow_torn_tail,
             mut index.entries,
             mut index.segment_live,
             mut index.segment_live_bytes,
         )
         let (had_torn, valid_end): (bool, u64) = match replay {
             .Clean { valid_end } => (false, valid_end),
-            .CleanWithSkips { valid_end, skipped: _ } => (false, valid_end),
-            .TornTail { valid_end } => (true, valid_end),
+            .CleanWithSkips { valid_end, skipped } => {
+                index.skipped_corrupt_records += skipped
+                (false, valid_end)
+            },
+            .TornTail { valid_end } => {
+                index.skipped_corrupt_records += 1u64
+                (true, valid_end)
+            },
             .CorruptFrame { .. } => fail .CorruptLog,
         }
         let skip_readonly_quarantine = confirmed_skips && policy != .BootConfirmed
@@ -1262,8 +1281,8 @@ priv fn open_pack_store_internal(
             // so it is never reclaimed or overwritten from the read buffer.
             let _ = index.quarantined.insert(sid)
         }
-        let needs_reseal = !skip_readonly_quarantine && (is_active_segment || sid > sealed_up_to)
-        if had_torn && is_active_segment {
+        let needs_reseal = !skip_readonly_quarantine && allow_torn_tail
+        if had_torn && allow_torn_tail {
             let (_, repaired_end): (bool, u64) =
                 sanguine.store.repair_torn_segment(path, raw.view_of(), valid_end, MAGIC_PACK_HEADER, sid, policy)?
             valid_end = repaired_end
@@ -1272,7 +1291,7 @@ priv fn open_pack_store_internal(
             // failed fsync) via durable temp-file + SyncMode.Stable + atomic rename so unsynced
             // page-cache appends are guaranteed durable before commit_batch can dedup against them.
             // Closed segments with `sid <= sealed_up_to` were already cleanly synced before rotation.
-            let seal_len = if is_active_segment { valid_end } else { raw.len() }
+            let seal_len = if allow_torn_tail { valid_end } else { raw.len() }
             if seal_len >= sanguine.store.SEGMENT_HEADER_LEN && seal_len <= raw.len() {
                 sanguine.store.write_durable_stable(path, raw.view_of()[0u64..seal_len])?
             }
@@ -1280,7 +1299,7 @@ priv fn open_pack_store_internal(
         if !is_active_segment && index.quarantined.is_empty() && sid > max_clean_closed_sid {
             max_clean_closed_sid = sid
         }
-        let final_seg_bytes = if is_active_segment { valid_end } else { raw.len() }
+        let final_seg_bytes = if allow_torn_tail { valid_end } else { raw.len() }
         index.segment_total_bytes.insert(sid, final_seg_bytes)
         let rfd = try {
             std.sys.Fs.open(path, .Read)?

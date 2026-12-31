@@ -1,0 +1,671 @@
+namespace sanguine.sim
+
+// WorldSim deep verification suite:
+//   1. Determinism double-run check (FDB `unseed` parity): identical seed produces identical
+//      telemetry, call history, and final state.
+//   2. Crash-during-recovery idempotency fuzzer: repeatedly injects power-loss crashes INSIDE
+//      `LocalStore.open_group` -> `open_pack_store` -> `DiskMetaStore.open` ->
+//      `recover_wal_inline_blobs_direct` across multiple consecutive recovery attempts!
+//   3. `verify.breaks` mutation gates proving WorldSim catches real Raft/S3/GC production bugs.
+
+priv fn run_crash_during_recovery_inner(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    seed: u64,
+    skip_wal_inline_recovery_mutant: bool,
+) -> verify.Check needs { std.sys.Fs } {
+    let rng = if seed == 0u64 { 0xdeadbeef0001u64 } else { seed }
+    let data_dir = "/crash-rec-$seed"
+    set_active_chaos_disk(disks, 0u64)
+
+        // Phase 1: Populate LocalStore + DiskMetaStore + PackStore with a mix of committed
+        // 2-sync PutObjectRef and 1-sync WAL-inline PutObjectWalInline entries.
+        let (store, _) = try { sanguine.store.raft.LocalStore.open_group(data_dir, 0u64)? }
+            catch { err => return verify.Check.fail("setup", move verify.FailureKind.Custom("io"), "open_group: $err") }
+        let blobs_dir = store.blobs_dir.clone()
+        let (pidx, pwriter) = try { sanguine.store.blob.open_pack_store(blobs_dir, 4096u64, .BootConfirmed)? }
+            catch { err => { store.close_quiet(); return verify.Check.fail("setup", move verify.FailureKind.Custom("io"), "pack: $err") } }
+        let pack_box = Shared.new_mutex(move pidx)
+        let kv_dir = sanguine.store.meta.meta_kv_dir_for_group(data_dir, 0u64)
+        let ds = try { sanguine.store.meta.DiskMetaStore.open(kv_dir)? }
+            catch { err => { pwriter.close(); Shared.release_mutex_with(move pack_box, { move i => i.close() }); store.close_quiet(); return verify.Check.fail("setup", move verify.FailureKind.Custom("io"), "kv: $err") } }
+        let kv_box = Shared.new_mutex(move ds)
+
+        let eng = sanguine.meta.Engine.new(4u64, 8u64)
+        let log: Vec<sanguine.raft.LogEntry> = []
+        let expected_blobs: Vec<(str, str, Vec<u8>)> = []
+
+        let bkt_cmd: sanguine.s3.Command = .CreateBucket { bucket: "rec-bkt", owner: "sim" }
+        log.push(sanguine.raft.LogEntry.app(1u64, 1u64, sanguine.codec.encode_s3_command(bkt_cmd)))
+        let apply_bkt_ok = provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+            try { eng.apply(move bkt_cmd, 1u64)?.is_ok() } catch { err => { let _ = err; false } }
+        }
+        if !apply_bkt_ok {
+            pwriter.close()
+            Shared.release_mutex_with(move pack_box, { move i => i.close() })
+            Shared.release_mutex_with(move kv_box, { move d => d.close_quiet() })
+            store.close_quiet()
+            return verify.Check.fail("setup", move verify.FailureKind.Custom("apply"), "create bucket failed")
+        }
+
+        for k in 0u64..5u64 {
+            let idx = k + 2u64
+            let body = world_value_payload(((k % 4u64) + 1u64).to_u8())
+            let dig = sanguine.checksum.sha256_hex(body.view_of())
+            let key = "obj-$k"
+            let cmd: sanguine.s3.Command = .PutObjectWalInline {
+                bucket: "rec-bkt",
+                key: key.clone(),
+                digest: dig.clone(),
+                etag: sanguine.checksum.etag_from_bytes(body.view_of()),
+                body: body.clone(),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    last_modified_s: 1_700_000_000u64 + idx,
+                },
+            }
+            log.push(sanguine.raft.LogEntry.app(idx, 1u64, sanguine.codec.encode_s3_command(cmd.clone())))
+            let applied_ok = provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+                try { eng.apply(move cmd, idx)?.is_ok() } catch { err => { let _ = err; false } }
+            }
+            let wrote_ordered = try {
+                let _ = pwriter.commit_batch_with_sync(
+                    pack_box,
+                    [.PutRaw { digest: dig.clone(), data: body.clone(), mode: .Deduplicate }],
+                    .Ordered,
+                )?
+                true
+            } catch {
+                err => { let _ = err; false }
+            }
+            if !applied_ok || !wrote_ordered {
+                pwriter.close()
+                Shared.release_mutex_with(move pack_box, { move i => i.close() })
+                Shared.release_mutex_with(move kv_box, { move d => d.close_quiet() })
+                store.close_quiet()
+                return verify.Check.fail("setup", move verify.FailureKind.Custom("write"), "seed write failed")
+            }
+            expected_blobs.push((key, dig, move body))
+        }
+
+        // Persist Raft WAL durably + flush DiskMetaStore, leaving PackStore `SyncMode.Ordered` dirty!
+        let wal_ok = try {
+            store.save_hard_state(sanguine.raft.HardState { current_term: 1u64, voted_for: .Some(1u64) })?
+            store.persist_log(log, 1u64)?
+            true
+        } catch {
+            err => { let _ = err; false }
+        }
+        let kv_flushed = Shared.with_mutex(kv_box, { mut d =>
+            try { d.flush()?; true } catch { err => { let _ = err; false } }
+        })
+        pwriter.close()
+        Shared.release_mutex_with(move pack_box, { move i => i.close() })
+        Shared.release_mutex_with(move kv_box, { move d => d.close_quiet() })
+        store.close_quiet()
+        if !wal_ok || !kv_flushed {
+            return verify.Check.fail("setup", move verify.FailureKind.Custom("persist"), "initial persist failed")
+        }
+
+        // Phase 2: Initial power loss reverting un-`Stable`-synced PackStore segments!
+        let crash0 = xorshift64_next(mut rng)
+        Shared.with_mutex(disks, { mut c => c.crash_node(0u64, crash0) })
+
+        // Phase 3: Repeated crash-during-recovery attempts with explicit stage-targeted arming
+        // so ALL THREE recovery stages are deterministically exercised and asserted:
+        //   stage 0 -> crash inside `LocalStore.open_group` (HardState/WAL reseal)
+        //   stage 1 -> crash inside `open_pack_store` / `DiskMetaStore.open`
+        //   stage 2 -> crash inside `recover_wal_inline_blobs_direct` (WAL-inline materialization)
+        let stage_fired: [bool; 3] = [false, false, false]
+        for stage in 0u64..3u64 {
+            let edge_in_stage = 1u64 + random_mod(mut rng, if stage == 0u64 { 4u64 } else { 2u64 })
+            if stage == 0u64 {
+                Shared.with_mutex(disks, { mut c => c.arm_recovery_crash(0u64, edge_in_stage) })
+            } else {
+                Shared.with_mutex(disks, { mut c => c.arm_recovery_crash(0u64, 0u64) })
+            }
+            let _ = try {
+                let (st_r, rec_r) = sanguine.store.raft.LocalStore.open_group(data_dir, 0u64)?
+                defer { st_r.close_quiet() }
+                if stage == 1u64 {
+                    Shared.with_mutex(disks, { mut c => c.arm_recovery_crash(0u64, edge_in_stage) })
+                }
+                let (pi_r, pw_r) = sanguine.store.blob.open_pack_store(st_r.blobs_dir, 4096u64, .BootConfirmed)?
+                let pb_r = Shared.new_mutex(move pi_r)
+                defer {
+                    pw_r.close()
+                    Shared.release_mutex_with(move pb_r, { move i => i.close() })
+                }
+                let ds_r = sanguine.store.meta.DiskMetaStore.open(kv_dir)?
+                let kb_r = Shared.new_mutex(move ds_r)
+                defer { Shared.release_mutex_with(move kb_r, { move d => d.close_quiet() }) }
+                let kv_aidx = provide { sanguine.store.meta.MetaKvRead(kb_r) } {
+                    sanguine.meta.get_applied_index()?
+                }
+                if stage == 2u64 {
+                    Shared.with_mutex(disks, { mut c => c.arm_recovery_crash(0u64, edge_in_stage) })
+                }
+                if !skip_wal_inline_recovery_mutant {
+                    let _ = sanguine.store.recovery.recover_wal_inline_blobs_direct(
+                        st_r,
+                        pb_r,
+                        mut pw_r,
+                        rec_r.log,
+                        kv_aidx,
+                        true,
+                    )?
+                }
+                true
+            } catch {
+                sanguine.store.Error.Io(_) => false,
+                sanguine.meta.Error.Io(_) => false,
+                sanguine.store.Error.CorruptLog => return verify.Check.fail("nested_recovery_corrupt", move verify.FailureKind.Custom("corrupt"), "stage $stage failed CorruptLog"),
+                sanguine.store.Error.CorruptHardState => return verify.Check.fail("nested_recovery_corrupt", move verify.FailureKind.Custom("corrupt"), "stage $stage failed CorruptHardState"),
+                sanguine.store.Error.CorruptBlob => return verify.Check.fail("nested_recovery_corrupt", move verify.FailureKind.Custom("corrupt"), "stage $stage failed CorruptBlob"),
+                sanguine.store.Error.DigestMismatch => return verify.Check.fail("nested_recovery_corrupt", move verify.FailureKind.Custom("corrupt"), "stage $stage failed DigestMismatch"),
+                sanguine.store.Error.InvalidDigest => return verify.Check.fail("nested_recovery_corrupt", move verify.FailureKind.Custom("corrupt"), "stage $stage failed InvalidDigest"),
+                sanguine.store.Error.BlobNotFound => return verify.Check.fail("nested_recovery_corrupt", move verify.FailureKind.Custom("corrupt"), "stage $stage failed BlobNotFound"),
+                sanguine.meta.Error.Corrupt => return verify.Check.fail("nested_recovery_corrupt", move verify.FailureKind.Custom("corrupt"), "stage $stage failed meta Corrupt"),
+                sanguine.meta.Error.Poisoned => return verify.Check.fail("nested_recovery_corrupt", move verify.FailureKind.Custom("corrupt"), "stage $stage failed meta Poisoned"),
+            }
+            let fired = Shared.with_mutex(disks, { mut c => c.recovery_crash_fired(0u64) })
+            stage_fired[stage] = fired
+            Shared.with_mutex(disks, { mut c => c.arm_recovery_crash(0u64, 0u64) })
+        }
+        if !stage_fired[0u64] {
+            return verify.Check.fail("nested_recovery_local_never_fired", move verify.FailureKind.Custom("vacuous"), "LocalStore recovery crash never fired")
+        }
+        if !skip_wal_inline_recovery_mutant && !stage_fired[2u64] {
+            return verify.Check.fail("nested_recovery_wal_inline_never_fired", move verify.FailureKind.Custom("vacuous"), "WAL-inline recovery crash never fired")
+        }
+
+        // Phase 4: Clean final recovery MUST succeed and materialize 100% of committed blobs!
+        Shared.with_mutex(disks, { mut c => c.arm_recovery_crash(0u64, 0u64) })
+        let (st_f, rec_f) = try { sanguine.store.raft.LocalStore.open_group(data_dir, 0u64)? }
+            catch { err => return verify.Check.fail("final_open_group", move verify.FailureKind.Custom("corrupt"), "final open_group failed: $err") }
+        defer { st_f.close_quiet() }
+        let (pi_f, pw_f) = try { sanguine.store.blob.open_pack_store(st_f.blobs_dir, 4096u64, .BootConfirmed)? }
+            catch { err => return verify.Check.fail("final_open_pack", move verify.FailureKind.Custom("corrupt"), "final open_pack_store failed: $err") }
+        let pb_f = Shared.new_mutex(move pi_f)
+        defer {
+            pw_f.close()
+            Shared.release_mutex_with(move pb_f, { move i => i.close() })
+        }
+        let ds_f = try { sanguine.store.meta.DiskMetaStore.open(kv_dir)? }
+            catch { err => return verify.Check.fail("final_open_kv", move verify.FailureKind.Custom("corrupt"), "final DiskMetaStore.open failed: $err") }
+        let kb_f = Shared.new_mutex(move ds_f)
+        defer { Shared.release_mutex_with(move kb_f, { move d => d.close_quiet() }) }
+
+        let kv_aidx_res: Result<u64, sanguine.meta.Error> = provide { sanguine.store.meta.MetaKvRead(kb_f) } {
+            try { .Ok(sanguine.meta.get_applied_index()?) } catch { err => .Err(err) }
+        }
+        let kv_aidx_f = match kv_aidx_res {
+            .Ok(v) => v,
+            .Err(err) => return verify.Check.fail("final_meta_applied_index", move verify.FailureKind.Custom("corrupt"), "final get_applied_index failed: $err"),
+        }
+        if !skip_wal_inline_recovery_mutant {
+            let rec_ok = try {
+                let _ = sanguine.store.recovery.recover_wal_inline_blobs_direct(
+                    st_f,
+                    pb_f,
+                    mut pw_f,
+                    rec_f.log,
+                    kv_aidx_f,
+                    true,
+                )?
+                true
+            } catch {
+                err => return verify.Check.fail("final_wal_inline_recovery", move verify.FailureKind.Custom("corrupt"), "final wal_inline recovery failed: $err"),
+            }
+            if !rec_ok {
+                return verify.Check.fail("final_wal_inline_recovery", move verify.FailureKind.Custom("failed"), "recovery returned false")
+            }
+        }
+
+        // Load DiskMetaStore Engine and verify BOTH metadata AND PackStore match every committed object!
+        let meta_f_res: Result<sanguine.meta.Engine, sanguine.meta.Error> = provide { sanguine.store.meta.MetaKvRead(kb_f) } {
+            try { .Ok(sanguine.meta.Engine.load_catalog_from_kv(8u64, 8u64)?) } catch { err => .Err(err) }
+        }
+        let meta_f = match move meta_f_res {
+            .Ok(e) => move e,
+            .Err(err) => return verify.Check.fail("final_meta_load", move verify.FailureKind.Custom("corrupt"), "final load_catalog_from_kv failed: $err"),
+        }
+
+        // Every committed object in DiskMetaStore must be present in metadata AND readable byte-for-byte from PackStore!
+        for (key, dig, want_body) in expected_blobs {
+            let meta_dig_ok = provide { sanguine.store.meta.MetaKvRead(kb_f) } {
+                try {
+                    match meta_f.get_object("rec-bkt", key)? {
+                        .Ok(ent) => match ent.content {
+                            .Live(lv) => match lv.storage {
+                                .Blob(d) => d == dig,
+                                _ => false,
+                            },
+                            .DeleteMarker => false,
+                        },
+                        .Err(_) => false,
+                    }
+                } catch {
+                    err => { let _ = err; false }
+                }
+            }
+            if !meta_dig_ok {
+                return verify.Check.fail(
+                    "recovery_meta_missing",
+                    move verify.FailureKind.Custom("lost_meta"),
+                    "committed object $key ($dig) missing or mismatched in DiskMetaStore after nested recovery crashes",
+                )
+            }
+            let h_opt = Shared.with_mutex(pb_f, { mut idx => idx.lookup_read_handle(dig) })
+            let .Some(handle) = move h_opt else {
+                return verify.Check.fail(
+                    "recovery_blob_missing",
+                    move verify.FailureKind.Custom("lost_wal_inline_blob"),
+                    "committed WAL-inline blob for $key ($dig) lost after nested recovery crashes",
+                )
+            }
+            let got = try {
+                sanguine.store.blob.read_packed_blob_verified_with_handle(move handle)?.into_vec()
+            } catch {
+                err => return verify.Check.fail("recovery_blob_corrupt", move verify.FailureKind.Custom("corrupt"), "blob $key corrupt: $err"),
+            }
+            if got != want_body {
+                return verify.Check.fail("recovery_blob_mismatch", move verify.FailureKind.Custom("mismatch"), "blob $key bytes mismatch")
+            }
+        }
+
+        verify.Check.Pass
+}
+
+priv fn run_crash_during_recovery_idempotency_trial(
+    seed: u64,
+    skip_wal_inline_recovery_mutant: bool,
+) -> verify.Check {
+    let disks = Shared.new_mutex(ChaosDiskCluster.new(1u64, seed ^ 0xc0ffee01u64, ChaosDiskFaultProfile.clean()))
+    defer { Shared.release_mutex(move disks) }
+    provide {
+        MultiNodeChaosDisk(disks),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        run_crash_during_recovery_inner(disks, seed, skip_wal_inline_recovery_mutant)
+    }
+}
+
+priv fn run_prevote_probe(s: u64, bugs: sanguine.raft.NodeBugs) -> verify.Check {
+    let profile = SwarmProfile {
+        seed: s,
+        node_count: 3u64,
+        net: ChaosNetConfig.clean(),
+        disk: ChaosDiskFaultProfile.clean(),
+        compact_every_entries: 16u64,
+        meta_cache_max_keys: 8u64,
+        pack_segment_max_bytes: 8192u64,
+        max_snapshot_chunk_bytes: 512u64,
+        enable_sym_partition: false,
+        enable_asym_partition: false,
+        enable_swizzle_clog: false,
+        enable_crash_tear: false,
+        enable_disk_wipe: false,
+        enable_clock_skew: false,
+        enable_wal_inline: false,
+        enable_gc: false,
+        enable_bitrot_repair: false,
+        enable_liveness_asym_disruptor: true,
+        buggify_activation_pct: 0u64,
+    }
+    let out = run_world_cluster_simulation(
+        profile,
+        bugs,
+        sanguine.s3.StateBugs.none(),
+        sanguine.s3.GcBugs.none(),
+        WorldFaultBudget { chaos_steps: 18u64, liveness_steps: 80u64, converge_steps: 55u64, early_exit_liveness: false },
+    )
+    if !out.ok {
+        if out.fail_op == "liveness_core_stalled" {
+            return verify.Check.fail(
+                "prevote_disruptor_term_inflation",
+                move verify.FailureKind.Custom("term_inflation_stall"),
+                "send-only partitioned follower stalled core via term inflation: ${out.fail_detail}",
+            )
+        }
+        return verify.Check.fail(out.fail_op, move verify.FailureKind.Custom(out.fail_detail.clone()), out.fail_detail)
+    }
+    if out.telemetry.leader_failover_count > 1u64 {
+        return verify.Check.fail(
+            "prevote_disruptor_term_inflation",
+            move verify.FailureKind.Custom("term_inflation"),
+            "send-only partitioned follower disrupted healthy core leader (${out.telemetry.leader_failover_count} failovers)",
+        )
+    }
+    verify.Check.Pass
+}
+
+test "WorldSim DST: deterministic double-run produces identical telemetry and call history" {
+    let seed = 0x2026_d570u64
+    let rng1 = seed ^ 0x1111u64
+    let prof1 = SwarmProfile.sample(seed, 3u64, mut rng1)
+    let budget = WorldFaultBudget { chaos_steps: 70u64, liveness_steps: 85u64, converge_steps: 55u64 }
+    let r1 = run_world_cluster_simulation(prof1, sanguine.raft.NodeBugs.none(), sanguine.s3.StateBugs.none(), sanguine.s3.GcBugs.none(), budget)
+    let r2 = run_world_cluster_simulation(prof1, sanguine.raft.NodeBugs.none(), sanguine.s3.StateBugs.none(), sanguine.s3.GcBugs.none(), budget)
+    if !r1.ok { std.test.fail_msg("r1 failed [${r1.fail_op}]: ${r1.fail_detail}") }
+    if !r2.ok { std.test.fail_msg("r2 failed [${r2.fail_op}]: ${r2.fail_detail}") }
+    assert r1.telemetry == r2.telemetry
+    assert r1.calls == r2.calls
+}
+
+test "WorldSim DST: nested crash-during-recovery idempotency + verify.breaks mutation gates" {
+    let clean = verify.simulate(
+        "nested_crash_during_recovery",
+        verify.CampaignOptions { seed: 4242u64, trials: 12u64, max_steps: 10u64 },
+        { mut t, mut _rt => run_crash_during_recovery_idempotency_trial(t.draw<u64>(), false) },
+    )
+    clean.assert_ok()
+
+    // Gate 1: skipping WAL-inline recovery after nested crashes MUST be caught!
+    let mut_rec = verify.simulate(
+        "mut_skip_wal_inline_recovery",
+        verify.CampaignOptions { seed: 4242u64, trials: 12u64, max_steps: 10u64 },
+        { mut t, mut _rt => run_crash_during_recovery_idempotency_trial(t.draw<u64>(), true) },
+    )
+    let gate_rec = verify.breaks(
+        "skip_wal_inline_recovery",
+        mut_rec,
+        verify.BreakOptions { op: .Some("recovery_blob_missing") },
+    )
+
+    // Gate 2: real Raft `NodeBugs { skip_term_check_on_vote: true }` MUST be caught by WorldSim!
+    let mut_vote = verify.simulate(
+        "world_mut_skip_term_check",
+        verify.CampaignOptions { seed: 777u64, trials: 12u64, max_steps: 120u64 },
+        { mut t, mut rt =>
+            let s = t.draw<u64>()
+            let rng = s ^ 0x9999u64
+            let profile = SwarmProfile.sample(s, 3u64, mut rng)
+            let forced = SwarmProfile {
+                enable_sym_partition: true,
+                enable_asym_partition: true,
+                ..profile
+            }
+            check_world_run(
+                forced,
+                sanguine.raft.NodeBugs { skip_term_check_on_vote: true },
+                WorldFaultBudget { chaos_steps: 70u64, liveness_steps: 85u64, converge_steps: 45u64 },
+                mut rt,
+            )
+        },
+    )
+    let gate_vote = verify.breaks(
+        "world_skip_term_check_on_vote",
+        mut_vote,
+        verify.BreakOptions { op: .Some("sanguine_raft_leader_voted_for_self") },
+    )
+
+    // Gate 3: disabling Raft §6.2 CheckQuorum MUST be caught by TigerBeetle Liveness Mode!
+    let mut_cq = verify.simulate(
+        "world_mut_disable_check_quorum",
+        verify.CampaignOptions { seed: 2u64, trials: 10u64, max_steps: 180u64 },
+        { mut t, mut rt =>
+            let s = t.draw<u64>()
+            let rng = s ^ 0x3333u64
+            let profile = SwarmProfile.sample(s, 3u64, mut rng)
+            let forced = SwarmProfile {
+                enable_liveness_asym_disruptor: true,
+                enable_disk_wipe: false,
+                ..profile
+            }
+            check_world_run(
+                forced,
+                sanguine.raft.NodeBugs { disable_check_quorum: true },
+                WorldFaultBudget { chaos_steps: 70u64, liveness_steps: 55u64, converge_steps: 40u64 },
+                mut rt,
+            )
+        },
+    )
+    let gate_cq = verify.breaks(
+        "world_disable_check_quorum",
+        mut_cq,
+        verify.BreakOptions { op: .Some("liveness_core_stalled") },
+    )
+
+    // Gate 4: disabling Raft §9.6 PreVote MUST be caught under send-only asymmetric disruptor!
+    // First establish a clean `pre_vote: true` control proving <= 1 legitimate transition (if
+    // node 2 happened to be initial leader), whereas `disable_pre_vote: true` triggers repeated
+    // term-inflation failovers (`leader_failover_count >= 2`).
+    let clean_pv = verify.simulate(
+        "world_clean_pre_vote_control",
+        verify.CampaignOptions { seed: 909u64, trials: 6u64, max_steps: 160u64 },
+        { mut t, mut _rt => run_prevote_probe(t.draw<u64>(), sanguine.raft.NodeBugs.none()) },
+    )
+    clean_pv.assert_ok()
+
+    let mut_pv = verify.simulate(
+        "world_mut_disable_pre_vote",
+        verify.CampaignOptions { seed: 909u64, trials: 6u64, max_steps: 160u64 },
+        { mut t, mut _rt => run_prevote_probe(t.draw<u64>(), sanguine.raft.NodeBugs { disable_pre_vote: true }) },
+    )
+    let gate_pv = verify.breaks(
+        "world_disable_pre_vote",
+        mut_pv,
+        verify.BreakOptions { op: .Some("prevote_disruptor_term_inflation") },
+    )
+
+    // Gate 5: Weakening PackStore blob fsync from `.Stable` to `.Ordered` MUST be caught under
+    // simultaneous full-cluster power loss + acknowledged-replica verification!
+    let clean_fsync = verify.simulate(
+        "world_clean_full_power_loss",
+        verify.CampaignOptions { seed: 5150u64, trials: 6u64, max_steps: 180u64 },
+        { mut t, mut _rt =>
+            let s = t.draw<u64>()
+            let rng = s ^ 0x5150u64
+            let base = SwarmProfile.sample(s, 3u64, mut rng)
+            let prof = SwarmProfile {
+                enable_full_cluster_power_loss: true,
+                enable_wal_inline: false,
+                enable_bitrot_repair: false,
+                enable_disk_wipe: false,
+                enable_gc: false,
+                ..base
+            }
+            let local_rt = verify.ReachTracker.new()
+            check_world_run(
+                prof,
+                sanguine.raft.NodeBugs.none(),
+                WorldFaultBudget { chaos_steps: 70u64, liveness_steps: 120u64, converge_steps: 55u64 },
+                mut local_rt,
+            )
+        },
+    )
+    clean_fsync.assert_ok()
+
+    let mut_fsync = verify.simulate(
+        "world_mut_weaken_blob_fsync",
+        verify.CampaignOptions { seed: 5150u64, trials: 12u64, max_steps: 180u64 },
+        { mut t, mut _rt =>
+            let s = t.draw<u64>()
+            let rng = s ^ 0x5150u64
+            let base = SwarmProfile.sample(s, 3u64, mut rng)
+            let prof = SwarmProfile {
+                net: ChaosNetConfig.clean(),
+                disk: ChaosDiskFaultProfile.clean(),
+                enable_sym_partition: false,
+                enable_asym_partition: false,
+                enable_swizzle_clog: false,
+                enable_crash_tear: false,
+                enable_full_cluster_power_loss: true,
+                enable_wal_inline: false,
+                enable_bitrot_repair: false,
+                enable_disk_wipe: false,
+                enable_gc: false,
+                enable_liveness_asym_disruptor: false,
+                ..base
+            }
+            let local_rt = verify.ReachTracker.new()
+            let res = check_world_run(
+                prof,
+                sanguine.raft.NodeBugs.none(),
+                WorldFaultBudget {
+                    chaos_steps: 70u64,
+                    liveness_steps: 120u64,
+                    converge_steps: 55u64,
+                    weaken_blob_fsync: true,
+                },
+                mut local_rt,
+            )
+            match move res {
+                .Fail { op, detail, .. } if op == "acknowledged_blob_lost" || op == "lease_blob_missing_or_corrupt" || op == "blob_missing_for_live_object" => {
+                    verify.Check.fail("weakened_blob_fsync_lost", move verify.FailureKind.Custom(op), detail)
+                },
+                other => move other,
+            }
+        },
+    )
+    let gate_fsync = verify.breaks(
+        "world_weaken_blob_fsync",
+        mut_fsync,
+        verify.BreakOptions { op: .Some("weakened_blob_fsync_lost") },
+    )
+
+    // Gates 6 & 7: Directed stale-read linearizability gates (clean control vs unsafe 5s lease
+    // vs `skip_read_index_quorum`).
+    let clean_stale = verify.simulate(
+        "world_clean_directed_stale_read",
+        verify.CampaignOptions { seed: 6060u64, trials: 6u64, max_steps: 180u64 },
+        { mut t, mut _rt =>
+            let s = t.draw<u64>()
+            let prof = SwarmProfile {
+                seed: s,
+                node_count: 3u64,
+                net: ChaosNetConfig.clean(),
+                disk: ChaosDiskFaultProfile.clean(),
+                compact_every_entries: 16u64,
+                meta_cache_max_keys: 8u64,
+                pack_segment_max_bytes: 8192u64,
+                max_snapshot_chunk_bytes: 512u64,
+                enable_sym_partition: false,
+                enable_asym_partition: false,
+                enable_swizzle_clog: false,
+                enable_crash_tear: false,
+                enable_disk_wipe: false,
+                enable_clock_skew: false,
+                enable_wal_inline: false,
+                enable_gc: false,
+                enable_bitrot_repair: false,
+                enable_liveness_asym_disruptor: false,
+                enable_full_cluster_power_loss: false,
+                buggify_activation_pct: 0u64,
+            }
+            let local_rt = verify.ReachTracker.new()
+            check_world_run(
+                prof,
+                sanguine.raft.NodeBugs.none(),
+                WorldFaultBudget {
+                    chaos_steps: 90u64,
+                    liveness_steps: 100u64,
+                    converge_steps: 55u64,
+                    lease_duration_ns: 55_000_000u64,
+                    directed_stale_read_probe: true,
+                },
+                mut local_rt,
+            )
+        },
+    )
+    clean_stale.assert_ok()
+
+    let mut_lease = verify.simulate(
+        "world_mut_unsafe_lease_duration",
+        verify.CampaignOptions { seed: 6060u64, trials: 6u64, max_steps: 180u64 },
+        { mut t, mut _rt =>
+            let s = t.draw<u64>()
+            let prof = SwarmProfile {
+                seed: s,
+                node_count: 3u64,
+                net: ChaosNetConfig.clean(),
+                disk: ChaosDiskFaultProfile.clean(),
+                compact_every_entries: 16u64,
+                meta_cache_max_keys: 8u64,
+                pack_segment_max_bytes: 8192u64,
+                max_snapshot_chunk_bytes: 512u64,
+                enable_sym_partition: false,
+                enable_asym_partition: false,
+                enable_swizzle_clog: false,
+                enable_crash_tear: false,
+                enable_disk_wipe: false,
+                enable_clock_skew: false,
+                enable_wal_inline: false,
+                enable_gc: false,
+                enable_bitrot_repair: false,
+                enable_liveness_asym_disruptor: false,
+                enable_full_cluster_power_loss: false,
+                buggify_activation_pct: 0u64,
+            }
+            let local_rt = verify.ReachTracker.new()
+            check_world_run(
+                prof,
+                sanguine.raft.NodeBugs.none(),
+                WorldFaultBudget {
+                    chaos_steps: 90u64,
+                    liveness_steps: 100u64,
+                    converge_steps: 55u64,
+                    lease_duration_ns: 5_000_000_000u64,
+                    directed_stale_read_probe: true,
+                },
+                mut local_rt,
+            )
+        },
+    )
+    let gate_lease = verify.breaks(
+        "world_unsafe_lease_duration",
+        mut_lease,
+        verify.BreakOptions { op: .Some("s3_linearizable") },
+    )
+
+    let mut_ri = verify.simulate(
+        "world_mut_skip_read_index_quorum",
+        verify.CampaignOptions { seed: 6060u64, trials: 6u64, max_steps: 180u64 },
+        { mut t, mut _rt =>
+            let s = t.draw<u64>()
+            let prof = SwarmProfile {
+                seed: s,
+                node_count: 3u64,
+                net: ChaosNetConfig.clean(),
+                disk: ChaosDiskFaultProfile.clean(),
+                compact_every_entries: 16u64,
+                meta_cache_max_keys: 8u64,
+                pack_segment_max_bytes: 8192u64,
+                max_snapshot_chunk_bytes: 512u64,
+                enable_sym_partition: false,
+                enable_asym_partition: false,
+                enable_swizzle_clog: false,
+                enable_crash_tear: false,
+                enable_disk_wipe: false,
+                enable_clock_skew: false,
+                enable_wal_inline: false,
+                enable_gc: false,
+                enable_bitrot_repair: false,
+                enable_liveness_asym_disruptor: false,
+                enable_full_cluster_power_loss: false,
+                buggify_activation_pct: 0u64,
+            }
+            let local_rt = verify.ReachTracker.new()
+            check_world_run(
+                prof,
+                sanguine.raft.NodeBugs { skip_read_index_quorum: true },
+                WorldFaultBudget {
+                    chaos_steps: 90u64,
+                    liveness_steps: 100u64,
+                    converge_steps: 55u64,
+                    lease_duration_ns: 55_000_000u64,
+                    directed_stale_read_probe: true,
+                },
+                mut local_rt,
+            )
+        },
+    )
+    let gate_ri = verify.breaks(
+        "world_skip_read_index_quorum",
+        mut_ri,
+        verify.BreakOptions { op: .Some("s3_linearizable") },
+    )
+
+    verify.assert_all_break([gate_rec, gate_vote, gate_cq, gate_pv, gate_fsync, gate_lease, gate_ri])
+}

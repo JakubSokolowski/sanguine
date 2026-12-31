@@ -1,0 +1,3105 @@
+namespace sanguine.sim
+
+// Full-stack real-production multi-node Deterministic Simulation Engine ("WorldSim").
+//
+// Every node in `WorldCluster` runs unmodified production storage and consensus modules on its
+// own isolated `ChaosNodeDisk` (`MultiNodeChaosDisk` + `std.sys.SimFs`):
+//   - `sanguine.raft.Node` (`report_persist: true`, pipelined `early_appends`, `ReadIndex`,
+//     `LeaderLease`, chunked `InstallSnapshot`, log compaction, CheckQuorum, and PreVote)
+//   - `sanguine.store.raft.LocalStore` (3-slot mirrored HardState/Checkpoint + framed WAL +
+//     `LocalStore.durable_wal_proof` + `save_snapshot_and_compact` + `pack_durable_idx.bin`)
+//   - `sanguine.store.meta.DiskMetaStore` + `sanguine.meta.Engine` (real `pkg/kv` LSM, bounded
+//     LRU cache, dirty-rebuild snapshot streaming, `fsck`, `check_live_digests`)
+//   - `sanguine.store.blob.PackIndex` + `PackWriterState` (64 KiB CRC32C pack frames, segment
+//     rotation, compaction, `SyncMode.Ordered` + `SyncMode.Stable`, verified range preads)
+//   - `sanguine.store.recovery` (`recover_wal_inline_blobs_direct`, `establish_durable_inline_prefix`,
+//     `strip_applied_wal_inline_entries`)
+//   - `sanguine.s3.BlobGcTracker` (grace-window + read/write pin-safe GC sweeping dead pack blobs)
+//   - `ChaosNet` (bimodal latency, reordering, loss, replay, wire corruption, symmetric &
+//     asymmetric partitions, FoundationDB `SwizzleClogging`, TigerBeetle Liveness Mode)
+//   - `SimClusterClocks` (per-node linear drift & NTP/VM-pause jumps)
+
+pub const WORLD_SIM_BUCKET: str = "sim-bucket"
+priv const WORLD_TICK_NS: u64 = 10_000_000u64 // 10 ms per logical tick
+
+@derive(Copy, Eq, Show)
+pub struct WorldFaultBudget {
+    pub chaos_steps: u64 = 110u64,
+    pub liveness_steps: u64 = 130u64,
+    pub converge_steps: u64 = 55u64,
+    pub lease_duration_ns: u64 = 0u64, // 0 => safely derived from swarmed election_timeout_min
+    pub weaken_blob_fsync: bool = false,
+    pub directed_stale_read_probe: bool = false,
+    pub early_exit_liveness: bool = true,
+}
+
+pub struct WorldStepContext {
+    pub profile: SwarmProfile,
+    pub raft_bugs: sanguine.raft.NodeBugs = sanguine.raft.NodeBugs.none(),
+    pub s3_bugs: sanguine.s3.StateBugs = sanguine.s3.StateBugs.none(),
+}
+
+pub linear struct WorldNodeIo {
+    pub store: Option<sanguine.store.raft.LocalStore>,
+    pub meta_kv: Option<Shared<Mutex<sanguine.store.meta.DiskMetaStore>>>,
+    pub pack_index: Option<Shared<Mutex<sanguine.store.blob.PackIndex>>>,
+    pub pack_writer: Option<sanguine.store.blob.PackWriterState>,
+}
+
+pub fn WorldNodeIo.empty() -> WorldNodeIo {
+    WorldNodeIo {
+        store: .None,
+        meta_kv: .None,
+        pack_index: .None,
+        pack_writer: .None,
+    }
+}
+
+pub fn WorldNodeIo.close_quiet(move io: WorldNodeIo) needs { std.sys.Fs } {
+    let WorldNodeIo { store, meta_kv, pack_index, pack_writer } = move io
+    if move pack_writer is .Some(w) {
+        w.close()
+    }
+    if move pack_index is .Some(idx) {
+        Shared.release_mutex_with(move idx, { move i => i.close() })
+    }
+    if move meta_kv is .Some(kv_box) {
+        Shared.release_mutex_with(move kv_box, { move ds => ds.close_quiet() })
+    }
+    if move store is .Some(st) {
+        st.close_quiet()
+    }
+}
+
+pub fn WorldNodeIo.release_handles(mut io: WorldNodeIo) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut io, WorldNodeIo.empty())
+    old.close_quiet()
+}
+
+pub struct WorldNode {
+    pub id: u64,
+    pub data_dir: str,
+    pub raft: sanguine.raft.Node,
+    pub meta_eng: sanguine.meta.Engine,
+    pub gc: sanguine.s3.BlobGcTracker,
+    pub lease: sanguine.raft.LeaderLease,
+    pub inline_backlog: sanguine.store.recovery.InlineBacklog,
+    pub alive: bool = true,
+    pub crashed_until_tick: u64 = 0u64,
+    pub paused_until_tick: u64 = 0u64,
+    pub incarnation: u64 = 1u64,
+    pub wiped_count: u64 = 0u64,
+    pub read_pins: Set<str>,
+    pub write_pins: Set<str>,
+    pub acked_blobs: Set<str>,
+    pub bitrot_injected: bool = false,
+    pub prev_term: u64 = 0u64,
+    pub prev_commit_index: u64 = 0u64,
+    pub prev_applied_index: u64 = 0u64,
+    pub prev_meta_applied_index: u64 = 0u64,
+    pub last_compacted_index: u64 = 0u64,
+}
+
+@derive(Eq, Show)
+pub struct WorldTelemetry {
+    pub leader_elected_count: u64 = 0u64,
+    pub leader_failover_count: u64 = 0u64,
+    pub commits_applied_count: u64 = 0u64,
+    pub snapshots_compacted_count: u64 = 0u64,
+    pub snapshots_installed_count: u64 = 0u64,
+    pub wal_inline_writes_count: u64 = 0u64,
+    pub wal_inline_recovered_count: u64 = 0u64,
+    pub wal_inline_stripped_count: u64 = 0u64,
+    pub crash_recover_count: u64 = 0u64,
+    pub full_cluster_power_loss_count: u64 = 0u64,
+    pub io_stall_applied_count: u64 = 0u64,
+    pub buggify_fired_count: u64 = 0u64,
+    pub disk_wipe_rebuild_count: u64 = 0u64,
+    pub disk_fault_handled_count: u64 = 0u64,
+    pub partition_healed_count: u64 = 0u64,
+    pub swizzle_clog_count: u64 = 0u64,
+    pub wire_corrupt_rejected_count: u64 = 0u64,
+    pub bitrot_repaired_count: u64 = 0u64,
+    pub gc_swept_blobs_count: u64 = 0u64,
+    pub read_index_served_count: u64 = 0u64,
+    pub lease_read_served_count: u64 = 0u64,
+    pub append_pipelined_count: u64 = 0u64,
+    pub wal_failed_after_append_count: u64 = 0u64,
+    pub s3_overwrite_count: u64 = 0u64,
+    pub s3_delete_object_count: u64 = 0u64,
+    pub s3_bucket_not_empty_count: u64 = 0u64,
+    pub s3_list_v2_ok_count: u64 = 0u64,
+    pub liveness_progress_ok: bool = false,
+    pub convergence_ok: bool = false,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorldOpKind {
+    CreateBucket,
+    DeleteBucket,
+    PutObject,
+    DeleteObject,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorldPendingWrite {
+    pub client_id: u16,
+    pub invoke_t: u64,
+    pub leader_id: u64,
+    pub log_index: u64,
+    pub term: u64,
+    pub kind: WorldOpKind,
+    pub key_id: u8,
+    pub value_id: u8,
+    pub wal_inline: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorldPendingRead {
+    pub read_id: u64,
+    pub client_id: u16,
+    pub invoke_t: u64,
+    pub leader_id: u64,
+    pub is_list: bool,
+    pub key_id: u8,
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorldCallOutcome {
+    Completed { invoke_t: u64, return_t: u64 },
+    Indeterminate { invoke_t: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum WorldCallOp {
+    CreateBucket { ok: bool },
+    DeleteBucket { status: u8 },
+    PutObject { key: u8, value: u8, ok: bool },
+    GetObject { key: u8, status: u8, value: u8 },
+    DeleteObject { key: u8, ok: bool },
+    ListCount { ok: bool, count: u8 },
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorldCallRecord {
+    pub client_id: u16,
+    pub outcome: WorldCallOutcome,
+    pub op: WorldCallOp,
+}
+
+pub struct WorldClientTracker {
+    pub pending_writes: Vec<WorldPendingWrite>,
+    pub pending_reads: Vec<WorldPendingRead>,
+    pub calls: Vec<WorldCallRecord>,
+    pub telemetry: WorldTelemetry,
+    pub all_events: Vec<savescum.AssertEvent>,
+}
+
+pub fn WorldClientTracker.new() -> WorldClientTracker {
+    WorldClientTracker {
+        pending_writes: [],
+        pending_reads: [],
+        calls: [],
+        telemetry: WorldTelemetry {},
+        all_events: [],
+    }
+}
+
+pub struct WorldSafetyOracle {
+    pub leaders_by_term: Map<u64, u64>,
+    pub committed_term_by_index: Map<u64, u64>,
+    pub committed_data_by_index: Map<u64, Vec<u8>>,
+    pub committed_at_term: Map<u64, u64>,
+}
+
+pub fn WorldSafetyOracle.new() -> WorldSafetyOracle {
+    WorldSafetyOracle {
+        leaders_by_term: Map.new(),
+        committed_term_by_index: Map.new(),
+        committed_data_by_index: Map.new(),
+        committed_at_term: Map.new(),
+    }
+}
+
+pub struct WorldRunOutcome {
+    pub ok: bool,
+    pub fail_op: str,
+    pub fail_detail: str,
+    pub telemetry: WorldTelemetry,
+    pub calls: Vec<WorldCallRecord>,
+    pub invariant_events: Vec<savescum.AssertEvent>,
+    pub banner: str,
+}
+
+pub fn world_key_name(key_id: u8) -> str {
+    if key_id == 0u8 { "a/k0" } else if key_id == 1u8 { "b/k1" } else { "c/k2" }
+}
+
+pub fn world_value_payload(value_id: u8) -> Vec<u8> {
+    let base_len = 64u64 + value_id.to_u64() * 37u64
+    let out = std.bytes.Bytes.with_capacity(base_len)
+    out.push_byte(value_id)
+    for i in 1u64..base_len {
+        let b = ((i * 31u64 + value_id.to_u64() * 17u64 + 7u64) & 0xffu64).to_u8()
+        out.push_byte(b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn world_value_tag_from_digest(digest: str) -> u8 {
+    for v in 1u8..=4u8 {
+        if digest == sanguine.checksum.sha256_hex(world_value_payload(v).view_of()) {
+            return v
+        }
+    }
+    0u8
+}
+
+priv fn world_raft_config(node_index: u64, context: WorldStepContext) -> sanguine.raft.Config {
+    sanguine.raft.Config {
+        id: node_id_for_index(node_index),
+        election_timeout_min: context.profile.election_timeout_min,
+        election_timeout_max: context.profile.election_timeout_max,
+        heartbeat_interval: context.profile.heartbeat_interval,
+        max_entries_per_append: context.profile.max_entries_per_append,
+        max_snapshot_chunk_bytes: context.profile.max_snapshot_chunk_bytes,
+        report_persist: true,
+        bugs: context.raft_bugs,
+    }
+}
+
+priv fn world_sample_op_choice(workload: WorkloadSwarm, mut rng: u64) -> u64 {
+    let r = random_mod(mut rng, 100u64)
+    match workload {
+        .Balanced => random_mod(mut rng, 6u64),
+        .WriteHeavy => if r < 8u64 { 0u64 } else if r < 68u64 { 1u64 } else if r < 78u64 { 2u64 } else if r < 82u64 { 3u64 } else if r < 92u64 { 4u64 } else { 5u64 },
+        .OverwriteGcChurn => if r < 5u64 { 0u64 } else if r < 50u64 { 1u64 } else if r < 80u64 { 2u64 } else if r < 85u64 { 3u64 } else if r < 95u64 { 4u64 } else { 5u64 },
+        .ReadHeavy => if r < 6u64 { 0u64 } else if r < 24u64 { 1u64 } else if r < 30u64 { 2u64 } else if r < 34u64 { 3u64 } else if r < 74u64 { 4u64 } else { 5u64 },
+        .BucketChurn => if r < 20u64 { 0u64 } else if r < 45u64 { 1u64 } else if r < 65u64 { 2u64 } else if r < 85u64 { 3u64 } else if r < 93u64 { 4u64 } else { 5u64 },
+    }
+}
+
+priv fn world_stream_snapshot_into_complete(
+    raw: [u8],
+    snapshot_index: u64,
+    rebuild_id: u64,
+) -> sanguine.meta.CompleteMetadataWrite needs { sanguine.meta.Kv } fails { sanguine.meta.Error } {
+    if !sanguine.meta.is_kv_snapshot(raw) {
+        fail .Corrupt
+    }
+    let ap = sanguine.meta.InstallingSnapshot.new(snapshot_index, rebuild_id)
+    let off = 0u64
+    while off < raw.len() {
+        let end = std.num.min(off + 1024u64, raw.len())
+        let (next_ap_opt, val_opt) = ap.feed(raw[off..end])?.into_parts()
+        if move next_ap_opt is .Some(next_ap) {
+            if move val_opt is .Some(v) {
+                next_ap.abort()
+                v.into_complete_write().discard()
+                fail .Corrupt
+            }
+            ap = move next_ap
+            off = end
+        } else if move val_opt is .Some(validated) {
+            if end != raw.len() {
+                validated.into_complete_write().discard()
+                fail .Corrupt
+            }
+            return validated.into_complete_write()
+        } else {
+            fail .Corrupt
+        }
+    }
+    ap.abort()
+    fail .Corrupt
+}
+
+priv fn world_stream_snapshot_into_kv(
+    raw: [u8],
+    snapshot_index: u64,
+    rebuild_id: u64,
+) needs { sanguine.meta.Kv } fails { sanguine.meta.Error } {
+    let rebuild = sanguine.meta.begin_dirty_rebuild(snapshot_index, rebuild_id)?
+    let rid = rebuild.rebuild_id()
+    let complete_res: Result<sanguine.meta.CompleteMetadataWrite, sanguine.meta.Error> = try {
+        .Ok(world_stream_snapshot_into_complete(raw, snapshot_index, rid)?)
+    } catch {
+        err => .Err(err),
+    }
+    match move complete_res {
+        .Ok(complete) => sanguine.meta.finish_rebuild(move rebuild, move complete)?,
+        .Err(err) => {
+            sanguine.meta.abort_dirty(move rebuild)
+            fail err
+        },
+    }
+}
+
+priv fn world_init_empty_meta_kv(
+    kv_box: Shared<Mutex<sanguine.store.meta.DiskMetaStore>>,
+    rebuild_id: u64,
+    cache_cap: u64,
+) -> Result<sanguine.meta.Engine, sanguine.meta.Error> needs { std.sys.Fs } {
+    provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+        try {
+            let rebuild = sanguine.meta.begin_dirty_rebuild(0u64, rebuild_id)?
+            let rid = rebuild.rebuild_id()
+            let cw_res: Result<sanguine.meta.CompleteMetadataWrite, sanguine.meta.Error> = try {
+                .Ok(sanguine.meta.write_empty_metadata_init(rid)?)
+            } catch {
+                err => .Err(err),
+            }
+            match move cw_res {
+                .Ok(cw) => sanguine.meta.finish_rebuild(move rebuild, move cw)?,
+                .Err(err) => {
+                    sanguine.meta.abort_dirty(move rebuild)
+                    fail err
+                },
+            }
+            let eng = sanguine.meta.Engine.load_catalog_from_kv(cache_cap, 32u64)?
+            .Ok(move eng)
+        } catch {
+            err => .Err(err),
+        }
+    }
+}
+
+priv fn world_install_snapshot_into_node_meta(
+    kv_box: Shared<Mutex<sanguine.store.meta.DiskMetaStore>>,
+    raw: [u8],
+    snapshot_index: u64,
+    rebuild_id: u64,
+    context: WorldStepContext,
+) -> Option<sanguine.meta.Engine> needs { std.sys.Fs } {
+    let eng_opt: Option<sanguine.meta.Engine> = provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+        try {
+            world_stream_snapshot_into_kv(raw, snapshot_index, rebuild_id)?
+            let eng = sanguine.meta.Engine.load_catalog_from_kv(context.profile.meta_cache_max_keys, 32u64)?
+            let _ = eng.set_applied_index(snapshot_index)
+            let _ = eng.set_bugs(context.s3_bugs)
+            .Some(move eng)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+    }
+    let .Some(eng) = move eng_opt else {
+        return .None
+    }
+    let flushed = Shared.with_mutex(kv_box, { mut ds =>
+        try { ds.flush()?; true } catch { err => { let _ = err; false } }
+    })
+    if flushed { .Some(move eng) } else { .None }
+}
+
+priv fn world_boot_meta_store(
+    data_dir: str,
+    rec: sanguine.store.raft.RecoveredRaftState,
+    rebuild_id: u64,
+    context: WorldStepContext,
+) -> Result<(Shared<Mutex<sanguine.store.meta.DiskMetaStore>>, sanguine.meta.Engine, u64), str> needs { std.sys.Fs } {
+    let kv_dir = sanguine.store.meta.meta_kv_dir_for_group(data_dir, 0u64)
+    let snap_idx = match rec.snapshot {
+        .Some(sn) => sn.last_included_index,
+        .None => 0u64,
+    }
+    let last_log_idx = if rec.log.is_empty() {
+        snap_idx
+    } else {
+        rec.log[rec.log.len() - 1u64].index
+    }
+
+    let fast_ds_opt: Option<sanguine.store.meta.DiskMetaStore> = try {
+        .Some(sanguine.store.meta.DiskMetaStore.open(kv_dir)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    if move fast_ds_opt is .Some(ds) {
+        let kv_box = Shared.new_mutex(move ds)
+        let reuse_res: Option<(sanguine.meta.Engine, u64)> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+            try {
+                let dirty = sanguine.meta.is_dirty()?
+                let kv_aidx = sanguine.meta.get_applied_index()?
+                let out_of_bounds = kv_aidx < snap_idx || kv_aidx > last_log_idx
+                let missing_snap_state = snap_idx > 0u64 && kv_aidx == 0u64
+                if dirty || out_of_bounds || missing_snap_state {
+                    .None
+                } else {
+                    let eng = sanguine.meta.Engine.load_catalog_from_kv(context.profile.meta_cache_max_keys, 32u64)?
+                    let _ = eng.set_applied_index(kv_aidx)
+                    let _ = eng.set_bugs(context.s3_bugs)
+                    .Some((move eng, kv_aidx))
+                }
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+        }
+        if move reuse_res is .Some((eng, kv_aidx)) {
+            return .Ok((move kv_box, move eng, kv_aidx))
+        }
+        Shared.release_mutex_with(move kv_box, { move d => d.close_quiet() })
+    }
+
+    let reset_ok = try {
+        sanguine.store.meta.DiskMetaStore.reset_dir(kv_dir)?
+        true
+    } catch {
+        err => {
+            let _ = err
+            false
+        },
+    }
+    if !reset_ok {
+        return .Err("meta_reset_dir_failed")
+    }
+    let fresh_ds_opt: Option<sanguine.store.meta.DiskMetaStore> = try {
+        .Some(sanguine.store.meta.DiskMetaStore.open(kv_dir)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(fresh_ds) = move fresh_ds_opt else {
+        return .Err("meta_open_failed")
+    }
+    let kv_box = Shared.new_mutex(move fresh_ds)
+    if rec.snapshot is .Some(sn) {
+        if world_install_snapshot_into_node_meta(
+            kv_box,
+            sn.data.view_of(),
+            sn.last_included_index,
+            rebuild_id,
+            context,
+        ) is .Some(eng) {
+            return .Ok((move kv_box, move eng, sn.last_included_index))
+        }
+        Shared.release_mutex_with(move kv_box, { move d => d.close_quiet() })
+        return .Err("meta_snapshot_rebuild_failed")
+    }
+    let init_res = world_init_empty_meta_kv(kv_box, rebuild_id, context.profile.meta_cache_max_keys)
+    match move init_res {
+        .Ok(eng) => {
+            let _ = eng.set_bugs(context.s3_bugs)
+            let _ = Shared.with_mutex(kv_box, { mut ds =>
+                try { ds.flush()?; true } catch { err => { let _ = err; false } }
+            })
+            .Ok((move kv_box, move eng, 0u64))
+        },
+        .Err(_) => {
+            Shared.release_mutex_with(move kv_box, { move d => d.close_quiet() })
+            .Err("meta_empty_init_failed")
+        },
+    }
+}
+
+pub enum WorldBootStatus {
+    Ready,
+    TransientIoRetry,
+    Fatal(str, str),
+}
+
+// Production-faithful node boot & crash-recovery sequence:
+//   1. `LocalStore.open_group` (3-slot HardState, Checkpoint, Snapshot, WAL)
+//   2. `open_pack_store` (pack segments + CRC32C index)
+//   3. `DiskMetaStore.open` -> fast reuse OR dirty rebuild from snapshot
+//   4. `recover_wal_inline_blobs_direct` (re-materializes lost `SyncMode.Ordered` inline blobs!)
+//   5. `Node.recover_with_config` (restores Raft state machine)
+pub fn world_boot_node(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    context: WorldStepContext,
+    initial_config: sanguine.raft.Membership,
+    mut node: WorldNode,
+    mut io: WorldNodeIo,
+    mut rng: u64,
+) -> (WorldBootStatus, u64) needs { std.sys.Fs } {
+    let node_index = node.id
+    set_active_chaos_disk(disks, node_index)
+    io.release_handles()
+
+    let open_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> =
+        try { .Ok(sanguine.store.raft.LocalStore.open_group(node.data_dir, 0u64)?) }
+        catch { err => .Err(err) }
+
+    let (store, rec) = match move open_res {
+        .Ok((st, r)) => (move st, move r),
+        .Err(.Io(_)) => return (.TransientIoRetry, 0u64),
+        .Err(err) => return (.Fatal("raft_wal_recovery", "LocalStore.open_group failed on node $node_index: $err"), 0u64),
+    }
+
+    let blobs_dir = store.blobs_dir.clone()
+    let pack_res: Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), sanguine.store.Error> =
+        try { .Ok(sanguine.store.blob.open_pack_store(blobs_dir, context.profile.pack_segment_max_bytes, .BootConfirmed)?) }
+        catch { err => .Err(err) }
+
+    let (pidx, pwriter) = match move pack_res {
+        .Ok((pi, pw)) => (move pi, move pw),
+        .Err(.Io(_)) => {
+            store.close_quiet()
+            return (.TransientIoRetry, 0u64)
+        },
+        .Err(err) => {
+            store.close_quiet()
+            return (.Fatal("pack_store_recovery", "open_pack_store failed on node $node_index: $err"), 0u64)
+        },
+    }
+    let pack_index_box = Shared.new_mutex(move pidx)
+
+    let rebuild_id = node.incarnation * 1000u64 + node_index + 1u64
+    let meta_boot = world_boot_meta_store(node.data_dir, rec.clone(), rebuild_id, context)
+    let (kv_box, meta_eng, kv_applied_idx) = match move meta_boot {
+        .Ok((kb, me, ka)) => (move kb, move me, ka),
+        .Err(msg) => {
+            pwriter.close()
+            Shared.release_mutex_with(move pack_index_box, { move i => i.close() })
+            store.close_quiet()
+            if msg == "meta_open_failed" || msg == "meta_reset_dir_failed" {
+                return (.TransientIoRetry, 0u64)
+            }
+            return (.Fatal("meta_boot_recovery", "DiskMetaStore boot failed on node $node_index: $msg"), 0u64)
+        },
+    }
+
+    let inline_candidates: Vec<str> = []
+    for e in rec.log {
+        if e.index <= kv_applied_idx {
+            if e.payload is .App(data) && sanguine.codec.is_wal_inline_command_bytes(data.view_of()) {
+                if sanguine.codec.decode_wal_inline_command(data.view_of()) is .Ok((dig, _)) {
+                    inline_candidates.push(dig)
+                }
+            }
+        }
+    }
+    let live_inline_opt: Option<Set<str>> = if inline_candidates.is_empty() {
+        .Some(Set.new())
+    } else {
+        provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+            try {
+                let chk = meta_eng.check_live_digests(inline_candidates)?
+                let s: Set<str> = Set.new()
+                for d in chk.live_digests {
+                    let _ = s.insert(d.clone())
+                }
+                .Some(move s)
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+        }
+    }
+    let recovered_inline_to: u64 = try {
+        sanguine.store.recovery.recover_wal_inline_blobs_direct(
+            store,
+            pack_index_box,
+            mut pwriter,
+            rec.log,
+            kv_applied_idx,
+            true,
+            live_inline_opt,
+        )?
+    } catch {
+        sanguine.store.Error.Io(_) => {
+            pwriter.close()
+            Shared.release_mutex_with(move pack_index_box, { move i => i.close() })
+            Shared.release_mutex_with(move kv_box, { move ds => ds.close_quiet() })
+            store.close_quiet()
+            return (.TransientIoRetry, 0u64)
+        },
+        err => {
+            pwriter.close()
+            Shared.release_mutex_with(move pack_index_box, { move i => i.close() })
+            Shared.release_mutex_with(move kv_box, { move ds => ds.close_quiet() })
+            store.close_quiet()
+            return (.Fatal("wal_inline_recovery", "recover_wal_inline_blobs_direct failed on node $node_index: $err"), 0u64)
+        },
+    }
+
+    let cfg = world_raft_config(node_index, context)
+    let rand_seed = xorshift64_next(mut rng)
+    let raft_res: Result<sanguine.raft.Node, sanguine.raft.RecoveryError> = try {
+        .Ok(sanguine.raft.Node.recover_with_config(
+            cfg,
+            initial_config,
+            sanguine.raft.RecoveryInput {
+                hard_state: rec.hard_state,
+                snapshot: move rec.snapshot,
+                log: move rec.log,
+                rand_seed,
+            },
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+
+    let recovered_raft = match move raft_res {
+        .Ok(rn) => move rn,
+        .Err(err) => {
+            pwriter.close()
+            Shared.release_mutex_with(move pack_index_box, { move i => i.close() })
+            Shared.release_mutex_with(move kv_box, { move ds => ds.close_quiet() })
+            store.close_quiet()
+            return (.Fatal("raft_node_recover", "Node.recover_with_config failed on node $node_index: $err"), 0u64)
+        },
+    }
+
+    let inline_bytes = 0u64
+    for e in recovered_raft.log {
+        if e.payload is .App(data) && !data.is_empty() {
+            if sanguine.codec.is_wal_inline_command_bytes(data.view_of()) {
+                inline_bytes += data.len()
+            }
+        }
+    }
+
+    node.raft = move recovered_raft
+    node.meta_eng = move meta_eng
+    node.lease.invalidate()
+    node.inline_backlog = sanguine.store.recovery.InlineBacklog.from_boot(inline_bytes, recovered_inline_to)
+    node.alive = true
+    node.incarnation += 1u64
+    node.read_pins = Set.new()
+    node.write_pins = Set.new()
+    node.prev_term = node.raft.current_term
+    node.prev_commit_index = node.raft.commit_index
+    node.prev_applied_index = node.raft.applied_index
+    node.prev_meta_applied_index = kv_applied_idx
+    node.last_compacted_index = node.raft.snapshot_index()
+
+    let old_io = std.mem.replace(mut io, WorldNodeIo {
+        store: .Some(move store),
+        meta_kv: .Some(move kv_box),
+        pack_index: .Some(move pack_index_box),
+        pack_writer: .Some(move pwriter),
+    })
+    old_io.close_quiet()
+    (.Ready, recovered_inline_to)
+}
+
+priv fn world_drain_sink(
+    move sink: savescum.EventSink,
+    mut all_events: Vec<savescum.AssertEvent>,
+) -> Option<(str, str)> {
+    let first_fail: Option<(str, str)> = .None
+    for ev in sink.events {
+        if ev.is_failing() && first_fail is .None {
+            first_fail = .Some((ev.id.clone(), ev.message.clone()))
+        }
+        all_events.push(ev.clone())
+    }
+    first_fail
+}
+
+priv fn world_observe_node_invariants(
+    mut node: WorldNode,
+    io: WorldNodeIo,
+    mut all_events: Vec<savescum.AssertEvent>,
+) -> Option<(str, str)> {
+    let .Some(meta_applied_now) = node.meta_eng.applied_index() else {
+        return .Some(("meta_engine_poisoned", "Engine entered poisoned state on node ${node.id}"))
+    }
+    let sink = savescum.EventSink.full()
+    node.raft.check_invariants_into(
+        mut sink,
+        sanguine.raft.NodeInvariantBaseline {
+            prev_term: node.prev_term,
+            prev_commit_index: node.prev_commit_index,
+            prev_applied_index: node.prev_applied_index,
+        },
+    )
+    sanguine.s3.check_meta_invariants_into(
+        mut sink,
+        sanguine.s3.MetaInvariantIndices {
+            meta_applied_index: meta_applied_now,
+            prev_meta_applied_index: node.prev_meta_applied_index,
+            raft_snapshot_index: node.raft.snapshot_index(),
+            raft_applied_index: node.raft.applied_index,
+            raft_commit_index: node.raft.commit_index,
+            raft_last_log_index: node.raft.last_log_index(),
+        },
+    )
+    if node.meta_eng.cache_usage_and_limits() is .Some(usage) {
+        sanguine.s3.check_meta_cache_invariants_into(mut sink, usage)
+    }
+    if io.meta_kv is .Some(kv_box) {
+        Shared.with_mutex(kv_box, { mut ds =>
+            ds.check_invariants_into(mut sink)
+        })
+    }
+    if io.pack_index is .Some(pidx) {
+        Shared.with_mutex(pidx, { mut idx =>
+            idx.check_invariants_into(mut sink)
+        })
+    }
+    if world_drain_sink(move sink, mut all_events) is .Some(fail) {
+        return .Some(fail)
+    }
+    node.prev_term = node.raft.current_term
+    node.prev_commit_index = node.raft.commit_index
+    node.prev_applied_index = node.raft.applied_index
+    node.prev_meta_applied_index = meta_applied_now
+    .None
+}
+
+priv struct WorldPersistOutcome {
+    invariant_fail: Option<(str, str)>,
+    disk_faulted: bool,
+    committed: Vec<sanguine.raft.LogEntry>,
+    ready_reads: Vec<sanguine.raft.ReadPermit>,
+    aborted_reads: Vec<u64>,
+}
+
+priv fn world_persist_and_dispatch(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    context: WorldStepContext,
+    now_ns: u64,
+    mut node: WorldNode,
+    mut io: WorldNodeIo,
+    mut net: ChaosNet,
+    move step: sanguine.raft.PendingStep,
+    mut tracker: WorldClientTracker,
+) -> WorldPersistOutcome needs { std.sys.Fs } {
+    set_active_chaos_disk(disks, node.id)
+    let cur = move step
+    let persisted_ok = true
+    let durable_opt: Option<sanguine.raft.DurableStep> = .None
+
+    loop {
+        let pre_sink = savescum.EventSink.full()
+        node.raft.check_invariants_into(
+            mut pre_sink,
+            sanguine.raft.NodeInvariantBaseline {
+                prev_term: node.prev_term,
+                prev_commit_index: node.prev_commit_index,
+                prev_applied_index: node.prev_applied_index,
+            },
+        )
+        if world_drain_sink(move pre_sink, mut tracker.all_events) is .Some(fail) {
+            cur.abandon()
+            if move durable_opt is .Some(old_d) { old_d.abandon() }
+            return WorldPersistOutcome {
+                invariant_fail: .Some(fail),
+                disk_faulted: false,
+                committed: [],
+                ready_reads: [],
+                aborted_reads: [],
+            }
+        }
+
+        let early = cur.early_appends(mut node.lease, node.raft, now_ns)
+        let sent_early = !early.is_empty()
+        if sent_early {
+            tracker.telemetry.append_pipelined_count += 1u64
+            net.send_envelopes(node.id, early)
+        }
+
+        let store_opt = std.mem.replace(mut io.store, .None)
+        let proof_opt: Option<sanguine.raft.DurableWalProof> = match move store_opt {
+            .Some(store) => {
+                if cur.persist_hard_state is .Some(hs) {
+                    let hs_ok = try { store.save_hard_state(hs)?; true } catch { err => { let _ = err; false } }
+                    if !hs_ok { persisted_ok = false }
+                }
+                if persisted_ok && cur.install_snapshot is .Some(snap) {
+                    let snap_valid = sanguine.meta.is_kv_snapshot(snap.data.view_of())
+                        && sanguine.meta.validate_kv_snapshot(snap.data.view_of())
+                    if !snap_valid {
+                        persisted_ok = false
+                    } else {
+                        let ss_ok = try { store.save_snapshot_and_compact(snap, node.raft.log)?; true }
+                            catch { err => { let _ = err; false } }
+                        if !ss_ok {
+                            persisted_ok = false
+                        } else if io.meta_kv is .Some(kv_box) {
+                            let rid = node.incarnation * 10000u64 + snap.last_included_index + 1u64
+                            if world_install_snapshot_into_node_meta(
+                                kv_box,
+                                snap.data.view_of(),
+                                snap.last_included_index,
+                                rid,
+                                context,
+                            ) is .Some(next_eng) {
+                                node.meta_eng = move next_eng
+                                node.prev_meta_applied_index = snap.last_included_index
+                                node.last_compacted_index = snap.last_included_index
+                                tracker.telemetry.snapshots_installed_count += 1u64
+                            } else {
+                                persisted_ok = false
+                            }
+                        } else {
+                            persisted_ok = false
+                        }
+                    }
+                } else if persisted_ok && cur.persist_log_from is .Some(from_idx) {
+                    let pl_ok = try { store.persist_log(node.raft.log, from_idx)?; true }
+                        catch { err => { let _ = err; false } }
+                    if !pl_ok {
+                        persisted_ok = false
+                        if sent_early {
+                            tracker.telemetry.wal_failed_after_append_count += 1u64
+                        }
+                    }
+                }
+                let p: Option<sanguine.raft.DurableWalProof> = if persisted_ok {
+                    .Some(store.durable_wal_proof(0u64))
+                } else {
+                    .None
+                }
+                let prev_st = std.mem.replace(mut io.store, .Some(move store))
+                if move prev_st is .Some(old_st) { old_st.close_quiet() }
+                move p
+            },
+            .None => {
+                persisted_ok = false
+                .None
+            },
+        }
+
+        if !persisted_ok {
+            cur.abandon()
+            break
+        }
+        let .Some(proof) = move proof_opt else {
+            cur.abandon()
+            persisted_ok = false
+            break
+        }
+        let (again_opt, ready_opt, err_opt) = cur.confirm(mut node.raft, proof).into_parts()
+        if move again_opt is .Some(next) {
+            if move ready_opt is .Some(d) { d.abandon() }
+            cur = move next
+        } else if move ready_opt is .Some(ds) {
+            let prev_d = std.mem.replace(mut durable_opt, .Some(move ds))
+            if move prev_d is .Some(old_d) { old_d.abandon() }
+            break
+        } else {
+            // Surface `DurableWalProof` mismatch explicitly as a simulation failure rather
+            // than silently treating it as an empty successful step.
+            let msg = match err_opt {
+                .Some(e) => "DurableWalProof mismatch on node ${node.id}: $e",
+                .None => "PendingStep.confirm returned empty outcome on node ${node.id}",
+            }
+            if move durable_opt is .Some(old_d) { old_d.abandon() }
+            return WorldPersistOutcome {
+                invariant_fail: .Some(("wal_proof_mismatch", msg)),
+                disk_faulted: false,
+                committed: [],
+                ready_reads: [],
+                aborted_reads: [],
+            }
+        }
+    }
+
+    if !persisted_ok {
+        if move durable_opt is .Some(old_d) { old_d.abandon() }
+        tracker.telemetry.disk_fault_handled_count += 1u64
+        node.lease.invalidate()
+        node.alive = false
+        io.release_handles()
+        net.drop_queued_for(node.id)
+        return WorldPersistOutcome {
+            invariant_fail: .None,
+            disk_faulted: true,
+            committed: [],
+            ready_reads: [],
+            aborted_reads: [],
+        }
+    }
+
+    let .Some(ds) = move durable_opt else {
+        return WorldPersistOutcome {
+            invariant_fail: .None,
+            disk_faulted: false,
+            committed: [],
+            ready_reads: [],
+            aborted_reads: [],
+        }
+    }
+    let work = ds.dispatch(mut node.lease, node.raft, now_ns)
+    net.send_envelopes(node.id, work.messages)
+
+    WorldPersistOutcome {
+        invariant_fail: .None,
+        disk_faulted: false,
+        committed: move work.committed_entries,
+        ready_reads: move work.ready_reads,
+        aborted_reads: move work.aborted_reads,
+    }
+}
+
+pub fn world_pack_put_blob(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    node_index: u64,
+    mut io: WorldNodeIo,
+    digest: str,
+    body: [u8],
+    sync_mode: std.os.SyncMode,
+    put_mode: sanguine.store.blob.PutMode = .Deduplicate,
+) -> bool needs { std.sys.Fs } {
+    set_active_chaos_disk(disks, node_index)
+    let .Some(pidx) = io.pack_index else { return false }
+    let pw_opt = std.mem.replace(mut io.pack_writer, .None)
+    match move pw_opt {
+        .Some(pw) => {
+            let ok = try {
+                let _ = pw.commit_batch_with_sync(
+                    pidx,
+                    [.PutRaw { digest: digest.clone(), data: body.to_vec(), mode: put_mode }],
+                    sync_mode,
+                )?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+            let prev_pw = std.mem.replace(mut io.pack_writer, .Some(move pw))
+            if move prev_pw is .Some(old_pw) { old_pw.close() }
+            ok
+        },
+        .None => false,
+    }
+}
+
+priv enum WorldBlobReadResult {
+    Ok(Vec<u8>),
+    RepairIoFault,
+    TemporarilyUnavailable,
+    MissingOrCorrupt(str),
+}
+
+priv fn world_read_blob_with_repair(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    node_index: u64,
+    nodes: Vec<WorldNode>,
+    mut ios: Vec<WorldNodeIo>,
+    net: ChaosNet,
+    enforce_net: bool,
+    digest: str,
+    mut telemetry: WorldTelemetry,
+) -> WorldBlobReadResult needs { std.sys.Fs } {
+    set_active_chaos_disk(disks, node_index)
+    let local_err_corrupt = false
+    let saw_io_err = false
+    if ios[node_index].pack_index is .Some(pidx) {
+        let h_opt = Shared.with_mutex(pidx, { mut idx => idx.lookup_read_handle(digest) })
+        if move h_opt is .Some(handle) {
+            let read_res: Result<Vec<u8>, sanguine.store.Error> = try {
+                let vr = sanguine.store.blob.read_packed_blob_verified_with_handle(move handle)?
+                .Ok(vr.into_vec())
+            } catch {
+                err => .Err(err),
+            }
+            match move read_res {
+                .Ok(bytes) => {
+                    if sanguine.checksum.sha256_hex(bytes.view_of()) == digest {
+                        return .Ok(bytes.clone())
+                    }
+                    local_err_corrupt = true
+                },
+                .Err(.CorruptBlob) | .Err(.DigestMismatch) => {
+                    local_err_corrupt = true
+                },
+                .Err(.Io(_)) => {
+                    saw_io_err = true
+                },
+                .Err(_) => (),
+            }
+        }
+    }
+
+    for peer in 0u64..nodes.len() {
+        if peer == node_index || !nodes[peer].alive {
+            continue
+        }
+        if enforce_net && !net.can_communicate(node_index, peer) {
+            continue
+        }
+        set_active_chaos_disk(disks, peer)
+        if ios[peer].pack_index is .Some(peer_idx) {
+            let ph_opt = Shared.with_mutex(peer_idx, { mut idx => idx.lookup_read_handle(digest) })
+            if move ph_opt is .Some(phandle) {
+                let pr: Result<Vec<u8>, sanguine.store.Error> = try {
+                    let vr = sanguine.store.blob.read_packed_blob_verified_with_handle(move phandle)?
+                    .Ok(vr.into_vec())
+                } catch {
+                    err => .Err(err),
+                }
+                match move pr {
+                    .Ok(repaired) => {
+                        if sanguine.checksum.sha256_hex(repaired.view_of()) == digest {
+                            let pmode: sanguine.store.blob.PutMode = if local_err_corrupt {
+                                .ReplaceCorrupt
+                            } else {
+                                .Deduplicate
+                            }
+                            let wrote_ok = world_pack_put_blob(
+                                disks,
+                                node_index,
+                                mut ios[node_index],
+                                digest,
+                                repaired.view_of(),
+                                .Stable,
+                                pmode,
+                            )
+                            if !wrote_ok {
+                                if enforce_net {
+                                    return .RepairIoFault
+                                }
+                                return .MissingOrCorrupt("repair write failed for $digest on node $node_index")
+                            }
+                            // Verify repaired bytes are genuinely readable & SHA-256 valid from local PackStore!
+                            set_active_chaos_disk(disks, node_index)
+                            let local_verify_ok = if ios[node_index].pack_index is .Some(lidx) {
+                                let lh_opt = Shared.with_mutex(lidx, { mut idx => idx.lookup_read_handle(digest) })
+                                match move lh_opt {
+                                    .Some(lh) => try {
+                                        let vr = sanguine.store.blob.read_packed_blob_verified_with_handle(move lh)?
+                                        vr.into_vec() == repaired
+                                    } catch {
+                                        err => { let _ = err; false }
+                                    },
+                                    .None => false,
+                                }
+                            } else {
+                                false
+                            }
+                            if !local_verify_ok {
+                                return .MissingOrCorrupt("local reread verification failed after repair for $digest on node $node_index")
+                            }
+                            if local_err_corrupt {
+                                telemetry.bitrot_repaired_count += 1u64
+                            }
+                            return .Ok(repaired.clone())
+                        }
+                    },
+                    .Err(.Io(_)) => {
+                        saw_io_err = true
+                    },
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    if enforce_net && saw_io_err {
+        return .RepairIoFault
+    }
+    let some_peer_unavailable = for di in 0u64..nodes.len() {
+        if di != node_index && (!nodes[di].alive || (enforce_net && !net.can_communicate(node_index, di))) {
+            break true
+        }
+    } else {
+        false
+    }
+    if enforce_net && some_peer_unavailable {
+        // Under active partition/crash during chaos, if this replica's copy is bit-rotted or
+        // missing and healthy peers are temporarily unreachable, fail closed with 503 instead
+        // of serving corrupt bytes; final convergence verifies 100% durability across all nodes.
+        return .TemporarilyUnavailable
+    }
+    let diag = ""
+    for di in 0u64..nodes.len() {
+        let can_c = di == node_index || !enforce_net || net.can_communicate(node_index, di)
+        let has_h = if ios[di].pack_index is .Some(pidx_d) {
+            Shared.with_mutex(pidx_d, { i => i.contains(digest) })
+        } else {
+            false
+        }
+        let rot = nodes[di].bitrot_injected
+        let al = nodes[di].alive
+        diag.push("n$di(alive=$al,comm=$can_c,has=$has_h,rot=$rot) ")
+    }
+    .MissingOrCorrupt("blob $digest missing or corrupt on all reachable alive nodes (req=n$node_index): $diag")
+}
+
+priv fn has_pending_put_ref_digest(pending: Vec<WorldPendingWrite>, digest: str) -> bool {
+    for pw in pending {
+        if pw.kind == .PutObject && !pw.wal_inline {
+            if sanguine.checksum.sha256_hex(world_value_payload(pw.value_id).view_of()) == digest {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn world_apply_committed(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    mut node: WorldNode,
+    mut io: WorldNodeIo,
+    committed: Vec<sanguine.raft.LogEntry>,
+    now_t: u64,
+    mut tracker: WorldClientTracker,
+) -> Result<(Vec<sanguine.raft.ReadPermit>, bool), str> needs { std.sys.Fs } {
+    set_active_chaos_disk(disks, node.id)
+    let .Some(kv_box) = io.meta_kv else {
+        return .Ok(([], true))
+    }
+    let meta_applied = node.meta_eng.applied_index() ?? 0u64
+    let max_idx = node.raft.applied_index
+
+    for entry in committed {
+        if entry.index > max_idx {
+            max_idx = entry.index
+        }
+        if entry.index <= meta_applied {
+            continue
+        }
+        tracker.telemetry.commits_applied_count += 1u64
+        match entry.payload {
+            .App(data) if !data.is_empty() => {
+                let .Some(cmd) = decode_s3_command_opt(data.view_of()) else {
+                    return .Err("decode_s3_command failed at committed raft index ${entry.index}")
+                }
+                let inline_blob: Option<(str, Vec<u8>)> = match cmd {
+                    .PutObjectWalInline { digest, body, .. } => .Some((digest.clone(), body.clone())),
+                    _ => .None,
+                }
+                let put_ref_digest: Option<str> = match cmd {
+                    .PutObjectRef { digest, .. } => .Some(digest.clone()),
+                    _ => .None,
+                }
+                // Match production `raft_engine.blood`: materialize `PutObjectWalInline` to
+                // `PackStore` BEFORE mutating `DiskMetaStore`, failing closed on I/O error so
+                // metadata can never reference a blob that failed to materialize.
+                if move inline_blob is .Some((dig, body)) {
+                    if !world_pack_put_blob(disks, node.id, mut io, dig, body.view_of(), .Ordered) {
+                        return .Ok(([], true))
+                    }
+                    let next_bytes = node.inline_backlog.log_bytes() + data.len()
+                    node.inline_backlog = node.inline_backlog.with_log_bytes(next_bytes).mark_ordered_pending()
+                }
+                let existed_before = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+                    match cmd {
+                        .PutObjectRef { bucket, key, .. } | .PutObjectWalInline { bucket, key, .. } => {
+                            let hres: Result<Result<sanguine.protocol.ObjectHead, sanguine.protocol.Error>, sanguine.meta.Error> = try {
+                                .Ok(node.meta_eng.head_object(bucket, key)?)
+                            } catch {
+                                err => .Err(err),
+                            }
+                            hres is .Ok(.Ok(_))
+                        },
+                        _ => false,
+                    }
+                }
+                let apply_res_outer: Result<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>, sanguine.meta.Error> =
+                    provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+                        try {
+                            .Ok(node.meta_eng.apply(move cmd, entry.index)?)
+                        } catch {
+                            err => .Err(err),
+                        }
+                    }
+                let apply_res = match move apply_res_outer {
+                    .Ok(r) => move r,
+                    .Err(_) => return .Ok(([], true)),
+                }
+
+                if existed_before && apply_res.is_ok() {
+                    tracker.telemetry.s3_overwrite_count += 1u64
+                }
+                if apply_res is .Err(.BucketNotEmpty) {
+                    tracker.telemetry.s3_bucket_not_empty_count += 1u64
+                }
+
+                let next_pw: Vec<WorldPendingWrite> = []
+                let old_pw = std.mem.replace(mut tracker.pending_writes, [])
+                for pw in old_pw {
+                    let is_match = pw.leader_id == node.id
+                        && pw.log_index == entry.index
+                        && pw.term == entry.term
+                    if is_match {
+                        let op: WorldCallOp = match pw.kind {
+                            .CreateBucket => .CreateBucket { ok: apply_res.is_ok() },
+                            .DeleteBucket => {
+                                let status = match apply_res {
+                                    .Ok(_) => 0u8,
+                                    .Err(.BucketNotEmpty) => 1u8,
+                                    .Err(_) => 2u8,
+                                }
+                                .DeleteBucket { status }
+                            },
+                            .PutObject => .PutObject { key: pw.key_id, value: pw.value_id, ok: apply_res.is_ok() },
+                            .DeleteObject => {
+                                if apply_res.is_ok() {
+                                    tracker.telemetry.s3_delete_object_count += 1u64
+                                }
+                                .DeleteObject { key: pw.key_id, ok: apply_res.is_ok() }
+                            },
+                        }
+                        tracker.calls.push(WorldCallRecord {
+                            client_id: pw.client_id,
+                            outcome: .Completed { invoke_t: pw.invoke_t, return_t: now_t },
+                            op,
+                        })
+                    } else {
+                        next_pw.push(pw)
+                    }
+                }
+                tracker.pending_writes = move next_pw
+                if put_ref_digest is .Some(d) {
+                    if !has_pending_put_ref_digest(tracker.pending_writes, d) {
+                        let _ = node.write_pins.remove(d)
+                    }
+                }
+            },
+            .NoOp | .App(_) | .Config(_) => {
+                let adv_ok = provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+                    try {
+                        sanguine.meta.set_applied_index(entry.index)?
+                        let _ = node.meta_eng.set_applied_index(entry.index)
+                        true
+                    } catch {
+                        err => {
+                            let _ = err
+                            false
+                        },
+                    }
+                }
+                if !adv_ok {
+                    return .Ok(([], true))
+                }
+            },
+        }
+    }
+
+    let flushed = Shared.with_mutex(kv_box, { mut ds =>
+        try { ds.flush()?; true } catch { err => { let _ = err; false } }
+    })
+    if !flushed {
+        return .Ok(([], true))
+    }
+    let ready_reads = node.raft.mark_applied(max_idx)
+    .Ok((move ready_reads, false))
+}
+
+// Mirrors production `raft_engine.blood:1779,1849`:
+//   1. Never falls through from a failed pack sync / watermark / WAL rewrite into compaction.
+//   2. Persists the candidate snapshot & compacted WAL BEFORE mutating `node.raft.compact_to`.
+//   3. Returns `true` (fail-closed disk fault -> node enters recovery) on any persistence error.
+priv fn world_maybe_strip_and_compact(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    mut node: WorldNode,
+    mut io: WorldNodeIo,
+    profile: SwarmProfile,
+    mut telemetry: WorldTelemetry,
+) -> bool needs { std.sys.Fs, savescum.Wire } {
+    set_active_chaos_disk(disks, node.id)
+    let applied = node.raft.applied_index
+    let snap_idx = node.raft.snapshot_index()
+
+    // Legal-path production `savescum.buggify` sites exercised under two-stage `BuggifyWire`:
+    //   1. `sanguine_pack_rotate_early`: forces early pack segment rotation/sealing.
+    //   2. `sanguine_meta_cache_evict_early`: evicts one cached DiskMetaStore entry from RAM.
+    if savescum.buggify("sanguine_pack_rotate_early", 60u32) {
+        telemetry.buggify_fired_count += 1u64
+        if io.pack_index is .Some(pidx_rot) {
+            let pw_rot_opt = std.mem.replace(mut io.pack_writer, .None)
+            if move pw_rot_opt is .Some(pw_rot) {
+                let rot_ok = try {
+                    let _ = pw_rot.rotate_segment_if_nonempty(pidx_rot)?
+                    true
+                } catch {
+                    err => { let _ = err; false }
+                }
+                let prev_rot = std.mem.replace(mut io.pack_writer, .Some(move pw_rot))
+                if move prev_rot is .Some(old_rot) { old_rot.close() }
+                if !rot_ok {
+                    return true
+                }
+            }
+        }
+    }
+    if savescum.buggify("sanguine_meta_cache_evict_early", 80u32) {
+        telemetry.buggify_fired_count += 1u64
+        let _ = node.meta_eng.evict_one_cached_entry()
+    }
+
+    if node.inline_backlog.has_unsynced() && applied > node.inline_backlog.durable_through() {
+        let pw_opt = std.mem.replace(mut io.pack_writer, .None)
+        let sync_ok = match move pw_opt {
+            .Some(pw) => {
+                let ok = try { pw.sync_all_ordered_segments()?; true } catch { err => { let _ = err; false } }
+                let prev_pw = std.mem.replace(mut io.pack_writer, .Some(move pw))
+                if move prev_pw is .Some(old_pw) { old_pw.close() }
+                ok
+            },
+            .None => false,
+        }
+        if !sync_ok {
+            return true
+        }
+        let .Some(store) = io.store else {
+            return true
+        }
+        let id = sanguine.store.recovery.InlineGroupId {
+            group_id: 0u64,
+            incarnation: node.incarnation,
+        }
+        let barrier_res: Result<(sanguine.store.recovery.InlineBarrierResult, sanguine.store.recovery.InlineBacklog), sanguine.store.recovery.InlineBarrierError> =
+            try {
+                .Ok(sanguine.store.recovery.establish_durable_inline_prefix(
+                    id,
+                    store,
+                    node.inline_backlog,
+                    applied,
+                    { => .Ok(()) },
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+        let (bres, next_backlog) = match move barrier_res {
+            .Ok((b, nb)) => (move b, nb),
+            .Err(_) => return true,
+        }
+        node.inline_backlog = next_backlog
+        if move bres.into_proof() is .Some(proof) {
+            let outcome = sanguine.store.recovery.strip_applied_wal_inline_entries(
+                mut node.raft.log,
+                proof,
+                id,
+            )
+            proof.release()
+            match outcome {
+                .Stripped(n) if n > 0u64 => {
+                    telemetry.wal_inline_stripped_count += n
+                    let st_rw_opt = std.mem.replace(mut io.store, .None)
+                    let rw_ok = match move st_rw_opt {
+                        .Some(st_rw) => {
+                            let ok = try { st_rw.rewrite_wal_only(node.raft.log)?; true } catch { err => { let _ = err; false } }
+                            let prev_rw = std.mem.replace(mut io.store, .Some(move st_rw))
+                            if move prev_rw is .Some(old_rw) { old_rw.close_quiet() }
+                            ok
+                        },
+                        .None => false,
+                    }
+                    if !rw_ok {
+                        return true
+                    }
+                    let rem_inline = 0u64
+                    for e in node.raft.log {
+                        if e.payload is .App(d) && sanguine.codec.is_wal_inline_command_bytes(d.view_of()) {
+                            rem_inline += d.len()
+                        }
+                    }
+                    node.inline_backlog = node.inline_backlog.with_log_bytes(rem_inline)
+                },
+                _ => (),
+            }
+        }
+    }
+
+    let early_compact = applied > snap_idx && savescum.buggify("sanguine_raft_compact_early", 80u32)
+    if early_compact {
+        telemetry.buggify_fired_count += 1u64
+    }
+    if applied <= snap_idx || (!early_compact && (applied - snap_idx) < profile.compact_every_entries) {
+        return false
+    }
+    if applied <= node.last_compacted_index {
+        return false
+    }
+    let .Some(kv_box) = io.meta_kv else { return false }
+    let snap_bytes_opt: Option<Vec<u8>> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+        try {
+            match sanguine.meta.export_full_snapshot_bounded(std.u64.MAX)? {
+                .Exported(raw) => .Some(move raw),
+                .TooLarge { .. } => .None,
+            }
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+    }
+    let .Some(snap_bytes) = move snap_bytes_opt else { return true }
+    if !sanguine.meta.validate_kv_snapshot(snap_bytes.view_of()) {
+        return true
+    }
+    let .At(snap_term) = node.raft.term_at(applied) else {
+        return false
+    }
+    let snap_cfg = node.raft.config_at(applied)
+    let drop_count = applied - snap_idx
+    let suffix = if drop_count < node.raft.log.len() {
+        node.raft.log.slice(drop_count, node.raft.log.len())
+    } else {
+        []
+    }
+    let cand_snap = sanguine.raft.Snapshot {
+        last_included_index: applied,
+        last_included_term: snap_term,
+        data: snap_bytes.clone(),
+        config: move snap_cfg,
+    }
+    let st_opt = std.mem.replace(mut io.store, .None)
+    let saved_ok = match move st_opt {
+        .Some(store) => {
+            let ok = try {
+                store.save_snapshot_and_compact(cand_snap, suffix)?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+            let prev_st = std.mem.replace(mut io.store, .Some(move store))
+            if move prev_st is .Some(old_st) { old_st.close_quiet() }
+            ok
+        },
+        .None => false,
+    }
+    if !saved_ok {
+        return true
+    }
+    if node.raft.compact_to(applied, move snap_bytes) is .None {
+        return true
+    }
+    let rem_inline = 0u64
+    for e in node.raft.log {
+        if e.payload is .App(d) && sanguine.codec.is_wal_inline_command_bytes(d.view_of()) {
+            rem_inline += d.len()
+        }
+    }
+    node.inline_backlog = node.inline_backlog.with_log_bytes(rem_inline)
+    node.last_compacted_index = applied
+    telemetry.snapshots_compacted_count += 1u64
+    false
+}
+
+priv fn world_run_gc_on_node(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    mut node: WorldNode,
+    mut io: WorldNodeIo,
+    now_ns: u64,
+    mut telemetry: WorldTelemetry,
+) needs { std.sys.Fs, savescum.Wire } {
+    if savescum.buggify("sanguine_gc_pause_before_sweep", 100u32) {
+        telemetry.buggify_fired_count += 1u64
+        return
+    }
+    // Match production `gc_guard.blood` authority rule: only sweep when the replica observes an
+    // active leader and has applied through its committed index.
+    let has_leader = node.raft.leader_id() is .Some(_)
+    if !has_leader || node.raft.applied_index < node.raft.commit_index {
+        return
+    }
+    set_active_chaos_disk(disks, node.id)
+    let .Some(kv_box) = io.meta_kv else { return }
+    let .Some(pidx) = io.pack_index else { return }
+    let disk_digests = Shared.with_mutex(pidx, { mut idx => idx.list_digests() })
+    if disk_digests.is_empty() {
+        return
+    }
+    let live_res: Option<Vec<str>> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+        try {
+            let chk = node.meta_eng.check_live_digests(disk_digests.clone())?
+            .Some(move chk.live_digests)
+        } catch {
+            err => {
+                let _ = err
+                .None
+            },
+        }
+    }
+    let .Some(live_vec) = move live_res else { return }
+    let live_set: Set<str> = Set.new()
+    for d in live_vec {
+        let _ = live_set.insert(d.clone())
+    }
+    let pins = sanguine.s3.ActivePinSets {
+        read_pinned: node.read_pins.clone(),
+        write_or_recent_pinned: node.write_pins.clone(),
+    }
+    let applied = node.meta_eng.applied_index() ?? 0u64
+    let to_sweep = node.gc.plan_sweep(sanguine.s3.GcSweepInputs {
+        applied_index: applied,
+        now_ns,
+        disk_digests,
+        live_digests: live_set,
+        pins,
+    })
+    if to_sweep.is_empty() {
+        return
+    }
+    let ops: Vec<sanguine.store.blob.PackBatchOp> = []
+    for d in to_sweep {
+        ops.push(.Delete { digest: d.clone() })
+    }
+    let pw_opt = std.mem.replace(mut io.pack_writer, .None)
+    let swept_ok = match move pw_opt {
+        .Some(pw) => {
+            let ok = try {
+                let results = pw.commit_batch(pidx, move ops)?
+                for i in 0u64..results.len() {
+                    if results[i] && i < to_sweep.len() {
+                        node.gc.record_swept(to_sweep[i])
+                        let _ = node.acked_blobs.remove(to_sweep[i])
+                        telemetry.gc_swept_blobs_count += 1u64
+                    }
+                }
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+            let prev_pw = std.mem.replace(mut io.pack_writer, .Some(move pw))
+            if move prev_pw is .Some(old_pw) { old_pw.close() }
+            ok
+        },
+        .None => false,
+    }
+    let _ = swept_ok
+}
+
+priv fn world_record_lease_ack(mut node: WorldNode, ack_from: u64, aterm: Option<u64>, aseq: u64, lease_ns: u64) {
+    node.lease.record_ack(node.raft, ack_from, aterm, aseq, lease_ns)
+}
+
+priv fn world_pin_write_digest(mut node: WorldNode, digest: str) {
+    let _ = node.write_pins.insert(digest.clone())
+}
+
+priv fn world_record_acked_blob(mut node: WorldNode, digest: str) {
+    let _ = node.acked_blobs.insert(digest.clone())
+}
+
+// Reaps pending writes whose `(log_index, term)` was superseded/overwritten by a higher term so
+// neither the originating client slot nor GC `write_pins` leak indefinitely.
+priv fn world_reap_overwritten_pending_writes(
+    mut nodes: Vec<WorldNode>,
+    mut tracker: WorldClientTracker,
+) {
+    let old_pw = std.mem.replace(mut tracker.pending_writes, [])
+    let next_pw: Vec<WorldPendingWrite> = []
+    let freed_digests: Vec<str> = []
+    for pw in old_pw {
+        let superseded = for ni in 0u64..nodes.len() {
+            if !nodes[ni].alive || nodes[ni].raft.commit_index < pw.log_index {
+                continue
+            }
+            let mismatch = match nodes[ni].raft.entry_at(pw.log_index) {
+                .Some(e) => e.term != pw.term,
+                .None => nodes[ni].raft.snapshot_index() >= pw.log_index && nodes[ni].raft.current_term > pw.term,
+            }
+            if mismatch {
+                break true
+            }
+        } else {
+            false
+        }
+        if superseded {
+            let op: WorldCallOp = match pw.kind {
+                .CreateBucket => .CreateBucket { ok: true },
+                .DeleteBucket => .DeleteBucket { status: 0u8 },
+                .PutObject => .PutObject { key: pw.key_id, value: pw.value_id, ok: true },
+                .DeleteObject => .DeleteObject { key: pw.key_id, ok: true },
+            }
+            tracker.calls.push(WorldCallRecord {
+                client_id: pw.client_id,
+                outcome: .Indeterminate { invoke_t: pw.invoke_t },
+                op,
+            })
+            if pw.kind == .PutObject && !pw.wal_inline {
+                freed_digests.push(sanguine.checksum.sha256_hex(world_value_payload(pw.value_id).view_of()))
+            }
+        } else {
+            next_pw.push(pw)
+        }
+    }
+    tracker.pending_writes = move next_pw
+    for d in freed_digests {
+        if !has_pending_put_ref_digest(tracker.pending_writes, d) {
+            for ni in 0u64..nodes.len() {
+                let _ = nodes[ni].write_pins.remove(d)
+            }
+        }
+    }
+}
+
+priv fn world_meta_get_object(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    node_index: u64,
+    mut node: WorldNode,
+    io: WorldNodeIo,
+    key: str,
+) -> Option<Result<sanguine.s3.ObjectEntry, sanguine.protocol.Error>> needs { std.sys.Fs } {
+    set_active_chaos_disk(disks, node_index)
+    let .Some(kv_box) = io.meta_kv else { return .None }
+    provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+        try { .Some(node.meta_eng.get_object(WORLD_SIM_BUCKET, key)?) }
+        catch { err => { let _ = err; .None } }
+    }
+}
+
+priv fn world_serve_reads_on_node(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    net: ChaosNet,
+    node_index: u64,
+    mut nodes: Vec<WorldNode>,
+    mut ios: Vec<WorldNodeIo>,
+    permits: (Vec<sanguine.raft.ReadPermit>, Vec<u64>),
+    now_t: u64,
+    mut tracker: WorldClientTracker,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let (ready, aborted) = permits
+    for r in ready {
+        let .Some(r_read_id) = r.read_id() else { continue }
+        let next_pr: Vec<WorldPendingRead> = []
+        let old_pr = std.mem.replace(mut tracker.pending_reads, [])
+        for pr in old_pr {
+            if pr.read_id == r_read_id && pr.leader_id == node_index {
+                tracker.telemetry.read_index_served_count += 1u64
+                set_active_chaos_disk(disks, node_index)
+                let .Some(kv_box) = ios[node_index].meta_kv else { continue }
+                if pr.is_list {
+                    let list_res: Result<Result<sanguine.protocol.ListObjectsV2Result, sanguine.protocol.Error>, sanguine.meta.Error> =
+                        provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+                            try {
+                                .Ok(nodes[node_index].meta_eng.list_objects(
+                                    WORLD_SIM_BUCKET,
+                                    sanguine.protocol.ListObjectsV2Options { max_keys: 10u64 },
+                                )?)
+                            } catch {
+                                err => .Err(err),
+                            }
+                        }
+                    let op: WorldCallOp = match list_res {
+                        .Ok(.Ok(lr)) => {
+                            tracker.telemetry.s3_list_v2_ok_count += 1u64
+                            .ListCount { ok: true, count: lr.key_count.to_u8() }
+                        },
+                        _ => .ListCount { ok: false, count: 0u8 },
+                    }
+                    tracker.calls.push(WorldCallRecord {
+                        client_id: pr.client_id,
+                        outcome: .Completed { invoke_t: pr.invoke_t, return_t: now_t },
+                        op,
+                    })
+                } else {
+                    let get_res: Result<Result<sanguine.s3.ObjectEntry, sanguine.protocol.Error>, sanguine.meta.Error> =
+                        provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+                            try {
+                                .Ok(nodes[node_index].meta_eng.get_object(WORLD_SIM_BUCKET, world_key_name(pr.key_id))?)
+                            } catch {
+                                err => .Err(err),
+                            }
+                        }
+                    match get_res {
+                        .Ok(.Ok(entry)) => {
+                            let digest = match entry.content {
+                                .Live(live) => match live.storage {
+                                    .Blob(d) => d,
+                                    _ => "",
+                                },
+                                .DeleteMarker => "",
+                            }
+                            let _ = nodes[node_index].read_pins.insert(digest.clone())
+                            let val_tag = world_value_tag_from_digest(digest)
+                            let blob_check = world_read_blob_with_repair(
+                                disks,
+                                node_index,
+                                nodes,
+                                mut ios,
+                                net,
+                                true,
+                                digest.clone(),
+                                mut tracker.telemetry,
+                            )
+                            let _ = nodes[node_index].read_pins.remove(digest)
+                            match move blob_check {
+                                .Ok(bytes) => {
+                                    if val_tag > 0u8 && bytes != world_value_payload(val_tag) {
+                                        return .Some(("blob_payload_mismatch", "PackStore returned wrong bytes for $digest"))
+                                    }
+                                    tracker.calls.push(WorldCallRecord {
+                                        client_id: pr.client_id,
+                                        outcome: .Completed { invoke_t: pr.invoke_t, return_t: now_t },
+                                        op: .GetObject { key: pr.key_id, status: 0u8, value: val_tag },
+                                    })
+                                },
+                                .RepairIoFault => {
+                                    tracker.telemetry.disk_fault_handled_count += 1u64
+                                    nodes[node_index].alive = false
+                                    nodes[node_index].lease.invalidate()
+                                    set_active_chaos_disk(disks, node_index)
+                                    ios[node_index].release_handles()
+                                },
+                                .TemporarilyUnavailable => (),
+                                .MissingOrCorrupt(msg) => {
+                                    return .Some(("blob_missing_for_live_object", msg))
+                                },
+                            }
+                        },
+                        .Ok(.Err(.NoSuchKey)) => {
+                            tracker.calls.push(WorldCallRecord {
+                                client_id: pr.client_id,
+                                outcome: .Completed { invoke_t: pr.invoke_t, return_t: now_t },
+                                op: .GetObject { key: pr.key_id, status: 1u8, value: 0u8 },
+                            })
+                        },
+                        .Ok(.Err(_)) => {
+                            tracker.calls.push(WorldCallRecord {
+                                client_id: pr.client_id,
+                                outcome: .Completed { invoke_t: pr.invoke_t, return_t: now_t },
+                                op: .GetObject { key: pr.key_id, status: 2u8, value: 0u8 },
+                            })
+                        },
+                        .Err(_) => (),
+                    }
+                }
+            } else {
+                next_pr.push(pr)
+            }
+        }
+        tracker.pending_reads = move next_pr
+    }
+    if !aborted.is_empty() {
+        let next_pr: Vec<WorldPendingRead> = []
+        let old_pr = std.mem.replace(mut tracker.pending_reads, [])
+        for pr in old_pr {
+            if !aborted.contains(pr.read_id) {
+                next_pr.push(pr)
+            }
+        }
+        tracker.pending_reads = move next_pr
+    }
+    if tracker.pending_reads.is_empty() {
+        nodes[node_index].read_pins.clear()
+    }
+    .None
+}
+
+priv fn canonical_raft_payload(payload: sanguine.raft.EntryPayload) -> sanguine.raft.EntryPayload {
+    match payload {
+        .App(data) if !data.is_empty() => {
+            if sanguine.codec.strip_wal_inline_command_to_ref(data.view_of()) is .Some(ref_bytes) {
+                .App(move ref_bytes)
+            } else {
+                .App(data.clone())
+            }
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn canonical_app_bytes(payload: sanguine.raft.EntryPayload) -> Vec<u8> {
+    match canonical_raft_payload(payload) {
+        .App(d) => move d,
+        .NoOp | .Config(_) => [],
+    }
+}
+priv fn world_check_cluster_safety(
+    mut nodes: Vec<WorldNode>,
+    ios: Vec<WorldNodeIo>,
+    mut oracle: WorldSafetyOracle,
+    mut all_events: Vec<savescum.AssertEvent>,
+) -> Option<(str, str)> {
+    let n = nodes.len()
+    for i in 0u64..n {
+        if nodes[i].alive {
+            if world_observe_node_invariants(mut nodes[i], ios[i], mut all_events) is .Some(fail) {
+                return .Some(fail)
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        if nodes[i].alive && nodes[i].raft.is_leader() {
+            let t = nodes[i].raft.current_term
+            let nid = nodes[i].id + 1u64
+            if oracle.leaders_by_term.lookup(t) is .Some(prev) {
+                if prev != nid {
+                    return .Some(("raft_election_safety", "two leaders ($prev and $nid) in term $t"))
+                }
+            } else {
+                oracle.leaders_by_term.insert(t, nid)
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        if !nodes[i].alive { continue }
+        for j in (i + 1u64)..n {
+            if !nodes[j].alive { continue }
+            let lo = std.num.max(nodes[i].raft.snapshot_index(), nodes[j].raft.snapshot_index()) + 1u64
+            let hi = std.num.min(nodes[i].raft.last_log_index(), nodes[j].raft.last_log_index())
+            if lo <= hi {
+                for idx in lo..=hi {
+                    if nodes[i].raft.entry_at(idx) is .Some(ei) {
+                        if nodes[j].raft.entry_at(idx) is .Some(ej) {
+                            if ei.term == ej.term && canonical_raft_payload(ei.payload) != canonical_raft_payload(ej.payload) {
+                                return .Some(("raft_log_matching", "nodes $i and $j diverged at index $idx term ${ei.term}"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        if !nodes[i].alive { continue }
+        let lo = nodes[i].raft.snapshot_index() + 1u64
+        let hi = std.num.min(nodes[i].raft.commit_index, nodes[i].raft.last_log_index())
+        if lo <= hi {
+            for idx in lo..=hi {
+                let .Some(e) = nodes[i].raft.entry_at(idx) else { continue }
+                let e_data = canonical_app_bytes(e.payload)
+                if oracle.committed_term_by_index.lookup(idx) is .Some(prev_term) {
+                    let prev_data = oracle.committed_data_by_index.lookup(idx) ?? []
+                    if prev_term != e.term || prev_data != e_data {
+                        return .Some(("raft_state_machine_safety", "conflicting committed entries at index $idx"))
+                    }
+                } else {
+                    oracle.committed_term_by_index.insert(idx, e.term)
+                    oracle.committed_data_by_index.insert(idx, move e_data)
+                    oracle.committed_at_term.insert(idx, nodes[i].raft.current_term)
+                }
+            }
+        }
+    }
+
+    for i in 0u64..n {
+        if !nodes[i].alive || !nodes[i].raft.is_leader() { continue }
+        let l_term = nodes[i].raft.current_term
+        let l_snap = nodes[i].raft.snapshot_index()
+        for idx in oracle.committed_term_by_index.keys_view() {
+            if idx <= l_snap {
+                continue
+            }
+            let ct = oracle.committed_at_term.lookup(idx) ?? 0u64
+            if l_term >= ct {
+                let want_term = oracle.committed_term_by_index.lookup(idx) ?? 0u64
+                match nodes[i].raft.entry_at(idx) {
+                    .Some(le) if le.term == want_term => (),
+                    _ => return .Some(("raft_leader_completeness", "leader $i in term $l_term missing committed index $idx")),
+                }
+            }
+        }
+    }
+
+    .None
+}
+
+priv fn world_verify_cross_layer_convergence(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    net: ChaosNet,
+    mut nodes: Vec<WorldNode>,
+    mut ios: Vec<WorldNodeIo>,
+    mut telemetry: WorldTelemetry,
+) -> Option<(str, str)> needs { std.sys.Fs } {
+    let ref_snap: Option<Vec<u8>> = .None
+    let ref_applied: Option<u64> = .None
+
+    for i in 0u64..nodes.len() {
+        if !nodes[i].alive {
+            return .Some(("convergence_node_not_recovered", "node $i is still dead at convergence"))
+        }
+        set_active_chaos_disk(disks, i)
+        let .Some(kv_box) = ios[i].meta_kv else {
+            return .Some(("convergence_missing_kv", "alive node $i missing DiskMetaStore handle"))
+        }
+        let fsck_ok = Shared.with_mutex(kv_box, { mut ds =>
+            try { ds.fsck()?; true } catch { err => { let _ = err; false } }
+        })
+        if !fsck_ok {
+            return .Some(("disk_meta_fsck_failed", "DiskMetaStore.fsck failed on node $i"))
+        }
+
+        let aidx = nodes[i].raft.applied_index
+        if ref_applied is .Some(want_aidx) {
+            if aidx != want_aidx {
+                return .Some(("replica_applied_divergence", "node $i applied=$aidx != ref=$want_aidx"))
+            }
+        } else {
+            ref_applied = .Some(aidx)
+        }
+
+        let snap_opt: Option<Vec<u8>> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+            try {
+                match sanguine.meta.export_full_snapshot_bounded(std.u64.MAX)? {
+                    .Exported(raw) => .Some(move raw),
+                    .TooLarge { .. } => .None,
+                }
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+        }
+        let .Some(cur_snap) = move snap_opt else {
+            return .Some(("convergence_export_failed", "SS3K snapshot export failed on node $i"))
+        }
+        if ref_snap is .Some(want_snap) {
+            if cur_snap != want_snap {
+                return .Some(("replica_snapshot_divergence", "node $i SS3K metadata snapshot differs from replica 0"))
+            }
+        } else {
+            ref_snap = .Some(move cur_snap)
+        }
+
+        let list_opt: Option<Vec<str>> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+            try {
+                match nodes[i].meta_eng.list_objects(WORLD_SIM_BUCKET, sanguine.protocol.ListObjectsV2Options { max_keys: 64u64 })? {
+                    .Ok(lr) => {
+                        let ks: Vec<str> = []
+                        for c in lr.contents { ks.push(c.key.clone()) }
+                        .Some(move ks)
+                    },
+                    .Err(_) => .Some([]),
+                }
+            } catch {
+                err => {
+                    let _ = err
+                    .None
+                },
+            }
+        }
+        let .Some(keys) = move list_opt else {
+            return .Some(("convergence_list_failed", "list_objects failed on node $i"))
+        }
+        for k in keys {
+            let obj_opt: Option<sanguine.s3.ObjectEntry> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+                try {
+                    match nodes[i].meta_eng.get_object(WORLD_SIM_BUCKET, k)? {
+                        .Ok(o) => .Some(move o),
+                        .Err(_) => .None,
+                    }
+                } catch {
+                    err => {
+                        let _ = err
+                        .None
+                    },
+                }
+            }
+            let .Some(entry) = move obj_opt else {
+                return .Some(("convergence_get_failed", "listed key $k disappeared on node $i"))
+            }
+            let digest = match entry.content {
+                .Live(live) => match live.storage {
+                    .Blob(d) => d,
+                    _ => "",
+                },
+                .DeleteMarker => "",
+            }
+            if !digest.is_empty() {
+                // If this replica acknowledged a `.Stable` write for `digest` and was neither
+                // wiped nor injected with bit-rot, it MUST still hold valid local bytes — never
+                // mask a lost acknowledged blob with silent peer repair!
+                if nodes[i].acked_blobs.contains(digest) && !nodes[i].bitrot_injected {
+                    set_active_chaos_disk(disks, i)
+                    let .Some(pidx_ack) = ios[i].pack_index else {
+                        return .Some(("convergence_missing_pack_index", "node $i missing PackIndex handle"))
+                    }
+                    let ah_opt = Shared.with_mutex(pidx_ack, { mut idx => idx.lookup_read_handle(digest) })
+                    let .Some(ah) = move ah_opt else {
+                        return .Some(("acknowledged_blob_lost", "node $i acknowledged Stable blob $digest but lost it without wipe/bitrot"))
+                    }
+                    let loc_info = "${ah.location()}"
+                    let local_ack_err: Option<str> = try {
+                        let vr = sanguine.store.blob.read_packed_blob_verified_with_handle(move ah)?
+                        if sanguine.checksum.sha256_hex(vr.into_vec().view_of()) == digest {
+                            .None
+                        } else {
+                            .Some("sha256_mismatch")
+                        }
+                    } catch {
+                        err => .Some("$err")
+                    }
+                    if local_ack_err is .Some(err_s) {
+                        return .Some(("acknowledged_blob_lost", "node $i acknowledged Stable blob $digest failed local verification without bitrot at $loc_info: $err_s"))
+                    }
+                }
+                match world_read_blob_with_repair(disks, i, nodes, mut ios, net, false, digest.clone(), mut telemetry) {
+                    .Ok(bytes) => {
+                        if bytes.len() > 24u64 {
+                            set_active_chaos_disk(disks, i)
+                            let .Some(pidx) = ios[i].pack_index else {
+                                return .Some(("convergence_missing_pack_index", "node $i missing PackIndex handle"))
+                            }
+                            let h_opt = Shared.with_mutex(pidx, { mut idx => idx.lookup_read_handle(digest) })
+                            let .Some(rh) = move h_opt else {
+                                return .Some(("convergence_missing_local_handle", "local PackIndex missing handle for $digest on node $i after repair"))
+                            }
+                            let range_ok = try {
+                                let vr = sanguine.store.blob.read_packed_blob_range_with_handle(move rh, 7u64, 16u64)?
+                                vr.into_vec() == bytes.slice(7u64, 23u64)
+                            } catch {
+                                err => {
+                                    let _ = err
+                                    false
+                                },
+                            }
+                            if !range_ok {
+                                return .Some(("pack_range_read_mismatch", "partial pread mismatch for $digest on node $i"))
+                            }
+                        }
+                    },
+                    .RepairIoFault => return .Some(("dangling_meta_blob_ref", "node $i key $k: repair I/O fault during clean convergence")),
+                    .TemporarilyUnavailable => return .Some(("dangling_meta_blob_ref", "node $i key $k: replica unavailable during clean convergence")),
+                    .MissingOrCorrupt(msg) => return .Some(("dangling_meta_blob_ref", "node $i key $k: $msg")),
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn world_fail_outcome(
+    op: str,
+    detail: str,
+    tracker: WorldClientTracker,
+    banner: str,
+) -> WorldRunOutcome {
+    WorldRunOutcome {
+        ok: false,
+        fail_op: op.clone(),
+        fail_detail: "$detail ($banner)",
+        telemetry: tracker.telemetry.clone(),
+        calls: tracker.calls.clone(),
+        invariant_events: tracker.all_events.clone(),
+        banner: banner.clone(),
+    }
+}
+
+pub fn run_world_cluster_simulation(
+    profile: SwarmProfile,
+    raft_bugs: sanguine.raft.NodeBugs = sanguine.raft.NodeBugs.none(),
+    s3_bugs: sanguine.s3.StateBugs = sanguine.s3.StateBugs.none(),
+    gc_bugs: sanguine.s3.GcBugs = sanguine.s3.GcBugs.none(),
+    budget: WorldFaultBudget = WorldFaultBudget {},
+) -> WorldRunOutcome {
+    let banner = profile.summary()
+    let context = WorldStepContext { profile: profile.clone(), raft_bugs, s3_bugs }
+    let rng = if profile.seed == 0u64 { 0x51a7c0de99990001u64 } else { profile.seed }
+    let node_count = profile.node_count
+    let disks = Shared.new_mutex(ChaosDiskCluster.new(node_count, profile.seed ^ 0xd15c0001u64, profile.disk.clone()))
+    defer { Shared.release_mutex(move disks) }
+    let buggify = Shared.new_mutex(BuggifyState.new(profile.seed ^ 0xb0990001u64, profile.buggify_activation_pct))
+    defer { Shared.release_mutex(move buggify) }
+
+    provide {
+        MultiNodeChaosDisk(disks),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+        BuggifyWire(buggify),
+    } {
+        let voters: Vec<u64> = []
+        for i in 0u64..node_count {
+            voters.push(i + 1u64)
+        }
+        let initial_config = sanguine.raft.Membership.single(voters)
+        let net = ChaosNet.new(node_count, profile.seed ^ 0xae700001u64, profile.net)
+        let clocks = ClusterClocks.new(node_count, 1_000_000_000u64, profile.enable_clock_skew, mut rng)
+
+        let nodes: Vec<WorldNode> = []
+        let ios = Vec.new_linear<WorldNodeIo>()
+        defer {
+            let close_idx = 0u64
+            ios.drain_with { move io =>
+                set_active_chaos_disk(disks, close_idx)
+                io.close_quiet()
+                close_idx += 1u64
+            }
+        }
+
+        let tracker = WorldClientTracker.new()
+
+        for i in 0u64..node_count {
+            let cfg = world_raft_config(i, context)
+            let node = WorldNode {
+                id: i,
+                data_dir: "/world/n$i",
+                raft: sanguine.raft.Node.new_with_config(cfg, initial_config, xorshift64_next(mut rng)),
+                meta_eng: sanguine.meta.Engine.new(profile.meta_cache_max_keys, 32u64),
+                gc: sanguine.s3.BlobGcTracker.new(sanguine.s3.GcConfig {
+                    grace_ns: 200_000_000u64,
+                    min_mark_cycles: 2u64,
+                    max_sweep_per_cycle: 32u64,
+                    bugs: gc_bugs,
+                }),
+                lease: sanguine.raft.LeaderLease.new(),
+                inline_backlog: sanguine.store.recovery.InlineBacklog.from_boot(0u64, 0u64),
+                read_pins: Set.new(),
+                write_pins: Set.new(),
+                acked_blobs: Set.new(),
+            }
+            let io = WorldNodeIo.empty()
+            Shared.with_mutex(disks, { mut c => c.set_profile(i, ChaosDiskFaultProfile.clean()) })
+            let (bstatus, _) = world_boot_node(disks, context, initial_config, mut node, mut io, mut rng)
+            Shared.with_mutex(disks, { mut c => c.set_profile(i, profile.disk.clone()) })
+            match bstatus {
+                .Ready => (),
+                .TransientIoRetry => {
+                    io.close_quiet()
+                    return world_fail_outcome("init_boot", "unexpected transient IO on clean init boot", tracker, banner)
+                },
+                .Fatal(op, detail) => {
+                    io.close_quiet()
+                    return world_fail_outcome(op, detail, tracker, banner)
+                },
+            }
+            nodes.push(move node)
+            ios.push_linear(move io)
+        }
+
+        let oracle = WorldSafetyOracle.new()
+        let next_read_id = 1u64
+        let max_total_steps = budget.chaos_steps + budget.liveness_steps + budget.converge_steps
+        let end_step = max_total_steps
+        let liveness_start = budget.chaos_steps
+        let converge_start = budget.chaos_steps + budget.liveness_steps
+        let liveness_entered = false
+        let liveness_sentinel_proposed = false
+        let liveness_sentinel_index = 0u64
+        let liveness_sentinel_term = 0u64
+        let liveness_sentinel_digest = sanguine.checksum.sha256_hex(world_value_payload(4u8).view_of())
+        let liveness_trace = ""
+        let converge_entered = false
+        let full_power_loss_done = false
+        let stale_stage = 0u64 // directed stale-read probe: 0=seed v1, 1=isolate+pause, 2=commit v2, 3=probe old leader, 4=done
+        let stale_old_lid = 0u64
+        let stale_v1_idx = 0u64
+        let stale_iso_step = 0u64
+        let quorum_sz = sanguine.raft.quorum_size(node_count)
+        let perm_non_core = node_count - 1u64
+        let effective_lease_ns = if budget.lease_duration_ns > 0u64 {
+            budget.lease_duration_ns
+        } else {
+            let min_et = if profile.election_timeout_min > 2u64 { profile.election_timeout_min } else { 6u64 }
+            (min_et - 1u64) * WORLD_TICK_NS - 5_000_000u64
+        }
+
+        for step in 0u64..max_total_steps {
+            if step >= end_step {
+                break
+            }
+            net.advance_tick()
+            clocks.advance(WORLD_TICK_NS, mut rng)
+            let now_t = clocks.base_ns
+
+            if step == liveness_start && !liveness_entered {
+                liveness_entered = true
+                let core: Vec<u64> = []
+                for c_idx in 0u64..quorum_sz {
+                    core.push(c_idx)
+                    Shared.with_mutex(disks, { mut c => c.set_profile(c_idx, ChaosDiskFaultProfile.clean()) })
+                }
+                let asym_opt: Option<u64> = if profile.enable_liveness_asym_disruptor {
+                    .Some(perm_non_core)
+                } else {
+                    .None
+                }
+                net.enter_liveness_core(core, asym_opt)
+                for c_idx in 0u64..quorum_sz {
+                    if !nodes[c_idx].alive {
+                        nodes[c_idx].crashed_until_tick = step
+                    }
+                }
+            }
+            if step == liveness_start || step == liveness_start + 15u64 || step == liveness_start + 30u64 || step + 1u64 == converge_start {
+                liveness_trace.push("[@$step:")
+                for di in 0u64..node_count {
+                    let dr = nodes[di].raft.role()
+                    let dt = nodes[di].raft.current_term
+                    let de = nodes[di].raft.election_elapsed
+                    let dto = nodes[di].raft.election_timeout
+                    let dl = nodes[di].raft.last_log_index()
+                    let dlt = nodes[di].raft.last_log_term()
+                    liveness_trace.push(" n$di($dr,t=$dt,el=$de/$dto,ll=$dl/$dlt)")
+                }
+                liveness_trace.push("] ")
+            }
+            let liveness_done_early = budget.early_exit_liveness && liveness_entered && tracker.telemetry.liveness_progress_ok
+            if (step == converge_start || liveness_done_early) && !converge_entered {
+                converge_entered = true
+                end_step = std.num.min(max_total_steps, step + budget.converge_steps)
+                net.clear_partitions()
+                net.set_config(ChaosNetConfig.clean())
+                tracker.telemetry.partition_healed_count += 1u64
+                for i in 0u64..node_count {
+                    Shared.with_mutex(disks, { mut c => c.set_profile(i, ChaosDiskFaultProfile.clean()) })
+                    if !nodes[i].alive {
+                        nodes[i].crashed_until_tick = step
+                    }
+                }
+            }
+
+            for i in 0u64..node_count {
+                if !nodes[i].alive && step >= nodes[i].crashed_until_tick {
+                    let (bstatus, rec_inline) = world_boot_node(
+                        disks,
+                        context,
+                        initial_config,
+                        mut nodes[i],
+                        mut ios[i],
+                        mut rng,
+                    )
+                    match bstatus {
+                        .Ready => {
+                            tracker.telemetry.crash_recover_count += 1u64
+                            if rec_inline > 0u64 {
+                                tracker.telemetry.wal_inline_recovered_count += 1u64
+                            }
+                            if world_observe_node_invariants(mut nodes[i], ios[i], mut tracker.all_events) is .Some((op, detail)) {
+                                return world_fail_outcome(op, detail, tracker, banner)
+                            }
+                        },
+                        .TransientIoRetry => {
+                            Shared.with_mutex(disks, { mut c => c.set_profile(i, ChaosDiskFaultProfile.clean()) })
+                            nodes[i].crashed_until_tick = step + 1u64
+                        },
+                        .Fatal(op, detail) => {
+                            return world_fail_outcome(op, detail, tracker, banner)
+                        },
+                    }
+                }
+            }
+
+            // Simultaneous full-cluster power loss once mid-chaos: crashes ALL replicas at once so
+            // any missing `SyncMode.Stable` fsync on Raft WAL, DiskMetaStore, or PackStore blobs
+            // cannot be silently masked by a surviving quorum!
+            let full_loss_step = liveness_start / 2u64
+            if !budget.directed_stale_read_probe && profile.enable_full_cluster_power_loss && !full_power_loss_done && step >= full_loss_step && step < liveness_start - 10u64 {
+                full_power_loss_done = true
+                tracker.telemetry.full_cluster_power_loss_count += 1u64
+                for k in 0u64..node_count {
+                    if nodes[k].alive {
+                        nodes[k].alive = false
+                        nodes[k].lease.invalidate()
+                        set_active_chaos_disk(disks, k)
+                        ios[k].release_handles()
+                        net.drop_queued_for(k)
+                        let cseed = xorshift64_next(mut rng)
+                        Shared.with_mutex(disks, { mut c =>
+                            c.crash_node(k, cseed)
+                            c.set_profile(k, ChaosDiskFaultProfile.clean())
+                        })
+                        nodes[k].crashed_until_tick = step + 2u64 + (k % 2u64)
+                    }
+                }
+            }
+
+            let in_chaos = !budget.directed_stale_read_probe && step >= 10u64 && step + 12u64 < liveness_start
+            // Ensure silent bit-rot is deterministically injected on the designated non-core
+            // replica (`node_count - 1`) once after writes have landed when enabled, so read-repair
+            // coverage does not depend on rare 1-in-7 roll luck.
+            if in_chaos && profile.enable_bitrot_repair && step == liveness_start - 16u64 {
+                let victim = node_count - 1u64
+                if nodes[victim].alive && !nodes[victim].bitrot_injected {
+                    let files = Shared.with_mutex(disks, { mut c => c.list_node_files(victim) })
+                    for f in files {
+                        let is_pack_seg = f.contains("/pack_") && f.ends_with(".bin") && !f.ends_with("pack_sealed.bin")
+                        if is_pack_seg {
+                            let off = 80u64 + random_mod(mut rng, 64u64)
+                            if Shared.with_mutex(disks, { mut c => c.inject_silent_bitrot_file(victim, f, off, 0x5au8) }) {
+                                nodes[victim].bitrot_injected = true
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if in_chaos && (step % 12u64 == 0u64) {
+                let roll = random_mod(mut rng, 7u64)
+                if roll == 0u64 && profile.enable_sym_partition {
+                    net.isolate_node(random_mod(mut rng, node_count))
+                } else if roll == 1u64 && profile.enable_asym_partition {
+                    let victim = random_mod(mut rng, node_count)
+                    net.isolate_node_asymmetric(victim, random_mod(mut rng, 2u64) == 0u64)
+                } else if roll == 2u64 && profile.enable_swizzle_clog {
+                    let t0 = random_mod(mut rng, node_count)
+                    net.start_swizzle_clog([t0, (t0 + 1u64) % node_count], 3u64)
+                    tracker.telemetry.swizzle_clog_count += 1u64
+                } else if roll == 3u64 && net.is_partitioned() {
+                    net.clear_partitions()
+                    tracker.telemetry.partition_healed_count += 1u64
+                } else if roll == 4u64 && profile.enable_crash_tear {
+                    let alive_cnt = 0u64
+                    for k in 0u64..node_count { if nodes[k].alive { alive_cnt += 1u64 } }
+                    if alive_cnt > quorum_sz {
+                        let victim = random_mod(mut rng, node_count)
+                        if nodes[victim].alive {
+                            nodes[victim].alive = false
+                            nodes[victim].lease.invalidate()
+                            set_active_chaos_disk(disks, victim)
+                            ios[victim].release_handles()
+                            net.drop_queued_for(victim)
+                            let cseed = xorshift64_next(mut rng)
+                            Shared.with_mutex(disks, { mut c =>
+                                c.crash_node(victim, cseed)
+                                c.set_profile(victim, ChaosDiskFaultProfile { eio_at: 0u64, ..profile.disk.clone() })
+                            })
+                            nodes[victim].crashed_until_tick = step + 4u64 + random_mod(mut rng, 5u64)
+                        }
+                    }
+                    if profile.enable_clock_skew {
+                        let paused = random_mod(mut rng, node_count)
+                        clocks.inject_pause(paused, 60_000_000u64)
+                        // Suspend the paused node for 3 ticks WITHOUT clearing its lease so
+                        // `LeaderLease.permit_at` must expire naturally via wall-clock advance!
+                        nodes[paused].paused_until_tick = step + 3u64
+                    }
+                } else if roll == 5u64 && profile.enable_disk_wipe {
+                    // Wipe storage dirs (PackStore + DiskMetaStore) on a non-leader follower
+                    // while preserving Raft WAL/HardState identity (legal storage-drive loss).
+                    let alive_cnt = 0u64
+                    for k in 0u64..node_count { if nodes[k].alive { alive_cnt += 1u64 } }
+                    if alive_cnt > quorum_sz {
+                        let victim = node_count - 1u64
+                        let can_wipe = nodes[victim].alive && !nodes[victim].raft.is_leader() && nodes[victim].wiped_count == 0u64
+                        if can_wipe {
+                            nodes[victim].alive = false
+                            nodes[victim].wiped_count += 1u64
+                            nodes[victim].acked_blobs = Set.new()
+                            nodes[victim].bitrot_injected = false
+                            nodes[victim].lease.invalidate()
+                            set_active_chaos_disk(disks, victim)
+                            ios[victim].release_handles()
+                            net.drop_queued_for(victim)
+                            let vdir = nodes[victim].data_dir.clone()
+                            Shared.with_mutex(disks, { mut c =>
+                                c.wipe_node_storage_dirs(victim, vdir)
+                                c.set_profile(victim, ChaosDiskFaultProfile.clean())
+                            })
+                            nodes[victim].crashed_until_tick = step + 3u64
+                            tracker.telemetry.disk_wipe_rebuild_count += 1u64
+                        }
+                    }
+                } else if roll == 6u64 && profile.enable_bitrot_repair && (!profile.enable_full_cluster_power_loss || full_power_loss_done) {
+                    // Fault Atlas rule (TigerBeetle VOPR): inject silent bit-rot on at most ONE
+                    // designated replica (`node_count - 1`) AFTER full-cluster power loss so healthy
+                    // replicas remain intact for verifiable read-repair without tripping AEZ-1323
+                    // fail-closed boot checks on a bit-rotted WAL-inline pack segment.
+                    let victim = node_count - 1u64
+                    if nodes[victim].alive {
+                        let files = Shared.with_mutex(disks, { mut c => c.list_node_files(victim) })
+                        for f in files {
+                            let is_pack_seg = f.contains("/pack_") && f.ends_with(".bin") && !f.ends_with("pack_sealed.bin")
+                            if is_pack_seg {
+                                let off = 80u64 + random_mod(mut rng, 64u64)
+                                let rotted = Shared.with_mutex(disks, { mut c =>
+                                    c.inject_silent_bitrot_file(victim, f, off, 0x5au8)
+                                })
+                                if rotted {
+                                    nodes[victim].bitrot_injected = true
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            } else if !in_chaos && step < liveness_start && net.is_partitioned() {
+                net.clear_partitions()
+                tracker.telemetry.partition_healed_count += 1u64
+            }
+
+            for i in 0u64..node_count {
+                if !nodes[i].alive || step < nodes[i].paused_until_tick { continue }
+                let pstep = nodes[i].raft.tick(xorshift64_next(mut rng))
+                if !nodes[i].raft.is_leader() || nodes[i].raft.config.is_joint() || nodes[i].raft.is_transferring_leader() {
+                    nodes[i].lease.invalidate()
+                }
+                let pd = world_persist_and_dispatch(
+                    disks,
+                    context,
+                    clocks.now_ns(i),
+                    mut nodes[i],
+                    mut ios[i],
+                    mut net,
+                    move pstep,
+                    mut tracker,
+                )
+                if pd.invariant_fail is .Some((op, detail)) {
+                    return world_fail_outcome(op, detail, tracker, banner)
+                }
+                if pd.disk_faulted {
+                    nodes[i].crashed_until_tick = step + 2u64
+                    continue
+                }
+                let (ready_b, apply_fault) = match world_apply_committed(
+                    disks,
+                    mut nodes[i],
+                    mut ios[i],
+                    pd.committed,
+                    now_t,
+                    mut tracker,
+                ) {
+                    .Ok(pair) => pair,
+                    .Err(detail) => return world_fail_outcome("s3_command_decode", detail, tracker, banner),
+                }
+                if apply_fault {
+                    nodes[i].alive = false
+                    nodes[i].lease.invalidate()
+                    set_active_chaos_disk(disks, i)
+                    ios[i].release_handles()
+                    nodes[i].crashed_until_tick = step + 2u64
+                    continue
+                }
+                if world_observe_node_invariants(mut nodes[i], ios[i], mut tracker.all_events) is .Some((op, detail)) {
+                    return world_fail_outcome(op, detail, tracker, banner)
+                }
+                if world_serve_reads_on_node(disks, net, i, mut nodes, mut ios, (pd.ready_reads, pd.aborted_reads), now_t, mut tracker) is .Some((op, detail)) {
+                    return world_fail_outcome(op, detail, tracker, banner)
+                }
+                if world_serve_reads_on_node(disks, net, i, mut nodes, mut ios, (ready_b, []), now_t, mut tracker) is .Some((op, detail)) {
+                    return world_fail_outcome(op, detail, tracker, banner)
+                }
+            }
+
+            for i in 0u64..node_count {
+                if !nodes[i].alive || step < nodes[i].paused_until_tick { continue }
+                let wires = net.drain_ready_for(i, 20u64)
+                for wire in wires {
+                    if !nodes[i].alive { break }
+                    let .Some(env) = decode_raft_envelope_opt(wire.view_of()) else {
+                        tracker.telemetry.wire_corrupt_rejected_count += 1u64
+                        continue
+                    }
+                    let ack_from = env.from
+                    let ack_info: Option<(Option<u64>, u64)> = match env.message {
+                        .AppendEntriesResponse { ack_term, read_seq, .. } => .Some((ack_term, read_seq)),
+                        _ => .None,
+                    }
+                    let pstep = nodes[i].raft.step(move env)
+                    if ack_info is .Some((aterm, aseq)) {
+                        world_record_lease_ack(mut nodes[i], ack_from, aterm, aseq, effective_lease_ns)
+                    }
+                    if !nodes[i].raft.is_leader() || nodes[i].raft.config.is_joint() || nodes[i].raft.is_transferring_leader() {
+                        nodes[i].lease.invalidate()
+                    }
+                    let pd = world_persist_and_dispatch(
+                        disks,
+                        context,
+                        clocks.now_ns(i),
+                        mut nodes[i],
+                        mut ios[i],
+                        mut net,
+                        move pstep,
+                        mut tracker,
+                    )
+                    if pd.invariant_fail is .Some((op, detail)) {
+                        return world_fail_outcome(op, detail, tracker, banner)
+                    }
+                    if pd.disk_faulted {
+                        nodes[i].crashed_until_tick = step + 2u64
+                        break
+                    }
+                    let stall = Shared.with_mutex(disks, { mut c => c.take_stall_ticks(i) })
+                    if stall > 0u64 && step < liveness_start {
+                        tracker.telemetry.io_stall_applied_count += 1u64
+                        let stall_until = step + std.num.min(stall, 2u64)
+                        if stall_until > nodes[i].paused_until_tick {
+                            nodes[i].paused_until_tick = stall_until
+                        }
+                    }
+                    let (ready_b, apply_fault) = match world_apply_committed(
+                        disks,
+                        mut nodes[i],
+                        mut ios[i],
+                        pd.committed,
+                        now_t,
+                        mut tracker,
+                    ) {
+                        .Ok(pair) => pair,
+                        .Err(detail) => return world_fail_outcome("s3_command_decode", detail, tracker, banner),
+                    }
+                    if apply_fault {
+                        nodes[i].alive = false
+                        nodes[i].lease.invalidate()
+                        set_active_chaos_disk(disks, i)
+                        ios[i].release_handles()
+                        nodes[i].crashed_until_tick = step + 2u64
+                        break
+                    }
+                    if world_observe_node_invariants(mut nodes[i], ios[i], mut tracker.all_events) is .Some((op, detail)) {
+                        return world_fail_outcome(op, detail, tracker, banner)
+                    }
+                    if world_serve_reads_on_node(disks, net, i, mut nodes, mut ios, (pd.ready_reads, pd.aborted_reads), now_t, mut tracker) is .Some((op, detail)) {
+                        return world_fail_outcome(op, detail, tracker, banner)
+                    }
+                    if world_serve_reads_on_node(disks, net, i, mut nodes, mut ios, (ready_b, []), now_t, mut tracker) is .Some((op, detail)) {
+                        return world_fail_outcome(op, detail, tracker, banner)
+                    }
+                }
+            }
+
+            if step % 9u64 == 0u64 {
+                for i in 0u64..node_count {
+                    if !nodes[i].alive { continue }
+                    let compact_fault = world_maybe_strip_and_compact(disks, mut nodes[i], mut ios[i], profile, mut tracker.telemetry)
+                    if compact_fault {
+                        tracker.telemetry.disk_fault_handled_count += 1u64
+                        nodes[i].alive = false
+                        nodes[i].lease.invalidate()
+                        set_active_chaos_disk(disks, i)
+                        ios[i].release_handles()
+                        net.drop_queued_for(i)
+                        nodes[i].crashed_until_tick = step + 2u64
+                        continue
+                    }
+                    if profile.enable_gc && step % 18u64 == 0u64 {
+                        world_run_gc_on_node(disks, mut nodes[i], mut ios[i], clocks.now_ns(i), mut tracker.telemetry)
+                    }
+                }
+            }
+
+            let leaders: Vec<u64> = []
+            for i in 0u64..node_count {
+                let in_core_if_liveness = !liveness_entered || converge_entered || i < quorum_sz
+                if nodes[i].alive && step >= nodes[i].paused_until_tick && nodes[i].raft.is_leader() && in_core_if_liveness {
+                    leaders.push(i)
+                }
+            }
+            let leader_opt: Option<u64> = if leaders.is_empty() {
+                .None
+            } else {
+                tracker.telemetry.leader_elected_count += 1u64
+                let pick = if liveness_entered || leaders.len() == 1u64 {
+                    0u64
+                } else {
+                    random_mod(mut rng, leaders.len())
+                }
+                .Some(leaders[pick])
+            }
+
+            // Directed stale-read schedule: isolate & VM-pause an active lease-holding leader,
+            // commit a newer value on the surviving quorum's new leader, then probe the isolated
+            // old leader with BOTH a lease read and a ReadIndex request!
+            if budget.directed_stale_read_probe && step < liveness_start {
+                if stale_stage == 0u64 {
+                    if leader_opt is .Some(lid) && nodes[lid].lease.permit_at(0u64, clocks.now_ns(lid)).is_some() {
+                        let cb_cmd: sanguine.s3.Command = .CreateBucket { bucket: WORLD_SIM_BUCKET, owner: "sim" }
+                        if move nodes[lid].raft.propose(move sanguine.codec.encode_s3_command(cb_cmd)) is .Ok((cb_idx, cb_pout)) {
+                            tracker.pending_writes.push(WorldPendingWrite {
+                                client_id: 0u16, invoke_t: now_t, leader_id: lid, log_index: cb_idx,
+                                term: nodes[lid].raft.current_term, kind: .CreateBucket, key_id: 0u8, value_id: 0u8, wal_inline: false,
+                            })
+                            let _ = world_persist_and_dispatch(disks, context, clocks.now_ns(lid), mut nodes[lid], mut ios[lid], mut net, move cb_pout, mut tracker)
+                        }
+                        let b1 = world_value_payload(1u8)
+                        let d1 = sanguine.checksum.sha256_hex(b1.view_of())
+                        for w_idx in 0u64..node_count {
+                            if nodes[w_idx].alive && world_pack_put_blob(disks, w_idx, mut ios[w_idx], d1, b1.view_of(), .Stable) {
+                                world_record_acked_blob(mut nodes[w_idx], d1)
+                            }
+                        }
+                        let p1_cmd = put_ref_command(WORLD_SIM_BUCKET, world_key_name(0u8), b1.view_of())
+                        if move nodes[lid].raft.propose(move sanguine.codec.encode_s3_command(p1_cmd)) is .Ok((v1_idx, p1_out)) {
+                            stale_old_lid = lid
+                            stale_v1_idx = v1_idx
+                            stale_stage = 1u64
+                            tracker.pending_writes.push(WorldPendingWrite {
+                                client_id: 1u16, invoke_t: now_t, leader_id: lid, log_index: v1_idx,
+                                term: nodes[lid].raft.current_term, kind: .PutObject, key_id: 0u8, value_id: 1u8, wal_inline: false,
+                            })
+                            let _ = world_persist_and_dispatch(disks, context, clocks.now_ns(lid), mut nodes[lid], mut ios[lid], mut net, move p1_out, mut tracker)
+                        }
+                    }
+                } else if stale_stage == 1u64 {
+                    let all_v1 = for k in 0u64..node_count {
+                        if nodes[k].raft.applied_index < stale_v1_idx { break false }
+                    } else { true }
+                    if all_v1 && nodes[stale_old_lid].raft.is_leader() && nodes[stale_old_lid].lease.permit_at(0u64, clocks.now_ns(stale_old_lid)).is_some() {
+                        net.isolate_node(stale_old_lid)
+                        stale_iso_step = step
+                        nodes[stale_old_lid].paused_until_tick = step + 2u64
+                        stale_stage = 2u64
+                    }
+                } else if stale_stage == 2u64 {
+                    // Keep old leader VM-paused while the new quorum elects & commits value 2 so
+                    // CheckQuorum has not yet stepped it down when we probe it!
+                    nodes[stale_old_lid].paused_until_tick = step + 2u64
+                    let new_lid_opt: Option<u64> = for k in 0u64..node_count {
+                        if k != stale_old_lid && nodes[k].alive && nodes[k].raft.is_leader() {
+                            break .Some(k)
+                        }
+                    } else { .None }
+                    if new_lid_opt is .Some(nlid) {
+                        let b2 = world_value_payload(2u8)
+                        let d2 = sanguine.checksum.sha256_hex(b2.view_of())
+                        for w_idx in 0u64..node_count {
+                            let reach = w_idx == nlid || net.can_communicate(nlid, w_idx)
+                            if nodes[w_idx].alive && reach && world_pack_put_blob(disks, w_idx, mut ios[w_idx], d2, b2.view_of(), .Stable) {
+                                world_record_acked_blob(mut nodes[w_idx], d2)
+                            }
+                        }
+                        let p2_cmd = put_ref_command(WORLD_SIM_BUCKET, world_key_name(0u8), b2.view_of())
+                        if move nodes[nlid].raft.propose(move sanguine.codec.encode_s3_command(p2_cmd)) is .Ok((v2_idx, p2_out)) {
+                            stale_stage = 3u64
+                            tracker.pending_writes.push(WorldPendingWrite {
+                                client_id: 2u16, invoke_t: now_t, leader_id: nlid, log_index: v2_idx,
+                                term: nodes[nlid].raft.current_term, kind: .PutObject, key_id: 0u8, value_id: 2u8, wal_inline: false,
+                            })
+                            let _ = world_persist_and_dispatch(disks, context, clocks.now_ns(nlid), mut nodes[nlid], mut ios[nlid], mut net, move p2_out, mut tracker)
+                        }
+                    }
+                } else if stale_stage == 3u64 {
+                    if !tracker.pending_writes.is_empty() || step < stale_iso_step + 8u64 {
+                        nodes[stale_old_lid].paused_until_tick = step + 2u64
+                    } else {
+                        // Advance one full tick after `PutObject(v2)` returned so `invoke_t(read) > return_t(write)`
+                        // strictly in real time, keeping `stale_old_lid` paused through the top of the
+                        // next tick so CheckQuorum cannot step it down before Stage 4 probes it!
+                        nodes[stale_old_lid].paused_until_tick = step + 2u64
+                        stale_stage = 4u64
+                    }
+                } else if stale_stage == 4u64 {
+                    // Probe isolated old leader with BOTH lease read AND ReadIndex!
+                    stale_stage = 5u64
+                    nodes[stale_old_lid].paused_until_tick = step
+                    if nodes[stale_old_lid].lease.permit_at(0u64, clocks.now_ns(stale_old_lid)).is_some() {
+                        if world_meta_get_object(disks, stale_old_lid, mut nodes[stale_old_lid], ios[stale_old_lid], world_key_name(0u8)) is .Some(.Ok(ent)) {
+                            let dig = match ent.content {
+                                .Live(lv) => match lv.storage { .Blob(d) => d, _ => "" },
+                                .DeleteMarker => "",
+                            }
+                            let vtag = world_value_tag_from_digest(dig)
+                            tracker.calls.push(WorldCallRecord {
+                                client_id: 3u16,
+                                outcome: .Completed { invoke_t: now_t, return_t: now_t },
+                                op: .GetObject { key: 0u8, status: 0u8, value: vtag },
+                            })
+                        }
+                    }
+                    let rid = next_read_id
+                    next_read_id += 1u64
+                    if move nodes[stale_old_lid].raft.request_read(rid) is .Ok(rout) {
+                        tracker.pending_reads.push(WorldPendingRead {
+                            read_id: rid, client_id: 4u16, invoke_t: now_t,
+                            leader_id: stale_old_lid, is_list: false, key_id: 0u8,
+                        })
+                        let pd = world_persist_and_dispatch(disks, context, clocks.now_ns(stale_old_lid), mut nodes[stale_old_lid], mut ios[stale_old_lid], mut net, move rout, mut tracker)
+                        if pd.invariant_fail is .Some((op, detail)) {
+                            return world_fail_outcome(op, detail, tracker, banner)
+                        }
+                        if world_serve_reads_on_node(disks, net, stale_old_lid, mut nodes, mut ios, (pd.ready_reads, pd.aborted_reads), now_t, mut tracker) is .Some((op, detail)) {
+                            return world_fail_outcome(op, detail, tracker, banner)
+                        }
+                    }
+                    net.clear_partitions()
+                }
+            }
+
+            if liveness_entered && !converge_entered {
+                if !liveness_sentinel_proposed {
+                    if leader_opt is .Some(lid) {
+                        // Ensure `WORLD_SIM_BUCKET` exists so the liveness sentinel PUT is
+                        // guaranteed to apply cleanly rather than failing with `NoSuchBucket`.
+                        let has_bkt = (nodes[lid].meta_eng.with_ready({ re => re.state.list_buckets() }) ?? []).contains(WORLD_SIM_BUCKET)
+                        if !has_bkt {
+                            let cb_cmd: sanguine.s3.Command = .CreateBucket { bucket: WORLD_SIM_BUCKET, owner: "sim" }
+                            if move nodes[lid].raft.propose(move sanguine.codec.encode_s3_command(cb_cmd)) is .Ok((cb_idx, cb_pout)) {
+                                tracker.pending_writes.push(WorldPendingWrite {
+                                    client_id: 6u16,
+                                    invoke_t: now_t,
+                                    leader_id: lid,
+                                    log_index: cb_idx,
+                                    term: nodes[lid].raft.current_term,
+                                    kind: .CreateBucket,
+                                    key_id: 0u8,
+                                    value_id: 0u8,
+                                    wal_inline: false,
+                                })
+                                let cb_pd = world_persist_and_dispatch(disks, context, clocks.now_ns(lid), mut nodes[lid], mut ios[lid], mut net, move cb_pout, mut tracker)
+                                if cb_pd.invariant_fail is .Some((op, detail)) {
+                                    return world_fail_outcome(op, detail, tracker, banner)
+                                }
+                            }
+                        }
+                        let sentinel_body = world_value_payload(4u8)
+                        let sent_cmd = put_ref_command(WORLD_SIM_BUCKET, world_key_name(2u8), sentinel_body.view_of())
+                        let sent_replicated = 0u64
+                        for w_idx in 0u64..quorum_sz {
+                            let reachable = w_idx == lid || net.can_communicate(lid, w_idx)
+                            if nodes[w_idx].alive && reachable {
+                                world_pin_write_digest(mut nodes[w_idx], liveness_sentinel_digest)
+                                if world_pack_put_blob(disks, w_idx, mut ios[w_idx], liveness_sentinel_digest, sentinel_body.view_of(), .Stable) {
+                                    world_record_acked_blob(mut nodes[w_idx], liveness_sentinel_digest)
+                                    sent_replicated += 1u64
+                                }
+                            }
+                        }
+                        if sent_replicated >= quorum_sz && move nodes[lid].raft.propose(move sanguine.codec.encode_s3_command(sent_cmd)) is .Ok((sidx, pout)) {
+                            liveness_sentinel_proposed = true
+                            liveness_sentinel_index = sidx
+                            liveness_sentinel_term = nodes[lid].raft.current_term
+                            tracker.pending_writes.push(WorldPendingWrite {
+                                client_id: 7u16,
+                                invoke_t: now_t,
+                                leader_id: lid,
+                                log_index: sidx,
+                                term: liveness_sentinel_term,
+                                kind: .PutObject,
+                                key_id: 2u8,
+                                value_id: 4u8,
+                                wal_inline: false,
+                            })
+                            let pd = world_persist_and_dispatch(disks, context, clocks.now_ns(lid), mut nodes[lid], mut ios[lid], mut net, move pout, mut tracker)
+                            if pd.invariant_fail is .Some((op, detail)) {
+                                return world_fail_outcome(op, detail, tracker, banner)
+                            }
+                        }
+                    }
+                } else if !tracker.telemetry.liveness_progress_ok {
+                    // Verify exact `(liveness_sentinel_index, liveness_sentinel_term)` committed
+                    // AND the sentinel object value actually applied on every core node!
+                    let committed_on_core = 0u64
+                    let applied_on_core = 0u64
+                    let overwritten = for c_idx in 0u64..quorum_sz {
+                        if !nodes[c_idx].alive || nodes[c_idx].raft.applied_index < liveness_sentinel_index {
+                            continue
+                        }
+                        let term_ok = match nodes[c_idx].raft.entry_at(liveness_sentinel_index) {
+                            .Some(e) => e.term == liveness_sentinel_term,
+                            .None => nodes[c_idx].raft.snapshot_index() >= liveness_sentinel_index,
+                        }
+                        if !term_ok {
+                            // Uncommitted sentinel was overwritten by a new leader: allow re-proposing.
+                            break true
+                        }
+                        applied_on_core += 1u64
+                        let obj_matches = match world_meta_get_object(disks, c_idx, mut nodes[c_idx], ios[c_idx], world_key_name(2u8)) {
+                            .Some(.Ok(ent)) => match ent.content {
+                                .Live(lv) => match lv.storage {
+                                    .Blob(d) => d == liveness_sentinel_digest,
+                                    _ => false,
+                                },
+                                .DeleteMarker => false,
+                            },
+                            _ => false,
+                        }
+                        if obj_matches {
+                            committed_on_core += 1u64
+                        }
+                    } else {
+                        false
+                    }
+                    if overwritten || (applied_on_core == quorum_sz && committed_on_core < quorum_sz) {
+                        // Either the sentinel was overwritten on term change OR a queued chaos
+                        // `DeleteBucket`/`DeleteObject` raced ahead of it so `PutObjectRef`
+                        // applied as `NoSuchBucket`. Re-check bucket existence and re-propose.
+                        liveness_sentinel_proposed = false
+                    } else if committed_on_core == quorum_sz {
+                        tracker.telemetry.liveness_progress_ok = true
+                    }
+                }
+            }
+
+            if !budget.directed_stale_read_probe && step < liveness_start && leader_opt is .Some(lid) && (step % 4u64 == 0u64) && tracker.calls.len() < 26u64 {
+                let op_choice = world_sample_op_choice(profile.workload, mut rng)
+                let client_id = random_mod(mut rng, 4u64).to_u16()
+                let kspace = if profile.key_space_size == 0u64 || profile.key_space_size > 3u64 { 3u64 } else { profile.key_space_size }
+                let key_id = random_mod(mut rng, kspace).to_u8()
+                let value_id = (1u64 + random_mod(mut rng, 4u64)).to_u8()
+
+                let client_busy = false
+                for pw in tracker.pending_writes { if pw.client_id == client_id { client_busy = true } }
+                for pr in tracker.pending_reads { if pr.client_id == client_id { client_busy = true } }
+
+                if !client_busy {
+                    if op_choice == 0u64 || (tracker.calls.is_empty() && tracker.pending_writes.is_empty()) {
+                        let cmd: sanguine.s3.Command = .CreateBucket { bucket: WORLD_SIM_BUCKET, owner: "sim" }
+                        if move nodes[lid].raft.propose(move sanguine.codec.encode_s3_command(cmd)) is .Ok((idx, pout)) {
+                            tracker.pending_writes.push(WorldPendingWrite {
+                                client_id,
+                                invoke_t: now_t,
+                                leader_id: lid,
+                                log_index: idx,
+                                term: nodes[lid].raft.current_term,
+                                kind: .CreateBucket,
+                                key_id: 0u8,
+                                value_id: 0u8,
+                                wal_inline: false,
+                            })
+                            let pd = world_persist_and_dispatch(disks, context, clocks.now_ns(lid), mut nodes[lid], mut ios[lid], mut net, move pout, mut tracker)
+                            if pd.invariant_fail is .Some((op, detail)) {
+                                return world_fail_outcome(op, detail, tracker, banner)
+                            }
+                            if pd.disk_faulted { nodes[lid].crashed_until_tick = step + 2u64 }
+                        }
+                    } else if op_choice == 1u64 {
+                        let body = world_value_payload(value_id)
+                        let digest = sanguine.checksum.sha256_hex(body.view_of())
+                        let forced_fallback = profile.enable_wal_inline && savescum.buggify("sanguine_wal_inline_force_fallback", 100u32)
+                        if forced_fallback {
+                            tracker.telemetry.buggify_fired_count += 1u64
+                        }
+                        let use_inline = profile.enable_wal_inline && !forced_fallback && random_mod(mut rng, 2u64) == 0u64
+                        let can_propose = true
+                        let cmd: sanguine.s3.Command = if use_inline {
+                            tracker.telemetry.wal_inline_writes_count += 1u64
+                            .PutObjectWalInline {
+                                bucket: WORLD_SIM_BUCKET,
+                                key: world_key_name(key_id),
+                                digest: digest.clone(),
+                                etag: sanguine.checksum.etag_from_bytes(body.view_of()),
+                                body: body.clone(),
+                                write: sanguine.protocol.ObjectWrite {
+                                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                                    last_modified_s: 1_700_000_000u64 + step,
+                                },
+                            }
+                        } else {
+                            let blob_sync: std.os.SyncMode = if budget.weaken_blob_fsync { .Ordered } else { .Stable }
+                            let replicated = 0u64
+                            for w_idx in 0u64..node_count {
+                                let reachable = w_idx == lid || net.can_communicate(lid, w_idx)
+                                if nodes[w_idx].alive && reachable {
+                                    world_pin_write_digest(mut nodes[w_idx], digest)
+                                    if world_pack_put_blob(disks, w_idx, mut ios[w_idx], digest, body.view_of(), blob_sync) {
+                                        world_record_acked_blob(mut nodes[w_idx], digest)
+                                        replicated += 1u64
+                                    }
+                                }
+                            }
+                            if replicated < quorum_sz {
+                                can_propose = false
+                                if !has_pending_put_ref_digest(tracker.pending_writes, digest) {
+                                    for w_idx in 0u64..node_count {
+                                        let _ = nodes[w_idx].write_pins.remove(digest)
+                                    }
+                                }
+                            }
+                            put_ref_command(WORLD_SIM_BUCKET, world_key_name(key_id), body.view_of())
+                        }
+                        if can_propose {
+                            if move nodes[lid].raft.propose(move sanguine.codec.encode_s3_command(cmd)) is .Ok((idx, pout)) {
+                                tracker.pending_writes.push(WorldPendingWrite {
+                                    client_id,
+                                    invoke_t: now_t,
+                                    leader_id: lid,
+                                    log_index: idx,
+                                    term: nodes[lid].raft.current_term,
+                                    kind: .PutObject,
+                                    key_id,
+                                    value_id,
+                                    wal_inline: use_inline,
+                                })
+                                let pd = world_persist_and_dispatch(disks, context, clocks.now_ns(lid), mut nodes[lid], mut ios[lid], mut net, move pout, mut tracker)
+                                if pd.invariant_fail is .Some((op, detail)) {
+                                    return world_fail_outcome(op, detail, tracker, banner)
+                                }
+                                if pd.disk_faulted { nodes[lid].crashed_until_tick = step + 2u64 }
+                            } else if !use_inline && !has_pending_put_ref_digest(tracker.pending_writes, digest) {
+                                for w_idx in 0u64..node_count {
+                                    let _ = nodes[w_idx].write_pins.remove(digest)
+                                }
+                            }
+                        }
+                    } else if op_choice == 2u64 {
+                        let cmd: sanguine.s3.Command = .DeleteObject { bucket: WORLD_SIM_BUCKET, key: world_key_name(key_id) }
+                        if move nodes[lid].raft.propose(move sanguine.codec.encode_s3_command(cmd)) is .Ok((idx, pout)) {
+                            tracker.pending_writes.push(WorldPendingWrite {
+                                client_id,
+                                invoke_t: now_t,
+                                leader_id: lid,
+                                log_index: idx,
+                                term: nodes[lid].raft.current_term,
+                                kind: .DeleteObject,
+                                key_id,
+                                value_id: 0u8,
+                                wal_inline: false,
+                            })
+                            let pd = world_persist_and_dispatch(disks, context, clocks.now_ns(lid), mut nodes[lid], mut ios[lid], mut net, move pout, mut tracker)
+                            if pd.invariant_fail is .Some((op, detail)) {
+                                return world_fail_outcome(op, detail, tracker, banner)
+                            }
+                            if pd.disk_faulted { nodes[lid].crashed_until_tick = step + 2u64 }
+                        }
+                    } else if op_choice == 3u64 {
+                        let cmd: sanguine.s3.Command = .DeleteBucket { bucket: WORLD_SIM_BUCKET, expected_range: .Unpinned }
+                        if move nodes[lid].raft.propose(move sanguine.codec.encode_s3_command(cmd)) is .Ok((idx, pout)) {
+                            tracker.pending_writes.push(WorldPendingWrite {
+                                client_id,
+                                invoke_t: now_t,
+                                leader_id: lid,
+                                log_index: idx,
+                                term: nodes[lid].raft.current_term,
+                                kind: .DeleteBucket,
+                                key_id: 0u8,
+                                value_id: 0u8,
+                                wal_inline: false,
+                            })
+                            let pd = world_persist_and_dispatch(disks, context, clocks.now_ns(lid), mut nodes[lid], mut ios[lid], mut net, move pout, mut tracker)
+                            if pd.invariant_fail is .Some((op, detail)) {
+                                return world_fail_outcome(op, detail, tracker, banner)
+                            }
+                            if pd.disk_faulted { nodes[lid].crashed_until_tick = step + 2u64 }
+                        }
+                    } else {
+                        let is_list = op_choice == 5u64
+                        let lease_ready = nodes[lid].raft.leader_noop_index() > 0u64
+                            && nodes[lid].raft.applied_index >= nodes[lid].raft.leader_noop_index()
+                            && !nodes[lid].raft.config.is_joint()
+                        let lease_permit: Option<sanguine.raft.ReadPermit> = if lease_ready && !is_list {
+                            nodes[lid].lease.permit_at(0u64, clocks.now_ns(lid))
+                        } else {
+                            .None
+                        }
+                        if lease_permit.is_some() {
+                            match world_meta_get_object(disks, lid, mut nodes[lid], ios[lid], world_key_name(key_id)) {
+                                .Some(.Ok(entry)) => {
+                                    let dig = match entry.content {
+                                        .Live(live) => match live.storage { .Blob(d) => d, _ => "" },
+                                        .DeleteMarker => "",
+                                    }
+                                    let vtag = world_value_tag_from_digest(dig)
+                                    let _ = nodes[lid].read_pins.insert(dig.clone())
+                                    let bchk = world_read_blob_with_repair(disks, lid, nodes, mut ios, net, true, dig.clone(), mut tracker.telemetry)
+                                    let _ = nodes[lid].read_pins.remove(dig)
+                                    match move bchk {
+                                        .Ok(bytes) => {
+                                            if vtag > 0u8 && bytes != world_value_payload(vtag) {
+                                                return world_fail_outcome("blob_payload_mismatch", "lease read PackStore wrong bytes", tracker, banner)
+                                            }
+                                            tracker.telemetry.lease_read_served_count += 1u64
+                                            tracker.calls.push(WorldCallRecord {
+                                                client_id,
+                                                outcome: .Completed { invoke_t: now_t, return_t: now_t },
+                                                op: .GetObject { key: key_id, status: 0u8, value: vtag },
+                                            })
+                                        },
+                                        .RepairIoFault => {
+                                            tracker.telemetry.disk_fault_handled_count += 1u64
+                                            nodes[lid].alive = false
+                                            nodes[lid].lease.invalidate()
+                                            set_active_chaos_disk(disks, lid)
+                                            ios[lid].release_handles()
+                                            net.drop_queued_for(lid)
+                                            nodes[lid].crashed_until_tick = step + 2u64
+                                        },
+                                        .TemporarilyUnavailable => (),
+                                        .MissingOrCorrupt(msg) => {
+                                            return world_fail_outcome("lease_blob_missing_or_corrupt", msg, tracker, banner)
+                                        },
+                                    }
+                                },
+                                .Some(.Err(.NoSuchKey)) => {
+                                    tracker.telemetry.lease_read_served_count += 1u64
+                                    tracker.calls.push(WorldCallRecord {
+                                        client_id,
+                                        outcome: .Completed { invoke_t: now_t, return_t: now_t },
+                                        op: .GetObject { key: key_id, status: 1u8, value: 0u8 },
+                                    })
+                                },
+                                .Some(.Err(_)) => {
+                                    tracker.telemetry.lease_read_served_count += 1u64
+                                    tracker.calls.push(WorldCallRecord {
+                                        client_id,
+                                        outcome: .Completed { invoke_t: now_t, return_t: now_t },
+                                        op: .GetObject { key: key_id, status: 2u8, value: 0u8 },
+                                    })
+                                },
+                                .None => {
+                                    return world_fail_outcome("lease_meta_read_failed", "lease metadata lookup failed on node $lid", tracker, banner)
+                                },
+                            }
+                        } else {
+                            let rid = next_read_id
+                            next_read_id += 1u64
+                            if move nodes[lid].raft.request_read(rid) is .Ok(rout) {
+                                tracker.pending_reads.push(WorldPendingRead {
+                                    read_id: rid,
+                                    client_id,
+                                    invoke_t: now_t,
+                                    leader_id: lid,
+                                    is_list,
+                                    key_id,
+                                })
+                                let pd = world_persist_and_dispatch(disks, context, clocks.now_ns(lid), mut nodes[lid], mut ios[lid], mut net, move rout, mut tracker)
+                                if pd.invariant_fail is .Some((op, detail)) {
+                                    return world_fail_outcome(op, detail, tracker, banner)
+                                }
+                                if pd.disk_faulted {
+                                    nodes[lid].crashed_until_tick = step + 2u64
+                                } else {
+                                    if world_serve_reads_on_node(disks, net, lid, mut nodes, mut ios, (pd.ready_reads, pd.aborted_reads), now_t, mut tracker) is .Some((op, detail)) {
+                                        return world_fail_outcome(op, detail, tracker, banner)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            world_reap_overwritten_pending_writes(mut nodes, mut tracker)
+            if world_check_cluster_safety(mut nodes, ios, mut oracle, mut tracker.all_events) is .Some((op, detail)) {
+                return world_fail_outcome(op, detail, tracker, banner)
+            }
+        }
+
+        for pw in tracker.pending_writes {
+            let op: WorldCallOp = match pw.kind {
+                .CreateBucket => .CreateBucket { ok: true },
+                .DeleteBucket => .DeleteBucket { status: 0u8 },
+                .PutObject => .PutObject { key: pw.key_id, value: pw.value_id, ok: true },
+                .DeleteObject => .DeleteObject { key: pw.key_id, ok: true },
+            }
+            tracker.calls.push(WorldCallRecord {
+                client_id: pw.client_id,
+                outcome: .Indeterminate { invoke_t: pw.invoke_t },
+                op,
+            })
+        }
+
+        if budget.directed_stale_read_probe && stale_stage < 5u64 {
+            return world_fail_outcome("directed_stale_read_incomplete", "stale-read probe only reached stage $stale_stage", tracker, banner)
+        }
+
+        if oracle.leaders_by_term.len() >= 2u64 {
+            tracker.telemetry.leader_failover_count = oracle.leaders_by_term.len() - 1u64
+        }
+
+        if !tracker.telemetry.liveness_progress_ok {
+            let dbg_info = "sentinel_prop=$liveness_sentinel_proposed sentinel_idx=$liveness_sentinel_index "
+            for di in 0u64..node_count {
+                let d_role = nodes[di].raft.role()
+                let d_term = nodes[di].raft.current_term
+                let d_ci = nodes[di].raft.commit_index
+                let d_ai = nodes[di].raft.applied_index
+                let d_si = nodes[di].raft.snapshot_index()
+                let d_alive = nodes[di].alive
+                dbg_info.push("n$di(alive=$d_alive,role=$d_role,t=$d_term,ci=$d_ci,ai=$d_ai,si=$d_si) ")
+            }
+            return world_fail_outcome(
+                "liveness_core_stalled",
+                "core quorum failed to elect leader and commit sentinel write during liveness phase: $dbg_info trace=$liveness_trace",
+                tracker,
+                banner,
+            )
+        }
+
+        if world_verify_cross_layer_convergence(disks, net, mut nodes, mut ios, mut tracker.telemetry) is .Some((op, detail)) {
+            return world_fail_outcome(op, detail, tracker, banner)
+        }
+        tracker.telemetry.convergence_ok = true
+
+        WorldRunOutcome {
+            ok: true,
+            fail_op: "",
+            fail_detail: "",
+            telemetry: tracker.telemetry.clone(),
+            calls: tracker.calls,
+            invariant_events: tracker.all_events,
+            banner,
+        }
+    }
+}

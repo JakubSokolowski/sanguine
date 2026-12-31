@@ -1,0 +1,414 @@
+namespace sanguine.sim
+
+// TigerBeetle `PacketSimulator` + FoundationDB `SwizzleClogging` discrete-tick network engine.
+//
+// Models realistic asynchronous network behavior across multi-node clusters:
+//   - Bimodal / long-tail one-way delivery latency causing genuine cross-round reordering
+//   - Independent packet loss, replay/duplication, and wire bit-corruption/truncation
+//   - Symmetric partitions (isolate single node, split-half) AND asymmetric / unidirectional
+//     partitions (A->B delivers while B->A drops, exposing view-change / election livelocks)
+//   - FoundationDB `SwizzleClogging`: clogs a rolling subset of nodes and unblocks them in
+//     reverse order, queueing (not dropping) packets during clog windows
+//   - TigerBeetle per-path max-inflight backpressure
+//   - TigerBeetle Two-Phase Liveness Mode (`enter_liveness_core`): heals faults within a chosen
+//     core quorum while keeping non-core nodes permanently dead or asymmetrically partitioned
+
+@derive(Copy, Eq, Show)
+pub struct ChaosNetConfig {
+    pub one_way_delay_min_ticks: u64 = 1u64,
+    pub one_way_delay_mean_ticks: u64 = 2u64,
+    pub tail_spike_one_in: u64 = 0u64,
+    pub tail_spike_extra_ticks: u64 = 6u64,
+    pub packet_loss_pct: u64 = 0u64,
+    pub packet_replay_pct: u64 = 0u64,
+    pub packet_corrupt_pct: u64 = 0u64,
+    pub path_max_inflight: u64 = 64u64,
+}
+
+pub fn ChaosNetConfig.clean() -> ChaosNetConfig {
+    ChaosNetConfig {
+        one_way_delay_min_ticks: 1u64,
+        one_way_delay_mean_ticks: 1u64,
+        path_max_inflight: 256u64,
+    }
+}
+
+pub struct InFlightPacket {
+    pub deliver_tick: u64,
+    pub from: u64,
+    pub to: u64,
+    pub wire: Vec<u8>,
+    pub seq: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub struct LinkClog {
+    pub link_key: u64,
+    pub unclog_tick: u64,
+}
+
+@derive(Eq, Show)
+pub struct ChaosNetStats {
+    pub sent_count: u64 = 0u64,
+    pub delivered_count: u64 = 0u64,
+    pub dropped_loss_count: u64 = 0u64,
+    pub dropped_partition_count: u64 = 0u64,
+    pub dropped_backpressure_count: u64 = 0u64,
+    pub replayed_count: u64 = 0u64,
+    pub corrupted_count: u64 = 0u64,
+    pub clog_delayed_count: u64 = 0u64,
+    pub swizzle_events_count: u64 = 0u64,
+}
+
+pub struct ChaosNet {
+    pub node_count: u64,
+    pub tick: u64,
+    pub rng: u64,
+    pub next_seq: u64,
+    pub config: ChaosNetConfig,
+    pub queue: Vec<InFlightPacket>,
+    pub blocked_links: Set<u64>,
+    pub clogs: Vec<LinkClog>,
+    pub swizzle_stack: Vec<(u64, u64)>, // (node_index, unclog_tick) unblocked in reverse order
+    pub stats: ChaosNetStats,
+}
+
+priv fn link_edge_key(from: u64, to: u64) -> u64 {
+    (from << 16u64) | (to & 0xffffu64)
+}
+
+pub fn ChaosNet.new(
+    node_count: u64,
+    seed: u64,
+    config: ChaosNetConfig = ChaosNetConfig.clean(),
+) -> ChaosNet {
+    ChaosNet {
+        node_count,
+        tick: 0u64,
+        rng: if seed == 0u64 { 0xfeedface00000001u64 } else { seed },
+        next_seq: 1u64,
+        config,
+        queue: [],
+        blocked_links: Set.new(),
+        clogs: [],
+        swizzle_stack: [],
+        stats: ChaosNetStats {},
+    }
+}
+
+pub fn ChaosNet.set_config(mut net: ChaosNet, config: ChaosNetConfig) {
+    net.config = config
+}
+
+pub fn ChaosNet.partition_asymmetric(mut net: ChaosNet, from: u64, to: u64) {
+    if from < net.node_count && to < net.node_count && from != to {
+        let _ = net.blocked_links.insert(link_edge_key(from, to))
+    }
+}
+
+pub fn ChaosNet.partition_symmetric(mut net: ChaosNet, a: u64, b: u64) {
+    net.partition_asymmetric(a, b)
+    net.partition_asymmetric(b, a)
+}
+
+pub fn ChaosNet.isolate_node(mut net: ChaosNet, victim: u64) {
+    for peer in 0u64..net.node_count {
+        if peer != victim {
+            net.partition_symmetric(victim, peer)
+        }
+    }
+}
+
+// Isolates a victim asymmetrically: `send_only == true` lets victim send to peers while
+// dropping all replies (classic Raft/VSR asymmetric disruption); `false` drops outgoing only.
+pub fn ChaosNet.isolate_node_asymmetric(mut net: ChaosNet, victim: u64, send_only: bool) {
+    for peer in 0u64..net.node_count {
+        if peer == victim {
+            continue
+        }
+        if send_only {
+            net.partition_asymmetric(peer, victim)
+        } else {
+            net.partition_asymmetric(victim, peer)
+        }
+    }
+}
+
+pub fn ChaosNet.clear_partitions(mut net: ChaosNet) {
+    net.blocked_links = Set.new()
+    net.clogs.clear()
+    net.swizzle_stack.clear()
+}
+
+pub fn ChaosNet.is_partitioned(net: ChaosNet) -> bool {
+    !net.blocked_links.is_empty()
+}
+
+pub fn ChaosNet.can_communicate(net: ChaosNet, a: u64, b: u64) -> bool {
+    !net.blocked_links.contains(link_edge_key(a, b))
+        && !net.blocked_links.contains(link_edge_key(b, a))
+}
+
+// TigerBeetle Two-Phase Liveness Mode: heals all faults inside `core_nodes`, zeroes random
+// packet drops/corruptions, and optionally leaves `non_core_asym_node` permanently send-only
+// partitioned from the core to prove the core makes progress despite a live asymmetric disruptor.
+pub fn ChaosNet.enter_liveness_core(
+    mut net: ChaosNet,
+    core_nodes: Vec<u64>,
+    non_core_asym_node: Option<u64>,
+) {
+    net.clear_partitions()
+    net.config = ChaosNetConfig {
+        one_way_delay_min_ticks: 1u64,
+        one_way_delay_mean_ticks: 1u64,
+        tail_spike_one_in: 0u64,
+        tail_spike_extra_ticks: 0u64,
+        packet_loss_pct: 0u64,
+        packet_replay_pct: 0u64,
+        packet_corrupt_pct: 0u64,
+        path_max_inflight: 512u64,
+    }
+    for n in 0u64..net.node_count {
+        if core_nodes.contains(n) {
+            continue
+        }
+        if non_core_asym_node == .Some(n) {
+            // Permanent asymmetric disruptor: can send into the core, cannot receive replies.
+            net.isolate_node_asymmetric(n, true)
+        } else {
+            net.isolate_node(n)
+        }
+    }
+}
+
+// FoundationDB `SwizzleClogging`: clogs all links touching each node in `targets` and
+// schedules reverse-order unblocking (`targets[last]` unclogs first, `targets[0]` last).
+pub fn ChaosNet.start_swizzle_clog(
+    mut net: ChaosNet,
+    targets: Vec<u64>,
+    step_duration_ticks: u64,
+) {
+    let dur = if step_duration_ticks == 0u64 { 3u64 } else { step_duration_ticks }
+    let count = targets.len()
+    if count == 0u64 {
+        return
+    }
+    net.stats.swizzle_events_count += 1u64
+    for i in 0u64..count {
+        let node = targets[i]
+        if node >= net.node_count {
+            continue
+        }
+        let reverse_rank = count - i
+        let unclog_tick = net.tick + reverse_rank * dur
+        net.swizzle_stack.push((node, unclog_tick))
+        for peer in 0u64..net.node_count {
+            if peer == node {
+                continue
+            }
+            net.clogs.push(LinkClog { link_key: link_edge_key(node, peer), unclog_tick })
+            net.clogs.push(LinkClog { link_key: link_edge_key(peer, node), unclog_tick })
+        }
+    }
+}
+
+priv fn chaos_net_link_clog_until(net: ChaosNet, key: u64) -> Option<u64> {
+    let best = 0u64
+    let found = false
+    for cl in net.clogs {
+        if cl.link_key == key && cl.unclog_tick > net.tick {
+            if !found || cl.unclog_tick > best {
+                best = cl.unclog_tick
+                found = true
+            }
+        }
+    }
+    if found { .Some(best) } else { .None }
+}
+
+priv fn chaos_net_inflight_on_link(net: ChaosNet, from: u64, to: u64) -> u64 {
+    let cnt = 0u64
+    for p in net.queue {
+        if p.from == from && p.to == to {
+            cnt += 1u64
+        }
+    }
+    cnt
+}
+
+priv fn chaos_net_sample_delay(mut net: ChaosNet) -> u64 {
+    let base = net.config.one_way_delay_min_ticks
+    let spread = if net.config.one_way_delay_mean_ticks > base {
+        (net.config.one_way_delay_mean_ticks - base) * 2u64 + 1u64
+    } else {
+        1u64
+    }
+    let delay = base + random_mod(mut net.rng, spread)
+    let spike = net.config.tail_spike_one_in > 0u64
+        && random_mod(mut net.rng, net.config.tail_spike_one_in) == 0u64
+    if spike {
+        delay + net.config.tail_spike_extra_ticks
+    } else {
+        delay
+    }
+}
+
+priv fn chaos_net_corrupt_wire(mut net: ChaosNet, move wire: Vec<u8>) -> Vec<u8> {
+    if wire.is_empty() {
+        return move wire
+    }
+    let mode = random_mod(mut net.rng, 3u64)
+    if mode == 0u64 && wire.len() > 2u64 {
+        let new_len = random_mod(mut net.rng, wire.len() - 1u64) + 1u64
+        wire.truncate(new_len)
+    } else {
+        let pos = random_mod(mut net.rng, wire.len())
+        let bit = (1u64 << random_mod(mut net.rng, 8u64)).to_u8()
+        wire[pos] = wire[pos] ^ bit
+    }
+    move wire
+}
+
+pub fn ChaosNet.send_raw(mut net: ChaosNet, from: u64, to: u64, wire: Vec<u8>) {
+    if from >= net.node_count || to >= net.node_count {
+        return
+    }
+    net.stats.sent_count += 1u64
+    let key = link_edge_key(from, to)
+    if net.blocked_links.contains(key) {
+        net.stats.dropped_partition_count += 1u64
+        return
+    }
+    if net.config.packet_loss_pct > 0u64 && random_mod(mut net.rng, 100u64) < net.config.packet_loss_pct {
+        net.stats.dropped_loss_count += 1u64
+        return
+    }
+    if net.config.path_max_inflight > 0u64
+        && chaos_net_inflight_on_link(net, from, to) >= net.config.path_max_inflight
+    {
+        net.stats.dropped_backpressure_count += 1u64
+        return
+    }
+
+    let delay = chaos_net_sample_delay(mut net)
+    let deliver_tick = net.tick + delay
+    if chaos_net_link_clog_until(net, key) is .Some(unclog) {
+        if unclog > deliver_tick {
+            deliver_tick = unclog
+            net.stats.clog_delayed_count += 1u64
+        }
+    }
+
+    let payload = wire.clone()
+    if net.config.packet_corrupt_pct > 0u64
+        && random_mod(mut net.rng, 100u64) < net.config.packet_corrupt_pct
+    {
+        payload = chaos_net_corrupt_wire(mut net, move payload)
+        net.stats.corrupted_count += 1u64
+    }
+
+    let seq = net.next_seq
+    net.next_seq += 1u64
+    net.queue.push(InFlightPacket {
+        deliver_tick,
+        from,
+        to,
+        wire: move payload,
+        seq,
+    })
+
+    // Independent packet replay/duplication (decoupled from packet_loss_pct).
+    if net.config.packet_replay_pct > 0u64
+        && random_mod(mut net.rng, 100u64) < net.config.packet_replay_pct
+    {
+        let dup_delay = chaos_net_sample_delay(mut net) + 1u64
+        let dup_seq = net.next_seq
+        net.next_seq += 1u64
+        net.stats.replayed_count += 1u64
+        net.queue.push(InFlightPacket {
+            deliver_tick: net.tick + dup_delay,
+            from,
+            to,
+            wire: wire.clone(),
+            seq: dup_seq,
+        })
+    }
+}
+
+pub fn ChaosNet.send_envelopes(
+    mut net: ChaosNet,
+    from: u64,
+    msgs: Vec<sanguine.raft.Envelope>,
+) {
+    for env in msgs {
+        let .Some(to_idx) = node_index_of(env.to) else {
+            continue
+        }
+        let wire = sanguine.raft.encode_envelope(env)
+        net.send_raw(from, to_idx, wire)
+    }
+}
+
+pub fn ChaosNet.advance_tick(mut net: ChaosNet) {
+    net.tick += 1u64
+    let active_clogs: Vec<LinkClog> = []
+    for cl in net.clogs {
+        if cl.unclog_tick > net.tick {
+            active_clogs.push(cl)
+        }
+    }
+    net.clogs = move active_clogs
+    let active_swizzle: Vec<(u64, u64)> = []
+    for (nid, ut) in net.swizzle_stack {
+        if ut > net.tick {
+            active_swizzle.push((nid, ut))
+        }
+    }
+    net.swizzle_stack = move active_swizzle
+}
+
+// Drains up to `max_packets` packets due for delivery to `node_index` at `net.tick`.
+// Re-checks active partitions and clogs at delivery time so mid-flight partitions also
+// drop or stall packets realistically.
+pub fn ChaosNet.drain_ready_for(
+    mut net: ChaosNet,
+    node_index: u64,
+    max_packets: u64,
+) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let remaining: Vec<InFlightPacket> = []
+    let old_q = std.mem.replace(mut net.queue, [])
+    for pkt in old_q {
+        let is_due = pkt.to == node_index && pkt.deliver_tick <= net.tick && out.len() < max_packets
+        if !is_due {
+            remaining.push(pkt.clone())
+            continue
+        }
+        let key = link_edge_key(pkt.from, pkt.to)
+        if net.blocked_links.contains(key) {
+            net.stats.dropped_partition_count += 1u64
+            continue
+        }
+        if chaos_net_link_clog_until(net, key) is .Some(unclog) {
+            net.stats.clog_delayed_count += 1u64
+            remaining.push(InFlightPacket { deliver_tick: unclog, ..pkt.clone() })
+            continue
+        }
+        net.stats.delivered_count += 1u64
+        out.push(pkt.wire.clone())
+    }
+    net.queue = move remaining
+    move out
+}
+
+// Discards all queued packets destined for a crashed node (simulating closed sockets / lost NIC buffers).
+pub fn ChaosNet.drop_queued_for(mut net: ChaosNet, node_index: u64) {
+    let remaining: Vec<InFlightPacket> = []
+    let old_q = std.mem.replace(mut net.queue, [])
+    for pkt in old_q {
+        if pkt.to != node_index {
+            remaining.push(pkt.clone())
+        }
+    }
+    net.queue = move remaining
+}

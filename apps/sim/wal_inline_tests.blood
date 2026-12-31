@@ -1120,3 +1120,227 @@ test "AEZ-1323: WAL-inline & pack-seal pair assertions with verify.breaks mutati
 
     verify.assert_all_break(checks)
 }
+
+test "WAL-inline: 0-byte inline PutObjectWalInline establishes durable prefix and strips cleanly" {
+    provide { PerFileVolatileOrderedDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        let dir = "/wal-inline-zero-byte"
+        let (store, _) = sanguine.store.raft.LocalStore.open_group(dir, 0u64)?
+        defer { store.close_quiet() }
+        let (pidx, pwriter) = sanguine.store.blob.open_pack_store(store.blobs_dir, 4096u64, .BootConfirmed)?
+        defer { pwriter.close() }
+        let sh_idx = Shared.new_mutex(move pidx)
+        defer { Shared.release_mutex_with(move sh_idx, { move i => i.close() }) }
+
+        let empty: Vec<u8> = []
+        let dig = sanguine.checksum.sha256_hex(empty.view_of())
+        let cmd: sanguine.s3.Command = .PutObjectWalInline {
+            bucket: "b",
+            key: "empty-key",
+            digest: dig.clone(),
+            etag: sanguine.checksum.etag_from_bytes(empty.view_of()),
+            body: empty.clone(),
+            write: sanguine.protocol.ObjectWrite {
+                attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                last_modified_s: 1_700_000_001u64,
+            },
+        }
+        let encoded_cmd = sanguine.codec.encode_s3_command(cmd)
+        let encoded_len = encoded_cmd.len()
+        let log: Vec<sanguine.raft.LogEntry> = [
+            sanguine.raft.LogEntry.app(1u64, 1u64, move encoded_cmd),
+        ]
+        store.persist_log(log, 1u64)?
+        let _ = pwriter.commit_batch_with_sync(
+            sh_idx,
+            [.PutRaw { digest: dig.clone(), data: empty, mode: .Deduplicate }],
+            .Ordered,
+        )?
+        // Match production byte accounting (`sum_log_wal_inline_bytes` counts encoded command bytes):
+        let backlog = sanguine.store.recovery.InlineBacklog.from_boot(encoded_len, 0u64).mark_ordered_pending()
+        assert backlog.has_unsynced()
+        pwriter.sync_all_ordered_segments()?
+        let id = sanguine.store.recovery.InlineGroupId { group_id: 0u64, incarnation: 1u64 }
+        let (bres, next_backlog) = sanguine.store.recovery.establish_durable_inline_prefix(
+            id,
+            store,
+            backlog,
+            1u64,
+            { => .Ok(()) },
+        )?
+        assert !next_backlog.has_unsynced()
+        assert next_backlog.durable_through() >= 1u64
+        let .Some(proof) = move bres.into_proof() else {
+            assert false
+            return
+        }
+        let outcome = sanguine.store.recovery.strip_applied_wal_inline_entries(mut log, proof, id)
+        proof.release()
+        assert outcome == .Stripped(1u64)
+
+        // Also verify a genuinely empty retained log (`log_bytes == 0`) with `OrderedPending`
+        // transitions cleanly to `.Clean` without violating `establish_durable_inline_prefix`.
+        let empty_backlog = sanguine.store.recovery.InlineBacklog.from_boot(0u64, 0u64).mark_ordered_pending()
+        let (empty_bres, empty_next) = sanguine.store.recovery.establish_durable_inline_prefix(
+            id,
+            store,
+            empty_backlog,
+            1u64,
+            { => .Ok(()) },
+        )?
+        assert empty_next.is_clean()
+        if move empty_bres.into_proof() is .Some(ep) {
+            ep.release()
+        }
+        let h_opt = Shared.with_mutex(sh_idx, { mut i => i.lookup_read_handle(dig) })
+        assert h_opt.is_some()
+        if move h_opt is .Some(h) {
+            let vr = sanguine.store.blob.read_packed_blob_verified_with_handle(move h)?
+            assert vr.into_vec().is_empty()
+        }
+    }
+}
+
+test "Bug #7 regression: WAL-inline recovery permits GC-swept dead blobs <= pack_durable_index while failing closed on live missing blobs" {
+    provide { PerFileVolatileOrderedDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        let dir = "/wal-inline-gc-swept-regression"
+        let (store, _) = sanguine.store.raft.LocalStore.open_group(dir, 0u64)?
+        defer { store.close_quiet() }
+        let (pidx, pwriter) = sanguine.store.blob.open_pack_store(store.blobs_dir, 4_096u64, .BootConfirmed)?
+        let sh_idx = Shared.new_mutex(move pidx)
+        defer {
+            pwriter.close()
+            Shared.release_mutex_with(move sh_idx, { move i => i.close() })
+        }
+
+        let body = p2_payload(44u8, 128u64)
+        let dig = sanguine.checksum.sha256_hex(body.view_of())
+        let cmd: sanguine.s3.Command = .PutObjectWalInline {
+            bucket: "bkt",
+            key: "ephemeral-k",
+            digest: dig.clone(),
+            etag: sanguine.checksum.etag_from_bytes(body.view_of()),
+            body: body.clone(),
+            write: sanguine.protocol.ObjectWrite {
+                attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                last_modified_s: 1_700_000_001u64,
+            },
+        }
+        let log: Vec<sanguine.raft.LogEntry> = [
+            sanguine.raft.LogEntry.app(1u64, 1u64, move sanguine.codec.encode_s3_command(cmd)),
+        ]
+        store.persist_log(log, 1u64)?
+        // First recovery materializes `dig` and advances `pack_durable_idx.bin` to 1 without stripping WAL.
+        let dur1 = sanguine.store.recovery.recover_wal_inline_blobs_direct(store, sh_idx, mut pwriter, log, 1u64, false)?
+        assert dur1 >= 1u64
+
+        // Simulate `DeleteObject("ephemeral-k")` at index 2 followed by legal `BlobGcTracker` sweep of `dig`.
+        let _ = pwriter.commit_batch(sh_idx, [.Delete { digest: dig.clone() }])?
+        let swept_absent = match Shared.with_mutex(sh_idx, { mut i => i.lookup_read_handle(dig) }) {
+            .None => true,
+            .Some(h) => { h.close(); false },
+        }
+        assert swept_absent
+
+        // Reboot with `live_digests_opt = Some({})` (dig is dead in DiskMetaStore): MUST succeed!
+        let dead_live_set: Set<str> = Set.new()
+        let dur2 = sanguine.store.recovery.recover_wal_inline_blobs_direct(
+            store,
+            sh_idx,
+            mut pwriter,
+            log,
+            2u64,
+            false,
+            .Some(move dead_live_set),
+        )?
+        assert dur2 >= 1u64
+
+        // Reboot with `live_digests_opt = Some({dig})` (dig still live in DiskMetaStore): MUST fail closed!
+        let still_live_set: Set<str> = Set.new()
+        let _ = still_live_set.insert(dig.clone())
+        let live_missing_res: Result<u64, sanguine.store.Error> = try {
+            .Ok(sanguine.store.recovery.recover_wal_inline_blobs_direct(
+                store,
+                sh_idx,
+                mut pwriter,
+                log,
+                2u64,
+                false,
+                .Some(move still_live_set),
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        assert live_missing_res == .Err(.BlobNotFound)
+    }
+}
+
+test "Bug #8 regression: bit-rotted PackStore frame <= pack_durable_index self-heals from intact WAL-inline log on reboot" {
+    let disks = Shared.new_mutex(ChaosDiskCluster.new(1u64, 0x8080_0001u64, ChaosDiskFaultProfile.clean()))
+    defer { Shared.release_mutex(move disks) }
+    provide { MultiNodeChaosDisk(disks), std.sys.SimFs, std.sys.Clock.Fixed } {
+        let dir = "/wal-inline-bitrot-self-heal"
+        let body = p2_payload(88u8, 256u64)
+        let dig = sanguine.checksum.sha256_hex(body.view_of())
+        let cmd: sanguine.s3.Command = .PutObjectWalInline {
+            bucket: "bkt",
+            key: "rotted-k",
+            digest: dig.clone(),
+            etag: sanguine.checksum.etag_from_bytes(body.view_of()),
+            body: body.clone(),
+            write: sanguine.protocol.ObjectWrite {
+                attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                last_modified_s: 1_700_000_001u64,
+            },
+        }
+        let log: Vec<sanguine.raft.LogEntry> = [
+            sanguine.raft.LogEntry.app(1u64, 1u64, move sanguine.codec.encode_s3_command(cmd)),
+        ]
+
+        // Boot 1: write WAL + materialize + advance pack_durable_idx.bin = 1 without stripping WAL.
+        {
+            let (store1, _) = sanguine.store.raft.LocalStore.open_group(dir, 0u64)?
+            defer { store1.close_quiet() }
+            store1.persist_log(log, 1u64)?
+            let (pidx1, pwriter1) = sanguine.store.blob.open_pack_store(store1.blobs_dir, 4_096u64, .BootConfirmed)?
+            let sh1 = Shared.new_mutex(move pidx1)
+            defer {
+                pwriter1.close()
+                Shared.release_mutex_with(move sh1, { move i => i.close() })
+            }
+            let dur1 = sanguine.store.recovery.recover_wal_inline_blobs_direct(store1, sh1, mut pwriter1, log, 1u64, false)?
+            assert dur1 >= 1u64
+        }
+
+        // Inject in-place silent bit-rot into the pack segment file (simulating a 1-bit drive flip).
+        let files = Shared.with_mutex(disks, { mut c => c.list_node_files(0u64) })
+        let rotted = for f in files {
+            if f.contains("/pack_") && f.ends_with(".bin") && !f.ends_with("pack_sealed.bin") {
+                break Shared.with_mutex(disks, { mut c => c.inject_silent_bitrot_file(0u64, f, 96u64, 0x5au8) })
+            }
+        } else {
+            false
+        }
+        assert rotted
+
+        // Boot 2: open_pack_store detects & skips the bit-rotted record (`skipped_corrupt_records > 0`),
+        // and `recover_wal_inline_blobs_direct` MUST self-heal `dig` from the intact WAL instead of
+        // crash-looping with `BlobNotFound`!
+        let (store2, rec2) = sanguine.store.raft.LocalStore.open_group(dir, 0u64)?
+        defer { store2.close_quiet() }
+        let (pidx2, pwriter2) = sanguine.store.blob.open_pack_store(store2.blobs_dir, 4_096u64, .BootConfirmed)?
+        assert pidx2.skipped_corrupt_records() > 0u64
+        let sh2 = Shared.new_mutex(move pidx2)
+        defer {
+            pwriter2.close()
+            Shared.release_mutex_with(move sh2, { move i => i.close() })
+        }
+        let dur2 = sanguine.store.recovery.recover_wal_inline_blobs_direct(store2, sh2, mut pwriter2, rec2.log, 1u64, false)?
+        assert dur2 >= 1u64
+        let .Some(h) = Shared.with_mutex(sh2, { mut i => i.lookup_read_handle(dig) }) else {
+            assert false
+            return
+        }
+        let got = sanguine.store.blob.read_packed_blob_verified_with_handle(move h)?.into_vec()
+        assert got == body
+    }
+}

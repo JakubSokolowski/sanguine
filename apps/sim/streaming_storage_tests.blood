@@ -382,6 +382,31 @@ priv fn sync_disk_kv_from_snapshot(
 priv fn persist_and_apply_with_kv(
     mut node: sanguine.raft.Node,
     mut eng: sanguine.meta.Engine,
+    mut store_opt: Option<sanguine.store.raft.LocalStore>,
+    slot: Shared<Mutex<ActiveKvSlot>>,
+    kv_opt: Option<Shared<Mutex<sanguine.store.meta.DiskMetaStore>>>,
+    move step: sanguine.raft.PendingStep,
+    mut committed_cmds: Map<u64, sanguine.s3.Command>,
+) -> Result<sanguine.raft.ReadyWork, str> needs { std.sys.Fs, sanguine.meta.Kv, sanguine.meta.KvRead } {
+    let .Some(store) = std.mem.replace(mut store_opt, .None) else {
+        step.abandon()
+        return .Err("missing_store_handle")
+    }
+    let .Some(kv_box) = kv_opt else {
+        step.abandon()
+        let prev = std.mem.replace(mut store_opt, .Some(move store))
+        if move prev is .Some(old) { old.close_quiet() }
+        return .Err("missing_kv_handle")
+    }
+    let res = persist_and_apply_with_kv_inner(mut node, mut eng, mut store, slot, kv_box, move step, mut committed_cmds)
+    let prev = std.mem.replace(mut store_opt, .Some(move store))
+    if move prev is .Some(old) { old.close_quiet() }
+    res
+}
+
+priv fn persist_and_apply_with_kv_inner(
+    mut node: sanguine.raft.Node,
+    mut eng: sanguine.meta.Engine,
     mut store: sanguine.store.raft.LocalStore,
     slot: Shared<Mutex<ActiveKvSlot>>,
     kv_box: Shared<Mutex<sanguine.store.meta.DiskMetaStore>>,
@@ -390,7 +415,6 @@ priv fn persist_and_apply_with_kv(
 ) -> Result<sanguine.raft.ReadyWork, str> needs { std.sys.Fs, sanguine.meta.Kv, sanguine.meta.KvRead } {
     let cur = move step
     let out = loop {
-        let point = node.persist_point()
         if cur.persist_hard_state is .Some(hs) {
             let r: Result<(), sanguine.store.Error> = try { store.save_hard_state(hs)?; .Ok(()) } catch { err => .Err(err) }
             if r is .Err(e) {
@@ -439,7 +463,7 @@ priv fn persist_and_apply_with_kv(
                 return .Err("persist_log: $e")
             }
         }
-        let proof = sanguine.raft.DurableWalProof.from_durable_sync(point)
+        let proof = store.durable_wal_proof(0u64)
         let (again_opt, ready_opt, err_opt) = cur.confirm(mut node, proof).into_parts()
         if move again_opt is .Some(next) {
             if move ready_opt is .Some(d) { d.abandon() }
@@ -498,28 +522,6 @@ priv fn persist_and_apply_with_kv(
     .Ok(move out)
 }
 
-priv fn send_envelopes_chaotic(
-    socks: Vec<std.os.Fd>,
-    from_index: u64,
-    msgs: Vec<sanguine.raft.Envelope>,
-    crashed: Vec<bool>,
-    isolated_node: u64,
-    drop_pct: u64,
-    mut rng: u64,
-) needs { std.sys.Net } {
-    send_envelopes_chaos(
-        socks,
-        from_index,
-        msgs,
-        ChaosDelivery {
-            crashed,
-            isolated_node,
-            profile: ChaosNetProfile { drop_prob_pct: drop_pct, dup_prob_pct: 8u64, reverse_chance_mod: 4u64 },
-        },
-        mut rng,
-    )
-}
-
 priv fn verify_disk_kv_fsck(
     node_index: u64,
     kv_box: Shared<Mutex<sanguine.store.meta.DiskMetaStore>>,
@@ -541,39 +543,104 @@ priv fn verify_disk_kv_fsck(
     .None
 }
 
+priv linear struct ReplicaPack {
+    index: Shared<Mutex<sanguine.store.blob.PackIndex>>,
+    writer: sanguine.store.blob.PackWriterState,
+}
+
+priv fn ReplicaPack.close_quiet(move p: ReplicaPack) needs { std.sys.Fs } {
+    let ReplicaPack { index, writer } = move p
+    writer.close()
+    Shared.release_mutex_with(move index, { move pi => pi.close() })
+}
+
+priv fn stream_pack_replicate_chunk(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    net: ChaosNet,
+    leader_index: u64,
+    crashed: Vec<bool>,
+    mut packs: Vec<Option<ReplicaPack>>,
+    digest: str,
+    body: [u8],
+) -> bool needs { std.sys.Fs } {
+    let stored_count = 0u64
+    for ni in 0u64..packs.len() {
+        let reachable = ni == leader_index || net.can_communicate(leader_index, ni)
+        if crashed[ni] || !reachable { continue }
+        set_active_chaos_disk(disks, ni)
+        let p_opt = std.mem.replace(mut packs[ni], .None)
+        if move p_opt is .Some(rp) {
+            let ok = try {
+                let _ = rp.writer.commit_batch_with_sync(
+                    rp.index,
+                    [.PutRaw { digest: digest.clone(), data: body.to_vec(), mode: .Deduplicate }],
+                    .Stable,
+                )?
+                true
+            } catch {
+                err => {
+                    let _ = err
+                    false
+                },
+            }
+            let prev = std.mem.replace(mut packs[ni], .Some(move rp))
+            if move prev is .Some(old) { old.close_quiet() }
+            if ok { stored_count += 1u64 }
+        }
+    }
+    stored_count >= 3u64
+}
+
 priv fn run_streaming_cluster_chaos_trial(
     seed: u64,
+    disks: Shared<Mutex<ChaosDiskCluster>>,
     slot: Shared<Mutex<ActiveKvSlot>>,
     raft_bugs: sanguine.raft.NodeBugs,
-) -> verify.Check needs { std.sys.Fs, std.sys.Net, std.sim.TapeCtrl, std.sim.ClockCtrl, std.sim.NetCtrl, sanguine.meta.Kv, sanguine.meta.KvRead } {
+) -> verify.Check needs { std.sys.Fs, sanguine.meta.Kv, sanguine.meta.KvRead } {
     defer { clear_active_kv(slot) }
-    std.sim.Env.seed(seed)
-    std.sim.Env.set_net_faults(std.sim.NetFaults.none())
     let rng = seed ^ 0x12cafe12babe0007u64
+    let swarm = SwarmProfile.sample(seed, 5u64, mut rng)
 
-    let .Ok(socks) = open_sim_sockets(5u64) else {
-        return verify.Check.fail("stream_sock", move verify.FailureKind.Custom("io"), "socket open failed")
-    }
-    defer {
-        socks.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
-    }
+    let net = ChaosNet.new(5u64, seed ^ 0x57ea0001u64, swarm.net)
 
     let init_cfg = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
     let nodes: Vec<sanguine.raft.Node> = []
     let states: Vec<sanguine.meta.Engine> = []
-    let stores: Vec<sanguine.store.raft.LocalStore> = Vec.new_linear()
-    defer { stores.drain_with { move s => s.close_quiet() } }
-    let kv_boxes = Vec.new_linear<Shared<Mutex<sanguine.store.meta.DiskMetaStore>>>()
+    let stores: Vec<Option<sanguine.store.raft.LocalStore>> = Vec.new_linear()
+    defer {
+        let si = 0u64
+        stores.drain_with { move s_opt =>
+            set_active_chaos_disk(disks, si)
+            if move s_opt is .Some(s) { s.close_quiet() }
+            si += 1u64
+        }
+    }
+    let kv_boxes = Vec.new_linear<Option<Shared<Mutex<sanguine.store.meta.DiskMetaStore>>>>()
     defer {
         clear_active_kv(slot)
-        kv_boxes.drain_with { move b =>
-            Shared.release_mutex_with(move b, { move ds => ds.close_quiet() })
+        let ki = 0u64
+        kv_boxes.drain_with { move b_opt =>
+            set_active_chaos_disk(disks, ki)
+            if move b_opt is .Some(b) {
+                Shared.release_mutex_with(move b, { move ds => ds.close_quiet() })
+            }
+            ki += 1u64
+        }
+    }
+    let replica_packs = Vec.new_linear<Option<ReplicaPack>>()
+    defer {
+        let pi = 0u64
+        replica_packs.drain_with { move p_opt =>
+            set_active_chaos_disk(disks, pi)
+            if move p_opt is .Some(rp) { rp.close_quiet() }
+            pi += 1u64
         }
     }
     let crashed: Vec<bool> = [false, false, false, false, false]
     let last_compacted: Vec<u64> = [0u64, 0u64, 0u64, 0u64, 0u64]
 
     for i in 0u64..5u64 {
+        set_active_chaos_disk(disks, i)
         let dir = "/stream-chaos-$seed/n$i"
         let open_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
             .Ok(sanguine.store.raft.LocalStore.open(dir)?)
@@ -583,6 +650,14 @@ priv fn run_streaming_cluster_chaos_trial(
         let .Ok((st, _)) = move open_res else {
             return verify.Check.fail("stream_store_open", move verify.FailureKind.Custom("io"), "LocalStore open failed")
         }
+        let blobs_dir = st.blobs_dir.clone()
+        let pack_res: Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), sanguine.store.Error> =
+            try { .Ok(sanguine.store.blob.open_pack_store(blobs_dir, swarm.pack_segment_max_bytes, .BootConfirmed)?) }
+            catch { err => .Err(err) }
+        let .Ok((pidx, pwriter)) = move pack_res else {
+            st.close_quiet()
+            return verify.Check.fail("stream_pack_open", move verify.FailureKind.Custom("io"), "replica PackStore open failed")
+        }
         let kv_dir = sanguine.store.meta.meta_kv_dir_for_group(dir, 0u64)
         let kv_res: Result<sanguine.store.meta.DiskMetaStore, sanguine.meta.Error> = try {
             .Ok(sanguine.store.meta.DiskMetaStore.open(kv_dir)?)
@@ -590,51 +665,77 @@ priv fn run_streaming_cluster_chaos_trial(
             err => .Err(err),
         }
         let .Ok(ds) = move kv_res else {
+            pwriter.close()
+            pidx.close()
             st.close_quiet()
             return verify.Check.fail("stream_kv_open", move verify.FailureKind.Custom("io"), "DiskMetaStore open failed")
         }
         let raft_config = sanguine.raft.Config {
             id: node_id_for_index(i),
             election_timeout_min: 5u64,
-            election_timeout_max: 10u64,
+            election_timeout_max: 11u64,
             heartbeat_interval: 2u64,
-            max_entries_per_append: 12u64,
-            max_snapshot_chunk_bytes: 512u64,
+            max_entries_per_append: swarm.max_entries_per_append,
+            max_snapshot_chunk_bytes: swarm.max_snapshot_chunk_bytes,
             report_persist: true,
             bugs: raft_bugs,
         }
         nodes.push(sanguine.raft.Node.new_with_config(raft_config, init_cfg, mix_seed(seed, i + 17u64)))
-        states.push(sanguine.meta.Engine.new())
-        stores.push(move st)
-        kv_boxes.push_linear(Shared.new_mutex(move ds))
+        states.push(sanguine.meta.Engine.new(swarm.meta_cache_max_keys, 16u64))
+        stores.push_linear(.Some(move st))
+        kv_boxes.push_linear(.Some(Shared.new_mutex(move ds)))
+        replica_packs.push_linear(.Some(ReplicaPack {
+            index: Shared.new_mutex(move pidx),
+            writer: move pwriter,
+        }))
     }
 
     let term_leaders: Map<u64, u64> = Map.new()
     let committed_cmds: Map<u64, sanguine.s3.Command> = Map.new()
-    let recv_buf = std.bytes.Bytes.with_capacity(65536u64)
-    let durable_chunks: Set<str> = Set.new()
     let active_uploads: Vec<(str, str, Vec<(u32, str)>)> = []
     let bootstrapped = false
     let reconfig_stage = 0u64
-    let isolated_node = 99u64
     let seq = 1u64
     let snapshots_sent = 0u64
 
+    set_active_chaos_disk(disks, 0u64)
     let e0 = nodes[0u64].trigger_election(mix_seed(seed, 7u64))
     match persist_and_apply_with_kv(mut nodes[0u64], mut states[0u64], mut stores[0u64], slot, kv_boxes[0u64], move e0, mut committed_cmds) {
-        .Ok(r0) => send_envelopes_chaotic(socks, 0u64, r0.messages, crashed, isolated_node, 0u64, mut rng),
+        .Ok(r0) => net.send_envelopes(0u64, r0.messages),
         .Err(err_m) => return verify.Check.fail("stream_init_elect", move verify.FailureKind.Custom("io"), "initial election persist failed: $err_m"),
     }
 
-    let total_steps = 280u64
     let heal_start = 150u64
+    let total_steps = if swarm.max_snapshot_chunk_bytes <= 256u64 { 380u64 } else { 280u64 }
 
     for step in 0u64..total_steps {
-        std.sim.Env.advance_ns(10_000_000u64)
+        if step >= heal_start + 35u64 && bootstrapped && snapshots_sent > 0u64 {
+            let ref_ci = nodes[0u64].commit_index
+            let all_converged = ref_ci > 0u64 && for ci in 0u64..5u64 {
+                let indices_match = nodes[ci].applied_index == ref_ci
+                    && nodes[ci].commit_index == ref_ci
+                    && nodes[ci].last_log_index() == ref_ci
+                let stable_five = !nodes[ci].config.is_joint()
+                    && nodes[ci].config.all_voters().len() == 5u64
+                if crashed[ci] || !indices_match || !stable_five {
+                    break false
+                }
+            } else {
+                true
+            }
+            if all_converged {
+                break
+            }
+        }
+        net.advance_tick()
         let in_chaos = step >= 18u64 && step < heal_start
-        let drop_pct = if in_chaos { 16u64 } else { 0u64 }
 
-        // Repeatedly partition the current leader to trigger mid-snapshot elections & stale chunks.
+        if step == heal_start {
+            net.clear_partitions()
+            net.set_config(ChaosNetConfig.clean())
+        }
+
+        // Repeatedly partition the current leader (both symmetric & asymmetric) or swizzle-clog.
         if in_chaos && (step % 28u64) == 14u64 {
             let cur_leader = 99u64
             for i in 0u64..5u64 {
@@ -643,30 +744,55 @@ priv fn run_streaming_cluster_chaos_trial(
                     break
                 }
             }
-            isolated_node = if cur_leader < 5u64 { cur_leader } else { random_mod(mut rng, 5u64) }
+            let target = if cur_leader < 5u64 { cur_leader } else { random_mod(mut rng, 5u64) }
+            if (step % 56u64) == 14u64 {
+                net.isolate_node(target)
+            } else {
+                net.isolate_node_asymmetric(target, random_mod(mut rng, 2u64) == 0u64)
+            }
         } else if in_chaos && (step % 28u64) == 25u64 {
-            isolated_node = 99u64
-        } else if !in_chaos {
-            isolated_node = 99u64
+            net.clear_partitions()
         }
 
-        // Crash & recover nodes from WAL + Snapshot + DiskMetaStore!
+        // Crash (with REAL per-node ChaosDiskCluster torn-sector power-loss!) & recover nodes!
         if in_chaos && (step % 35u64) == 20u64 {
             let victim = random_mod(mut rng, 5u64)
-            if victim != isolated_node && !crashed[victim] {
+            if !crashed[victim] {
                 let live_cnt = 0u64
                 for j in 0u64..5u64 {
                     if !crashed[j] { live_cnt += 1u64 }
                 }
                 if live_cnt >= 4u64 {
+                    // Crash victim and immediately release its stale pre-crash handles after the
+                    // simulated power-loss so post-crash recovery cannot hit FD reuse conflicts.
                     crashed[victim] = true
+                    net.drop_queued_for(victim)
+                    set_active_chaos_disk(disks, victim)
+                    let cseed = xorshift64_next(mut rng)
+                    Shared.with_mutex(disks, { mut c => c.crash_node(victim, cseed) })
+                    clear_active_kv(slot)
+                    let old_kv_opt = std.mem.replace(mut kv_boxes[victim], .None)
+                    if move old_kv_opt is .Some(old_kv) {
+                        Shared.release_mutex_with(move old_kv, { move d => d.close_quiet() })
+                    }
+                    let old_st_opt = std.mem.replace(mut stores[victim], .None)
+                    if move old_st_opt is .Some(old_st) {
+                        old_st.close_quiet()
+                    }
+                    let old_pk_opt = std.mem.replace(mut replica_packs[victim], .None)
+                    if move old_pk_opt is .Some(old_pk) {
+                        old_pk.close_quiet()
+                    }
                 }
             }
         }
         if (in_chaos && (step % 35u64) == 31u64) || step == heal_start {
             for i in 0u64..5u64 {
                 if crashed[i] {
+                    set_active_chaos_disk(disks, i)
+                    clear_active_kv(slot)
                     let dir = "/stream-chaos-$seed/n$i"
+                    let kv_dir = sanguine.store.meta.meta_kv_dir_for_group(dir, 0u64)
                     let open_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
                         .Ok(sanguine.store.raft.LocalStore.open(dir)?)
                     } catch {
@@ -675,26 +801,66 @@ priv fn run_streaming_cluster_chaos_trial(
                     let .Ok((fresh_store, rec)) = move open_res else {
                         return verify.Check.fail("stream_recover_open", move verify.FailureKind.Custom("corrupt_store"), "LocalStore recovery failed")
                     }
+                    let rblobs_dir = fresh_store.blobs_dir.clone()
+                    let rpack_res: Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), sanguine.store.Error> =
+                        try { .Ok(sanguine.store.blob.open_pack_store(rblobs_dir, 16384u64, .BootConfirmed)?) }
+                        catch { err => .Err(err) }
+                    let .Ok((fresh_pidx, fresh_pw)) = move rpack_res else {
+                        fresh_store.close_quiet()
+                        return verify.Check.fail("stream_recover_pack", move verify.FailureKind.Custom("corrupt_pack"), "replica PackStore recovery failed")
+                    }
+                    let prev_pk = std.mem.replace(mut replica_packs[i], .Some(ReplicaPack {
+                        index: Shared.new_mutex(move fresh_pidx),
+                        writer: move fresh_pw,
+                    }))
+                    if move prev_pk is .Some(old_pk) { old_pk.close_quiet() }
+                    let reset_ok = try {
+                        sanguine.store.meta.DiskMetaStore.reset_dir(kv_dir)?
+                        true
+                    } catch {
+                        err => { let _ = err; false }
+                    }
+                    if !reset_ok {
+                        fresh_store.close_quiet()
+                        return verify.Check.fail("stream_recover_kv_reset", move verify.FailureKind.Custom("kv_err"), "DiskMetaStore reset_dir failed")
+                    }
+                    let kv_reopen: Result<sanguine.store.meta.DiskMetaStore, sanguine.meta.Error> = try {
+                        .Ok(sanguine.store.meta.DiskMetaStore.open(kv_dir)?)
+                    } catch {
+                        err => .Err(err),
+                    }
+                    let .Ok(fresh_ds) = move kv_reopen else {
+                        fresh_store.close_quiet()
+                        return verify.Check.fail("stream_recover_kv_open", move verify.FailureKind.Custom("kv_err"), "DiskMetaStore reopen failed")
+                    }
+                    let fresh_kv_box = Shared.new_mutex(move fresh_ds)
+                    let prev_kv = std.mem.replace(mut kv_boxes[i], .Some(fresh_kv_box.share()))
+                    if move prev_kv is .Some(old_kv) {
+                        Shared.release_mutex_with(move old_kv, { move d => d.close_quiet() })
+                    }
+
                     let restored_eng = match rec.snapshot.clone() {
                         .Some(sn) => {
-                            if !sync_disk_kv_from_snapshot(slot, kv_boxes[i], sn.data.view_of(), .Some(sn.last_included_index)) {
+                            if !sync_disk_kv_from_snapshot(slot, fresh_kv_box, sn.data.view_of(), .Some(sn.last_included_index)) {
+                                Shared.release_mutex_with(move fresh_kv_box, { move d => d.close_quiet() })
                                 fresh_store.close_quiet()
                                 return verify.Check.fail("stream_recover_snap", move verify.FailureKind.Custom("corrupt_snap"), "SS3K snapshot install failed on recovery")
                             }
-                            set_active_kv(slot, kv_boxes[i])
+                            set_active_kv(slot, fresh_kv_box)
                             let load_r: Result<sanguine.meta.Engine, sanguine.meta.Error> = try {
                                 .Ok(sanguine.meta.Engine.load_catalog_from_kv()?)
                             } catch {
                                 err => .Err(err),
                             }
                             let .Ok(re) = move load_r else {
+                                Shared.release_mutex_with(move fresh_kv_box, { move d => d.close_quiet() })
                                 fresh_store.close_quiet()
                                 return verify.Check.fail("stream_recover_kv", move verify.FailureKind.Custom("kv_err"), "DiskMetaStore recovery load failed")
                             }
                             move re
                         },
                         .None => {
-                            set_active_kv(slot, kv_boxes[i])
+                            set_active_kv(slot, fresh_kv_box)
                             let clr: Result<(), sanguine.meta.Error> = try {
                                 sanguine.meta.Kv.clear_all()?
                                 .Ok(())
@@ -702,12 +868,14 @@ priv fn run_streaming_cluster_chaos_trial(
                                 err => .Err(err),
                             }
                             if clr.is_err() {
+                                Shared.release_mutex_with(move fresh_kv_box, { move d => d.close_quiet() })
                                 fresh_store.close_quiet()
                                 return verify.Check.fail("stream_recover_kv", move verify.FailureKind.Custom("kv_err"), "DiskMetaStore clear failed")
                             }
                             sanguine.meta.Engine.new()
                         },
                     }
+                    Shared.release_mutex_with(move fresh_kv_box, { move d => d.close_quiet() })
                     let raft_config = sanguine.raft.Config {
                         id: node_id_for_index(i),
                         election_timeout_min: 5u64,
@@ -737,8 +905,8 @@ priv fn run_streaming_cluster_chaos_trial(
                         },
                     }
                     states[i] = move restored_eng
-                    let prev_st = std.mem.replace(mut stores[i], move fresh_store)
-                    prev_st.close_quiet()
+                    let prev_st = std.mem.replace(mut stores[i], .Some(move fresh_store))
+                    if move prev_st is .Some(old_st) { old_st.close_quiet() }
                     last_compacted[i] = nodes[i].snapshot_index()
                     crashed[i] = false
                 }
@@ -748,25 +916,23 @@ priv fn run_streaming_cluster_chaos_trial(
         // Tick all live nodes.
         for i in 0u64..5u64 {
             if crashed[i] { continue }
+            set_active_chaos_disk(disks, i)
             let pstep = nodes[i].tick(mix_seed(seed, step * 31u64 + i * 13u64))
             match persist_and_apply_with_kv(mut nodes[i], mut states[i], mut stores[i], slot, kv_boxes[i], move pstep, mut committed_cmds) {
-                .Ok(out) => send_envelopes_chaotic(socks, i, out.messages, crashed, isolated_node, drop_pct, mut rng),
+                .Ok(out) => net.send_envelopes(i, out.messages),
                 .Err(err_m) => return verify.Check.fail("stream_persist_tick", move verify.FailureKind.Custom("persist_fail"), "persist failed on tick: $err_m"),
             }
         }
 
-        // Deliver network envelopes (including out-of-order & duplicated InstallSnapshot chunks!).
+        // Deliver network envelopes (including out-of-order, replayed, and wire-corrupted packets!).
         for i in 0u64..5u64 {
             if crashed[i] { continue }
-            for _ in 0u64..28u64 {
-                let env = match recv_sim_envelope(socks[i], mut recv_buf) {
-                    .Empty => break,
-                    .Corrupt => continue,
-                    .Message(e) => move e,
-                }
+            set_active_chaos_disk(disks, i)
+            for wire in net.drain_ready_for(i, 28u64) {
+                let .Some(env) = decode_raft_envelope_opt(wire.view_of()) else { continue }
                 let pstep = nodes[i].step(move env)
                 match persist_and_apply_with_kv(mut nodes[i], mut states[i], mut stores[i], slot, kv_boxes[i], move pstep, mut committed_cmds) {
-                    .Ok(out) => send_envelopes_chaotic(socks, i, out.messages, crashed, isolated_node, drop_pct, mut rng),
+                    .Ok(out) => net.send_envelopes(i, out.messages),
                     .Err(err_m) => return verify.Check.fail("stream_persist_step", move verify.FailureKind.Custom("persist_fail"), "persist failed on step: $err_m"),
                 }
             }
@@ -777,7 +943,9 @@ priv fn run_streaming_cluster_chaos_trial(
         for i in 0u64..5u64 {
             if crashed[i] { continue }
             if nodes[i].applied_index >= last_compacted[i] + 8u64 && nodes[i].applied_index > nodes[i].snapshot_index() {
-                set_active_kv(slot, kv_boxes[i])
+                set_active_chaos_disk(disks, i)
+                let .Some(kv_b) = kv_boxes[i] else { continue }
+                set_active_kv(slot, kv_b)
                 let er: Result<Vec<u8>, sanguine.meta.Error> = try {
                     match sanguine.meta.export_full_snapshot_bounded(std.u64.MAX)? {
                         .Exported(bytes) => .Ok(move bytes),
@@ -790,11 +958,20 @@ priv fn run_streaming_cluster_chaos_trial(
                     return verify.Check.fail("stream_kv_snap_export", move verify.FailureKind.Custom("snap_export"), "SS3K snapshot export failed")
                 }
                 if nodes[i].compact_to(nodes[i].applied_index, move snap_bytes) is .Some(sn) {
-                    let sr: Result<(), sanguine.store.Error> = try {
-                        stores[i].save_snapshot_and_compact(sn, nodes[i].log)?
-                        .Ok(())
-                    } catch {
-                        err => .Err(err),
+                    let st_opt = std.mem.replace(mut stores[i], .None)
+                    let sr: Result<(), sanguine.store.Error> = match move st_opt {
+                        .Some(st) => {
+                            let r: Result<(), sanguine.store.Error> = try {
+                                st.save_snapshot_and_compact(sn, nodes[i].log)?
+                                .Ok(())
+                            } catch {
+                                err => .Err(err),
+                            }
+                            let prev = std.mem.replace(mut stores[i], .Some(move st))
+                            if move prev is .Some(old) { old.close_quiet() }
+                            r
+                        },
+                        .None => .Err(.CorruptLog),
                     }
                     if sr.is_err() {
                         return verify.Check.fail("stream_compact_save", move verify.FailureKind.Custom("io"), "compact save failed")
@@ -815,55 +992,55 @@ priv fn run_streaming_cluster_chaos_trial(
         }
 
         if leader_opt is .Some(lid) {
-            if !bootstrapped {
+            let lid_buckets = states[lid].with_ready({ re => re.state.list_buckets() }) ?? []
+            if lid_buckets.len() >= 2u64 {
+                bootstrapped = true
+            }
+            if !bootstrapped && (step % 10u64 == 0u64 || step < 5u64) {
+                set_active_chaos_disk(disks, lid)
                 let init_cmds: Vec<sanguine.s3.Command> = [
                     .CreateBucket { bucket: STREAM_BUCKET_VERSIONED, owner: "root" },
                     .PutBucketVersioning { bucket: STREAM_BUCKET_VERSIONED, status: .Enabled, expected_range: .Unpinned },
                     .CreateBucket { bucket: STREAM_BUCKET_PLAIN, owner: "root" },
                 ]
-                let all_ok = true
                 for cmd in init_cmds {
                     let wire = sanguine.codec.encode_s3_command(cmd)
-                    match nodes[lid].propose(move wire) {
-                        .Ok((_, ps)) => {
-                            match persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], move ps, mut committed_cmds) {
-                                .Ok(out) => send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, drop_pct, mut rng),
-                                .Err(err_m) => return verify.Check.fail("stream_boot_persist", move verify.FailureKind.Custom("io"), "boot persist failed: $err_m"),
-                            }
-                        },
-                        .Err(_) => { all_ok = false },
+                    if nodes[lid].propose(move wire) is .Ok((_, ps)) {
+                        match persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], move ps, mut committed_cmds) {
+                            .Ok(out) => net.send_envelopes(lid, out.messages),
+                            .Err(err_m) => return verify.Check.fail("stream_boot_persist", move verify.FailureKind.Custom("io"), "boot persist failed: $err_m"),
+                        }
                     }
                 }
-                if all_ok { bootstrapped = true }
-            } else {
+            } else if bootstrapped {
                 // Joint Consensus membership chaos: expand to [0,1,2,3,4], remove node 0 during chaos,
-                // and ensure all 5 voters [0,1,2,3,4] are restored during heal (retrying if a prior
-                // reconfig proposal was lost to leader deposition).
+                // and ensure all 5 voters [0,1,2,3,4] are restored during heal.
+                set_active_chaos_disk(disks, lid)
                 if reconfig_stage == 0u64 && step >= 30u64 && step < heal_start && !nodes[lid].config.is_joint() {
                     if nodes[lid].propose_config_change([1u64, 2u64, 3u64, 4u64, 5u64]) is .Ok((_, cs)) {
                         if persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], move cs, mut committed_cmds) is .Ok(out) {
-                            send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, drop_pct, mut rng)
+                            net.send_envelopes(lid, out.messages)
                         }
                         reconfig_stage = 1u64
                     }
                 } else if reconfig_stage == 1u64 && step >= 95u64 && step < heal_start && !nodes[lid].config.is_joint() {
                     if nodes[lid].propose_config_change([2u64, 3u64, 4u64, 5u64]) is .Ok((_, cs)) {
                         if persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], move cs, mut committed_cmds) is .Ok(out) {
-                            send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, drop_pct, mut rng)
+                            net.send_envelopes(lid, out.messages)
                         }
                         reconfig_stage = 2u64
                     }
                 } else if step >= heal_start + 5u64 && (step % 15u64) == 0u64 && !nodes[lid].config.is_joint() && nodes[lid].config.all_voters().len() < 5u64 {
                     if nodes[lid].propose_config_change([1u64, 2u64, 3u64, 4u64, 5u64]) is .Ok((_, cs)) {
                         if persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], move cs, mut committed_cmds) is .Ok(out) {
-                            send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, 0u64, mut rng)
+                            net.send_envelopes(lid, out.messages)
                         }
                         reconfig_stage = 3u64
                     }
                 }
 
-                // Propose streaming chunked / multipart / delete / tag operations.
-                if step < heal_start + 15u64 && (step % 2u64) == 0u64 {
+                // Propose streaming chunked / multipart / delete / tag operations backed by real PackStore!
+                if (step < heal_start + 15u64 || snapshots_sent == 0u64) && step < heal_start + 45u64 && (step % 2u64) == 0u64 {
                     let op = random_mod(mut rng, 6u64)
                     let knum = random_mod(mut rng, 18u64)
                     let folder = if (knum % 3u64) == 0u64 { "dirA/" } else if (knum % 3u64) == 1u64 { "dirB/" } else { "" }
@@ -873,21 +1050,30 @@ priv fn run_streaming_cluster_chaos_trial(
                         let n_ch = 2u64 + random_mod(mut rng, 3u64)
                         let crefs: Vec<sanguine.s3.ChunkStorage> = []
                         let total_sz = 0u64
+                        let all_stored = true
                         for ci in 0u64..n_ch {
-                            let csz = 1024u64 + random_mod(mut rng, 4096u64)
-                            let dg = sanguine.checksum.sha256_hex(std.bytes.of_str("chunk-$seed-$seq-$ci").view_of())
-                            let _ = durable_chunks.insert(dg.clone())
+                            let csz = 96u64 + random_mod(mut rng, 256u64)
+                            let payload = make_deterministic_bytes(mix_seed(seed, seq * 31u64 + ci), csz)
+                            let dg = sanguine.checksum.sha256_hex(payload.view_of())
+                            if !stream_pack_replicate_chunk(disks, net, lid, crashed, mut replica_packs, dg, payload.view_of()) {
+                                all_stored = false
+                                break
+                            }
                             crefs.push(.Blob { digest: dg, size: csz })
                             total_sz += csz
                         }
-                        .Some(.PutObjectChunked {
-                            bucket,
-                            key,
-                            chunks: move crefs,
-                            size: total_sz,
-                            etag: "\"stream-c-$seq\"",
-                            write: sanguine.protocol.ObjectWrite { attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream", tags: [sanguine.protocol.ObjectTag { key: "seq", value: std.text.show(seq) }] }, last_modified_s: 1700000000u64 + step },
-                        })
+                        if all_stored {
+                            .Some(.PutObjectChunked {
+                                bucket,
+                                key,
+                                chunks: move crefs,
+                                size: total_sz,
+                                etag: "\"stream-c-$seq\"",
+                                write: sanguine.protocol.ObjectWrite { attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream", tags: [sanguine.protocol.ObjectTag { key: "seq", value: std.text.show(seq) }] }, last_modified_s: 1700000000u64 + step },
+                            })
+                        } else {
+                            .None
+                        }
                     } else if op == 2u64 {
                         active_uploads.push((bucket.clone(), key.clone(), []))
                         let mp_idx = active_uploads.len() - 1u64
@@ -906,25 +1092,31 @@ priv fn run_streaming_cluster_chaos_trial(
                         if parts.len() < 2u64 {
                             let pnum = (parts.len() + 1u64).to_u32()
                             let checked_part: sanguine.protocol.PartNumber = sanguine.protocol.PartNumber.check(pnum) ?? 1u32
-                            let dg1 = sanguine.checksum.sha256_hex(std.bytes.of_str("mp-ch-$seed-$mp_idx-$pnum-a").view_of())
-                            let dg2 = sanguine.checksum.sha256_hex(std.bytes.of_str("mp-ch-$seed-$mp_idx-$pnum-b").view_of())
-                            let _ = durable_chunks.insert(dg1.clone())
-                            let _ = durable_chunks.insert(dg2.clone())
-                            let petag = "\"p-$mp_idx-$pnum\""
-                            active_uploads[mp_idx].2.push((pnum, petag.clone()))
-                            .Some(.UploadPartChunked {
-                                bucket: mb,
-                                key: mk,
-                                upload_id: det_uid,
-                                part_number: checked_part,
-                                chunks: [
-                                    .Blob { digest: dg1, size: 2048u64 },
-                                    .Blob { digest: dg2, size: 1536u64 },
-                                ],
-                                size: 3584u64,
-                                etag: petag,
-                                last_modified_s: 1700000000u64 + step,
-                            })
+                            let p1 = make_deterministic_bytes(mix_seed(seed, mp_idx * 97u64 + pnum.to_u64() * 3u64 + 1u64), 160u64)
+                            let p2 = make_deterministic_bytes(mix_seed(seed, mp_idx * 97u64 + pnum.to_u64() * 3u64 + 2u64), 128u64)
+                            let dg1 = sanguine.checksum.sha256_hex(p1.view_of())
+                            let dg2 = sanguine.checksum.sha256_hex(p2.view_of())
+                            let ok1 = stream_pack_replicate_chunk(disks, net, lid, crashed, mut replica_packs, dg1, p1.view_of())
+                            let ok2 = ok1 && stream_pack_replicate_chunk(disks, net, lid, crashed, mut replica_packs, dg2, p2.view_of())
+                            if ok2 {
+                                let petag = "\"p-$mp_idx-$pnum\""
+                                active_uploads[mp_idx].2.push((pnum, petag.clone()))
+                                .Some(.UploadPartChunked {
+                                    bucket: mb,
+                                    key: mk,
+                                    upload_id: det_uid,
+                                    part_number: checked_part,
+                                    chunks: [
+                                        .Blob { digest: dg1, size: p1.len() },
+                                        .Blob { digest: dg2, size: p2.len() },
+                                    ],
+                                    size: p1.len() + p2.len(),
+                                    etag: petag,
+                                    last_modified_s: 1700000000u64 + step,
+                                })
+                            } else {
+                                .None
+                            }
                         } else {
                             let cparts: Vec<sanguine.protocol.CompletePartInput> = []
                             for (pn, pe) in parts {
@@ -953,10 +1145,11 @@ priv fn run_streaming_cluster_chaos_trial(
                     }
                     seq += 1u64
                     if move cmd_opt is .Some(cmd) {
+                        set_active_chaos_disk(disks, lid)
                         let wire = sanguine.codec.encode_s3_command(cmd)
                         if nodes[lid].propose(move wire) is .Ok((_, ps)) {
                             match persist_and_apply_with_kv(mut nodes[lid], mut states[lid], mut stores[lid], slot, kv_boxes[lid], move ps, mut committed_cmds) {
-                                .Ok(out) => send_envelopes_chaotic(socks, lid, out.messages, crashed, isolated_node, drop_pct, mut rng),
+                                .Ok(out) => net.send_envelopes(lid, out.messages),
                                 .Err(err_m) => return verify.Check.fail("stream_prop_persist", move verify.FailureKind.Custom("io"), "propose persist failed: $err_m"),
                             }
                         }
@@ -975,8 +1168,12 @@ priv fn run_streaming_cluster_chaos_trial(
         }
     }
 
-    // Final post-heal audit across ALL 5 nodes directly via DiskMetaStore + Engine.
-    set_active_kv(slot, kv_boxes[0u64])
+    // Final post-heal audit across ALL 5 nodes directly via DiskMetaStore + Engine + REAL PackStore!
+    set_active_chaos_disk(disks, 0u64)
+    let .Some(kv0) = kv_boxes[0u64] else {
+        return verify.Check.fail("stream_kv0_missing", move verify.FailureKind.Custom("kv_err"), "node 0 kv handle missing")
+    }
+    set_active_kv(slot, kv0)
     let ref_b = states[0u64].with_ready({ re => re.state.list_buckets() }) ?? []
     if !bootstrapped || ref_b.len() < 2u64 {
         return verify.Check.fail("stream_no_progress", move verify.FailureKind.Custom("no_progress"), "cluster failed to bootstrap buckets")
@@ -1000,9 +1197,31 @@ priv fn run_streaming_cluster_chaos_trial(
     let .Ok(mscan) = move mscan_res else {
         return verify.Check.fail("stream_mscan", move verify.FailureKind.Custom("kv_err"), "node 0 maintenance_scan failed")
     }
+    // Verify EVERY committed referenced chunk across reopened per-replica PackStores (not a
+    // separate untouched disk): each referenced chunk MUST exist & verify CRC32C+SHA-256 on a
+    // majority (`>= 3`) of the 5 cluster replicas after crashes and recoveries!
     for dg in mscan.referenced_digests {
-        if !durable_chunks.contains(dg) {
-            return verify.Check.fail("stream_dangling_chunk", move verify.FailureKind.Custom("dangling_ref"), "committed Engine references non-durable chunk $dg")
+        let verified_replicas = 0u64
+        for ri in 0u64..5u64 {
+            set_active_chaos_disk(disks, ri)
+            if replica_packs[ri] is .Some(rp) {
+                let h_opt = Shared.with_mutex(rp.index, { mut pi => pi.lookup_read_handle(dg) })
+                if move h_opt is .Some(handle) {
+                    let read_ok = try {
+                        let vr = sanguine.store.blob.read_packed_blob_verified_with_handle(move handle)?
+                        sanguine.checksum.sha256_hex(vr.into_vec().view_of()) == dg
+                    } catch {
+                        err => { let _ = err; false }
+                    }
+                    if !read_ok {
+                        return verify.Check.fail("stream_corrupt_chunk", move verify.FailureKind.Custom("corrupt_chunk"), "PackStore CRC32C/SHA-256 verification failed for chunk $dg on replica $ri")
+                    }
+                    verified_replicas += 1u64
+                }
+            }
+        }
+        if verified_replicas < 3u64 {
+            return verify.Check.fail("stream_dangling_chunk", move verify.FailureKind.Custom("dangling_ref"), "committed chunk $dg verified on only $verified_replicas/5 replica PackStores (want >= 3)")
         }
     }
 
@@ -1019,6 +1238,7 @@ priv fn run_streaming_cluster_chaos_trial(
     }
 
     for i in 0u64..5u64 {
+        set_active_chaos_disk(disks, i)
         if crashed[i] {
             return verify.Check.fail("stream_still_crashed", move verify.FailureKind.Custom("unrecovered"), "node $i still crashed after heal")
         }
@@ -1034,14 +1254,17 @@ priv fn run_streaming_cluster_chaos_trial(
                 diag,
             )
         }
-        if verify_disk_kv_fsck(i, kv_boxes[i]) is .Some(err_msg) {
+        let .Some(kvi) = kv_boxes[i] else {
+            return verify.Check.fail("stream_kvi_missing", move verify.FailureKind.Custom("kv_err"), "node $i kv handle missing")
+        }
+        if verify_disk_kv_fsck(i, kvi) is .Some(err_msg) {
             return verify.Check.fail(
                 "stream_kv_divergence",
                 move verify.FailureKind.Custom("kv_diverged"),
                 err_msg,
             )
         }
-        set_active_kv(slot, kv_boxes[i])
+        set_active_kv(slot, kvi)
         let kv_aidx_res: Result<u64, sanguine.meta.Error> = try {
             .Ok(sanguine.meta.get_applied_index()?)
         } catch {
@@ -1863,27 +2086,43 @@ priv fn assert_sim_check(res: verify.Check) needs { std.r#test.Asserts } {
     }
 }
 
-@tag("chaos")
-@tag("chaos-sweep")
-test "Chaos DST: 5-node streaming cluster chaos (chunked objects, multipart, DiskMetaStore pkg/kv, KV snapshot chunked InstallSnapshot, Joint Consensus)" (seed: u64) {
-    let s = mix_seed(seed + 12001u64, 0x12001u64)
+priv fn run_streaming_cluster_chaos_with_slot(
+    seed: u64,
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    raft_bugs: sanguine.raft.NodeBugs,
+) -> verify.Check needs { std.sys.Fs } {
     let slot = Shared.new_mutex(ActiveKvSlot { store: .None })
-    let res = provide {
-        std.sim.SimTapeStore(),
-        std.sim.SimClockStore(),
-        std.sim.SimNetStore(),
-        std.sim.SimDisk(),
-        std.sim.SimEnvStore(),
-        std.sim.SimHost,
+    provide {
         NodeSlotDiskMetaKv(slot),
         sanguine.meta.KvAsRead,
     } {
         defer {
             Shared.release_mutex_with(move slot, { move a => a.close() })
         }
-        run_streaming_cluster_chaos_trial(s, slot, sanguine.raft.NodeBugs.none())
+        run_streaming_cluster_chaos_trial(seed, disks, slot, raft_bugs)
     }
-    assert_sim_check(res)
+}
+
+priv fn run_streaming_cluster_chaos_isolated(
+    seed: u64,
+    raft_bugs: sanguine.raft.NodeBugs,
+) -> verify.Check {
+    let disks = Shared.new_mutex(ChaosDiskCluster.new(5u64, seed ^ 0xd15c1201u64, ChaosDiskFaultProfile.clean()))
+    defer { Shared.release_mutex(move disks) }
+    provide {
+        MultiNodeChaosDisk(disks),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        run_streaming_cluster_chaos_with_slot(seed, disks, raft_bugs)
+    }
+}
+
+@tag("chaos")
+@tag("chaos-sweep")
+test "Chaos DST: 5-node streaming cluster chaos (chunked objects, multipart, DiskMetaStore pkg/kv, KV snapshot chunked InstallSnapshot, Joint Consensus)" (seed: u64) {
+    let s = mix_seed(seed + 12001u64, 0x12001u64)
+    assert_sim_check(run_streaming_cluster_chaos_isolated(s, sanguine.raft.NodeBugs.none()))
 }
 
 @tag("chaos")
@@ -1920,39 +2159,23 @@ test "Chaos DST Fuzz: unrolled StreamingMd5, StreamingChecksum & signed aws-chun
 
 @tag("chaos")
 test "Chaos DST: verify.breaks mutation gates for chunked InstallSnapshot offset & drive fault isolation / bitrot fallback" {
-    let slot = Shared.new_mutex(ActiveKvSlot { store: .None })
-    let mut_snap = provide {
-        std.sim.SimTapeStore(),
-        std.sim.SimClockStore(),
-        std.sim.SimNetStore(),
-        std.sim.SimDisk(),
-        std.sim.SimEnvStore(),
-        std.sim.SimHost,
-        NodeSlotDiskMetaKv(slot),
-        sanguine.meta.KvAsRead,
-    } {
-        defer {
-            Shared.release_mutex_with(move slot, { move a => a.close() })
-        }
-        verify.simulate(
-            "stream_mut_skip_snapshot_offset_check",
-            verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
-            { mut _t, mut _rt =>
-                let seeds: Vec<u64> = [12001u64, 12007u64, 12011u64, 12019u64]
-                for s in seeds {
-                    let res = run_streaming_cluster_chaos_trial(
-                        s,
-                        slot,
-                        sanguine.raft.NodeBugs { skip_snapshot_offset_check: true },
-                    )
-                    if !(res is .Pass) {
-                        return res
-                    }
+    let mut_snap = verify.simulate(
+        "stream_mut_skip_snapshot_offset_check",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt =>
+            let seeds: Vec<u64> = [12001u64, 12007u64, 12011u64, 12019u64]
+            for s in seeds {
+                let res = run_streaming_cluster_chaos_isolated(
+                    s,
+                    sanguine.raft.NodeBugs { skip_snapshot_offset_check: true },
+                )
+                if !(res is .Pass) {
+                    return res
                 }
-                verify.Check.Pass
-            },
-        )
-    }
+            }
+            verify.Check.Pass
+        },
+    )
     let gate_snap = verify.breaks(
         "stream_gate_snapshot_offset_check",
         mut_snap,

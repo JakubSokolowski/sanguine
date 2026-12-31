@@ -1,0 +1,806 @@
+namespace sanguine.sim
+
+// Deep S3 Protocol & Consistency Chaos DST Suite over Real 3-Node Raft + DiskMetaStore +
+// PackStore + ChaosNet + Skewed Clocks:
+//   - Concurrent CAS (`If-None-Match: "*"`, `If-Match: "<etag>"`) races across leader failovers
+//     (exact-one winner invariant + 412 PreconditionFailed for losers)
+//   - Multipart Upload races: out-of-order `UploadPartRef`, same-part overwrite, racing
+//     `CompleteMultipartUpload` vs `AbortMultipartUpload` vs late `UploadPartRef`, plus
+//     `ListMultipartUploads` terminal cleanliness (MinIO #21189 class)
+//   - Versioning + Delete Markers + Object Lock WORM (`COMPLIANCE` / `GOVERNANCE` / `LegalHold`)
+//     + Lifecycle expiration + `DeleteBucket` WORM protection (SeaweedFS #17 & #8350 class)
+//   - `ListObjectsV2` & `ListObjectVersions` paginated consistency (`max_keys=1..3`, `delimiter`)
+//     verified against an exact in-memory `sanguine.s3.State` reference oracle across snapshots
+//   - `verify.breaks` mutation gates for `StateBugs`
+
+priv const PROTO_BUCKET_CAS: str = "proto-cas"
+priv const PROTO_BUCKET_WORM: str = "proto-worm"
+
+priv fn proto_entry_committed_on_quorum(
+    nodes: Vec<sanguine.raft.Node>,
+    log_index: u64,
+    term: u64,
+) -> bool {
+    let count = 0u64
+    for i in 0u64..nodes.len() {
+        if nodes[i].commit_index >= log_index {
+            let term_ok = match nodes[i].entry_at(log_index) {
+                .Some(e) => e.term == term,
+                .None => nodes[i].snapshot_index() >= log_index,
+            }
+            if term_ok {
+                count += 1u64
+            }
+        }
+    }
+    count >= 2u64
+}
+
+priv fn proto_step_one_tick(
+    mut nodes: Vec<sanguine.raft.Node>,
+    mut net: ChaosNet,
+    mut committed_log: Vec<(u64, sanguine.s3.Command)>,
+    mut rng: u64,
+) {
+    net.advance_tick()
+    for i in 0u64..nodes.len() {
+        let pstep = nodes[i].tick(xorshift64_next(mut rng))
+        let out = finish_pending(mut nodes[i], move pstep)
+        net.send_envelopes(i, out.messages)
+        if i == 0u64 {
+            for ce in out.committed_entries {
+                if ce.payload is .App(data) && !data.is_empty() {
+                    if decode_s3_command_opt(data.view_of()) is .Some(c) {
+                        committed_log.push((ce.index, move c))
+                    }
+                }
+            }
+        }
+    }
+    for i in 0u64..nodes.len() {
+        let wires = net.drain_ready_for(i, 32u64)
+        for w in wires {
+            if decode_raft_envelope_opt(w.view_of()) is .Some(env) {
+                let pstep = nodes[i].step(move env)
+                let out = finish_pending(mut nodes[i], move pstep)
+                net.send_envelopes(i, out.messages)
+                if i == 0u64 {
+                    for ce in out.committed_entries {
+                        if ce.payload is .App(data) && !data.is_empty() {
+                            if decode_s3_command_opt(data.view_of()) is .Some(c) {
+                                committed_log.push((ce.index, move c))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn proto_propose_and_drive(
+    mut nodes: Vec<sanguine.raft.Node>,
+    mut net: ChaosNet,
+    mut committed_log: Vec<(u64, sanguine.s3.Command)>,
+    cmd: sanguine.s3.Command,
+    mut rng: u64,
+) -> bool {
+    let lid_opt: Option<u64> = .None
+    for _ in 0u64..64u64 {
+        for i in 0u64..nodes.len() {
+            if nodes[i].is_leader() {
+                lid_opt = .Some(i)
+                break
+            }
+        }
+        if lid_opt.is_some() {
+            break
+        }
+        proto_step_one_tick(mut nodes, mut net, mut committed_log, mut rng)
+    }
+    let .Some(lid) = lid_opt else { return false }
+    let encoded = sanguine.codec.encode_s3_command(cmd)
+    let prop_term = nodes[lid].current_term
+    let prop_idx = match move nodes[lid].propose(move encoded) {
+        .Ok((idx, pstep)) => {
+            let out = finish_pending(mut nodes[lid], move pstep)
+            net.send_envelopes(lid, out.messages)
+            idx
+        },
+        .Err(_) => return false,
+    }
+    for _ in 0u64..36u64 {
+        proto_step_one_tick(mut nodes, mut net, mut committed_log, mut rng)
+        if proto_entry_committed_on_quorum(nodes, prop_idx, prop_term) {
+            return true
+        }
+    }
+    proto_entry_committed_on_quorum(nodes, prop_idx, prop_term)
+}
+
+priv fn run_s3_protocol_chaos_inner(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    seed: u64,
+    s3_bugs: sanguine.s3.StateBugs,
+    mut rt: verify.ReachTracker,
+) -> verify.Check needs { std.sys.Fs } {
+    let rng = if seed == 0u64 { 0x53000001u64 } else { seed }
+    let swarm = SwarmProfile.sample(seed, 3u64, mut rng)
+    set_active_chaos_disk(disks, 0u64)
+
+    let kv_dir = "/s3-proto-$seed/meta_kv"
+    let ds = try { sanguine.store.meta.DiskMetaStore.open(kv_dir)? }
+        catch { err => return verify.Check.fail("setup", move verify.FailureKind.Custom("kv"), "open kv failed: $err") }
+    let kv_box = Shared.new_mutex(move ds)
+    defer { Shared.release_mutex_with(move kv_box, { move d => d.close_quiet() }) }
+
+    let eng = sanguine.meta.Engine.new(swarm.meta_cache_max_keys, 4u64)
+    let _ = eng.set_bugs(s3_bugs)
+    let ref_state = sanguine.s3.State.new()
+
+    // 3-node Raft cluster over swarmed ChaosNet (loss + replay + reordering + partition).
+    let voters: Vec<u64> = [1u64, 2u64, 3u64]
+    let initial_config = sanguine.raft.Membership.single(voters)
+    let nodes: Vec<sanguine.raft.Node> = []
+    for i in 0u64..3u64 {
+        let cfg = sanguine.raft.Config {
+            id: node_id_for_index(i),
+            election_timeout_min: swarm.election_timeout_min,
+            election_timeout_max: swarm.election_timeout_max,
+            heartbeat_interval: swarm.heartbeat_interval,
+            max_entries_per_append: swarm.max_entries_per_append,
+            leader_stickiness: true,
+        }
+        nodes.push(sanguine.raft.Node.new_with_config(cfg, initial_config, seed + i + 1u64))
+    }
+    let net = ChaosNet.new(3u64, seed ^ 0x53ae701u64, swarm.net)
+
+    // Elect initial leader.
+    let e0 = nodes[0u64].trigger_election(seed + 11u64)
+    let e0_out = finish_pending(mut nodes[0u64], move e0)
+    net.send_envelopes(0u64, e0_out.messages)
+    let committed_log: Vec<(u64, sanguine.s3.Command)> = []
+    for _ in 0u64..30u64 {
+        net.advance_tick()
+        for i in 0u64..3u64 {
+            let pstep = nodes[i].tick(xorshift64_next(mut rng))
+            let out = finish_pending(mut nodes[i], move pstep)
+            net.send_envelopes(i, out.messages)
+        }
+        for i in 0u64..3u64 {
+            for w in net.drain_ready_for(i, 32u64) {
+                if decode_raft_envelope_opt(w.view_of()) is .Some(env) {
+                    let pstep = nodes[i].step(move env)
+                    let out = finish_pending(mut nodes[i], move pstep)
+                    net.send_envelopes(i, out.messages)
+                }
+            }
+        }
+        let has_leader = nodes[0u64].is_leader() || nodes[1u64].is_leader() || nodes[2u64].is_leader()
+        if has_leader { break }
+    }
+
+    // Build rich S3 protocol scenario sequence:
+    let cmds: Vec<sanguine.s3.Command> = []
+    cmds.push(.CreateBucket { bucket: PROTO_BUCKET_CAS, owner: "sim" })
+    cmds.push(.CreateBucket { bucket: PROTO_BUCKET_WORM, owner: "sim", object_lock_enabled: true })
+    cmds.push(.PutBucketVersioning { bucket: PROTO_BUCKET_WORM, status: .Enabled, expected_range: .Unpinned })
+
+    // 1. Conditional CAS (`If-None-Match: "*"`) race: 3 concurrent writers on same key -> EXACTLY 1 wins!
+    let cas_precond = sanguine.protocol.WritePreconditions { if_none_match: .Some("*") }
+    let b1 = std.bytes.of_str("cas-winner-1")
+    let b2 = std.bytes.of_str("cas-loser-2")
+    let b3 = std.bytes.of_str("cas-loser-3")
+    cmds.push(put_ref_command(PROTO_BUCKET_CAS, "race/k0", b1.view_of(), PutOptions { preconditions: cas_precond.clone(), last_modified_s: 1000u64 }))
+    cmds.push(put_ref_command(PROTO_BUCKET_CAS, "race/k0", b2.view_of(), PutOptions { preconditions: cas_precond.clone(), last_modified_s: 1001u64 }))
+    cmds.push(put_ref_command(PROTO_BUCKET_CAS, "race/k0", b3.view_of(), PutOptions { preconditions: cas_precond.clone(), last_modified_s: 1002u64 }))
+
+    // 2. Conditional `If-Match` CAS: stale ETag rejected, matching ETag succeeds!
+    let e1 = sanguine.checksum.etag_from_bytes(b1.view_of())
+    let e_bad = sanguine.checksum.etag_from_bytes(b2.view_of())
+    cmds.push(put_ref_command(PROTO_BUCKET_CAS, "race/k0", b2.view_of(), PutOptions {
+        preconditions: sanguine.protocol.WritePreconditions { if_match: .Some(e_bad) },
+        last_modified_s: 1003u64,
+    }))
+    cmds.push(put_ref_command(PROTO_BUCKET_CAS, "race/k0", b3.view_of(), PutOptions {
+        preconditions: sanguine.protocol.WritePreconditions { if_match: .Some(e1) },
+        last_modified_s: 1004u64,
+    }))
+
+    // 3. Multipart upload races: out-of-order upload, overwrite part 1, Complete vs Abort vs late UploadPart!
+    let p1_old = std.bytes.of_str("part1-old-bytes")
+    let p1_new = std.bytes.of_str("part1-new-bytes-override")
+    let p2_bytes = std.bytes.of_str("part2-bytes")
+    let mp_ref = sanguine.protocol.MultipartUploadRef { bucket: PROTO_BUCKET_CAS, key: "mp/final", upload_id: "u-race-1" }
+    cmds.push(.CreateMultipartUpload { bucket: PROTO_BUCKET_CAS, key: "mp/final", upload_id: "u-race-1", initiated_s: 1010u64 })
+    cmds.push(upload_part_ref_command(mp_ref, 2u32, p2_bytes.view_of(), UploadPartOptions { last_modified_s: 1011u64 }))
+    cmds.push(upload_part_ref_command(mp_ref, 1u32, p1_old.view_of(), UploadPartOptions { last_modified_s: 1012u64 }))
+    cmds.push(upload_part_ref_command(mp_ref, 1u32, p1_new.view_of(), UploadPartOptions { last_modified_s: 1013u64 }))
+    cmds.push(.CompleteMultipartUpload {
+        bucket: PROTO_BUCKET_CAS,
+        key: "mp/final",
+        upload_id: "u-race-1",
+        parts: [
+            sanguine.protocol.CompletePartInput { part_number: 1u32, etag: sanguine.checksum.etag_from_bytes(p1_new.view_of()) },
+            sanguine.protocol.CompletePartInput { part_number: 2u32, etag: sanguine.checksum.etag_from_bytes(p2_bytes.view_of()) },
+        ],
+        last_modified_s: 1014u64,
+    })
+    // Racing Abort + late UploadPart after Complete -> MUST fail NoSuchUpload!
+    cmds.push(.AbortMultipartUpload { bucket: PROTO_BUCKET_CAS, key: "mp/final", upload_id: "u-race-1" })
+    cmds.push(upload_part_ref_command(mp_ref, 3u32, p2_bytes.view_of(), UploadPartOptions { last_modified_s: 1015u64 }))
+
+    // Aborted MPU must NOT linger in ListMultipartUploads (MinIO #21189 class)!
+    let mp_abort = sanguine.protocol.MultipartUploadRef { bucket: PROTO_BUCKET_CAS, key: "mp/aborted", upload_id: "u-abort-2" }
+    cmds.push(.CreateMultipartUpload { bucket: PROTO_BUCKET_CAS, key: "mp/aborted", upload_id: "u-abort-2", initiated_s: 1020u64 })
+    cmds.push(upload_part_ref_command(mp_abort, 1u32, p1_old.view_of(), UploadPartOptions { last_modified_s: 1021u64 }))
+    cmds.push(.AbortMultipartUpload { bucket: PROTO_BUCKET_CAS, key: "mp/aborted", upload_id: "u-abort-2" })
+    cmds.push(.CompleteMultipartUpload {
+        bucket: PROTO_BUCKET_CAS,
+        key: "mp/aborted",
+        upload_id: "u-abort-2",
+        parts: [sanguine.protocol.CompletePartInput { part_number: 1u32, etag: sanguine.checksum.etag_from_bytes(p1_old.view_of()) }],
+        last_modified_s: 1022u64,
+    })
+
+    // 4. Object Lock WORM Compliance + LegalHold + Lifecycle + DeleteBucket protection!
+    let worm_body = std.bytes.of_str("immutable-worm-record")
+    let compliance_ret = sanguine.protocol.ObjectRetention {
+        mode: .Compliance,
+        retain_until_date_s: 9_000_000_000u64,
+    }
+    cmds.push(put_ref_command(PROTO_BUCKET_WORM, "worm/compliance", worm_body.view_of(), PutOptions {
+        retention: .Some(compliance_ret),
+        last_modified_s: 2000u64,
+    }))
+    cmds.push(put_ref_command(PROTO_BUCKET_WORM, "worm/legal-hold", worm_body.view_of(), PutOptions {
+        legal_hold: .Some(.On),
+        last_modified_s: 2001u64,
+    }))
+    // Delete without versionId on WORM bucket pushes Delete Marker while preserving locked version!
+    cmds.push(.DeleteObject { bucket: PROTO_BUCKET_WORM, key: "worm/compliance", last_modified_s: 2002u64 })
+    // Lifecycle rule expiring everything after 1 day MUST skip locked versions!
+    cmds.push(.PutBucketLifecycle {
+        bucket: PROTO_BUCKET_WORM,
+        rules: [sanguine.protocol.LifecycleRule {
+            id: "expire-all",
+            status: .Enabled,
+            filter: sanguine.protocol.LifecycleFilter { prefix: "" },
+            expiration: .Some(.OnDate(4_000_000_000u64)),
+            noncurrent_expiration: .Some(.AfterDays(1u64)),
+            abort_incomplete_multipart_days: .None,
+        }],
+        expected_range: .Unpinned,
+    })
+    cmds.push(.ApplyLifecycleExpiration { now_ms: 5_000_000_000_000u64 })
+    // DeleteBucket on non-empty WORM bucket MUST fail!
+    cmds.push(.DeleteBucket { bucket: PROTO_BUCKET_WORM, expected_range: .Unpinned })
+
+    // Replicate commands through 3-node Raft under ChaosNet (with overlapping CAS bursts and
+    // a mid-run partition & heal), verifying EVERY single command actually commits!
+    let total_expected_cmds = cmds.len()
+    let ci = 0u64
+    while ci < total_expected_cmds {
+        if ci == 6u64 {
+            net.isolate_node(2u64)
+        } else if ci == 12u64 {
+            net.clear_partitions()
+        }
+        // Submit the 3 racing `If-None-Match: "*"` CAS writes in one overlapping burst before
+        // advancing ticks so they genuinely race in the Raft log!
+        let is_cas_burst_start = ci == 3u64 && ci + 2u64 < total_expected_cmds
+        if is_cas_burst_start {
+            let lid_opt: Option<u64> = .None
+            for i in 0u64..3u64 { if nodes[i].is_leader() { lid_opt = .Some(i); break } }
+            if lid_opt is .Some(lid) {
+                let burst_props: Vec<(u64, u64, u64)> = []
+                let b_term = nodes[lid].current_term
+                for b in 0u64..3u64 {
+                    if move nodes[lid].propose(move sanguine.codec.encode_s3_command(cmds[ci + b].clone())) is .Ok((bidx, pstep)) {
+                        burst_props.push((ci + b, bidx, b_term))
+                        let out = finish_pending(mut nodes[lid], move pstep)
+                        net.send_envelopes(lid, out.messages)
+                    }
+                }
+                for _ in 0u64..36u64 {
+                    net.advance_tick()
+                    for i in 0u64..3u64 {
+                        let ps = nodes[i].tick(xorshift64_next(mut rng))
+                        let out = finish_pending(mut nodes[i], move ps)
+                        net.send_envelopes(i, out.messages)
+                        for ce in out.committed_entries {
+                            if i == 0u64 {
+                                if ce.payload is .App(d) && !d.is_empty() {
+                                    if decode_s3_command_opt(d.view_of()) is .Some(c) {
+                                        committed_log.push((ce.index, move c))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for i in 0u64..3u64 {
+                        for w in net.drain_ready_for(i, 32u64) {
+                            if decode_raft_envelope_opt(w.view_of()) is .Some(env) {
+                                let ps = nodes[i].step(move env)
+                                let out = finish_pending(mut nodes[i], move ps)
+                                net.send_envelopes(i, out.messages)
+                                for ce in out.committed_entries {
+                                    if i == 0u64 {
+                                        if ce.payload is .App(d) && !d.is_empty() {
+                                            if decode_s3_command_opt(d.view_of()) is .Some(c) {
+                                                committed_log.push((ce.index, move c))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (cmd_idx, bidx, bt) in burst_props {
+                    if !proto_entry_committed_on_quorum(nodes, bidx, bt) {
+                        net.clear_partitions()
+                        if !proto_propose_and_drive(mut nodes, mut net, mut committed_log, cmds[cmd_idx].clone(), mut rng) {
+                            return verify.Check.fail(
+                                "s3_scenario_command_dropped",
+                                move verify.FailureKind.Custom("cas_burst"),
+                                "CAS burst command $cmd_idx failed to commit",
+                            )
+                        }
+                    }
+                }
+                if burst_props.len() < 3u64 {
+                    return verify.Check.fail(
+                        "s3_scenario_command_dropped",
+                        move verify.FailureKind.Custom("cas_burst_propose"),
+                        "only ${burst_props.len()}/3 CAS burst commands proposed",
+                    )
+                }
+                ci += 3u64
+                continue
+            }
+        }
+        let ok = proto_propose_and_drive(mut nodes, mut net, mut committed_log, cmds[ci].clone(), mut rng)
+        if !ok {
+            net.clear_partitions()
+            let prev_cfg = net.config
+            net.set_config(ChaosNetConfig.clean())
+            let retry_ok = for _ in 0u64..4u64 {
+                if proto_propose_and_drive(mut nodes, mut net, mut committed_log, cmds[ci].clone(), mut rng) {
+                    break true
+                }
+            } else {
+                false
+            }
+            net.set_config(prev_cfg)
+            if !retry_ok {
+                return verify.Check.fail(
+                    "s3_scenario_command_dropped",
+                    move verify.FailureKind.Custom("commit_timeout"),
+                    "S3 scenario command $ci failed to commit even after partition clear (leaders=[${nodes[0u64].is_leader()},${nodes[1u64].is_leader()},${nodes[2u64].is_leader()}] terms=[${nodes[0u64].current_term},${nodes[1u64].current_term},${nodes[2u64].current_term}])",
+                )
+            }
+        }
+        ci += 1u64
+    }
+    // Heal and drain so node 0 receives every committed entry before verification!
+    net.clear_partitions()
+    net.set_config(ChaosNetConfig.clean())
+    for _ in 0u64..40u64 {
+        net.advance_tick()
+        for i in 0u64..3u64 {
+            let ps = nodes[i].tick(xorshift64_next(mut rng))
+            let out = finish_pending(mut nodes[i], move ps)
+            net.send_envelopes(i, out.messages)
+            for ce in out.committed_entries {
+                if i == 0u64 {
+                    if ce.payload is .App(d) && !d.is_empty() {
+                        if decode_s3_command_opt(d.view_of()) is .Some(c) {
+                            committed_log.push((ce.index, move c))
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0u64..3u64 {
+            for w in net.drain_ready_for(i, 32u64) {
+                if decode_raft_envelope_opt(w.view_of()) is .Some(env) {
+                    let ps = nodes[i].step(move env)
+                    let out = finish_pending(mut nodes[i], move ps)
+                    net.send_envelopes(i, out.messages)
+                    for ce in out.committed_entries {
+                        if i == 0u64 {
+                            if ce.payload is .App(d) && !d.is_empty() {
+                                if decode_s3_command_opt(d.view_of()) is .Some(c) {
+                                    committed_log.push((ce.index, move c))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply the exact committed Raft sequence to BOTH production `DiskMetaStore`/`Engine`
+    // (with `s3_bugs`) AND clean reference `State` oracle, verifying every single result!
+    let cas_if_none_match_winners = 0u64
+    let cas_if_none_match_losers = 0u64
+    let mp_abort_after_complete_rejected = false
+    let mp_complete_after_abort_rejected = false
+    let seen_indices: Set<u64> = Set.new()
+    let worm_comp_vid: Option<str> = .None
+    let worm_lh_vid: Option<str> = .None
+
+    for (ridx, cmd) in committed_log {
+        if !seen_indices.insert(ridx) {
+            continue
+        }
+        let is_if_none_match = match cmd {
+            .PutObjectRef { key, write, .. } => key == "race/k0" && write.preconditions.if_none_match == .Some("*"),
+            _ => false,
+        }
+        let is_abort_after_done = match cmd {
+            .AbortMultipartUpload { upload_id, .. } => upload_id == "u-race-1",
+            _ => false,
+        }
+        let is_complete_after_abort = match cmd {
+            .CompleteMultipartUpload { upload_id, .. } => upload_id == "u-abort-2",
+            _ => false,
+        }
+        let is_worm_comp_put = match cmd {
+            .PutObjectRef { bucket, key, .. } => bucket == PROTO_BUCKET_WORM && key == "worm/compliance",
+            _ => false,
+        }
+        let is_worm_lh_put = match cmd {
+            .PutObjectRef { bucket, key, .. } => bucket == PROTO_BUCKET_WORM && key == "worm/legal-hold",
+            _ => false,
+        }
+
+        let want_res = ref_state.apply(cmd.clone())
+        let got_outer: Result<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>, sanguine.meta.Error> =
+            provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+                try { .Ok(eng.apply(cmd.clone(), ridx)?) } catch { err => .Err(err) }
+            }
+        let .Ok(got_res) = move got_outer else {
+            return verify.Check.fail("disk_meta_apply", move verify.FailureKind.Custom("kv_err"), "DiskMetaStore apply error")
+        }
+        if got_res != want_res {
+            return verify.Check.fail(
+                "s3_protocol_oracle_divergence",
+                move verify.FailureKind.Custom("result_mismatch"),
+                "DiskMetaStore apply result diverged from S3 reference oracle at raft idx $ridx",
+            )
+        }
+        if is_if_none_match {
+            if got_res.is_ok() {
+                cas_if_none_match_winners += 1u64
+            } else if got_res is .Err(.PreconditionFailed) {
+                cas_if_none_match_losers += 1u64
+            }
+        }
+        if is_abort_after_done && got_res is .Err(.NoSuchUpload) {
+            mp_abort_after_complete_rejected = true
+        }
+        if is_complete_after_abort && got_res is .Err(.NoSuchUpload) {
+            mp_complete_after_abort_rejected = true
+        }
+        if is_worm_comp_put {
+            if got_res is .Ok(.Put { version_id: .Some(vid), .. }) {
+                worm_comp_vid = .Some(vid.clone())
+            }
+        }
+        if is_worm_lh_put {
+            if got_res is .Ok(.Put { version_id: .Some(vid), .. }) {
+                worm_lh_vid = .Some(vid.clone())
+            }
+        }
+    }
+
+    // Attempt explicit versionId deletion of COMPLIANCE-locked & LegalHold-locked objects
+    // (even with bypass_governance_retention=true!) -> MUST fail AccessDenied!
+    let next_idx = 1000u64
+    if worm_comp_vid is .Some(vid) {
+        let del_comp: sanguine.s3.Command = .DeleteObject {
+            bucket: PROTO_BUCKET_WORM,
+            key: "worm/compliance",
+            intent: .Exact(sanguine.s3.VersionId.parse(vid.clone())),
+            last_modified_s: 3000u64,
+            bypass_governance_retention: true,
+        }
+        let want_comp = ref_state.apply(del_comp.clone())
+        let got_comp: Result<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>, sanguine.meta.Error> =
+            provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+                try { .Ok(eng.apply(move del_comp, next_idx)?) } catch { err => .Err(err) }
+            }
+        next_idx += 1u64
+        let comp_blocked = match got_comp {
+            .Ok(.Err(.AccessDenied)) => want_comp is .Err(.AccessDenied),
+            _ => false,
+        }
+        let _ = rt.always("worm_compliance_blocks_delete", comp_blocked)
+        if !comp_blocked {
+            return verify.Check.fail("worm_compliance_bypassed", move verify.FailureKind.Custom("worm"), "COMPLIANCE locked version was deleted!")
+        }
+    }
+    if worm_lh_vid is .Some(vid) {
+        let del_lh: sanguine.s3.Command = .DeleteObject {
+            bucket: PROTO_BUCKET_WORM,
+            key: "worm/legal-hold",
+            intent: .Exact(sanguine.s3.VersionId.parse(vid.clone())),
+            last_modified_s: 3001u64,
+            bypass_governance_retention: true,
+        }
+        let want_lh = ref_state.apply(del_lh.clone())
+        let got_lh: Result<Result<sanguine.s3.ApplyResult, sanguine.protocol.Error>, sanguine.meta.Error> =
+            provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+                try { .Ok(eng.apply(move del_lh, next_idx)?) } catch { err => .Err(err) }
+            }
+        let lh_blocked = match got_lh {
+            .Ok(.Err(.AccessDenied)) => want_lh is .Err(.AccessDenied),
+            _ => false,
+        }
+        let _ = rt.always("worm_legal_hold_blocks_delete", lh_blocked)
+        if !lh_blocked {
+            return verify.Check.fail("worm_legal_hold_bypassed", move verify.FailureKind.Custom("worm"), "LegalHold locked version was deleted!")
+        }
+    }
+
+    // Verify exact CAS winner uniqueness (1 winner AND 2 PreconditionFailed losers!), clean
+    // ListMultipartUploads, and paginated ListObjectsV2 parity!
+    let cas_exact = cas_if_none_match_winners == 1u64 && cas_if_none_match_losers == 2u64
+    let _ = rt.always("cas_if_none_match_unique_winner", cas_exact)
+    if !cas_exact {
+        return verify.Check.fail(
+            "cas_unique_winner",
+            move verify.FailureKind.Custom("cas"),
+            "If-None-Match:* had winners=$cas_if_none_match_winners losers=$cas_if_none_match_losers (want 1 and 2)",
+        )
+    }
+    let _ = rt.sometimes("mp_abort_after_complete_rejected", mp_abort_after_complete_rejected)
+    let _ = rt.sometimes("mp_complete_after_abort_rejected", mp_complete_after_abort_rejected)
+
+    let list_checks_ok = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
+        try {
+            let mpus = eng.list_multipart_uploads(PROTO_BUCKET_CAS, sanguine.protocol.ListMultipartUploadsOptions { max_uploads: 50u64 })?
+            let mpu_clean = match mpus {
+                .Ok(r) => r.uploads.is_empty(),
+                .Err(_) => false,
+            }
+            // Paginate ListObjectsV2 with max_keys=1 and compare against ref_state!
+            let paged_keys: Vec<str> = []
+            let tok = ""
+            for _ in 0u64..16u64 {
+                let page_r = eng.list_objects(PROTO_BUCKET_CAS, sanguine.protocol.ListObjectsV2Options { max_keys: 1u64, continuation_token: tok.clone() })?
+                let .Ok(page) = move page_r else { return verify.Check.fail("list_page", move verify.FailureKind.Custom("list"), "list_objects failed") }
+                for c in page.contents { paged_keys.push(c.key.clone()) }
+                match page.page_end {
+                    .More(nt) => { tok = nt },
+                    .Complete => break,
+                }
+            }
+            let want_all = match ref_state.list_objects(PROTO_BUCKET_CAS, sanguine.protocol.ListObjectsV2Options { max_keys: 50u64 }) {
+                .Ok(r) => {
+                    let ks: Vec<str> = []
+                    for c in r.contents { ks.push(c.key.clone()) }
+                    ks
+                },
+                .Err(_) => [],
+            }
+            let versions_got = eng.list_object_versions(PROTO_BUCKET_WORM, sanguine.protocol.ListObjectVersionsOptions { max_keys: 50u64 })?
+            let versions_want = ref_state.list_object_versions(PROTO_BUCKET_WORM, sanguine.protocol.ListObjectVersionsOptions { max_keys: 50u64 })
+            mpu_clean && paged_keys == want_all && versions_got == versions_want
+        } catch {
+            err => { let _ = err; false }
+        }
+    }
+    let _ = rt.always("s3_listings_match_oracle", list_checks_ok)
+    if !list_checks_ok {
+        return verify.Check.fail("s3_listing_mismatch", move verify.FailureKind.Custom("list"), "ListObjectsV2 / ListMultipartUploads / ListObjectVersions diverged from oracle")
+    }
+    verify.Check.Pass
+}
+
+priv fn run_s3_protocol_chaos_trial(
+    seed: u64,
+    s3_bugs: sanguine.s3.StateBugs,
+    mut rt: verify.ReachTracker,
+) -> verify.Check {
+    let disks = Shared.new_mutex(ChaosDiskCluster.new(1u64, seed ^ 0x530001u64, ChaosDiskFaultProfile.clean()))
+    defer { Shared.release_mutex(move disks) }
+    provide {
+        MultiNodeChaosDisk(disks),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        run_s3_protocol_chaos_inner(disks, seed, s3_bugs, mut rt)
+    }
+}
+
+test "DST: S3 protocol chaos (CAS, MPU races, WORM Compliance/LegalHold, Lifecycle, paginated listing) + verify.breaks" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Always, "cas_if_none_match_unique_winner")
+    reach.expect(.Always, "worm_compliance_blocks_delete")
+    reach.expect(.Always, "worm_legal_hold_blocks_delete")
+    reach.expect(.Always, "s3_listings_match_oracle")
+    reach.expect(.Sometimes, "mp_abort_after_complete_rejected")
+    reach.expect(.Sometimes, "mp_complete_after_abort_rejected")
+
+    let clean = verify.simulate_with(
+        "s3_protocol_chaos_campaign",
+        verify.CampaignOptions { seed: 3030u64, trials: 8u64, max_steps: 20u64 },
+        mut reach,
+        { mut t, mut rt => run_s3_protocol_chaos_trial(t.draw<u64>(), sanguine.s3.StateBugs.none(), mut rt) },
+    )
+    clean.assert_ok()
+    reach.assert_all()
+
+    let mut_cas = verify.simulate(
+        "mut_ignore_if_none_match",
+        verify.CampaignOptions { seed: 3030u64, trials: 2u64, max_steps: 20u64 },
+        { mut t, mut rt => run_s3_protocol_chaos_trial(t.draw<u64>(), sanguine.s3.StateBugs { ignore_if_none_match: true }, mut rt) },
+    )
+    let mut_comp = verify.simulate(
+        "mut_bypass_worm_compliance",
+        verify.CampaignOptions { seed: 3030u64, trials: 2u64, max_steps: 20u64 },
+        { mut t, mut rt => run_s3_protocol_chaos_trial(t.draw<u64>(), sanguine.s3.StateBugs { bypass_worm_compliance_lock: true }, mut rt) },
+    )
+    let mut_lh = verify.simulate(
+        "mut_bypass_worm_legal_hold",
+        verify.CampaignOptions { seed: 3030u64, trials: 2u64, max_steps: 20u64 },
+        { mut t, mut rt => run_s3_protocol_chaos_trial(t.draw<u64>(), sanguine.s3.StateBugs { bypass_worm_legal_hold: true }, mut rt) },
+    )
+    let mut_lc = verify.simulate(
+        "mut_bypass_worm_lifecycle",
+        verify.CampaignOptions { seed: 3030u64, trials: 2u64, max_steps: 20u64 },
+        { mut t, mut rt => run_s3_protocol_chaos_trial(t.draw<u64>(), sanguine.s3.StateBugs { bypass_worm_lifecycle_lock: true }, mut rt) },
+    )
+
+    verify.assert_all_break([
+        verify.breaks("ignore_if_none_match", mut_cas, verify.BreakOptions { op: .Some("s3_protocol_oracle_divergence") }),
+        verify.breaks("bypass_worm_compliance_lock", mut_comp, verify.BreakOptions { op: .Some("s3_protocol_oracle_divergence") }),
+        verify.breaks("bypass_worm_legal_hold", mut_lh, verify.BreakOptions { op: .Some("worm_legal_hold_bypassed") }),
+        verify.breaks("bypass_worm_lifecycle_lock", mut_lc, verify.BreakOptions { op: .Some("s3_protocol_oracle_divergence") }),
+    ])
+}
+
+@tag("chaos")
+@tag("chaos-sweep")
+test "Chaos DST: S3 protocol chaos (CAS, MPU races, WORM, Lifecycle, paginated listing) seeded sweep" (seed: u64) {
+    let s = mix_seed(seed + 23030u64, 0x533030u64)
+    let rt = verify.ReachTracker.new()
+    let chk = run_s3_protocol_chaos_trial(s, sanguine.s3.StateBugs.none(), mut rt)
+    let passed = match move chk {
+        .Pass => true,
+        .Fail { op, detail, .. } => {
+            std.test.fail_msg("s3 protocol seed=$seed failed [$op]: $detail")
+            false
+        },
+        .Reject => {
+            std.test.fail_msg("s3 protocol seed=$seed rejected")
+            false
+        },
+    }
+    assert passed
+}
+
+test "DST: distributed multipart upload atomicity, part-blob peer read-repair, and cross-part Range slicing" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let p1 = std.bytes.of_str("PART1_0123456789")
+        let p2 = std.bytes.of_str("PART2_abcdefghij")
+        let p3 = std.bytes.of_str("PART3_ZYXWVUTSRQ")
+
+        let (st0, _) = sanguine.store.raft.LocalStore.open("/node0")?
+        defer { st0.close_quiet() }
+        let (st1, _) = sanguine.store.raft.LocalStore.open("/node1")?
+        defer { st1.close_quiet() }
+        let (st2, _) = sanguine.store.raft.LocalStore.open("/node2")?
+        defer { st2.close_quiet() }
+
+        let m1 = sanguine.store.blob.put_blob_at(st0.blobs_dir, p1.view_of())?
+        let _ = sanguine.store.blob.put_blob_verified_at(st1.blobs_dir, m1.digest, p1.view_of())?
+
+        let m2 = sanguine.store.blob.put_blob_at(st1.blobs_dir, p2.view_of())?
+        let _ = sanguine.store.blob.put_blob_verified_at(st2.blobs_dir, m2.digest, p2.view_of())?
+
+        let m3 = sanguine.store.blob.put_blob_at(st0.blobs_dir, p3.view_of())?
+        let _ = sanguine.store.blob.put_blob_verified_at(st2.blobs_dir, m3.digest, p3.view_of())?
+
+        let s3 = sanguine.s3.State.new()
+        let cmds: Vec<sanguine.s3.Command> = [
+            .CreateBucket { bucket: "mpu-sim", owner: "sim" },
+            .CreateMultipartUpload { bucket: "mpu-sim", key: "assembled.bin", upload_id: "u-sim", initiated_s: 5000u64, attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" } },
+            .UploadPartRef { bucket: "mpu-sim", key: "assembled.bin", upload_id: "u-sim", part_number: 1u32, digest: m1.digest.clone(), size: m1.size, etag: m1.etag.clone(), last_modified_s: 5001u64 },
+            .UploadPartRef { bucket: "mpu-sim", key: "assembled.bin", upload_id: "u-sim", part_number: 2u32, digest: m2.digest.clone(), size: m2.size, etag: m2.etag.clone(), last_modified_s: 5002u64 },
+            .UploadPartRef { bucket: "mpu-sim", key: "assembled.bin", upload_id: "u-sim", part_number: 3u32, digest: m3.digest.clone(), size: m3.size, etag: m3.etag.clone(), last_modified_s: 5003u64 },
+        ]
+        for c in cmds {
+            let enc = sanguine.codec.encode_s3_command(c)
+            let dec = sanguine.codec.decode_s3_command(enc.view_of())?
+            assert s3.apply(move dec).is_ok()
+        }
+        assert s3.get_object("mpu-sim", "assembled.bin") is .Err(.NoSuchKey)
+
+        let comp_cmd: sanguine.s3.Command = .CompleteMultipartUpload {
+            bucket: "mpu-sim",
+            key: "assembled.bin",
+            upload_id: "u-sim",
+            parts: [
+                sanguine.protocol.CompletePartInput { part_number: 1u32, etag: m1.etag.clone() },
+                sanguine.protocol.CompletePartInput { part_number: 2u32, etag: m2.etag.clone() },
+                sanguine.protocol.CompletePartInput { part_number: 3u32, etag: m3.etag.clone() },
+            ],
+            last_modified_s: 5010u64,
+            preconditions: sanguine.protocol.WritePreconditions {},
+        }
+        assert s3.apply(move comp_cmd) is .Ok(.CompleteMultipart { .. })
+        assert s3.check_invariants()
+
+        let .Ok(obj) = s3.get_object("mpu-sim", "assembled.bin") else {
+            assert false
+            return
+        }
+        let .Live(obj_live) = obj.content else {
+            assert false
+            return
+        }
+        let .Multipart(parts) = obj_live.storage else {
+            assert false
+            return
+        }
+        assert parts.len() == 3u64
+        let .Ok(rngs) = sanguine.protocol.parse_byte_ranges("bytes=10-37", obj.effective_size()) else {
+            assert false
+            return
+        }
+        assert rngs.len() == 1u64
+        let rng = rngs[0]
+
+        let assembled_slice = std.bytes.Bytes.new()
+        let cursor = 0u64
+        for part in parts {
+            let p_size = part.size()
+            let .Blob { digest: part_digest, .. } = part.storage else { assert false; return }
+            let p_start = cursor
+            let p_end = cursor + p_size - 1u64
+            cursor += p_size
+            if p_end < rng.start || p_start > rng.end {
+                continue
+            }
+            let bytes_opt: Option<Vec<u8>> = try { .Some(sanguine.store.blob.get_blob_at(st0.blobs_dir, part_digest)?) } catch {
+                sanguine.store.Error.BlobNotFound => .None,
+                sanguine.store.Error.CorruptBlob => .None,
+                _ => ?,
+            }
+            let part_bytes = match bytes_opt {
+                .Some(b) => b,
+                .None => {
+                    let from_p1: Option<Vec<u8>> = try { .Some(sanguine.store.blob.get_blob_at(st1.blobs_dir, part_digest)?) } catch {
+                        sanguine.store.Error.BlobNotFound => .None,
+                        sanguine.store.Error.CorruptBlob => .None,
+                        _ => ?,
+                    }
+                    let repaired = match from_p1 {
+                        .Some(b) => b,
+                        .None => sanguine.store.blob.get_blob_at(st2.blobs_dir, part_digest)?,
+                    }
+                    let _ = sanguine.store.blob.put_blob_verified_at(st0.blobs_dir, part_digest, repaired.view_of())?
+                    repaired
+                },
+            }
+            let lo = if rng.start > p_start { rng.start - p_start } else { 0u64 }
+            let hi = if rng.end < p_end { rng.end - p_start } else { p_size - 1u64 }
+            assembled_slice.push_bytes(part_bytes.view_of()[lo..hi + 1u64])
+        }
+
+        let expected_full = "PART1_0123456789PART2_abcdefghijPART3_ZYXWVUTSRQ"
+        let expected_range = expected_full[10u64..38u64].clone()
+        assert std.bytes.to_str(assembled_slice.view_of())? == expected_range
+
+        assert sanguine.store.blob.has_blob_at(st0.blobs_dir, m2.digest)?
+    }
+}

@@ -1,134 +1,49 @@
 namespace sanguine.sim
 
-priv const LIN_BUCKET: str = "sim-bucket"
+// Full-stack WorldSim cluster DSTs replacing the legacy fake-FS/MemEngine cluster loop.
+//
+// Exercises REAL production storage and consensus across 3-node and 5-node clusters:
+//   - `LocalStore` (3-slot mirrored HardState/Checkpoint, WAL, `durable_wal_proof`, compaction)
+//   - `DiskMetaStore` + `Engine` (`pkg/kv` LSM, dirty-rebuild snapshots, bounded LRU cache, `fsck`)
+//   - `PackStore` (`PackIndex` + `PackWriterState`, 64 KiB CRC32C range preads, rotation/compaction)
+//   - `wal_inline` (`SyncMode.Ordered` + `recover_wal_inline_blobs_direct` + `strip_applied_wal_inline_entries`)
+//   - `BlobGcTracker` (pin/grace-safe sweeping against `check_live_digests`)
+//   - `ChaosNodeDisk` (per-file `Stable` vs `Ordered` torn crashes, EIO, bit-rot, storage-dir wipe)
+//   - `ChaosNet` (bimodal delays, loss, replay, wire corruption, asym partitions, `SwizzleClogging`)
+//   - `SimClusterClocks` (per-node drift & jumps)
+//   - TigerBeetle Two-Phase Liveness Mode + FDB cross-layer convergence + `verify.spec.linearizable`
 
-priv const FAULT_SYM_PARTITION: u64 = 0u64
-priv const FAULT_ASYM_PARTITION: u64 = 1u64
-priv const FAULT_NET_DROPS_DELAYS: u64 = 2u64
-priv const FAULT_CRASH_TEAR: u64 = 3u64
-priv const FAULT_DISK_EIO: u64 = 4u64
-priv const FAULT_DISK_ENOSPC: u64 = 5u64
-priv const FAULT_COUNT: u64 = 6u64
-
-priv fn lin_key_str(k: u8) -> str {
-    if k == 0u8 { "a/k0" } else if k == 1u8 { "b/k1" } else { "c/k2" }
-}
-
-priv fn linearizability_value_bytes(v: u8) -> Vec<u8> {
-    [v]
-}
-
-priv fn linearizability_value_from_entry(entry: sanguine.s3.ObjectEntry) -> u8 {
-    if entry.content is .Live(live) {
-        if live.storage is .Blob(d) {
-            for v in 1u8..=4u8 {
-                if d == sanguine.checksum.sha256_hex([v]) {
-                    return v
-                }
-            }
+priv fn world_calls_to_verify_calls(records: Vec<WorldCallRecord>) -> Vec<verify.Call<S3LinOp>> {
+    let out: Vec<verify.Call<S3LinOp>> = []
+    for rec in records {
+        let op: S3LinOp = match rec.op {
+            .CreateBucket { ok } => .CreateBucket { ok },
+            .DeleteBucket { status } => .DeleteBucket { status },
+            .PutObject { key, value, ok } => .PutObject { key, value, ok },
+            .GetObject { key, status, value } => .GetObject { key, status, value },
+            .DeleteObject { key, ok } => .DeleteObject { key, ok },
+            .ListCount { ok, count } => .ListCount { ok, count },
+        }
+        match rec.outcome {
+            .Completed { invoke_t, return_t } => {
+                out.push(verify.Call.completed<S3LinOp>(rec.client_id, invoke_t, return_t, 0u64, op))
+            },
+            .Indeterminate { invoke_t } => {
+                out.push(verify.Call.indeterminate<S3LinOp>(rec.client_id, invoke_t, 0u64, op))
+            },
         }
     }
-    0u8
+    move out
 }
 
-@derive(Copy)
-priv struct PendingClientWrite {
-    client: u16,
-    invoke_t: u64,
-    leader_id: u64,
-    log_index: u64,
-    term: u64,
-    kind: u8, // 0=CreateBucket, 1=DeleteBucket, 2=PutObject, 3=DeleteObject
-    key: u8,
-    value: u8,
-}
-
-@derive(Copy)
-priv struct PendingClientRead {
-    read_id: u64,
-    client: u16,
-    invoke_t: u64,
-    leader_id: u64,
-    is_list: bool,
-    key: u8,
-}
-
-priv struct SimNode {
-    id: u64,
-    raft: sanguine.raft.Node,
-    s3: sanguine.meta.MemEngine,
-    fs: std.sim.SimFs,
-    alive: bool,
-    crashed_until_tick: u64,
-    lease: sanguine.raft.LeaderLease,
-    prev_term: u64,
-    prev_commit_index: u64,
-    prev_applied_index: u64,
-    prev_meta_applied_index: u64,
-}
-
-priv fn new_sim_meta_engine() -> sanguine.meta.MemEngine {
-    sanguine.meta.MemEngine.new(
-        sanguine.meta.DEFAULT_META_CACHE_MAX_KEYS,
-        sanguine.meta.DEFAULT_META_CACHE_MAX_UPLOADS,
-        sanguine.s3.StateBugs.none(),
-    )
-}
-
-priv fn check_node_raft_invariants_pre_persist(
-    node: SimNode,
+priv fn record_world_events_and_telemetry(
+    outcome: WorldRunOutcome,
+    node_count: u64,
     mut rt: verify.ReachTracker,
 ) -> Option<(str, str)> {
     let sink = savescum.EventSink.full()
-    node.raft.check_invariants_into(
-        mut sink,
-        sanguine.raft.NodeInvariantBaseline {
-            prev_term: node.prev_term,
-            prev_commit_index: node.prev_commit_index,
-            prev_applied_index: node.prev_applied_index,
-        },
-    )
-    if drain_sink_to_reach_tracker(move sink, mut rt) is .Some(fail_ev) {
-        return .Some((fail_ev.id, fail_ev.message))
-    }
-    if rt.immediate_failure() is .Some(rf) {
-        return .Some(("reach_mismatch", rf.detail()))
-    }
-    .None
-}
-
-// Evaluates production Raft (`sanguine.raft.Invariant`) and S3 metadata
-// (`sanguine.s3.MetaInvariant`) oracles directly against `node.raft` and `node.s3.eng`,
-// advancing monotonic watermarks only after every invariant holds.
-priv fn observe_node_invariants(
-    mut node: SimNode,
-    mut rt: verify.ReachTracker,
-) -> Option<(str, str)> {
-    let .Some(meta_applied_now) = node.s3.eng.applied_index() else {
-        return .Some(("meta_engine_poisoned", "MemEngine entered poisoned state during cluster DST"))
-    }
-    let sink = savescum.EventSink.full()
-    node.raft.check_invariants_into(
-        mut sink,
-        sanguine.raft.NodeInvariantBaseline {
-            prev_term: node.prev_term,
-            prev_commit_index: node.prev_commit_index,
-            prev_applied_index: node.prev_applied_index,
-        },
-    )
-    sanguine.s3.check_meta_invariants_into(
-        mut sink,
-        sanguine.s3.MetaInvariantIndices {
-            meta_applied_index: meta_applied_now,
-            prev_meta_applied_index: node.prev_meta_applied_index,
-            raft_snapshot_index: node.raft.snapshot_index(),
-            raft_applied_index: node.raft.applied_index,
-            raft_commit_index: node.raft.commit_index,
-            raft_last_log_index: node.raft.last_log_index(),
-        },
-    )
-    if node.s3.eng.cache_usage_and_limits() is .Some(usage) {
-        sanguine.s3.check_meta_cache_invariants_into(mut sink, usage)
+    for ev in outcome.invariant_events {
+        sink.events.push(ev.clone())
     }
     if drain_sink_to_reach_tracker(move sink, mut rt) is .Some(fail_ev) {
         return .Some((fail_ev.id, fail_ev.message))
@@ -136,1198 +51,47 @@ priv fn observe_node_invariants(
     if rt.immediate_failure() is .Some(rf) {
         return .Some(("reach_mismatch", rf.detail()))
     }
-    node.prev_term = node.raft.current_term
-    node.prev_commit_index = node.raft.commit_index
-    node.prev_applied_index = node.raft.applied_index
-    node.prev_meta_applied_index = meta_applied_now
+    let tel = outcome.telemetry
+    if tel.leader_elected_count > 0u64 {
+        rt.reachable("leader_elected")
+    }
+    if tel.commits_applied_count > 0u64 {
+        rt.reachable("entry_committed")
+        if node_count == 5u64 {
+            rt.reachable("cluster_5node_commit")
+        }
+    }
+    let _ = rt.sometimes("leader_failover", tel.leader_failover_count > 0u64)
+    let _ = rt.sometimes("partition_healed", tel.partition_healed_count > 0u64)
+    let _ = rt.sometimes("crash_and_recover", tel.crash_recover_count > 0u64)
+    let _ = rt.sometimes("full_cluster_power_loss", tel.full_cluster_power_loss_count > 0u64)
+    let _ = rt.sometimes("io_stall_applied", tel.io_stall_applied_count > 0u64)
+    let _ = rt.sometimes("buggify_site_fired", tel.buggify_fired_count > 0u64)
+    let _ = rt.sometimes("disk_fault_handled", tel.disk_fault_handled_count > 0u64)
+    let _ = rt.sometimes("read_index_served", tel.read_index_served_count > 0u64)
+    let _ = rt.sometimes("lease_read_served", tel.lease_read_served_count > 0u64)
+    let _ = rt.sometimes("bitrot_repaired", tel.bitrot_repaired_count > 0u64)
+    let _ = rt.sometimes("s3_overwrite", tel.s3_overwrite_count > 0u64)
+    let _ = rt.sometimes("s3_delete_object", tel.s3_delete_object_count > 0u64)
+    let _ = rt.sometimes("s3_bucket_not_empty_rejected", tel.s3_bucket_not_empty_count > 0u64)
+    let _ = rt.sometimes("s3_list_v2_ok", tel.s3_list_v2_ok_count > 0u64)
+    let _ = rt.sometimes("append_pipelined_before_wal", tel.append_pipelined_count > 0u64)
+    let _ = rt.sometimes("snapshot_compacted", tel.snapshots_compacted_count > 0u64)
+    let _ = rt.sometimes("snapshot_installed", tel.snapshots_installed_count > 0u64)
+    let _ = rt.sometimes("wal_inline_written", tel.wal_inline_writes_count > 0u64)
+    let _ = rt.sometimes("swizzle_clog_exercised", tel.swizzle_clog_count > 0u64)
+    let _ = rt.sometimes("wire_corrupt_rejected", tel.wire_corrupt_rejected_count > 0u64)
+    let _ = rt.sometimes("disk_wipe_rebuilt", tel.disk_wipe_rebuild_count > 0u64)
+    let _ = rt.always("liveness_phase_progress", tel.liveness_progress_ok)
+    let _ = rt.always("cross_layer_convergence", tel.convergence_ok)
     .None
 }
 
-priv fn sim_fs_make_raft_dir(mut fs: std.sim.SimFs) {
-    let _ = try {
-        let _ = std.sim.sim_fs_run(mut fs, .MakeDirAll { path: "/raft" })?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn sim_fs_persist_file(
-    mut fs: std.sim.SimFs,
-    wal_path: str,
-    final_path: str,
-    bytes: Vec<u8>,
-) -> bool {
-    sim_fs_make_raft_dir(mut fs)
-    let wal_ok = try {
-        let opened = std.sim.sim_fs_run(mut fs, .Open { path: wal_path.clone(), how: .ReadWriteCreateTrunc })?
-        let fd = match opened {
-            .Fd { raw } => raw,
-            _ => -1i32,
-        }
-        if fd < 0i32 {
-            false
-        } else {
-            let write_sync_ok = try {
-                let _ = std.sim.sim_fs_run(mut fs, .WriteFd { fd, bytes: bytes.clone() })?
-                let _ = std.sim.sim_fs_run(mut fs, .Sync { fd })?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            let _ = try {
-                let _ = std.sim.sim_fs_run(mut fs, .Close { fd })?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            write_sync_ok
-        }
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !wal_ok {
-        return false
-    }
-    try {
-        let _ = std.sim.sim_fs_run(mut fs, .Write { path: final_path.clone(), bytes: bytes.clone() })?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn sim_fs_load_hard_state(mut fs: std.sim.SimFs) -> sanguine.raft.HardState {
-    let _wal_probe = try {
-        let out = std.sim.sim_fs_run(mut fs, .Read { path: "/raft/hs.wal" })?
-        match out {
-            .Bytes { bytes } => {
-                let _ = try {
-                    let _ = sanguine.raft.decode_hard_state(bytes.view_of())?
-                    true
-                } catch {
-                    sanguine.raft.CodecError.Truncated => false,
-                    sanguine.raft.CodecError.BadMagic => false,
-                    sanguine.raft.CodecError.ChecksumMismatch => false,
-                    sanguine.raft.CodecError.InvalidTag => false,
-                }
-                true
-            },
-            _ => false,
-        }
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-
-    let raw_opt: Option<Vec<u8>> = try {
-        let out = std.sim.sim_fs_run(mut fs, .Read { path: "/raft/hs.dat" })?
-        match out {
-            .Bytes { bytes } => .Some(move bytes),
-            _ => .None,
-        }
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    if raw_opt is .Some(raw) {
-        try {
-            sanguine.raft.decode_hard_state(raw.view_of())?
-        } catch {
-            sanguine.raft.CodecError.Truncated => sanguine.raft.HardState { current_term: 0u64, voted_for: .None },
-            sanguine.raft.CodecError.BadMagic => sanguine.raft.HardState { current_term: 0u64, voted_for: .None },
-            sanguine.raft.CodecError.ChecksumMismatch => sanguine.raft.HardState { current_term: 0u64, voted_for: .None },
-            sanguine.raft.CodecError.InvalidTag => sanguine.raft.HardState { current_term: 0u64, voted_for: .None },
-        }
-    } else {
-        sanguine.raft.HardState { current_term: 0u64, voted_for: .None }
-    }
-}
-
-priv fn sim_fs_load_log(mut fs: std.sim.SimFs) -> Vec<sanguine.raft.LogEntry> {
-    let raw_opt: Option<Vec<u8>> = try {
-        let out = std.sim.sim_fs_run(mut fs, .Read { path: "/raft/log.dat" })?
-        match out {
-            .Bytes { bytes } => .Some(move bytes),
-            _ => .None,
-        }
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    if raw_opt is .Some(raw) {
-        try {
-            sanguine.raft.decode_log(raw.view_of())?
-        } catch {
-            sanguine.raft.CodecError.Truncated => [],
-            sanguine.raft.CodecError.BadMagic => [],
-            sanguine.raft.CodecError.ChecksumMismatch => [],
-            sanguine.raft.CodecError.InvalidTag => [],
-        }
-    } else {
-        []
-    }
-}
-
-priv struct ClusterRunResult {
-    ok: bool,
-    fail_op: str,
-    fail_detail: str,
-    calls: Vec<verify.Call<S3LinOp>>,
-    leader_terms_seen: u64,
-    commits_seen: u64,
-}
-
-priv fn check_cluster_safety(
-    mut nodes: Vec<SimNode>,
-    mut leaders_by_term: Map<u64, u64>,
-    mut committed_term_by_idx: Map<u64, u64>,
-    mut committed_data_by_idx: Map<u64, Vec<u8>>,
-    mut committed_at_term: Map<u64, u64>,
-    mut rt: verify.ReachTracker,
-) -> Option<(str, str)> {
-    let n = nodes.len()
-
-    // Re-verify per-node production oracles at the cluster boundary (per-transition checks
-    // already ran immediately after every tick, step, propose, read, and recovery).
-    for i in 0..n {
-        if nodes[i].alive {
-            if observe_node_invariants(mut nodes[i], mut rt) is .Some(fail) {
-                return .Some(fail)
-            }
-        }
-    }
-
-    let election_safe = true
-    for i in 0..n {
-        if nodes[i].alive && nodes[i].raft.is_leader() {
-            let t = nodes[i].raft.current_term
-            if leaders_by_term.lookup(t) is .Some(prev_leader) {
-                if prev_leader != nodes[i].id {
-                    election_safe = false
-                }
-            } else {
-                leaders_by_term.insert(t, nodes[i].id)
-            }
-        }
-    }
-    let _ = rt.always("raft_election_safety", election_safe)
-    if !election_safe {
-        return .Some(("raft_election_safety", "multiple leaders elected in same term"))
-    }
-
-    let log_matching = true
-    for i in 0..n {
-        for j in (i + 1u64)..n {
-            if nodes[i].alive && nodes[j].alive {
-                let common_len = std.num.min(nodes[i].raft.log.len(), nodes[j].raft.log.len())
-                for k in 0..common_len {
-                    if nodes[i].raft.log[k].term == nodes[j].raft.log[k].term {
-                        if nodes[i].raft.log[k].payload != nodes[j].raft.log[k].payload {
-                            log_matching = false
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let _ = rt.always("raft_log_matching", log_matching)
-    if !log_matching {
-        return .Some(("raft_log_matching", "nodes diverged at shared (index, term)"))
-    }
-
-    let sm_safe = true
-    for i in 0..n {
-        if nodes[i].alive {
-            let ci = nodes[i].raft.commit_index
-            let upper = std.num.min(ci, nodes[i].raft.log.len())
-            for idx in 1u64..=upper {
-                let e_term = nodes[i].raft.log[idx - 1u64].term
-                let e_data = match nodes[i].raft.log[idx - 1u64].payload {
-                    .App(d) => d.clone(),
-                    .NoOp | .Config(_) => [],
-                }
-                if committed_term_by_idx.lookup(idx) is .Some(prev_term) {
-                    let prev_data = committed_data_by_idx.lookup(idx) ?? []
-                    if prev_term != e_term || prev_data != e_data {
-                        sm_safe = false
-                    }
-                } else {
-                    committed_term_by_idx.insert(idx, e_term)
-                    committed_data_by_idx.insert(idx, move e_data)
-                    committed_at_term.insert(idx, nodes[i].raft.current_term)
-                }
-            }
-        }
-    }
-    let _ = rt.always("raft_state_machine_safety", sm_safe)
-    if !sm_safe {
-        return .Some(("raft_state_machine_safety", "two nodes committed different entries at same index"))
-    }
-
-    let lc_safe = true
-    for i in 0..n {
-        if nodes[i].alive && nodes[i].raft.is_leader() {
-            let l_term = nodes[i].raft.current_term
-            for idx in committed_term_by_idx.keys_view() {
-                let ct = committed_at_term.lookup(idx) ?? 0u64
-                if l_term >= ct {
-                    let want_term = committed_term_by_idx.lookup(idx) ?? 0u64
-                    if idx > nodes[i].raft.log.len() || nodes[i].raft.log[idx - 1u64].term != want_term {
-                        lc_safe = false
-                    }
-                }
-            }
-        }
-    }
-    let _ = rt.always("raft_leader_completeness", lc_safe)
-    if !lc_safe {
-        return .Some(("raft_leader_completeness", "leader missing previously committed entry"))
-    }
-
-    let s3_ok = true
-    for i in 0..n {
-        if nodes[i].alive && !nodes[i].s3.check_invariants() {
-            s3_ok = false
-        }
-    }
-    for i in 0..n {
-        for j in (i + 1u64)..n {
-            if nodes[i].alive && nodes[j].alive && nodes[i].raft.applied_index == nodes[j].raft.applied_index {
-                let buckets_i = nodes[i].s3.with_state({ st => st.list_buckets() })
-                let buckets_j = nodes[j].s3.with_state({ st => st.list_buckets() })
-                if buckets_i != buckets_j {
-                    s3_ok = false
-                }
-            }
-        }
-    }
-    let _ = rt.always("s3_invariants", s3_ok)
-    if !s3_ok {
-        return .Some(("s3_invariants", "S3 state machine invariant or replica consistency violated"))
-    }
-
-    .None
-}
-
-priv fn cluster_send(sock: std.os.Fd, msgs: Vec<sanguine.raft.Envelope>) needs { std.sys.Net } {
-    for env in msgs {
-        let .Some(to_idx) = node_index_of(env.to) else {
-            continue
-        }
-        let wire = sanguine.raft.encode_envelope(env)
-        let dst = node_sock_addr(to_idx)
-        let _ = try {
-            let _ = std.sys.Net.send_to(sock, dst, wire.view_of())?
-            true
-        } catch {
-            std.sys.IoError { .. } => false,
-        }
-    }
-}
-
-priv struct PersistDispatchOutcome {
-    invariant_fail: Option<(str, str)>,
-    committed: Vec<sanguine.raft.LogEntry>,
-    ready_reads: Vec<sanguine.raft.ReadPermit>,
-    aborted_reads: Vec<u64>,
-}
-
-priv fn persist_and_dispatch(
-    mut node: SimNode,
-    sock: std.os.Fd,
-    move step: sanguine.raft.PendingStep,
-    bugs: sanguine.raft.NodeBugs,
-    node_count: u64,
-    rand_u64: u64,
-    mut rt: verify.ReachTracker,
-) -> PersistDispatchOutcome needs { std.sys.Net, std.sim.ClockCtrl } {
-    let cur = move step
-    let persisted_ok = true
-    let durable_opt: Option<sanguine.raft.DurableStep> = .None
-    loop {
-        // Check Raft transition invariants BEFORE early appends, persistence, or any disk-fault
-        // reload (including chained `confirm` phases) so neither EIO/ENOSPC recovery nor a
-        // later RPC can mask a broken in-memory Raft transition.
-        if check_node_raft_invariants_pre_persist(node, mut rt) is .Some(fail) {
-            cur.abandon()
-            if move durable_opt is .Some(old_d) { old_d.abandon() }
-            return PersistDispatchOutcome {
-                invariant_fail: .Some(fail),
-                committed: [],
-                ready_reads: [],
-                aborted_reads: [],
-            }
-        }
-        // Same order as the server: leader `AppendEntries` leave before the local WAL write, so an
-        // injected write error below exercises a persist failure AFTER the entries were sent.
-        let early = cur.early_appends(mut node.lease, node.raft, std.sim.Env.now_ns())
-        let _ = rt.sometimes("append_pipelined_before_wal", !early.is_empty())
-        cluster_send(sock, early)
-        let point = node.raft.persist_point()
-        if cur.persist_hard_state is .Some(hs) {
-            let hs_bytes = sanguine.raft.encode_hard_state(hs)
-            if !sim_fs_persist_file(mut node.fs, "/raft/hs.wal", "/raft/hs.dat", hs_bytes) {
-                persisted_ok = false
-            }
-        }
-        if persisted_ok && cur.persist_log_from.is_some() {
-            let log_bytes = sanguine.raft.encode_log(node.raft.log)
-            if !sim_fs_persist_file(mut node.fs, "/raft/log.wal", "/raft/log.dat", log_bytes) {
-                persisted_ok = false
-                let _ = rt.sometimes("wal_failed_after_append_sent", !early.is_empty())
-            }
-        }
-        if !persisted_ok {
-            cur.abandon()
-            break
-        }
-        let proof = sanguine.raft.DurableWalProof.from_durable_sync(point)
-        let (again_opt, ready_opt, err_opt) = cur.confirm(mut node.raft, proof).into_parts()
-        if move again_opt is .Some(next) {
-            if move ready_opt is .Some(d) { d.abandon() }
-            cur = move next
-        } else if move ready_opt is .Some(ds) {
-            let prev_d = std.mem.replace(mut durable_opt, .Some(move ds))
-            if move prev_d is .Some(old_d) { old_d.abandon() }
-            break
-        } else {
-            let _ = err_opt
-            break
-        }
-    }
-
-    if !persisted_ok {
-        if move durable_opt is .Some(old_d) { let _ = old_d.into_work() }
-        let _ = rt.sometimes("disk_fault_handled", true)
-        let durable_hs = sim_fs_load_hard_state(mut node.fs)
-        let durable_log = sim_fs_load_log(mut node.fs)
-        let cfg = sanguine.raft.Config {
-            id: node_id_for_index(node.id),
-            election_timeout_min: 6u64,
-            election_timeout_max: 12u64,
-            heartbeat_interval: 2u64,
-            report_persist: true,
-            bugs,
-        }
-        node.raft = try {
-            sanguine.raft.Node.recover(
-                cfg,
-                new_peers(node.id, node_count),
-                sanguine.raft.RecoveryInput { hard_state: durable_hs, log: move durable_log, rand_seed: rand_u64 },
-            )?
-        } catch {
-            sanguine.raft.RecoveryError.LogIndexGap { .. }
-            | sanguine.raft.RecoveryError.TermAheadOfHardState { .. } => {
-                assert false
-                sanguine.raft.Node.new(cfg, new_peers(node.id, node_count), rand_u64)
-            },
-        }
-        node.s3 = new_sim_meta_engine()
-        node.lease.invalidate()
-        node.prev_term = node.raft.current_term
-        node.prev_commit_index = node.raft.commit_index
-        node.prev_applied_index = node.raft.applied_index
-        node.prev_meta_applied_index = 0u64
-        return PersistDispatchOutcome {
-            invariant_fail: .None,
-            committed: [],
-            ready_reads: [],
-            aborted_reads: [],
-        }
-    }
-
-    let .Some(ds) = move durable_opt else {
-        return PersistDispatchOutcome {
-            invariant_fail: .None,
-            committed: [],
-            ready_reads: [],
-            aborted_reads: [],
-        }
-    }
-    let work = ds.dispatch(mut node.lease, node.raft, std.sim.Env.now_ns())
-    cluster_send(sock, work.messages)
-
-    PersistDispatchOutcome {
-        invariant_fail: .None,
-        committed: move work.committed_entries,
-        ready_reads: move work.ready_reads,
-        aborted_reads: move work.aborted_reads,
-    }
-}
-
-priv fn apply_committed_to_node(
-    mut node: SimNode,
-    committed: Vec<sanguine.raft.LogEntry>,
-    now_t: u64,
-    mut pending_writes: Vec<PendingClientWrite>,
-    mut calls: Vec<verify.Call<S3LinOp>>,
-    mut rt: verify.ReachTracker,
-) -> Result<(Vec<sanguine.raft.ReadPermit>, u64), str> {
-    let applied_count = 0u64
-    let max_idx = node.raft.applied_index
-    for entry in committed {
-        if entry.index <= node.raft.applied_index {
-            continue
-        }
-        applied_count += 1u64
-        if entry.index > max_idx {
-            max_idx = entry.index
-        }
-        match entry.payload {
-            .App(data) if !data.is_empty() => {
-                let cmd_opt: Option<sanguine.s3.Command> = try {
-                    .Some(sanguine.codec.decode_s3_command(data.view_of())?)
-                } catch {
-                    sanguine.codec.CommandError.Truncated => .None,
-                    sanguine.codec.CommandError.InvalidTag => .None,
-                    sanguine.codec.CommandError.InvalidUtf8 => .None,
-                }
-                let .Some(cmd) = move cmd_opt else {
-                    return .Err("decode_s3_command failed at committed raft index ${entry.index}")
-                }
-                let existed_before = match cmd {
-                    .PutObjectRef { bucket, key, .. } => node.s3.head_object(bucket, key).is_ok(),
-                    _ => false,
-                }
-                let apply_res = node.s3.apply(move cmd, entry.index)
-                if existed_before && apply_res.is_ok() {
-                    let _ = rt.sometimes("s3_overwrite", true)
-                }
-                if apply_res is .Err(.BucketNotEmpty) {
-                    let _ = rt.sometimes("s3_bucket_not_empty_rejected", true)
-                }
-
-                let next_pending: Vec<PendingClientWrite> = []
-                let old_pw = std.mem.replace(mut pending_writes, [])
-                for pw in old_pw {
-                    if pw.leader_id == node.id && pw.log_index == entry.index && pw.term == entry.term {
-                        let op: S3LinOp = if pw.kind == 0u8 {
-                            .CreateBucket { ok: apply_res.is_ok() }
-                        } else if pw.kind == 1u8 {
-                            let st_code = match apply_res {
-                                .Ok(_) => 0u8,
-                                .Err(.BucketNotEmpty) => 1u8,
-                                .Err(_) => 2u8,
-                            }
-                            .DeleteBucket { status: st_code }
-                        } else if pw.kind == 2u8 {
-                            .PutObject { key: pw.key, value: pw.value, ok: apply_res.is_ok() }
-                        } else {
-                            if apply_res.is_ok() {
-                                let _ = rt.sometimes("s3_delete_object", true)
-                            }
-                            .DeleteObject { key: pw.key, ok: apply_res.is_ok() }
-                        }
-                        calls.push(verify.Call.completed<S3LinOp>(pw.client, pw.invoke_t, now_t, 0u64, op))
-                    } else {
-                        next_pending.push(pw)
-                    }
-                }
-                pending_writes = move next_pending
-            },
-            .NoOp | .App(_) | .Config(_) => {
-                node.s3.advance_applied_index(entry.index)
-            },
-        }
-    }
-    let ready_reads = node.raft.mark_applied(max_idx)
-    .Ok((move ready_reads, applied_count))
-}
-
-priv fn serve_ready_reads(
-    node: SimNode,
-    ready: Vec<sanguine.raft.ReadPermit>,
-    aborted: Vec<u64>,
-    now_t: u64,
-    mut pending_reads: Vec<PendingClientRead>,
-    mut calls: Vec<verify.Call<S3LinOp>>,
-    mut rt: verify.ReachTracker,
-) {
-    for r in ready {
-        let .Some(r_read_id) = r.read_id() else { continue }
-        let next_pr: Vec<PendingClientRead> = []
-        let old_pr = std.mem.replace(mut pending_reads, [])
-        for pr in old_pr {
-            if pr.read_id == r_read_id && pr.leader_id == node.id {
-                let _ = rt.sometimes("read_index_served", true)
-                if pr.is_list {
-                    let list_res = node.s3.list_objects(LIN_BUCKET, sanguine.protocol.ListObjectsV2Options { max_keys: 10u64 })
-                    match list_res {
-                        .Ok(lr) => {
-                            let _ = rt.sometimes("s3_list_v2_ok", true)
-                            calls.push(verify.Call.completed<S3LinOp>(
-                                pr.client,
-                                pr.invoke_t,
-                                now_t,
-                                0u64,
-                                .ListCount { ok: true, count: lr.key_count.to_u8() },
-                            ))
-                        },
-                        .Err(_) => {
-                            calls.push(verify.Call.completed<S3LinOp>(
-                                pr.client,
-                                pr.invoke_t,
-                                now_t,
-                                0u64,
-                                .ListCount { ok: false, count: 0u8 },
-                            ))
-                        },
-                    }
-                } else {
-                    let get_res = node.s3.get_object(LIN_BUCKET, lin_key_str(pr.key))
-                    match get_res {
-                        .Ok(obj) => {
-                            let v = linearizability_value_from_entry(obj)
-                            calls.push(verify.Call.completed<S3LinOp>(
-                                pr.client,
-                                pr.invoke_t,
-                                now_t,
-                                0u64,
-                                .GetObject { key: pr.key, status: 0u8, value: v },
-                            ))
-                        },
-                        .Err(.NoSuchKey) => {
-                            calls.push(verify.Call.completed<S3LinOp>(
-                                pr.client,
-                                pr.invoke_t,
-                                now_t,
-                                0u64,
-                                .GetObject { key: pr.key, status: 1u8, value: 0u8 },
-                            ))
-                        },
-                        .Err(_) => {
-                            calls.push(verify.Call.completed<S3LinOp>(
-                                pr.client,
-                                pr.invoke_t,
-                                now_t,
-                                0u64,
-                                .GetObject { key: pr.key, status: 2u8, value: 0u8 },
-                            ))
-                        },
-                    }
-                }
-            } else {
-                next_pr.push(pr)
-            }
-        }
-        pending_reads = move next_pr
-    }
-    if aborted.len() > 0u64 {
-        let next_pr: Vec<PendingClientRead> = []
-        let old_pr = std.mem.replace(mut pending_reads, [])
-        for pr in old_pr {
-            if !aborted.contains(pr.read_id) {
-                next_pr.push(pr)
-            }
-        }
-        pending_reads = move next_pr
-    }
-}
-
-priv fn make_sim_fs_faults(mask: verify.SwarmMask, mut t: std.Tape) -> std.sim.SimFsFaults {
-    let eio_at = if mask.enabled(FAULT_DISK_EIO) { 3u64 + t.pick(8u64) } else { 0u64 }
-    let space = if mask.enabled(FAULT_DISK_ENOSPC) { 128u64 + t.pick(256u64) } else { 0u64 }
-    let drop_dirty = mask.enabled(FAULT_DISK_EIO)
-    let tear = mask.enabled(FAULT_CRASH_TEAR)
-    std.sim.SimFsFaults {
-        eio_at,
-        space,
-        drop_dirty_on_sync_eio: drop_dirty,
-        subsector_tear: tear,
-    }
-}
-
-priv fn run_cluster_dst(
-    seed: u64,
-    node_count: u64,
-    steps: u64,
-    mask: verify.SwarmMask,
-    bugs: sanguine.raft.NodeBugs,
-    mut t: std.Tape,
-    mut rt: verify.ReachTracker,
-) -> ClusterRunResult {
-    provide {
-        std.sim.SimTapeStore(),
-        std.sim.SimClockStore(),
-        std.sim.SimNetStore(),
-        std.sim.SimDisk(),
-        std.sim.SimEnvStore(),
-        std.sim.SimHost,
-    } {
-        std.sim.Env.seed(seed)
-
-        if mask.enabled(FAULT_NET_DROPS_DELAYS) {
-            std.sim.Env.set_net_faults(std.sim.NetFaults {
-                drop_one_in: 12u64,
-                reset_one_in: 20u64,
-                base_delay_ns: 2_000_000u64,
-                max_jitter_ns: 12_000_000u64,
-                eagain_one_in: 16u64,
-            })
-        } else {
-            std.sim.Env.set_net_faults(std.sim.NetFaults.none())
-        }
-
-        let socks = Vec.new_linear<std.os.Fd>()
-        defer {
-            socks.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
-        }
-        for i in 0..node_count {
-            let bind_ok = try {
-                let fd = std.sys.Net.socket(.V4, .Datagram)?
-                errdefer { std.sys.Net.close_quiet(move fd) }
-                std.sys.Net.bind(fd, node_sock_addr(i))?
-                std.sys.Net.set_nonblocking(fd, true)?
-                socks.push_linear(move fd)
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
-            if !bind_ok {
-                return ClusterRunResult {
-                    ok: false,
-                    fail_op: "sim_net_bind",
-                    fail_detail: "failed to bind SimNet socket",
-                    calls: [],
-                    leader_terms_seen: 0u64,
-                    commits_seen: 0u64,
-                }
-            }
-        }
-
-        let nodes: Vec<SimNode> = []
-        for i in 0..node_count {
-            let cfg = sanguine.raft.Config {
-                id: node_id_for_index(i),
-                election_timeout_min: 6u64,
-                election_timeout_max: 12u64,
-                heartbeat_interval: 2u64,
-                report_persist: true,
-                bugs,
-            }
-            let r_init = t.draw<u64>()
-            let fs_faults = make_sim_fs_faults(mask, mut t)
-            let node_fs = std.sim.sim_fs(fs_faults)
-            sim_fs_make_raft_dir(mut node_fs)
-            nodes.push(SimNode {
-                id: i,
-                raft: sanguine.raft.Node.new(cfg, new_peers(i, node_count), r_init),
-                s3: new_sim_meta_engine(),
-                fs: move node_fs,
-                alive: true,
-                crashed_until_tick: 0u64,
-                lease: sanguine.raft.LeaderLease.new(),
-                prev_term: 0u64,
-                prev_commit_index: 0u64,
-                prev_applied_index: 0u64,
-                prev_meta_applied_index: 0u64,
-            })
-        }
-
-        let leaders_by_term: Map<u64, u64> = Map.new()
-        let committed_term_by_idx: Map<u64, u64> = Map.new()
-        let committed_data_by_idx: Map<u64, Vec<u8>> = Map.new()
-        let committed_at_term: Map<u64, u64> = Map.new()
-        let pending_writes: Vec<PendingClientWrite> = []
-        let pending_reads: Vec<PendingClientRead> = []
-        let calls: Vec<verify.Call<S3LinOp>> = []
-        let next_read_id = 1u64
-        let commits_seen = 0u64
-        let is_partitioned = false
-        let recv_buf = std.bytes.Bytes.with_capacity(4096u64)
-
-        for step in 0..steps {
-            std.sim.Env.advance_ns(10_000_000u64)
-            let now_t = std.sim.Env.now_ns()
-
-            for i in 0..node_count {
-                if !nodes[i].alive && step >= nodes[i].crashed_until_tick {
-                    let durable_hs = sim_fs_load_hard_state(mut nodes[i].fs)
-                    let durable_log = sim_fs_load_log(mut nodes[i].fs)
-                    let cfg = sanguine.raft.Config {
-                        id: node_id_for_index(i),
-                        election_timeout_min: 6u64,
-                        election_timeout_max: 12u64,
-                        heartbeat_interval: 2u64,
-                        report_persist: true,
-                        bugs,
-                    }
-                    let rand_rec = t.draw<u64>()
-                    nodes[i].raft = try {
-                        sanguine.raft.Node.recover(
-                            cfg,
-                            new_peers(i, node_count),
-                            sanguine.raft.RecoveryInput { hard_state: durable_hs, log: move durable_log, rand_seed: rand_rec },
-                        )?
-                    } catch {
-                        sanguine.raft.RecoveryError.LogIndexGap { .. }
-            | sanguine.raft.RecoveryError.TermAheadOfHardState { .. } => {
-                            assert false
-                            sanguine.raft.Node.new(cfg, new_peers(i, node_count), rand_rec)
-                        },
-                    }
-                    nodes[i].s3 = new_sim_meta_engine()
-                    nodes[i].prev_term = nodes[i].raft.current_term
-                    nodes[i].prev_commit_index = nodes[i].raft.commit_index
-                    nodes[i].prev_applied_index = nodes[i].raft.applied_index
-                    nodes[i].prev_meta_applied_index = 0u64
-                    nodes[i].alive = true
-                    let _ = rt.sometimes("crash_and_recover", true)
-                    if observe_node_invariants(mut nodes[i], mut rt) is .Some((op, detail)) {
-                        return ClusterRunResult {
-                            ok: false,
-                            fail_op: op,
-                            fail_detail: detail,
-                            calls: move calls,
-                            leader_terms_seen: leaders_by_term.len(),
-                            commits_seen,
-                        }
-                    }
-                }
-            }
-
-            let in_fault_window = step >= 12u64 && step + 30u64 < steps
-            if in_fault_window && (step % 15u64 == 0u64) {
-                let roll = t.pick(5u64)
-                if roll == 0u64 && mask.enabled(FAULT_SYM_PARTITION) {
-                    let victim = t.pick(node_count)
-                    for peer in 0..node_count {
-                        if peer != victim {
-                            std.sim.Env.partition_both(node_endpoint(victim), node_endpoint(peer))
-                        }
-                    }
-                    is_partitioned = true
-                } else if roll == 1u64 && mask.enabled(FAULT_ASYM_PARTITION) {
-                    let a = t.pick(node_count)
-                    let b = (a + 1u64) % node_count
-                    std.sim.Env.partition(node_endpoint(a), node_endpoint(b))
-                    is_partitioned = true
-                } else if roll == 2u64 && is_partitioned {
-                    std.sim.Env.heal_all()
-                    is_partitioned = false
-                    let _ = rt.sometimes("partition_healed", true)
-                } else if roll == 3u64 && mask.enabled(FAULT_CRASH_TEAR) {
-                    let alive_cnt = 0u64
-                    for k in 0..node_count {
-                        if nodes[k].alive { alive_cnt += 1u64 }
-                    }
-                    if alive_cnt > sanguine.raft.quorum_size(node_count) {
-                        let victim = t.pick(node_count)
-                        if nodes[victim].alive {
-                            let crash_seed = t.draw<u64>()
-                            std.sim.sim_fs_crash(mut nodes[victim].fs, crash_seed)
-                            nodes[victim].fs.faults = std.sim.SimFsFaults {
-                                eio_at: 0u64,
-                                space: 0u64,
-                                drop_dirty_on_sync_eio: mask.enabled(FAULT_DISK_EIO),
-                                subsector_tear: true,
-                            }
-                            nodes[victim].alive = false
-                            nodes[victim].crashed_until_tick = step + 5u64 + t.pick(5u64)
-                        }
-                    }
-                }
-            } else if !in_fault_window && is_partitioned {
-                std.sim.Env.heal_all()
-                is_partitioned = false
-                let _ = rt.sometimes("partition_healed", true)
-            }
-
-            for i in 0..node_count {
-                if !nodes[i].alive {
-                    continue
-                }
-                let r_tick = t.draw<u64>()
-                let out = nodes[i].raft.tick(r_tick)
-                let pd = persist_and_dispatch(
-                    mut nodes[i],
-                    socks[i],
-                    move out,
-                    bugs,
-                    node_count,
-                    t.draw<u64>(),
-                    mut rt,
-                )
-                if pd.invariant_fail is .Some((op, detail)) {
-                    return ClusterRunResult {
-                        ok: false,
-                        fail_op: op,
-                        fail_detail: detail,
-                        calls: move calls,
-                        leader_terms_seen: leaders_by_term.len(),
-                        commits_seen,
-                    }
-                }
-                let (ready_b, applied_n) = match apply_committed_to_node(
-                    mut nodes[i],
-                    pd.committed,
-                    now_t,
-                    mut pending_writes,
-                    mut calls,
-                    mut rt,
-                ) {
-                    .Ok(pair) => pair,
-                    .Err(detail) => {
-                        return ClusterRunResult {
-                            ok: false,
-                            fail_op: "s3_command_decode",
-                            fail_detail: detail,
-                            calls: move calls,
-                            leader_terms_seen: leaders_by_term.len(),
-                            commits_seen,
-                        }
-                    },
-                }
-                commits_seen += applied_n
-                if observe_node_invariants(mut nodes[i], mut rt) is .Some((op, detail)) {
-                    return ClusterRunResult {
-                        ok: false,
-                        fail_op: op,
-                        fail_detail: detail,
-                        calls: move calls,
-                        leader_terms_seen: leaders_by_term.len(),
-                        commits_seen,
-                    }
-                }
-                serve_ready_reads(nodes[i], pd.ready_reads, pd.aborted_reads, now_t, mut pending_reads, mut calls, mut rt)
-                serve_ready_reads(nodes[i], ready_b, [], now_t, mut pending_reads, mut calls, mut rt)
-            }
-
-            for i in 0..node_count {
-                if !nodes[i].alive {
-                    continue
-                }
-                let rx_budget = 0u64
-                while rx_budget < 16u64 {
-                    rx_budget += 1u64
-                    recv_buf.clear()
-                    let got = try {
-                        let _ = std.sys.Net.recv_from(socks[i], mut recv_buf, 65536u64)?
-                        true
-                    } catch {
-                        std.sys.IoError { .. } => false,
-                    }
-                    if !got {
-                        break
-                    }
-                    let env_opt: Option<sanguine.raft.Envelope> = try {
-                        .Some(sanguine.raft.decode_envelope(recv_buf.view_of())?)
-                    } catch {
-                        sanguine.raft.CodecError.Truncated => .None,
-                        sanguine.raft.CodecError.BadMagic => .None,
-                        sanguine.raft.CodecError.ChecksumMismatch => .None,
-                        sanguine.raft.CodecError.InvalidTag => .None,
-                    }
-                    if env_opt is .Some(env) {
-                        let out = nodes[i].raft.step(move env)
-                        let pd = persist_and_dispatch(
-                            mut nodes[i],
-                            socks[i],
-                            move out,
-                            bugs,
-                            node_count,
-                            t.draw<u64>(),
-                            mut rt,
-                        )
-                        if pd.invariant_fail is .Some((op, detail)) {
-                            return ClusterRunResult {
-                                ok: false,
-                                fail_op: op,
-                                fail_detail: detail,
-                                calls: move calls,
-                                leader_terms_seen: leaders_by_term.len(),
-                                commits_seen,
-                            }
-                        }
-                        let (ready_b, applied_n) = match apply_committed_to_node(
-                            mut nodes[i],
-                            pd.committed,
-                            now_t,
-                            mut pending_writes,
-                            mut calls,
-                            mut rt,
-                        ) {
-                            .Ok(pair) => pair,
-                            .Err(detail) => {
-                                return ClusterRunResult {
-                                    ok: false,
-                                    fail_op: "s3_command_decode",
-                                    fail_detail: detail,
-                                    calls: move calls,
-                                    leader_terms_seen: leaders_by_term.len(),
-                                    commits_seen,
-                                }
-                            },
-                        }
-                        commits_seen += applied_n
-                        if observe_node_invariants(mut nodes[i], mut rt) is .Some((op, detail)) {
-                            return ClusterRunResult {
-                                ok: false,
-                                fail_op: op,
-                                fail_detail: detail,
-                                calls: move calls,
-                                leader_terms_seen: leaders_by_term.len(),
-                                commits_seen,
-                            }
-                        }
-                        serve_ready_reads(nodes[i], pd.ready_reads, pd.aborted_reads, now_t, mut pending_reads, mut calls, mut rt)
-                        serve_ready_reads(nodes[i], ready_b, [], now_t, mut pending_reads, mut calls, mut rt)
-                    }
-                }
-            }
-
-            let leader_opt: Option<u64> = .None
-            for i in 0..node_count {
-                if nodes[i].alive && nodes[i].raft.is_leader() {
-                    leader_opt = .Some(i)
-                    rt.reachable("leader_elected")
-                    break
-                }
-            }
-
-            if leader_opt is .Some(lid) && (step % 4u64 == 0u64) && calls.len() < 28u64 {
-                let op_choice = t.pick(6u64)
-                let client_id = t.pick(4u64).to_u16()
-                let key_id = t.pick(3u64).to_u8()
-                let val_id = (1u64 + t.pick(4u64)).to_u8()
-
-                let client_busy = false
-                for pw in pending_writes {
-                    if pw.client == client_id { client_busy = true }
-                }
-                for pr in pending_reads {
-                    if pr.client == client_id { client_busy = true }
-                }
-
-                if !client_busy {
-                    if op_choice == 0u64 || (calls.len() == 0u64 && pending_writes.len() == 0u64) {
-                        let cmd: sanguine.s3.Command = .CreateBucket { bucket: LIN_BUCKET, owner: "sim" }
-                        let payload = sanguine.codec.encode_s3_command(cmd)
-                        let p_res = nodes[lid].raft.propose(move payload)
-                        match move p_res {
-                            .Ok((idx, pout)) => {
-                                let p_term = nodes[lid].raft.current_term
-                                pending_writes.push(PendingClientWrite {
-                                    client: client_id,
-                                    invoke_t: now_t,
-                                    leader_id: lid,
-                                    log_index: idx,
-                                    term: p_term,
-                                    kind: 0u8,
-                                    key: 0u8,
-                                    value: 0u8,
-                                })
-                                let pd = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
-                                if pd.invariant_fail is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                            },
-                            .Err(_) => (),
-                        }
-                    } else if op_choice == 1u64 {
-                        let cmd = put_ref_command(
-                            LIN_BUCKET,
-                            lin_key_str(key_id),
-                            linearizability_value_bytes(val_id),
-                            content_type: "application/octet-stream",
-                        )
-                        let payload = sanguine.codec.encode_s3_command(cmd)
-                        let p_res = nodes[lid].raft.propose(move payload)
-                        match move p_res {
-                            .Ok((idx, pout)) => {
-                                let p_term = nodes[lid].raft.current_term
-                                pending_writes.push(PendingClientWrite {
-                                    client: client_id,
-                                    invoke_t: now_t,
-                                    leader_id: lid,
-                                    log_index: idx,
-                                    term: p_term,
-                                    kind: 2u8,
-                                    key: key_id,
-                                    value: val_id,
-                                })
-                                let pd = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
-                                if pd.invariant_fail is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                            },
-                            .Err(_) => (),
-                        }
-                    } else if op_choice == 2u64 {
-                        let cmd: sanguine.s3.Command = .DeleteObject {
-                            bucket: LIN_BUCKET,
-                            key: lin_key_str(key_id),
-                        }
-                        let payload = sanguine.codec.encode_s3_command(cmd)
-                        let p_res = nodes[lid].raft.propose(move payload)
-                        match move p_res {
-                            .Ok((idx, pout)) => {
-                                let p_term = nodes[lid].raft.current_term
-                                pending_writes.push(PendingClientWrite {
-                                    client: client_id,
-                                    invoke_t: now_t,
-                                    leader_id: lid,
-                                    log_index: idx,
-                                    term: p_term,
-                                    kind: 3u8,
-                                    key: key_id,
-                                    value: 0u8,
-                                })
-                                let pd = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
-                                if pd.invariant_fail is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                            },
-                            .Err(_) => (),
-                        }
-                    } else if op_choice == 3u64 {
-                        let cmd: sanguine.s3.Command = .DeleteBucket { bucket: LIN_BUCKET, expected_range: .Unpinned }
-                        let payload = sanguine.codec.encode_s3_command(cmd)
-                        let p_res = nodes[lid].raft.propose(move payload)
-                        match move p_res {
-                            .Ok((idx, pout)) => {
-                                let p_term = nodes[lid].raft.current_term
-                                pending_writes.push(PendingClientWrite {
-                                    client: client_id,
-                                    invoke_t: now_t,
-                                    leader_id: lid,
-                                    log_index: idx,
-                                    term: p_term,
-                                    kind: 1u8,
-                                    key: 0u8,
-                                    value: 0u8,
-                                })
-                                let pd = persist_and_dispatch(mut nodes[lid], socks[lid], move pout, bugs, node_count, t.draw<u64>(), mut rt)
-                                if pd.invariant_fail is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                            },
-                            .Err(_) => (),
-                        }
-                    } else if op_choice == 4u64 {
-                        let rid = next_read_id
-                        next_read_id += 1u64
-                        let r_res = nodes[lid].raft.request_read(rid)
-                        match move r_res {
-                            .Ok(rout) => {
-                                pending_reads.push(PendingClientRead {
-                                    read_id: rid,
-                                    client: client_id,
-                                    invoke_t: now_t,
-                                    leader_id: lid,
-                                    is_list: false,
-                                    key: key_id,
-                                })
-                                let pd = persist_and_dispatch(mut nodes[lid], socks[lid], move rout, bugs, node_count, t.draw<u64>(), mut rt)
-                                if pd.invariant_fail is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                                serve_ready_reads(nodes[lid], pd.ready_reads, pd.aborted_reads, now_t, mut pending_reads, mut calls, mut rt)
-                            },
-                            .Err(_) => (),
-                        }
-                    } else {
-                        let rid = next_read_id
-                        next_read_id += 1u64
-                        let r_res = nodes[lid].raft.request_read(rid)
-                        match move r_res {
-                            .Ok(rout) => {
-                                pending_reads.push(PendingClientRead {
-                                    read_id: rid,
-                                    client: client_id,
-                                    invoke_t: now_t,
-                                    leader_id: lid,
-                                    is_list: true,
-                                    key: 0u8,
-                                })
-                                let pd = persist_and_dispatch(mut nodes[lid], socks[lid], move rout, bugs, node_count, t.draw<u64>(), mut rt)
-                                if pd.invariant_fail is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                                if observe_node_invariants(mut nodes[lid], mut rt) is .Some((op, detail)) {
-                                    return ClusterRunResult { ok: false, fail_op: op, fail_detail: detail, calls: move calls, leader_terms_seen: leaders_by_term.len(), commits_seen }
-                                }
-                                serve_ready_reads(nodes[lid], pd.ready_reads, pd.aborted_reads, now_t, mut pending_reads, mut calls, mut rt)
-                            },
-                            .Err(_) => (),
-                        }
-                    }
-                }
-            }
-
-            if check_cluster_safety(
-                mut nodes,
-                mut leaders_by_term,
-                mut committed_term_by_idx,
-                mut committed_data_by_idx,
-                mut committed_at_term,
-                mut rt,
-            ) is .Some((op, detail)) {
-                return ClusterRunResult {
-                    ok: false,
-                    fail_op: op,
-                    fail_detail: detail,
-                    calls: move calls,
-                    leader_terms_seen: leaders_by_term.len(),
-                    commits_seen,
-                }
-            }
-        }
-
-        for pw in pending_writes {
-            if pw.kind == 0u8 {
-                calls.push(verify.Call.indeterminate<S3LinOp>(pw.client, pw.invoke_t, 0u64, .CreateBucket { ok: true }))
-            } else if pw.kind == 1u8 {
-                calls.push(verify.Call.indeterminate<S3LinOp>(pw.client, pw.invoke_t, 0u64, .DeleteBucket { status: 0u8 }))
-            } else if pw.kind == 2u8 {
-                calls.push(verify.Call.indeterminate<S3LinOp>(pw.client, pw.invoke_t, 0u64, .PutObject { key: pw.key, value: pw.value, ok: true }))
-            } else {
-                calls.push(verify.Call.indeterminate<S3LinOp>(pw.client, pw.invoke_t, 0u64, .DeleteObject { key: pw.key, ok: true }))
-            }
-        }
-
-        if leaders_by_term.len() >= 2u64 {
-            let _ = rt.sometimes("leader_failover", true)
-        }
-        if commits_seen > 0u64 {
-            rt.reachable("entry_committed")
-            if node_count == 5u64 {
-                rt.reachable("cluster_5node_commit")
-            }
-        }
-
-        ClusterRunResult {
-            ok: true,
-            fail_op: "",
-            fail_detail: "",
-            calls: move calls,
-            leader_terms_seen: leaders_by_term.len(),
-            commits_seen,
-        }
-    }
-}
-
-priv fn make_dst_reach_tracker(include_5node: bool) -> verify.ReachTracker {
+priv fn make_world_dst_reach_tracker(include_5node: bool) -> verify.ReachTracker {
     let rt = verify.ReachTracker.new()
-    rt.expect(.Always, "raft_election_safety")
-    rt.expect(.Always, "raft_log_matching")
-    rt.expect(.Always, "raft_leader_completeness")
-    rt.expect(.Always, "raft_state_machine_safety")
-    rt.expect(.Always, "s3_invariants")
     rt.expect(.Always, "s3_linearizable")
+    rt.expect(.Always, "liveness_phase_progress")
+    rt.expect(.Always, "cross_layer_convergence")
     rt.expect(.Reachable, "s3_linearizable_checked")
     rt.expect(.Reachable, "leader_elected")
     rt.expect(.Reachable, "entry_committed")
@@ -1337,91 +101,132 @@ priv fn make_dst_reach_tracker(include_5node: bool) -> verify.ReachTracker {
     rt.expect(.Sometimes, "leader_failover")
     rt.expect(.Sometimes, "partition_healed")
     rt.expect(.Sometimes, "crash_and_recover")
+    rt.expect(.Sometimes, "full_cluster_power_loss")
+    rt.expect(.Sometimes, "io_stall_applied")
+    rt.expect(.Sometimes, "buggify_site_fired")
     rt.expect(.Sometimes, "disk_fault_handled")
     rt.expect(.Sometimes, "read_index_served")
+    rt.expect(.Sometimes, "lease_read_served")
+    rt.expect(.Sometimes, "bitrot_repaired")
     rt.expect(.Sometimes, "s3_overwrite")
     rt.expect(.Sometimes, "s3_delete_object")
     rt.expect(.Sometimes, "s3_bucket_not_empty_rejected")
     rt.expect(.Sometimes, "s3_list_v2_ok")
     rt.expect(.Sometimes, "append_pipelined_before_wal")
-    rt.expect(.Sometimes, "wal_failed_after_append_sent")
+    rt.expect(.Sometimes, "snapshot_compacted")
+    rt.expect(.Sometimes, "snapshot_installed")
+    rt.expect(.Sometimes, "wal_inline_written")
+    rt.expect(.Sometimes, "swizzle_clog_exercised")
+    rt.expect(.Sometimes, "wire_corrupt_rejected")
+    rt.expect(.Sometimes, "disk_wipe_rebuilt")
     register_definitions_in_tracker(sanguine.raft.assertion_definitions().view_of(), mut rt)
     register_definitions_in_tracker(sanguine.s3.meta_assertion_definitions().view_of(), mut rt)
+    register_definitions_in_tracker(sanguine.store.meta.meta_store_assertion_definitions().view_of(), mut rt)
     rt
+}
+
+priv fn check_world_run(
+    profile: SwarmProfile,
+    raft_bugs: sanguine.raft.NodeBugs,
+    budget: WorldFaultBudget,
+    mut rt: verify.ReachTracker,
+) -> verify.Check {
+    let outcome = run_world_cluster_simulation(
+        profile,
+        raft_bugs,
+        sanguine.s3.StateBugs.none(),
+        sanguine.s3.GcBugs.none(),
+        budget,
+    )
+    if !outcome.ok {
+        return verify.Check.fail(
+            outcome.fail_op,
+            move verify.FailureKind.Custom(outcome.fail_detail.clone()),
+            outcome.fail_detail,
+        )
+    }
+    if record_world_events_and_telemetry(outcome, profile.node_count, mut rt) is .Some((op, detail)) {
+        return verify.Check.fail(op, move verify.FailureKind.Custom(detail.clone()), detail)
+    }
+    let verify_calls = world_calls_to_verify_calls(outcome.calls)
+    if !verify_calls.is_empty() {
+        rt.reachable("s3_linearizable_checked")
+        let sp = verify.spec<S3LinearModel, S3LinState, S3LinOp>(S3LinearModel {})
+        let lin_proof = sp.try_linearizable(move verify_calls, verify.LinearOptions { name: "world_dst_lin" })
+        let lin_ok = lin_proof is .Proved { .. }
+        let _ = rt.always("s3_linearizable", lin_ok)
+        if !lin_ok {
+            return verify.Check.fail(
+                "s3_linearizable",
+                move verify.FailureKind.Linearizability,
+                "history not linearizable (${outcome.banner})",
+            )
+        }
+    }
+    verify.Check.Pass
 }
 
 @tag("chaos-sweep")
 test "dst 3-node cluster under SimNet, SimFs, and SwarmMask faults" (seed: u64) {
-    let t = std.tape.fresh(seed)
-    let mask = verify.swarm_fault_mask(mut t, FAULT_COUNT)
+    let rng = seed ^ 0x33330001u64
+    let profile = SwarmProfile.sample(seed, 3u64, mut rng)
     let rt = verify.ReachTracker.new()
-    let res = run_cluster_dst(seed, 3u64, 140u64, mask, sanguine.raft.NodeBugs.none(), mut t, mut rt)
-    assert res.ok
-    if res.calls.len() > 0u64 {
-        let sp = verify.spec<S3LinearModel, S3LinState, S3LinOp>(S3LinearModel {})
-        let lin_proof = sp.try_linearizable(move res.calls, verify.LinearOptions { name: "dst_3node_lin" })
-        lin_proof.assert_proved()
+    let chk = check_world_run(
+        profile,
+        sanguine.raft.NodeBugs.none(),
+        WorldFaultBudget { chaos_steps: 90u64, liveness_steps: 130u64, converge_steps: 55u64 },
+        mut rt,
+    )
+    match move chk {
+        .Pass => (),
+        .Fail { op, detail, .. } => std.test.fail_msg("3-node seed=$seed failed [$op]: $detail"),
+        .Reject => std.test.fail_msg("3-node seed=$seed rejected"),
     }
 }
 
 @tag("chaos-sweep")
 test "dst 5-node cluster under SimNet, SimFs, and SwarmMask faults" (seed: u64) {
-    let t = std.tape.fresh(seed + 10_000u64)
-    let mask = verify.swarm_fault_mask(mut t, FAULT_COUNT)
+    let rng = (seed + 10_000u64) ^ 0x55550001u64
+    let profile = SwarmProfile.sample(seed + 10_000u64, 5u64, mut rng)
     let rt = verify.ReachTracker.new()
-    let res = run_cluster_dst(seed + 10_000u64, 5u64, 140u64, mask, sanguine.raft.NodeBugs.none(), mut t, mut rt)
-    assert res.ok
-    if res.calls.len() > 0u64 {
-        let sp = verify.spec<S3LinearModel, S3LinState, S3LinOp>(S3LinearModel {})
-        let lin_proof = sp.try_linearizable(move res.calls, verify.LinearOptions { name: "dst_5node_lin" })
-        lin_proof.assert_proved()
+    let chk = check_world_run(
+        profile,
+        sanguine.raft.NodeBugs.none(),
+        WorldFaultBudget { chaos_steps: 90u64, liveness_steps: 130u64, converge_steps: 55u64 },
+        mut rt,
+    )
+    match move chk {
+        .Pass => (),
+        .Fail { op, detail, .. } => std.test.fail_msg("5-node seed=$seed failed [$op]: $detail"),
+        .Reject => std.test.fail_msg("5-node seed=$seed rejected"),
     }
 }
 
 test "dst campaign with SwarmMask and ReachTracker non-vacuous coverage" {
-    let reach = make_dst_reach_tracker(true)
+    let reach = make_world_dst_reach_tracker(true)
     let proof = verify.simulate_with(
-        "dst_swarm_campaign",
+        "world_dst_swarm_campaign",
         verify.CampaignOptions {
             seed: 2026u64,
-            trials: 36u64,
-            max_steps: 150u64,
+            trials: 24u64,
+            max_steps: 180u64,
         },
         mut reach,
         { mut t, mut rt =>
             let trial_seed = t.draw<u64>()
-            let use_five = t.bool()
-            let node_count = if use_five { 5u64 } else { 3u64 }
-            let mask = verify.swarm_fault_mask(mut t, FAULT_COUNT)
-            let res = run_cluster_dst(
-                trial_seed,
-                node_count,
-                150u64,
-                mask,
+            let node_count = if t.bool() { 5u64 } else { 3u64 }
+            let rng = trial_seed ^ 0x77770001u64
+            let profile = SwarmProfile.sample(trial_seed, node_count, mut rng)
+            check_world_run(
+                profile,
                 sanguine.raft.NodeBugs.none(),
-                mut t,
+                WorldFaultBudget { chaos_steps: 95u64, liveness_steps: 130u64, converge_steps: 55u64 },
                 mut rt,
             )
-            if !res.ok {
-                return verify.Check.fail(res.fail_op, move verify.FailureKind.Custom(res.fail_detail.clone()), res.fail_detail)
-            }
-            if res.calls.len() > 0u64 {
-                rt.reachable("s3_linearizable_checked")
-                let sp = verify.spec<S3LinearModel, S3LinState, S3LinOp>(S3LinearModel {})
-                let lin_proof = sp.try_linearizable(move res.calls, verify.LinearOptions { name: "campaign_lin" })
-                let lin_ok = lin_proof is .Proved { .. }
-                let _ = rt.always("s3_linearizable", lin_ok)
-                if !lin_ok {
-                    return verify.Check.fail("s3_linearizable", move verify.FailureKind.Linearizability, "history not linearizable")
-                }
-            }
-            verify.Check.Pass
         },
     )
     proof.assert_ok()
     reach.assert_all()
-    // Ensure even conditional `.AlwaysOrUnreachable` production invariants were genuinely
-    // exercised across the campaign (no vacuous passes).
     for def in sanguine.raft.assertion_definitions() {
         let .Some(site) = reach.site(def.id) else {
             assert false
@@ -1440,188 +245,4 @@ test "dst campaign with SwarmMask and ReachTracker non-vacuous coverage" {
     }
     assert reach.watermark("margin:sanguine_raft_applied_lte_commit").is_some()
     assert reach.watermark("margin:sanguine_meta_advance_lte_raft_commit").is_some()
-}
-
-priv fn fiber_run_write(
-    move n_sh: Shared<Mutex<Vec<sanguine.raft.Node>>>,
-    move s_sh: Shared<Mutex<sanguine.s3.State>>,
-    move l_sh: Shared<Mutex<Vec<verify.Call<S3LinOp>>>>,
-    client_id: u16,
-    delay_ns: i64,
-    is_create: bool,
-) needs { std.sys.Clock } {
-    std.sys.Clock.sleep(std.time.Duration { ns: delay_ns })
-    let t0 = std.sys.Clock.now()
-    let ok = Shared.with_mutex(n_sh, { mut ns =>
-        let cmd: sanguine.s3.Command = if is_create {
-            .CreateBucket { bucket: LIN_BUCKET, owner: "c0" }
-        } else {
-            put_ref_command(
-                LIN_BUCKET,
-                lin_key_str(0u8),
-                linearizability_value_bytes(1u8),
-                content_type: "text/plain",
-            )
-        }
-        let p = ns[0].propose(move sanguine.codec.encode_s3_command(cmd))
-        let read_p: Option<sanguine.raft.PendingStep> = match move p {
-            .Ok((_, pstep)) => .Some(move pstep),
-            .Err(_) => .None,
-        }
-        if move read_p is .Some(pstep) {
-            let pout = finish_pending(mut ns[0], move pstep)
-            let q = pout.messages
-            let h = 0u64
-            while h < q.len() {
-                let env = q[h].clone()
-                h += 1u64
-                let .Some(dst) = node_index_of(env.to) else { continue }
-                let _ps = ns[dst].step(move env)
-                let out = finish_pending(mut ns[dst], move _ps)
-                for m in out.messages { q.push(m.clone()) }
-            }
-            let ci = ns[0].commit_index
-            if ns[0].entry_at(ci) is .Some(entry) {
-                let _ = ns[0].mark_applied(ci)
-                Shared.with_mutex(s_sh, { mut st =>
-                    let c: Option<sanguine.s3.Command> = match entry.payload {
-                        .App(data) => try {
-                            .Some(sanguine.codec.decode_s3_command(data.view_of())?)
-                        } catch {
-                            sanguine.codec.CommandError.Truncated => .None,
-                            sanguine.codec.CommandError.InvalidTag => .None,
-                            sanguine.codec.CommandError.InvalidUtf8 => .None,
-                        },
-                        .NoOp | .Config(_) => .None,
-                    }
-                    if c is .Some(sc) { st.apply(move sc).is_ok() } else { false }
-                })
-            } else { false }
-        } else { false }
-    })
-    let t1 = std.sys.Clock.now()
-    let op: S3LinOp = if is_create {
-        .CreateBucket { ok }
-    } else {
-        .PutObject { key: 0u8, value: 1u8, ok }
-    }
-    Shared.with_mutex(l_sh, { mut cs =>
-        cs.push(verify.Call.completed<S3LinOp>(client_id, t0, t1, 0u64, op))
-    })
-    Shared.release_mutex(move n_sh)
-    Shared.release_mutex(move s_sh)
-    Shared.release_mutex(move l_sh)
-}
-
-priv fn fiber_run_read(
-    move n_sh: Shared<Mutex<Vec<sanguine.raft.Node>>>,
-    move s_sh: Shared<Mutex<sanguine.s3.State>>,
-    move l_sh: Shared<Mutex<Vec<verify.Call<S3LinOp>>>>,
-    client_id: u16,
-    delay_ns: i64,
-) needs { std.sys.Clock, std.test.Asserts } {
-    std.sys.Clock.sleep(std.time.Duration { ns: delay_ns })
-    let t0 = std.sys.Clock.now()
-    let (st_code, val_got): (u8, u8) = Shared.with_mutex(n_sh, { mut ns =>
-        let rr = ns[0].request_read(1u64)
-        let rr_opt: Option<sanguine.raft.PendingStep> = match move rr {
-            .Ok(rpstep) => .Some(move rpstep),
-            .Err(_) => .None,
-        }
-        let read_confirmed = if move rr_opt is .Some(rpstep) {
-            let rout = finish_pending(mut ns[0], move rpstep)
-            let q = rout.messages
-            let confirmed = rout.ready_reads.len() > 0u64
-            let h = 0u64
-            while h < q.len() {
-                let env = q[h].clone()
-                h += 1u64
-                let .Some(dst) = node_index_of(env.to) else { continue }
-                let _pstep = ns[dst].step(move env)
-                let out = finish_pending(mut ns[dst], move _pstep)
-                if dst == 0u64 && out.ready_reads.len() > 0u64 {
-                    confirmed = true
-                }
-                for m in out.messages { q.push(m.clone()) }
-            }
-            confirmed
-        } else { false }
-        assert read_confirmed
-        Shared.with_mutex(s_sh, { mut st =>
-            match st.get_object(LIN_BUCKET, lin_key_str(0u8)) {
-                .Ok(obj) => (0u8, linearizability_value_from_entry(obj)),
-                .Err(.NoSuchKey) => (1u8, 0u8),
-                .Err(_) => (2u8, 0u8),
-            }
-        })
-    })
-    let t1 = std.sys.Clock.now()
-    Shared.with_mutex(l_sh, { mut cs =>
-        cs.push(verify.Call.completed<S3LinOp>(client_id, t0, t1, 0u64, .GetObject { key: 0u8, status: st_code, value: val_got }))
-    })
-    Shared.release_mutex(move n_sh)
-    Shared.release_mutex(move s_sh)
-    Shared.release_mutex(move l_sh)
-}
-
-test "dst concurrent fibers under Tasks.Deterministic and SimClock" (seed: u64) {
-    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
-        std.tasks.fiber_seed(seed)
-
-        let shared_nodes: Shared<Mutex<Vec<sanguine.raft.Node>>> =
-            Shared.new_mutex([
-                sanguine.raft.Node.new(sanguine.raft.Config { id: 1u64 }, [2u64, 3u64], seed),
-                sanguine.raft.Node.new(sanguine.raft.Config { id: 2u64 }, [1u64, 3u64], seed + 1u64),
-                sanguine.raft.Node.new(sanguine.raft.Config { id: 3u64 }, [1u64, 2u64], seed + 2u64),
-            ])
-        let shared_s3 = Shared.new_mutex(sanguine.s3.State.new())
-        let shared_calls: Shared<Mutex<Vec<verify.Call<S3LinOp>>>> =
-            Shared.new_mutex([])
-
-        Shared.with_mutex(shared_nodes, { mut ns =>
-            let _pstep = ns[0].trigger_election(seed)
-            let q = finish_pending(mut ns[0], move _pstep).messages
-            let h = 0u64
-            while h < q.len() {
-                let env = q[h].clone()
-                h += 1u64
-                let .Some(dst) = node_index_of(env.to) else { continue }
-                let _ps = ns[dst].step(move env)
-                let out = finish_pending(mut ns[dst], move _ps)
-                for m in out.messages {
-                    q.push(m.clone())
-                }
-            }
-            for i in 0..3 {
-                let _ = ns[i].mark_applied(ns[i].commit_index)
-            }
-        })
-
-        scope {
-            let f0 = fork {
-                fiber_run_write(move shared_nodes.share(), move shared_s3.share(), move shared_calls.share(), 0u16, 1_000_000i64, true)
-            }
-            let f1 = fork {
-                fiber_run_write(move shared_nodes.share(), move shared_s3.share(), move shared_calls.share(), 1u16, 2_000_000i64, false)
-            }
-            let f2 = fork {
-                fiber_run_read(move shared_nodes.share(), move shared_s3.share(), move shared_calls.share(), 2u16, 3_000_000i64)
-            }
-            std.tasks.Task.join_ok(move f0)
-            std.tasks.Task.join_ok(move f1)
-            std.tasks.Task.join_ok(move f2)
-        }
-
-        let recorded = Shared.with_mutex(
-            shared_calls,
-            { mut cs => cs.clone() },
-        )
-        Shared.release_mutex(move shared_nodes)
-        Shared.release_mutex(move shared_s3)
-        Shared.release_mutex(move shared_calls)
-
-        assert recorded.len() == 3u64
-        let sp = verify.spec<S3LinearModel, S3LinState, S3LinOp>(S3LinearModel {})
-        sp.linearizable(move recorded, verify.LinearOptions { name: "dst_tasks_deterministic_lin" })
-    }
 }

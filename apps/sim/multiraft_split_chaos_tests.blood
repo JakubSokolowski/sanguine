@@ -1,0 +1,697 @@
+namespace sanguine.sim
+
+// Multi-Raft + Dynamic Shard Split Chaos DST Suite:
+//   - Real `sanguine.raft.MultiNode` + `ShardMap` + `DiskMetaStore` (`split_by_hash_range_bounded`)
+//   - Real `ChaosNet` (bimodal delays, loss, replay, wire corruption, asymmetric partitions,
+//     `SwizzleClogging`) + TigerBeetle Two-Phase Liveness Mode across BOTH Raft groups!
+//   - Concurrent writes interleaved with `SplitShard` verifying exact key conservation across
+//     parent/child hash ranges `[0, split_hash]` and `[split_hash + 1, u64::MAX]`
+//   - `verify.breaks` mutation gate catching `disable_check_quorum` under asymmetric partition
+
+priv fn finish_multi_pending(
+    mut mr: sanguine.raft.MultiNode,
+    gid: u64,
+    move step: sanguine.raft.PendingStep,
+) -> sanguine.raft.ReadyWork {
+    if mr.groups.remove(gid) is .Some(rn) {
+        let out = finish_pending(mut rn, move step)
+        mr.groups.insert(gid, move rn)
+        return move out
+    }
+    step.abandon()
+    sanguine.raft.ReadyWork.empty()
+}
+
+priv fn run_multiraft_split_chaos_inner(
+    disks: Shared<Mutex<ChaosDiskCluster>>,
+    seed: u64,
+    raft_bugs: sanguine.raft.NodeBugs,
+    mut rt: verify.ReachTracker,
+) -> verify.Check needs { std.sys.Fs } {
+    let rng = if seed == 0u64 { 0xabcd0001u64 } else { seed }
+    let node_count = 3u64
+    let swarm = SwarmProfile.sample(seed, node_count, mut rng)
+    let voters: Vec<u64> = [1u64, 2u64, 3u64]
+    let initial_config = sanguine.raft.Membership.single(voters)
+    let sm = sanguine.raft.ShardMap.uniform(1u64)
+    let mnodes: Vec<sanguine.raft.MultiNode> = []
+    let base_cfgs: Vec<sanguine.raft.Config> = []
+    for i in 0u64..node_count {
+        let cfg = sanguine.raft.Config {
+            id: node_id_for_index(i),
+            election_timeout_min: 6u64,
+            election_timeout_max: 12u64,
+            heartbeat_interval: 2u64,
+            max_entries_per_append: swarm.max_entries_per_append,
+            max_snapshot_chunk_bytes: swarm.max_snapshot_chunk_bytes,
+            leader_stickiness: true,
+            pre_vote: true,
+            bugs: raft_bugs,
+        }
+        base_cfgs.push(cfg.clone())
+        mnodes.push(sanguine.raft.MultiNode.new(cfg, sanguine.raft.Membership.single([1u64, 2u64, 3u64]), sm, seed + i + 1u64))
+    }
+
+    let net = ChaosNet.new(node_count, seed ^ 0xbeef001u64, swarm.net)
+
+    // Per-node DiskMetaStore for Group 0 (parent) and Group 1 (spawned child after split).
+    let g0_kvs = Vec.new_linear<Shared<Mutex<sanguine.store.meta.DiskMetaStore>>>()
+    let g1_kvs = Vec.new_linear<Shared<Mutex<sanguine.store.meta.DiskMetaStore>>>()
+    defer {
+        let ci0 = 0u64
+        g0_kvs.drain_with { move kb =>
+            set_active_chaos_disk(disks, ci0)
+            Shared.release_mutex_with(move kb, { move d => d.close_quiet() })
+            ci0 += 1u64
+        }
+        let ci1 = 0u64
+        g1_kvs.drain_with { move kb =>
+            set_active_chaos_disk(disks, ci1)
+            Shared.release_mutex_with(move kb, { move d => d.close_quiet() })
+            ci1 += 1u64
+        }
+    }
+
+    let g0_engs: Vec<sanguine.meta.Engine> = []
+    let g1_engs: Vec<sanguine.meta.Engine> = []
+    for i in 0u64..node_count {
+        set_active_chaos_disk(disks, i)
+        let d0 = sanguine.store.meta.meta_kv_dir_for_group("/mraft-$seed/n$i", 0u64)
+        let d1 = sanguine.store.meta.meta_kv_dir_for_group("/mraft-$seed/n$i", 1u64)
+        let ds0 = try { sanguine.store.meta.DiskMetaStore.open(d0)? }
+            catch { err => return verify.Check.fail("setup", move verify.FailureKind.Custom("kv"), "open g0 kv: $err") }
+        let ds1 = try { sanguine.store.meta.DiskMetaStore.open(d1)? }
+            catch { err => { ds0.close_quiet(); return verify.Check.fail("setup", move verify.FailureKind.Custom("kv"), "open g1 kv: $err") } }
+        g0_kvs.push_linear(Shared.new_mutex(move ds0))
+        g1_kvs.push_linear(Shared.new_mutex(move ds1))
+        let e0 = sanguine.meta.Engine.new(swarm.meta_cache_max_keys, 8u64)
+        let _ = e0.set_authority(sanguine.s3.ShardAuthority.from_range(0u64, std.u64.MAX))
+        g0_engs.push(move e0)
+        g1_engs.push(sanguine.meta.Engine.new(swarm.meta_cache_max_keys, 8u64))
+    }
+
+    let split_choices: [u64; 3] = [
+        0x4000_0000_0000_0000u64,
+        0x7fff_ffff_ffff_ffffu64,
+        0xbfff_ffff_ffff_ffffu64,
+    ]
+    let split_hash = split_choices[random_mod(mut rng, 3u64)]
+    let g0_applied: Vec<u64> = [0u64, 0u64, 0u64]
+    let g1_applied: Vec<u64> = [0u64, 0u64, 0u64]
+    let g1_spawned: Vec<bool> = [false, false, false]
+    let seeded_keys: Vec<str> = []
+    // Pick deterministic keys that genuinely route to Group 0 (`<= split_hash`) and Group 1 (`> split_hash`).
+    let left_sentinel_key = "live-g0"
+    let right_sentinel_key = "live-g1"
+    for cand in 0u64..128u64 {
+        let k = "live-left-$cand"
+        if sanguine.shard.s3_command_in_hash_range(put_ref_command("split-bkt", k, b"x"), 0u64, split_hash) {
+            left_sentinel_key = move k
+            break
+        }
+    }
+    for cand in 0u64..128u64 {
+        let k = "live-right-$cand"
+        if sanguine.shard.s3_command_in_hash_range(put_ref_command("split-bkt", k, b"x"), split_hash + 1u64, std.u64.MAX) {
+            right_sentinel_key = move k
+            break
+        }
+    }
+    let g0_sent_proposed = false
+    let g1_sent_proposed = false
+    let g0_sent_index = 0u64
+    let g1_sent_index = 0u64
+    let g0_sent_step = 0u64
+    let g1_sent_step = 0u64
+    let seed_last_step = 0u64
+    let seed_target_idx = 0u64
+    let split_last_step = 0u64
+    for k in 0u64..12u64 {
+        seeded_keys.push("key-$k")
+    }
+    let phase = 0u64 // 0=seed, 1=split_proposed, 2=liveness_sentinels_committed, 3=converged
+    let liveness_healed = false
+    let converge_until = 245u64
+
+    for step in 0u64..245u64 {
+        if step >= converge_until {
+            break
+        }
+        net.advance_tick()
+        if step == 45u64 {
+            net.start_swizzle_clog([0u64, 2u64], 3u64)
+        } else if step == 100u64 {
+            // TigerBeetle Liveness Mode: heal core `[0, 1]`, leave node 2 permanently send-only asymmetric!
+            net.enter_liveness_core([0u64, 1u64], .Some(2u64))
+            let _ = rt.sometimes("multiraft_liveness_asym_active", true)
+        } else if !liveness_healed && (step == 195u64 || phase == 3u64) {
+            net.clear_partitions()
+            net.set_config(ChaosNetConfig.clean())
+            liveness_healed = true
+            converge_until = std.num.min(245u64, step + 45u64)
+        }
+
+        // Tick all groups on all nodes.
+        let split_seed_failed = false
+        for i in 0u64..node_count {
+            let outs = mnodes[i].tick_all(xorshift64_next(mut rng))
+            for (gid, pstep) in move outs {
+                let rw = finish_multi_pending(mut mnodes[i], gid, move pstep)
+                net.send_envelopes(i, rw.messages)
+                if !rw.committed_entries.is_empty() {
+                    set_active_chaos_disk(disks, i)
+                    for ce in rw.committed_entries {
+                        if gid == 0u64 {
+                            if ce.index <= g0_applied[i] { continue }
+                            g0_applied[i] = ce.index
+                            if ce.payload is .App(data) && !data.is_empty() {
+                                if decode_s3_command_opt(data.view_of()) is .Some(cmd) {
+                                    if cmd is .SplitShard { .. } {
+                                        if !g1_spawned[i] {
+                                            let split_snap_opt: Option<Vec<u8>> = provide { sanguine.store.meta.MetaKv(g0_kvs[i]), sanguine.meta.KvAsRead } {
+                                                try {
+                                                    match g0_engs[i].split_by_hash_range_bounded(
+                                                        sanguine.meta.HashSplitBounds { start_hash: 0u64, split_hash, end_hash: std.u64.MAX },
+                                                        ce.index,
+                                                        std.u64.MAX,
+                                                    )? {
+                                                        .Exported(raw) => .Some(move raw),
+                                                        .TooLarge { .. } => .None,
+                                                    }
+                                                } catch {
+                                                    err => { let _ = err; .None }
+                                                }
+                                            }
+                                            if move split_snap_opt is .Some(child_raw) {
+                                                let child_ok = provide { sanguine.store.meta.MetaKv(g1_kvs[i]), sanguine.meta.KvAsRead } {
+                                                    try {
+                                                        world_stream_snapshot_into_kv(child_raw.view_of(), 0u64, 900u64 + i)?
+                                                        let ceng = sanguine.meta.Engine.load_catalog_from_kv(8u64, 8u64)?
+                                                        let _ = ceng.set_authority(sanguine.s3.ShardAuthority.from_range(split_hash + 1u64, std.u64.MAX))
+                                                        g1_engs[i] = move ceng
+                                                        true
+                                                    } catch {
+                                                        err => { let _ = err; false }
+                                                    }
+                                                }
+                                                if !child_ok {
+                                                    split_seed_failed = true
+                                                    continue
+                                                }
+                                                let _ = mnodes[i].spawn_group(
+                                                    1u64,
+                                                    sanguine.raft.GroupSpawnOptions {
+                                                        base_config: base_cfgs[i].clone(),
+                                                        initial_config: initial_config.clone(),
+                                                        rand_seed: xorshift64_next(mut rng),
+                                                    },
+                                                )
+                                                g1_spawned[i] = true
+                                                let _ = rt.sometimes("multiraft_shard_split_applied", true)
+                                            }
+                                        }
+                                    } else {
+                                        let g0_end = if g1_spawned[i] { split_hash } else { std.u64.MAX }
+                                        if sanguine.shard.s3_command_in_hash_range(cmd, 0u64, g0_end) {
+                                            let _ = provide { sanguine.store.meta.MetaKv(g0_kvs[i]), sanguine.meta.KvAsRead } {
+                                                try { let _ = g0_engs[i].apply(move cmd, ce.index)?; true } catch { err => { let _ = err; false } }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = mnodes[i].mark_applied(0u64, g0_applied[i])
+                        } else if gid == 1u64 && g1_spawned[i] {
+                            if ce.index <= g1_applied[i] { continue }
+                            g1_applied[i] = ce.index
+                            if ce.payload is .App(data) && !data.is_empty() {
+                                if decode_s3_command_opt(data.view_of()) is .Some(cmd) {
+                                    if sanguine.shard.s3_command_in_hash_range(cmd, split_hash + 1u64, std.u64.MAX) {
+                                        let _ = provide { sanguine.store.meta.MetaKv(g1_kvs[i]), sanguine.meta.KvAsRead } {
+                                            try { let _ = g1_engs[i].apply(move cmd, ce.index)?; true } catch { err => { let _ = err; false } }
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = mnodes[i].mark_applied(1u64, g1_applied[i])
+                        }
+                    }
+                }
+            }
+        }
+        if split_seed_failed {
+            return verify.Check.fail("split_child_seed", move verify.FailureKind.Custom("split"), "failed seeding child DiskMetaStore")
+        }
+
+        // Deliver ChaosNet packets to MultiNode.
+        for i in 0u64..node_count {
+            for w in net.drain_ready_for(i, 32u64) {
+                let .Some(env) = decode_raft_envelope_opt(w.view_of()) else { continue }
+                let (gid, pstep) = mnodes[i].step(move env)
+                let rw = finish_multi_pending(mut mnodes[i], gid, move pstep)
+                net.send_envelopes(i, rw.messages)
+                if !rw.committed_entries.is_empty() {
+                    set_active_chaos_disk(disks, i)
+                    for ce in rw.committed_entries {
+                        if gid == 0u64 {
+                            if ce.index <= g0_applied[i] { continue }
+                            if ce.payload is .App(data) && !data.is_empty() {
+                                if decode_s3_command_opt(data.view_of()) is .Some(cmd) {
+                                    if cmd is .SplitShard { .. } {
+                                        if !g1_spawned[i] {
+                                            let split_snap_opt: Option<Vec<u8>> = provide { sanguine.store.meta.MetaKv(g0_kvs[i]), sanguine.meta.KvAsRead } {
+                                                try {
+                                                    match g0_engs[i].split_by_hash_range_bounded(
+                                                        sanguine.meta.HashSplitBounds { start_hash: 0u64, split_hash, end_hash: std.u64.MAX },
+                                                        ce.index,
+                                                        std.u64.MAX,
+                                                    )? {
+                                                        .Exported(raw) => .Some(move raw),
+                                                        .TooLarge { .. } => .None,
+                                                    }
+                                                } catch {
+                                                    err => { let _ = err; .None }
+                                                }
+                                            }
+                                            let .Some(child_raw) = move split_snap_opt else {
+                                                return verify.Check.fail(
+                                                    "multiraft_split_export_failed",
+                                                    move verify.FailureKind.Custom("split_export"),
+                                                    "split_by_hash_range_bounded failed on node $i at index ${ce.index}",
+                                                )
+                                            }
+                                            let child_init_ok = provide { sanguine.store.meta.MetaKv(g1_kvs[i]), sanguine.meta.KvAsRead } {
+                                                try {
+                                                    world_stream_snapshot_into_kv(child_raw.view_of(), 0u64, 950u64 + i)?
+                                                    let ceng = sanguine.meta.Engine.load_catalog_from_kv(8u64, 8u64)?
+                                                    let _ = ceng.set_authority(sanguine.s3.ShardAuthority.from_range(split_hash + 1u64, std.u64.MAX))
+                                                    g1_engs[i] = move ceng
+                                                    true
+                                                } catch {
+                                                    err => { let _ = err; false }
+                                                }
+                                            }
+                                            if !child_init_ok {
+                                                return verify.Check.fail(
+                                                    "multiraft_split_init_failed",
+                                                    move verify.FailureKind.Custom("split_init"),
+                                                    "child DiskMetaStore initialization failed on node $i",
+                                                )
+                                            }
+                                            let _ = mnodes[i].spawn_group(
+                                                1u64,
+                                                sanguine.raft.GroupSpawnOptions {
+                                                    base_config: base_cfgs[i].clone(),
+                                                    initial_config: initial_config.clone(),
+                                                    rand_seed: xorshift64_next(mut rng),
+                                                },
+                                            )
+                                            g1_spawned[i] = true
+                                            let _ = rt.sometimes("multiraft_shard_split_applied", true)
+                                        }
+                                    } else {
+                                        let g0_end = if g1_spawned[i] { split_hash } else { std.u64.MAX }
+                                        if sanguine.shard.s3_command_in_hash_range(cmd, 0u64, g0_end) {
+                                            let app_ok = provide { sanguine.store.meta.MetaKv(g0_kvs[i]), sanguine.meta.KvAsRead } {
+                                                try { let _ = g0_engs[i].apply(move cmd, ce.index)?; true } catch { err => { let _ = err; false } }
+                                            }
+                                            if !app_ok {
+                                                return verify.Check.fail(
+                                                    "multiraft_apply_failed",
+                                                    move verify.FailureKind.Custom("apply_g0"),
+                                                    "Group 0 DiskMetaStore apply failed on node $i at index ${ce.index}",
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            g0_applied[i] = ce.index
+                            let _ = mnodes[i].mark_applied(0u64, g0_applied[i])
+                        } else if gid == 1u64 && g1_spawned[i] {
+                            if ce.index <= g1_applied[i] { continue }
+                            if ce.payload is .App(data) && !data.is_empty() {
+                                if decode_s3_command_opt(data.view_of()) is .Some(cmd) {
+                                    if sanguine.shard.s3_command_in_hash_range(cmd, split_hash + 1u64, std.u64.MAX) {
+                                        let app_ok = provide { sanguine.store.meta.MetaKv(g1_kvs[i]), sanguine.meta.KvAsRead } {
+                                            try { let _ = g1_engs[i].apply(move cmd, ce.index)?; true } catch { err => { let _ = err; false } }
+                                        }
+                                        if !app_ok {
+                                            return verify.Check.fail(
+                                                "multiraft_apply_failed",
+                                                move verify.FailureKind.Custom("apply_g1"),
+                                                "Group 1 DiskMetaStore apply failed on node $i at index ${ce.index}",
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            g1_applied[i] = ce.index
+                            let _ = mnodes[i].mark_applied(1u64, g1_applied[i])
+                        }
+                    }
+                }
+            }
+        }
+
+        // Drive phases once Group 0 leader exists:
+        let g0_lid: Option<u64> = .None
+        for i in 0u64..node_count {
+            if mnodes[i].role_of(0u64) == .Some(.Leader) {
+                g0_lid = .Some(i)
+                break
+            }
+        }
+        if phase == 0u64 {
+            let seeded_committed = seed_target_idx > 0u64
+                && (g0_applied[0u64] >= seed_target_idx || g0_applied[1u64] >= seed_target_idx || g0_applied[2u64] >= seed_target_idx)
+            if seeded_committed {
+                phase = 1u64
+            } else if g0_lid is .Some(lid) && (seed_target_idx == 0u64 || step >= seed_last_step + 15u64) {
+                let bkt = sanguine.codec.encode_s3_command(.CreateBucket { bucket: "split-bkt", owner: "sim" })
+                if move mnodes[lid].propose(0u64, move bkt) is .Ok((bidx, pstep)) {
+                    seed_target_idx = bidx
+                    let rw = finish_multi_pending(mut mnodes[lid], 0u64, move pstep)
+                    net.send_envelopes(lid, rw.messages)
+                }
+                for k in 0u64..12u64 {
+                    let key = "key-$k"
+                    let cmd = put_ref_command("split-bkt", key, std.bytes.of_str("val-$k").view_of())
+                    if move mnodes[lid].propose(0u64, move sanguine.codec.encode_s3_command(cmd)) is .Ok((kidx, pstep)) {
+                        seed_target_idx = kidx
+                        let rw = finish_multi_pending(mut mnodes[lid], 0u64, move pstep)
+                        net.send_envelopes(lid, rw.messages)
+                    }
+                }
+                seed_last_step = step
+            }
+        } else if phase == 1u64 {
+            if g1_spawned[0u64] || g1_spawned[1u64] || g1_spawned[2u64] {
+                phase = 2u64
+            } else if step >= 30u64 && (split_last_step == 0u64 || step >= split_last_step + 15u64) {
+                // During asymmetric liveness mode (step >= 100), prefer core leader `[0, 1]`.
+                let split_lid: Option<u64> = if step >= 100u64 {
+                    let c_lid: Option<u64> = .None
+                    for ci in 0u64..2u64 {
+                        if mnodes[ci].role_of(0u64) == .Some(.Leader) { c_lid = .Some(ci); break }
+                    }
+                    c_lid
+                } else {
+                    g0_lid
+                }
+                if split_lid is .Some(lid) {
+                    let split_cmd: sanguine.s3.Command = .SplitShard {
+                        expected_epoch: 1u64,
+                        new_epoch: 2u64,
+                        source_group_id: 0u64,
+                        new_group_id: 1u64,
+                        start_hash: 0u64,
+                        split_hash,
+                        end_hash: std.u64.MAX,
+                    }
+                    if move mnodes[lid].propose(0u64, move sanguine.codec.encode_s3_command(split_cmd)) is .Ok((_, pstep)) {
+                        let rw = finish_multi_pending(mut mnodes[lid], 0u64, move pstep)
+                        net.send_envelopes(lid, rw.messages)
+                        // Propose an out-of-range write right after SplitShard on Group 0 — once Group 0
+                        // splits, hash-range enforcement MUST prevent it from landing in Group 0!
+                        let stale_right_cmd = put_ref_command("split-bkt", "stale-after-split", std.bytes.of_str("stale").view_of())
+                        if sanguine.shard.s3_command_in_hash_range(stale_right_cmd, split_hash + 1u64, std.u64.MAX) {
+                            if move mnodes[lid].propose(0u64, move sanguine.codec.encode_s3_command(stale_right_cmd)) is .Ok((_, ps_stale)) {
+                                let rw_s = finish_multi_pending(mut mnodes[lid], 0u64, move ps_stale)
+                                net.send_envelopes(lid, rw_s.messages)
+                            }
+                        }
+                        split_last_step = step
+                    }
+                }
+            }
+        } else if phase == 2u64 && step >= 110u64 && step < 195u64 {
+            // During TigerBeetle Liveness Mode (node 2 send-only asymmetric!), propose properly
+            // hash-routed sentinels on BOTH group 0 and group 1 core leaders and require BOTH
+            // to commit and apply on core `[0, 1]` before advancing to phase 3!
+            let g0_core_lid: Option<u64> = .None
+            let g1_core_lid: Option<u64> = .None
+            for ci in 0u64..2u64 {
+                if mnodes[ci].role_of(0u64) == .Some(.Leader) { g0_core_lid = .Some(ci) }
+                if g1_spawned[ci] && mnodes[ci].role_of(1u64) == .Some(.Leader) { g1_core_lid = .Some(ci) }
+            }
+            let g0_done = g0_sent_proposed && g0_applied[0u64] >= g0_sent_index && g0_applied[1u64] >= g0_sent_index
+            let g1_done = g1_sent_proposed && g1_spawned[0u64] && g1_spawned[1u64] && g1_applied[0u64] >= g1_sent_index && g1_applied[1u64] >= g1_sent_index
+            if !g0_done && (!g0_sent_proposed || step >= g0_sent_step + 20u64) {
+                if g0_core_lid is .Some(l0) {
+                    let c0 = put_ref_command("split-bkt", left_sentinel_key, std.bytes.of_str("live0").view_of())
+                    if move mnodes[l0].propose(0u64, move sanguine.codec.encode_s3_command(c0)) is .Ok((idx0, ps0)) {
+                        g0_sent_proposed = true
+                        g0_sent_index = idx0
+                        g0_sent_step = step
+                        let rw0 = finish_multi_pending(mut mnodes[l0], 0u64, move ps0)
+                        net.send_envelopes(l0, rw0.messages)
+                    }
+                }
+            }
+            if !g1_done && (!g1_sent_proposed || step >= g1_sent_step + 20u64) {
+                if g1_core_lid is .Some(l1) {
+                    let c1 = put_ref_command("split-bkt", right_sentinel_key, std.bytes.of_str("live1").view_of())
+                    if move mnodes[l1].propose(1u64, move sanguine.codec.encode_s3_command(c1)) is .Ok((idx1, ps1)) {
+                        g1_sent_proposed = true
+                        g1_sent_index = idx1
+                        g1_sent_step = step
+                        let rw1 = finish_multi_pending(mut mnodes[l1], 1u64, move ps1)
+                        net.send_envelopes(l1, rw1.messages)
+                    }
+                }
+            }
+            if g0_done && g1_done {
+                let _ = rt.sometimes("multiraft_both_groups_live_under_asym", true)
+                phase = 3u64
+            }
+        }
+    }
+
+    if phase < 3u64 {
+        let r0 = mnodes[0u64].role_of(1u64)
+        let r1 = mnodes[1u64].role_of(1u64)
+        let r2 = mnodes[2u64].role_of(1u64)
+        let t0 = match mnodes[0u64].groups.get_view(1u64) { .Some(g) => g.current_term, .None => 0u64 }
+        let t1 = match mnodes[1u64].groups.get_view(1u64) { .Some(g) => g.current_term, .None => 0u64 }
+        let t2 = match mnodes[2u64].groups.get_view(1u64) { .Some(g) => g.current_term, .None => 0u64 }
+        return verify.Check.fail(
+            "multiraft_liveness_stalled",
+            move verify.FailureKind.Custom("liveness"),
+            "Multi-Raft groups failed to commit both shard sentinels during asymmetric liveness phase (phase=$phase end_roles=[$r0,$r1,$r2] end_terms=[$t0,$t1,$t2] g0_sent=$g0_sent_proposed@$g0_sent_index g1_sent=$g1_sent_proposed@$g1_sent_index)",
+        )
+    }
+
+    // Verify exact hash-routed key ownership across Group 0 [0, split_hash] + Group 1 [split_hash+1, MAX]
+    // on EVERY node (zero lost keys, zero duplicated keys, and exact shard placement for every key)!
+    let all_expected_keys = seeded_keys.clone()
+    all_expected_keys.push(left_sentinel_key.clone())
+    all_expected_keys.push(right_sentinel_key.clone())
+    for i in 0u64..node_count {
+        if !g1_spawned[i] {
+            return verify.Check.fail("multiraft_missing_child", move verify.FailureKind.Custom("split"), "node $i did not spawn child group 1")
+        }
+        set_active_chaos_disk(disks, i)
+        let left_keys: Set<str> = Set.new()
+        let right_keys: Set<str> = Set.new()
+        let ok_l = provide { sanguine.store.meta.MetaKvRead(g0_kvs[i]) } {
+            try {
+                match g0_engs[i].list_objects("split-bkt", sanguine.protocol.ListObjectsV2Options { max_keys: 64u64 })? {
+                    .Ok(lr) => { for c in lr.contents { let _ = left_keys.insert(c.key.clone()) }; true },
+                    .Err(_) => false,
+                }
+            } catch { err => { let _ = err; false } }
+        }
+        let ok_r = provide { sanguine.store.meta.MetaKvRead(g1_kvs[i]) } {
+            try {
+                match g1_engs[i].list_objects("split-bkt", sanguine.protocol.ListObjectsV2Options { max_keys: 64u64 })? {
+                    .Ok(lr) => { for c in lr.contents { let _ = right_keys.insert(c.key.clone()) }; true },
+                    .Err(_) => false,
+                }
+            } catch { err => { let _ = err; false } }
+        }
+        if !ok_l || !ok_r {
+            return verify.Check.fail("multiraft_list_failed", move verify.FailureKind.Custom("list"), "list_objects failed on node $i")
+        }
+        for k in all_expected_keys {
+            let want_left = sanguine.shard.s3_command_in_hash_range(put_ref_command("split-bkt", k, b"x"), 0u64, split_hash)
+            let in_l = left_keys.contains(k)
+            let in_r = right_keys.contains(k)
+            let exact_owner = (in_l == want_left) && (in_r == !want_left)
+            if !exact_owner {
+                return verify.Check.fail(
+                    "multiraft_key_conservation_violated",
+                    move verify.FailureKind.Custom("split_conservation"),
+                    "key $k on node $i had in_left=$in_l in_right=$in_r want_left=$want_left",
+                )
+            }
+        }
+    }
+    let _ = rt.always("multiraft_split_key_conservation", true)
+    verify.Check.Pass
+}
+
+priv fn run_multiraft_split_chaos_trial(
+    seed: u64,
+    raft_bugs: sanguine.raft.NodeBugs,
+    mut rt: verify.ReachTracker,
+) -> verify.Check {
+    let disks = Shared.new_mutex(ChaosDiskCluster.new(3u64, seed ^ 0x44440001u64, ChaosDiskFaultProfile.clean()))
+    defer { Shared.release_mutex(move disks) }
+    provide {
+        MultiNodeChaosDisk(disks),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        run_multiraft_split_chaos_inner(disks, seed, raft_bugs, mut rt)
+    }
+}
+
+test "DST: Multi-Raft dynamic shard split + DiskMetaStore + ChaosNet + asymmetric Liveness Mode + verify.breaks" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "multiraft_shard_split_applied")
+    reach.expect(.Sometimes, "multiraft_liveness_asym_active")
+    reach.expect(.Sometimes, "multiraft_both_groups_live_under_asym")
+    reach.expect(.Always, "multiraft_split_key_conservation")
+
+    let clean = verify.simulate_with(
+        "multiraft_split_chaos",
+        verify.CampaignOptions { seed: 6060u64, trials: 8u64, max_steps: 200u64 },
+        mut reach,
+        { mut t, mut rt => run_multiraft_split_chaos_trial(t.draw<u64>(), sanguine.raft.NodeBugs.none(), mut rt) },
+    )
+    clean.assert_ok()
+    reach.assert_all()
+
+    // Mutation gate: disabling CheckQuorum MUST fail Multi-Raft asymmetric Liveness Mode!
+    let mut_no_cq = verify.simulate(
+        "mut_multiraft_disable_check_quorum",
+        verify.CampaignOptions { seed: 6060u64, trials: 12u64, max_steps: 200u64 },
+        { mut t, mut rt =>
+            run_multiraft_split_chaos_trial(
+                t.draw<u64>(),
+                sanguine.raft.NodeBugs { disable_check_quorum: true },
+                mut rt,
+            )
+        },
+    )
+    let gate_cq = verify.breaks(
+        "multiraft_disable_check_quorum",
+        mut_no_cq,
+        verify.BreakOptions { op: .Some("multiraft_liveness_stalled") },
+    )
+    gate_cq.assert_caught()
+}
+
+@tag("chaos")
+@tag("chaos-sweep")
+test "Chaos DST: Multi-Raft dynamic shard split + DiskMetaStore + ChaosNet + asymmetric Liveness Mode seeded sweep" (seed: u64) {
+    let s = mix_seed(seed + 26060u64, 0x606060u64)
+    let rt = verify.ReachTracker.new()
+    let chk = run_multiraft_split_chaos_trial(s, sanguine.raft.NodeBugs.none(), mut rt)
+    let passed = match move chk {
+        .Pass => true,
+        .Fail { op, detail, .. } => {
+            std.test.fail_msg("multiraft split seed=$seed failed [$op]: $detail")
+            false
+        },
+        .Reject => {
+            std.test.fail_msg("multiraft split seed=$seed rejected")
+            false
+        },
+    }
+    assert passed
+}
+
+priv fn check_multi_raft_group_election_safety(bugs: sanguine.raft.NodeBugs) -> verify.Check {
+    let init_cfg = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
+    let sm = sanguine.raft.ShardMap.uniform(3u64)
+    let nodes: Map<u64, sanguine.raft.MultiNode> = Map.new()
+    for id in 1u64..=3u64 {
+        let base = sanguine.raft.Config {
+            id: sanguine.raft.NodeId(id),
+            election_timeout_min: 6u64,
+            election_timeout_max: 8u64,
+            heartbeat_interval: 1u64,
+            max_entries_per_append: 64u64,
+            leader_stickiness: false,
+            bugs,
+        }
+        nodes.insert(id, sanguine.raft.MultiNode.new(base, init_cfg, sm, id * 101u64))
+    }
+
+    let queue: Vec<sanguine.raft.Envelope> = []
+    for cand_id in [1u64, 2u64] {
+        if nodes.remove(cand_id) is .Some(mr) {
+            if mr.groups.remove(0u64) is .Some(rn) {
+                let ps = rn.trigger_election(cand_id * 17u64)
+                let out = finish_pending(mut rn, move ps)
+                for m in out.messages {
+                    queue.push(m.clone())
+                }
+                mr.groups.insert(0u64, move rn)
+            }
+            nodes.insert(cand_id, move mr)
+        }
+    }
+
+    let head = 0u64
+    let step_guard = 0u64
+    while head < queue.len() && step_guard < 128u64 {
+        let env = queue[head].clone()
+        head += 1u64
+        step_guard += 1u64
+        let to_id = env.to
+        if nodes.remove(to_id) is .Some(mr) {
+            let (gid, ps): (u64, sanguine.raft.PendingStep) = mr.step(move env)
+            if mr.groups.remove(gid) is .Some(rn) {
+                let out = finish_pending(mut rn, move ps)
+                for m in out.messages {
+                    queue.push(m.clone())
+                }
+                mr.groups.insert(gid, move rn)
+            } else {
+                ps.abandon()
+            }
+            nodes.insert(to_id, move mr)
+        }
+        let leaders_t1 = 0u64
+        for id in 1u64..=3u64 {
+            if nodes.get_view(id) is .Some(mr) {
+                if mr.groups.get_view(0u64) is .Some(rn) {
+                    if rn.is_leader() && rn.current_term == 1u64 {
+                        leaders_t1 += 1u64
+                    }
+                }
+            }
+        }
+        if leaders_t1 > 1u64 {
+            return verify.Check.fail(
+                "multi_raft_group_election_safety",
+                move verify.FailureKind.Custom("two_leaders_same_term"),
+                "group 0 elected $leaders_t1 leaders in term 1",
+            )
+        }
+    }
+    verify.Check.Pass
+}
+
+test "verify.breaks: MultiNode group election safety catches skip_term_check_on_vote split-brain" {
+    let baseline = verify.simulate(
+        "multi_raft_election_baseline",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt => check_multi_raft_group_election_safety(sanguine.raft.NodeBugs.none()) },
+    )
+    baseline.assert_ok()
+
+    let mutant = verify.simulate(
+        "mut_multi_raft_skip_term_check",
+        verify.CampaignOptions { seed: 1u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt => check_multi_raft_group_election_safety(sanguine.raft.NodeBugs { skip_term_check_on_vote: true }) },
+    )
+    verify.breaks(
+        "multi_raft_skip_term_check_on_vote",
+        mutant,
+        verify.BreakOptions { op: .Some("multi_raft_group_election_safety") },
+    ).assert_caught()
+}

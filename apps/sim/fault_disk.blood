@@ -1,0 +1,765 @@
+namespace sanguine.sim
+
+// TigerBeetle + FoundationDB + ALICE/CrashMonkey multi-node deterministic storage fault layer.
+//
+// Each simulated node gets an isolated `ChaosNodeDisk` slot inside `ChaosDiskCluster`.
+// Providing `{ MultiNodeChaosDisk(cluster), std.sys.SimFs }` runs 100% unmodified production
+// storage engines (`LocalStore`, `DiskMetaStore`, `PackStore`, `Drives`, `wal_inline` recovery)
+// against the active node's virtual disk while injecting:
+//   - Per-file `SyncMode.Stable` vs `SyncMode.Ordered` volatility with 512 B / 4 KiB torn sectors
+//   - ALICE/CrashMonkey un-fsynced directory volatility via `sim_fs_crash`
+//   - Per-drive path-prefix EIO / ENOSPC / read-EIO fault isolation
+//   - Silent bit-rot (corrupt reads / on-disk bitflips without returning EIO)
+//   - Misdirected reads/writes (returning or swapping valid bytes across files without EIO)
+//   - Crash-during-recovery edge arming (firing a power-loss crash mid-recovery)
+//   - FoundationDB `RebootAndDelete` / TigerBeetle disk reformat (full disk wipe)
+//   - Gray-failure I/O stall accounting
+
+pub const CHAOS_SECTOR_BYTES: u64 = 512u64
+pub const CHAOS_PAGE_BYTES: u64 = 4096u64
+
+@derive(Eq, Show)
+pub struct ChaosDiskFaultProfile {
+    pub eio_at: u64 = 0u64,
+    pub space_limit_bytes: u64 = 0u64,
+    pub read_eio_at: u64 = 0u64,
+    pub meta_eio_at: u64 = 0u64,
+    pub short_write_at: u64 = 0u64,
+    pub drop_dirty_on_sync_eio: bool = false,
+    pub ordered_volatile: bool = true,
+    pub subsector_tear: bool = true,
+    pub bitrot_read_one_in: u64 = 0u64,
+    pub misdirect_read_one_in: u64 = 0u64,
+    pub io_stall_ticks_max: u64 = 0u64,
+}
+
+pub fn ChaosDiskFaultProfile.clean() -> ChaosDiskFaultProfile {
+    ChaosDiskFaultProfile {
+        ordered_volatile: true,
+        subsector_tear: true,
+    }
+}
+
+pub fn ChaosDiskFaultProfile.to_sim_fs_faults(p: ChaosDiskFaultProfile) -> std.sim.SimFsFaults {
+    std.sim.SimFsFaults {
+        eio_at: p.eio_at,
+        space: p.space_limit_bytes,
+        read_eio_at: p.read_eio_at,
+        meta_eio_at: p.meta_eio_at,
+        short_write_at: p.short_write_at,
+        drop_dirty_on_sync_eio: p.drop_dirty_on_sync_eio,
+        ordered_volatile: p.ordered_volatile,
+        subsector_tear: p.subsector_tear,
+    }
+}
+
+@derive(Eq, Show)
+pub struct DrivePrefixFault {
+    pub prefix: str,
+    pub err_code: i32,
+    pub active: bool = true,
+    pub read_only: bool = false,
+}
+
+pub struct ChaosNodeDisk {
+    pub fs: std.sim.SimFs,
+    pub fd_paths: Map<i32, str>,
+    pub stable_bytes: Map<str, Vec<u8>>,
+    pub dirty_ordered: Set<str>,
+    pub drive_faults: Vec<DrivePrefixFault>,
+    pub profile: ChaosDiskFaultProfile,
+    pub rng: u64,
+    pub io_ops_count: u64 = 0u64,
+    pub crash_count: u64 = 0u64,
+    pub bitrot_injected_count: u64 = 0u64,
+    pub misdirect_injected_count: u64 = 0u64,
+    pub drive_fault_hit_count: u64 = 0u64,
+    pub stall_ticks_total: u64 = 0u64,
+    pub pending_stall_ticks: u64 = 0u64,
+    pub recovery_crash_edge: u64 = 0u64,
+    pub recovery_mut_edges: u64 = 0u64,
+    pub recovery_crash_fired: bool = false,
+}
+
+pub fn ChaosNodeDisk.new(seed: u64, profile: ChaosDiskFaultProfile) -> ChaosNodeDisk {
+    ChaosNodeDisk {
+        fs: std.sim.sim_fs(profile.to_sim_fs_faults()),
+        fd_paths: Map.new(),
+        stable_bytes: Map.new(),
+        dirty_ordered: Set.new(),
+        drive_faults: [],
+        profile: profile.clone(),
+        rng: if seed == 0u64 { 0x51a7c0de00000001u64 } else { seed },
+    }
+}
+
+pub struct ChaosDiskCluster {
+    pub active_node: u64,
+    pub nodes: Vec<ChaosNodeDisk>,
+}
+
+@overflow(wrap)
+pub fn ChaosDiskCluster.new(
+    node_count: u64,
+    seed: u64,
+    profile: ChaosDiskFaultProfile = ChaosDiskFaultProfile.clean(),
+) -> ChaosDiskCluster {
+    let nodes: Vec<ChaosNodeDisk> = []
+    for i in 0u64..node_count {
+        let node_seed = seed ^ ((i + 1u64) * 0x9e3779b97f4a7c15u64)
+        nodes.push(ChaosNodeDisk.new(node_seed, profile))
+    }
+    ChaosDiskCluster {
+        active_node: 0u64,
+        nodes: move nodes,
+    }
+}
+
+priv fn chaos_read_live_bytes(mut fs: std.sim.SimFs, path: str) -> Option<Vec<u8>> {
+    let saved_faults = fs.faults
+    fs.faults = ChaosDiskFaultProfile.clean().to_sim_fs_faults()
+    let out = try {
+        match std.sim.sim_fs_run(mut fs, .Read { path: path.clone() })? {
+            .Bytes { bytes } => .Some(move bytes),
+            _ => .None,
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    fs.faults = saved_faults
+    out
+}
+
+priv fn chaos_op_path(node: ChaosNodeDisk, op: std.sim.SimOp) -> Option<(str, bool)> {
+    match op {
+        .Read { path } => .Some((path.clone(), true)),
+        .Write { path, .. } => .Some((path.clone(), false)),
+        .List { path } => .Some((path.clone(), true)),
+        .Stat { path } => .Some((path.clone(), true)),
+        .Remove { path } => .Some((path.clone(), false)),
+        .Rename { to, .. } => .Some((to.clone(), false)),
+        .Exchange { to, .. } => .Some((to.clone(), false)),
+        .Link { to, .. } => .Some((to.clone(), false)),
+        .Symlink { link, .. } => .Some((link.clone(), false)),
+        .CreateDir { path } => .Some((path.clone(), false)),
+        .ReadLink { path } => .Some((path.clone(), true)),
+        .Resolve { path } => .Some((path.clone(), true)),
+        .Exists { path } => .Some((path.clone(), true)),
+        .MakeDirAll { path } => .Some((path.clone(), false)),
+        .RemoveTree { path } => .Some((path.clone(), false)),
+        .Open { path, how } => {
+            let is_read_only = how is .Read
+            .Some((path.clone(), is_read_only))
+        },
+        .ReadSome { fd } | .ReadSomeMax { fd, .. } | .ReadAt { fd, .. } | .StatFd { fd } => {
+            match node.fd_paths.lookup(fd) {
+                .Some(p) => .Some((p, true)),
+                .None => .None,
+            }
+        },
+        .WriteFd { fd, .. } | .WriteAt { fd, .. } | .Sync { fd } | .SyncAs { fd, .. } | .Truncate { fd, .. } => {
+            match node.fd_paths.lookup(fd) {
+                .Some(p) => .Some((p, false)),
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn chaos_op_is_mutating(op: std.sim.SimOp) -> bool {
+    match op {
+        .Write { .. }
+        | .Remove { .. }
+        | .Rename { .. }
+        | .Exchange { .. }
+        | .CreateDir { .. }
+        | .MakeDirAll { .. }
+        | .RemoveTree { .. }
+        | .WriteFd { .. }
+        | .WriteAt { .. }
+        | .Sync { .. }
+        | .SyncAs { .. }
+        | .Truncate { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn chaos_check_drive_fault(
+    mut node: ChaosNodeDisk,
+    op: std.sim.SimOp,
+) -> Option<std.sys.IoError> {
+    if node.drive_faults.is_empty() {
+        return .None
+    }
+    let .Some((path, is_read)) = chaos_op_path(node, op) else {
+        return .None
+    }
+    for df in node.drive_faults {
+        if !df.active || df.prefix.is_empty() {
+            continue
+        }
+        if !path.starts_with(df.prefix) {
+            continue
+        }
+        if df.read_only && !is_read {
+            continue
+        }
+        node.drive_fault_hit_count += 1u64
+        return .Some(std.sys.IoError { kind: .Other { code: df.err_code }, path: path.clone() })
+    }
+    .None
+}
+
+// Tears a dirty live buffer over its last `Stable` snapshot at a 512 B sector, 4 KiB page,
+// or sub-sector boundary (modeling FDB `AsyncFileNonDurable` FullCorruption + TigerBeetle tears).
+priv fn chaos_tear_file_bytes(
+    base: Vec<u8>,
+    live: Vec<u8>,
+    subsector_tear: bool,
+    mut rng: u64,
+) -> Vec<u8> {
+    let mode = random_mod(mut rng, 4u64)
+    if mode == 0u64 {
+        // Pure drop of un-fsynced writes.
+        return base.clone()
+    }
+    if mode == 1u64 {
+        // Un-fsynced write happened to reach platter before power loss.
+        return live.clone()
+    }
+    let max_len = std.num.max(base.len(), live.len())
+    if max_len == 0u64 {
+        return []
+    }
+    let gran = if mode == 2u64 {
+        CHAOS_SECTOR_BYTES
+    } else if subsector_tear {
+        1u64
+    } else {
+        CHAOS_PAGE_BYTES
+    }
+    let raw_cut = random_mod(mut rng, max_len + 1u64)
+    let cut = (raw_cut / gran) * gran
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    let prefix_live = std.num.min(cut, live.len())
+    if prefix_live > 0u64 {
+        out.push_bytes(live.view_of()[0u64..prefix_live])
+    }
+    if cut < base.len() {
+        out.push_bytes(base.view_of()[cut..base.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn chaos_maybe_corrupt_read(
+    mut node: ChaosNodeDisk,
+    path_opt: Option<str>,
+    move bytes: Vec<u8>,
+) -> Vec<u8> {
+    if bytes.is_empty() {
+        return move bytes
+    }
+    if node.profile.misdirect_read_one_in > 0u64
+        && random_mod(mut node.rng, node.profile.misdirect_read_one_in) == 0u64
+    {
+        let cur_path = path_opt ?? ""
+        let alt_keys: Vec<str> = []
+        for k in node.stable_bytes.keys_view() {
+            if k != cur_path {
+                alt_keys.push(k.clone())
+            }
+        }
+        if !alt_keys.is_empty() {
+            let pick_idx = random_mod(mut node.rng, alt_keys.len())
+            if node.stable_bytes.lookup(alt_keys[pick_idx]) is .Some(alt_bytes) {
+                if !alt_bytes.is_empty() {
+                    node.misdirect_injected_count += 1u64
+                    let take_len = std.num.min(bytes.len(), alt_bytes.len())
+                    for i in 0u64..take_len {
+                        bytes[i] = alt_bytes[i]
+                    }
+                    return move bytes
+                }
+            }
+        }
+    }
+    if node.profile.bitrot_read_one_in > 0u64
+        && random_mod(mut node.rng, node.profile.bitrot_read_one_in) == 0u64
+    {
+        let pos = random_mod(mut node.rng, bytes.len())
+        let bit = (1u64 << random_mod(mut node.rng, 8u64)).to_u8()
+        bytes[pos] = bytes[pos] ^ bit
+        node.bitrot_injected_count += 1u64
+    }
+    move bytes
+}
+
+// Mutates an existing SimFs inode IN PLACE (via `.Open(.ReadWrite)` + `.WriteAt` + `.Truncate`)
+// rather than `.Write` (which replaces the inode), so already-open FDs such as `PackIndex`
+// read handles immediately observe injected bit-rot, misdirected swaps, or post-crash tears.
+priv fn chaos_overwrite_inode_in_place(
+    mut fs: std.sim.SimFs,
+    path: str,
+    bytes: Vec<u8>,
+) -> bool {
+    let saved_faults = fs.faults
+    fs.faults = ChaosDiskFaultProfile.clean().to_sim_fs_faults()
+    let fd_opt: Option<i32> = try {
+        match std.sim.sim_fs_run(mut fs, .Open { path: path.clone(), how: .ReadWrite })? {
+            .Fd { raw } => .Some(raw),
+            _ => .None,
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(fd) = fd_opt else {
+        fs.faults = saved_faults
+        return false
+    }
+    let ok = try {
+        let _ = std.sim.sim_fs_run(mut fs, .Truncate { fd, len: bytes.len() })?
+        if !bytes.is_empty() {
+            let _ = std.sim.sim_fs_run(mut fs, .WriteAt { fd, at: 0u64, bytes: bytes.clone() })?
+        }
+        let _ = std.sim.sim_fs_run(mut fs, .Sync { fd })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = try {
+        let _ = std.sim.sim_fs_run(mut fs, .Close { fd })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    fs.faults = saved_faults
+    ok
+}
+
+priv fn chaos_crash_node_in_place(mut node: ChaosNodeDisk, crash_seed: u64) {
+    node.crash_count += 1u64
+    let dirty_paths: Vec<str> = []
+    for p in node.dirty_ordered.items_view() {
+        dirty_paths.push(p.clone())
+    }
+    dirty_paths.sort()
+    let subsector = node.profile.subsector_tear
+    // Snapshot pre-crash `(path, torn_bytes)` BEFORE running `sim_fs_crash` so we never call
+    // `SimOp.Write` beforehand (which would drain ordered barriers and sync parent directories).
+    let planned_tears: Vec<(str, Vec<u8>)> = []
+    for p in dirty_paths {
+        let base = node.stable_bytes.lookup(p) ?? []
+        let live = chaos_read_live_bytes(mut node.fs, p) ?? []
+        let torn = chaos_tear_file_bytes(base, live, subsector, mut node.rng)
+        planned_tears.push((p.clone(), move torn))
+    }
+    node.dirty_ordered = Set.new()
+    node.fd_paths = Map.new()
+    // Run native SimFs power-loss FIRST while un-fsynced directory ops and ordered writes
+    // remain authentically volatile.
+    std.sim.sim_fs_crash(mut node.fs, crash_seed)
+    // Apply per-file ordered-volatility tears in place only to files that survived the crash.
+    for (p, torn) in move planned_tears {
+        let _ = chaos_overwrite_inode_in_place(mut node.fs, p, torn)
+    }
+    // Re-sync `stable_bytes` from durable disk state after crash so subsequent tears start
+    // from the true post-crash durable baseline.
+    let dumped: Vec<(str, Vec<u8>)> = try {
+        match std.sim.sim_fs_run(mut node.fs, .Dump)? {
+            .Files { files } => move files,
+            _ => [],
+        }
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let next_stable: Map<str, Vec<u8>> = Map.new()
+    for (k, v) in dumped {
+        next_stable.insert(k.clone(), v.clone())
+    }
+    node.stable_bytes = move next_stable
+}
+
+pub fn ChaosDiskCluster.set_active(mut c: ChaosDiskCluster, node_index: u64) {
+    if node_index < c.nodes.len() {
+        c.active_node = node_index
+    }
+}
+
+pub fn ChaosDiskCluster.set_profile(
+    mut c: ChaosDiskCluster,
+    node_index: u64,
+    profile: ChaosDiskFaultProfile,
+) {
+    if node_index < c.nodes.len() {
+        c.nodes[node_index].profile = profile.clone()
+        c.nodes[node_index].fs.faults = profile.to_sim_fs_faults()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DriveFaultMode {
+    Disabled,
+    ReadWrite,
+    ReadOnly,
+}
+
+pub fn ChaosDiskCluster.set_drive_fault(
+    mut c: ChaosDiskCluster,
+    node_index: u64,
+    prefix: str,
+    err_code: i32,
+    mode: DriveFaultMode,
+) {
+    if node_index >= c.nodes.len() {
+        return
+    }
+    let active = mode != .Disabled
+    let read_only = mode == .ReadOnly
+    for i in 0u64..c.nodes[node_index].drive_faults.len() {
+        if c.nodes[node_index].drive_faults[i].prefix == prefix {
+            c.nodes[node_index].drive_faults[i].err_code = err_code
+            c.nodes[node_index].drive_faults[i].active = active
+            c.nodes[node_index].drive_faults[i].read_only = read_only
+            return
+        }
+    }
+    c.nodes[node_index].drive_faults.push(DrivePrefixFault {
+        prefix: prefix.clone(),
+        err_code,
+        active,
+        read_only,
+    })
+}
+
+pub fn ChaosDiskCluster.clear_drive_faults(mut c: ChaosDiskCluster, node_index: u64) {
+    if node_index < c.nodes.len() {
+        c.nodes[node_index].drive_faults.clear()
+    }
+}
+
+pub fn ChaosDiskCluster.arm_recovery_crash(
+    mut c: ChaosDiskCluster,
+    node_index: u64,
+    at_mutating_edge: u64,
+) {
+    if node_index < c.nodes.len() {
+        c.nodes[node_index].recovery_crash_edge = at_mutating_edge
+        c.nodes[node_index].recovery_mut_edges = 0u64
+        c.nodes[node_index].recovery_crash_fired = false
+    }
+}
+
+pub fn ChaosDiskCluster.recovery_crash_fired(c: ChaosDiskCluster, node_index: u64) -> bool {
+    if node_index < c.nodes.len() {
+        c.nodes[node_index].recovery_crash_fired
+    } else {
+        false
+    }
+}
+
+pub fn ChaosDiskCluster.take_stall_ticks(mut c: ChaosDiskCluster, node_index: u64) -> u64 {
+    if node_index < c.nodes.len() {
+        let pending = c.nodes[node_index].pending_stall_ticks
+        c.nodes[node_index].pending_stall_ticks = 0u64
+        pending
+    } else {
+        0u64
+    }
+}
+
+pub fn ChaosDiskCluster.crash_node(mut c: ChaosDiskCluster, node_index: u64, crash_seed: u64) {
+    if node_index < c.nodes.len() {
+        chaos_crash_node_in_place(mut c.nodes[node_index], crash_seed)
+    }
+}
+
+// Wipes a node's blob/pack directory and DiskMetaStore directory while preserving its Raft
+// HardState/WAL identity (legal non-amnesiac storage-drive loss forcing full rebuild + repair).
+pub fn ChaosDiskCluster.wipe_node_storage_dirs(
+    mut c: ChaosDiskCluster,
+    node_index: u64,
+    data_dir: str,
+) {
+    if node_index >= c.nodes.len() {
+        return
+    }
+    let blobs_prefix = "${data_dir}/blobs"
+    let meta_prefix = "${data_dir}/raft/meta_kv"
+    let pack_wm_path = "${data_dir}/raft/pack_durable_idx.bin"
+    let _ = try {
+        let _ = std.sim.sim_fs_run(mut c.nodes[node_index].fs, .RemoveTree { path: blobs_prefix.clone() })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = try {
+        let _ = std.sim.sim_fs_run(mut c.nodes[node_index].fs, .RemoveTree { path: meta_prefix.clone() })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = try {
+        let _ = std.sim.sim_fs_run(mut c.nodes[node_index].fs, .Remove { path: pack_wm_path.clone() })?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let keep_stable: Map<str, Vec<u8>> = Map.new()
+    for k in c.nodes[node_index].stable_bytes.keys_view() {
+        if !k.starts_with(blobs_prefix) && !k.starts_with(meta_prefix) && k != pack_wm_path {
+            if c.nodes[node_index].stable_bytes.lookup(k) is .Some(v) {
+                keep_stable.insert(k.clone(), move v)
+            }
+        }
+    }
+    c.nodes[node_index].stable_bytes = move keep_stable
+    c.nodes[node_index].dirty_ordered = Set.new()
+    c.nodes[node_index].fd_paths = Map.new()
+    c.nodes[node_index].crash_count += 1u64
+}
+
+// Injects persistent silent bit-rot into a file on `node_index` IN PLACE without returning EIO
+// so already-open FDs (e.g. `PackIndex` read handles) immediately observe the corrupted bytes.
+pub fn ChaosDiskCluster.inject_silent_bitrot_file(
+    mut c: ChaosDiskCluster,
+    node_index: u64,
+    path: str,
+    offset: u64,
+    xor_mask: u8,
+) -> bool {
+    if node_index >= c.nodes.len() {
+        return false
+    }
+    let .Some(bytes) = chaos_read_live_bytes(mut c.nodes[node_index].fs, path) else {
+        return false
+    }
+    if bytes.is_empty() {
+        return false
+    }
+    let pos = offset % bytes.len()
+    let mask = if xor_mask == 0u8 { 0x01u8 } else { xor_mask }
+    bytes[pos] = bytes[pos] ^ mask
+    let wrote = chaos_overwrite_inode_in_place(mut c.nodes[node_index].fs, path, bytes)
+    if wrote {
+        c.nodes[node_index].stable_bytes.insert(path.clone(), move bytes)
+        let _ = c.nodes[node_index].dirty_ordered.remove(path)
+        c.nodes[node_index].bitrot_injected_count += 1u64
+    }
+    wrote
+}
+
+// Simulates a TigerBeetle misdirected write by swapping durable contents of two existing files
+// IN PLACE so already-open FDs immediately observe the swapped data.
+pub fn ChaosDiskCluster.inject_misdirected_swap(
+    mut c: ChaosDiskCluster,
+    node_index: u64,
+    path_a: str,
+    path_b: str,
+) -> bool {
+    if node_index >= c.nodes.len() || path_a == path_b {
+        return false
+    }
+    let .Some(bytes_a) = chaos_read_live_bytes(mut c.nodes[node_index].fs, path_a) else {
+        return false
+    }
+    let .Some(bytes_b) = chaos_read_live_bytes(mut c.nodes[node_index].fs, path_b) else {
+        return false
+    }
+    let ok_a = chaos_overwrite_inode_in_place(mut c.nodes[node_index].fs, path_a, bytes_b)
+    let ok_b = ok_a && chaos_overwrite_inode_in_place(mut c.nodes[node_index].fs, path_b, bytes_a)
+    if ok_b {
+        c.nodes[node_index].stable_bytes.insert(path_a.clone(), move bytes_b)
+        c.nodes[node_index].stable_bytes.insert(path_b.clone(), move bytes_a)
+        let _ = c.nodes[node_index].dirty_ordered.remove(path_a)
+        let _ = c.nodes[node_index].dirty_ordered.remove(path_b)
+        c.nodes[node_index].misdirect_injected_count += 1u64
+    }
+    ok_b
+}
+
+pub fn ChaosDiskCluster.list_node_files(mut c: ChaosDiskCluster, node_index: u64) -> Vec<str> {
+    if node_index >= c.nodes.len() {
+        return []
+    }
+    let files: Vec<(str, Vec<u8>)> = try {
+        match std.sim.sim_fs_run(mut c.nodes[node_index].fs, .Dump)? {
+            .Files { files } => move files,
+            _ => [],
+        }
+    } catch {
+        std.sys.IoError { .. } => [],
+    }
+    let out: Vec<str> = []
+    for (p, _) in files {
+        out.push(p.clone())
+    }
+    out
+}
+
+pub fn set_active_chaos_disk(
+    cluster: Shared<Mutex<ChaosDiskCluster>>,
+    node_index: u64,
+) {
+    Shared.with_mutex(cluster, { mut c => c.set_active(node_index) })
+}
+
+priv fn chaos_node_run_op(
+    mut node: ChaosNodeDisk,
+    op: std.sim.SimOp,
+) -> Result<std.sim.SimOut, std.sys.IoError> {
+    node.io_ops_count += 1u64
+    if node.profile.io_stall_ticks_max > 0u64 {
+        let d = random_mod(mut node.rng, node.profile.io_stall_ticks_max + 1u64)
+        node.stall_ticks_total += d
+        node.pending_stall_ticks += d
+    }
+    if chaos_check_drive_fault(mut node, op) is .Some(io_err) {
+        return .Err(io_err)
+    }
+    if node.recovery_crash_edge > 0u64 && chaos_op_is_mutating(op) {
+        node.recovery_mut_edges += 1u64
+        if node.recovery_mut_edges >= node.recovery_crash_edge {
+            node.recovery_crash_edge = 0u64
+            node.recovery_crash_fired = true
+            let crash_seed = xorshift64_next(mut node.rng)
+            chaos_crash_node_in_place(mut node, crash_seed)
+            return .Err(std.sys.IoError { kind: .Other { code: std.os.EIO }, path: "recovery-power-loss" })
+        }
+    }
+    let path_for_read: Option<str> = match chaos_op_path(node, op) {
+        .Some((p, true)) => .Some(p),
+        _ => .None,
+    }
+    let res: Result<std.sim.SimOut, std.sys.IoError> = try {
+        let out = std.sim.sim_fs_run(mut node.fs, op)?
+        match op {
+            .Open { path, .. } => {
+                if out is .Fd { raw } {
+                    node.fd_paths.insert(raw, path.clone())
+                    if !node.stable_bytes.contains(path) {
+                        if chaos_read_live_bytes(mut node.fs, path) is .Some(cur) {
+                            node.stable_bytes.insert(path.clone(), move cur)
+                        }
+                    }
+                }
+            },
+            .Close { fd } => {
+                let _ = node.fd_paths.remove(fd)
+            },
+            .Write { path, bytes } => {
+                node.stable_bytes.insert(path.clone(), bytes.clone())
+                let _ = node.dirty_ordered.remove(path)
+            },
+            .WriteFd { fd, .. } | .WriteAt { fd, .. } | .Truncate { fd, .. } => {
+                if node.fd_paths.lookup(fd) is .Some(p) {
+                    let _ = node.dirty_ordered.insert(p)
+                }
+            },
+            .Sync { fd } => {
+                if node.fd_paths.lookup(fd) is .Some(p) {
+                    if chaos_read_live_bytes(mut node.fs, p) is .Some(cur) {
+                        node.stable_bytes.insert(p.clone(), move cur)
+                        let _ = node.dirty_ordered.remove(p)
+                    }
+                }
+            },
+            .SyncAs { fd, mode } => {
+                if mode is .Stable {
+                    if node.fd_paths.lookup(fd) is .Some(p) {
+                        if chaos_read_live_bytes(mut node.fs, p) is .Some(cur) {
+                            node.stable_bytes.insert(p.clone(), move cur)
+                            let _ = node.dirty_ordered.remove(p)
+                        }
+                    }
+                } else {
+                    if node.fd_paths.lookup(fd) is .Some(p) {
+                        let _ = node.dirty_ordered.insert(p)
+                    }
+                }
+            },
+            .Rename { from, to } => {
+                if node.stable_bytes.remove(from) is .Some(prev) {
+                    node.stable_bytes.insert(to.clone(), move prev)
+                }
+                if node.dirty_ordered.remove(from) {
+                    let _ = node.dirty_ordered.insert(to.clone())
+                }
+            },
+            .Remove { path } => {
+                let _ = node.stable_bytes.remove(path)
+                let _ = node.dirty_ordered.remove(path)
+            },
+            _ => (),
+        }
+        let final_out: std.sim.SimOut = match move out {
+            .Bytes { bytes } => std.sim.SimOut.Bytes { bytes: chaos_maybe_corrupt_read(mut node, path_for_read, move bytes) },
+            other => move other,
+        }
+        .Ok(move final_out)
+    } catch {
+        err => .Err(err),
+    }
+    move res
+}
+
+// Exposes the active node's `ChaosNodeDisk` as `std.sim.Disk`, allowing `std.sys.SimFs` to drive
+// unmodified `LocalStore`, `DiskMetaStore`, `PackStore`, `Drives`, and `wal_inline` per node.
+pub layer MultiNodeChaosDisk(
+    cluster: Shared<Mutex<ChaosDiskCluster>>,
+): std.sim.Disk {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = Shared.with_mutex(cluster, { mut c =>
+            let idx = c.active_node
+            chaos_node_run_op(mut c.nodes[idx], op.clone())
+        })
+        match move got {
+            .Ok(v) => move v,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn crash(seed: u64) {
+        Shared.with_mutex(cluster, { mut c =>
+            let idx = c.active_node
+            c.crash_node(idx, seed)
+        })
+    }
+
+    fn crash_from(mut t: std.Tape) {
+        let crash_seed = t.draw<u64>()
+        Shared.with_mutex(cluster, { mut c =>
+            let idx = c.active_node
+            c.crash_node(idx, crash_seed)
+        })
+    }
+
+    fn faults(f: std.sim.SimFsFaults) {
+        Shared.with_mutex(cluster, { mut c =>
+            let idx = c.active_node
+            c.nodes[idx].profile = ChaosDiskFaultProfile {
+                eio_at: f.eio_at,
+                space_limit_bytes: f.space,
+                read_eio_at: f.read_eio_at,
+                meta_eio_at: f.meta_eio_at,
+                short_write_at: f.short_write_at,
+                drop_dirty_on_sync_eio: f.drop_dirty_on_sync_eio,
+                ordered_volatile: f.ordered_volatile,
+                subsector_tear: f.subsector_tear,
+                ..c.nodes[idx].profile
+            }
+            c.nodes[idx].fs.faults = f
+        })
+    }
+
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let eio_at = if max_eio_op > 0u64 { t.pick(max_eio_op) } else { 0u64 }
+        let space = if max_space > 0u64 { t.pick(max_space) } else { 0u64 }
+        Shared.with_mutex(cluster, { mut c =>
+            let idx = c.active_node
+            c.nodes[idx].profile.eio_at = eio_at
+            c.nodes[idx].profile.space_limit_bytes = space
+            c.nodes[idx].fs.faults = c.nodes[idx].profile.to_sim_fs_faults()
+        })
+    }
+}

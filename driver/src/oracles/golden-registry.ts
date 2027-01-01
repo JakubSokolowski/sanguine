@@ -8,6 +8,8 @@ import {
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
+import { goldenScrubReachableId, type GoldenEntryId } from "../golden-ids";
 import { DATA_BUCKET, VERSIONED_BUCKET } from "../config";
 import { ensureBucketCreated, pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
 import { compositeEtag, crc32cBase64, md5Etag, sha256Hex } from "../crypto";
@@ -39,7 +41,7 @@ import { buildExactBytes } from "../payload";
 const WORM_BUCKET = "sanguine-worm-lock";
 
 export interface GoldenEntry {
-  id: string;
+  id: GoldenEntryId;
   bucket: string;
   key: string;
   size: number;
@@ -75,7 +77,7 @@ const ALL_RECIPES: readonly GoldenRecipeId[] = [
   "worm_compliance",
 ];
 
-const committed = new Map<string, GoldenEntry>();
+const committed = new Map<GoldenEntryId, GoldenEntry>();
 const seededRecipes = new Set<GoldenRecipeId>();
 let goldenVerBucketReady = false;
 let scrubCursor = 0;
@@ -104,7 +106,7 @@ async function ensureGoldenVersionedBucket(node: NodeTarget): Promise<boolean> {
 }
 
 async function seedSingleObjectRecipe(
-  id: GoldenRecipeId,
+  id: Exclude<GoldenRecipeId, "multipart_2x40k" | "versioned_pair" | "worm_compliance">,
   key: string,
   size: number,
   seed: number,
@@ -128,14 +130,25 @@ async function seedSingleObjectRecipe(
       }),
       { abortSignal: abortSignal(size >= 131_072 ? 6000 : 3000) }
     );
-    if ((res.ETag ?? "") !== wantEtag) {
-      savescum.always("s3_golden_seed_etag_exact", false, {
-        node: writer.nodeId,
-        id,
-        key,
-        got: res.ETag ?? null,
-        want: wantEtag,
-      });
+    const etagOk = (res.ETag ?? "") === wantEtag;
+    assertAlways(
+      "s3_golden_seed_etag_exact",
+      etagOk,
+      undefined,
+      oracleOpts(etagOk, () => ({
+        message: `golden seed ${id} ETag mismatch on ${writer.nodeId}`,
+        expected: wantEtag,
+        actual: res.ETag ?? "missing",
+        details: {
+          node: writer.nodeId,
+          id,
+          key,
+          got: res.ETag ?? null,
+          want: wantEtag,
+        },
+      }))
+    );
+    if (!etagOk) {
       return false;
     }
     committed.set(id, {
@@ -217,14 +230,25 @@ async function seedMultipartRecipe(): Promise<boolean> {
       }),
       { abortSignal: abortSignal(4000) }
     );
-    if ((comp.ETag ?? "") !== wantCompEtag) {
-      savescum.always("s3_golden_seed_etag_exact", false, {
-        node: n1.nodeId,
-        id: "multipart_2x40k",
-        key,
-        got: comp.ETag ?? null,
-        want: wantCompEtag,
-      });
+    const compEtagOk = (comp.ETag ?? "") === wantCompEtag;
+    assertAlways(
+      "s3_golden_seed_etag_exact",
+      compEtagOk,
+      undefined,
+      oracleOpts(compEtagOk, () => ({
+        message: `golden multipart seed ETag mismatch on ${n1.nodeId}`,
+        expected: wantCompEtag,
+        actual: comp.ETag ?? "missing",
+        details: {
+          node: n1.nodeId,
+          id: "multipart_2x40k",
+          key,
+          got: comp.ETag ?? null,
+          want: wantCompEtag,
+        },
+      }))
+    );
+    if (!compEtagOk) {
       return false;
     }
     committed.set("multipart_2x40k", {
@@ -422,7 +446,7 @@ async function scrubEntry(entry: GoldenEntry): Promise<void> {
       !entry.wormCompliance ||
       (res.ObjectLockMode === "COMPLIANCE" && res.ObjectLockLegalHoldStatus === "ON");
     const intact = shaOk && etagOk && vidOk && ckOk && wormOk;
-    savescum.always("s3_golden_registry_intact", intact, {
+    assertAlways("s3_golden_registry_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
       node: reader.nodeId,
       id: entry.id,
       bucket: entry.bucket,
@@ -435,22 +459,22 @@ async function scrubEntry(entry: GoldenEntry): Promise<void> {
       vidOk,
       ckOk,
       wormOk,
-    });
+    } })));
     if (intact) {
-      savescum.reachable(`s3_golden_scrub_${entry.id}_ok`);
+      markReachable(goldenScrubReachableId(entry.id));
     }
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus(`GetObject(golden-${entry.id})`, reader, st, err);
     if (st === 404 && !isClockSkewError(err)) {
-      savescum.always("s3_golden_registry_intact", false, {
+      assertAlways("s3_golden_registry_intact", false, undefined, oracleOpts(false, () => ({ details: {
         node: reader.nodeId,
         id: entry.id,
         bucket: entry.bucket,
         key: entry.key,
         versionId: entry.versionId ?? null,
         reason: "Acknowledged immutable golden object vanished (404)!",
-      });
+      } })));
     }
   }
 
@@ -465,23 +489,23 @@ async function scrubEntry(entry: GoldenEntry): Promise<void> {
       { abortSignal: abortSignal(3000) }
     );
     const headOk = hd.ContentLength === entry.size && (hd.ETag ?? "") === entry.etag;
-    savescum.always("s3_golden_registry_head_exact", headOk, {
+    assertAlways("s3_golden_registry_head_exact", headOk, undefined, oracleOpts(headOk, () => ({ details: {
       node: rangeReader.nodeId,
       id: entry.id,
       gotLen: hd.ContentLength ?? null,
       wantLen: entry.size,
       gotEtag: hd.ETag ?? null,
       wantEtag: entry.etag,
-    });
+    } })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus(`HeadObject(golden-${entry.id})`, rangeReader, st, err);
     if (st === 404 && !isClockSkewError(err)) {
-      savescum.always("s3_golden_registry_head_exact", false, {
+      assertAlways("s3_golden_registry_head_exact", false, undefined, oracleOpts(false, () => ({ details: {
         node: rangeReader.nodeId,
         id: entry.id,
         reason: "HEAD on acknowledged immutable golden object returned 404!",
-      });
+      } })));
     }
   }
 
@@ -500,24 +524,24 @@ async function scrubEntry(entry: GoldenEntry): Promise<void> {
       const gotSlice = Buffer.from(await rRes.Body!.transformToByteArray());
       const wantSlice = recipePayload(entry).subarray(entry.rangeStart, entry.rangeEnd + 1);
       const rngOk = gotSlice.equals(wantSlice);
-      savescum.always("s3_golden_registry_range_exact", rngOk, {
+      assertAlways("s3_golden_registry_range_exact", rngOk, undefined, oracleOpts(rngOk, () => ({ details: {
         node: rangeReader.nodeId,
         id: entry.id,
         rangeStart: entry.rangeStart,
         rangeEnd: entry.rangeEnd,
         gotLen: gotSlice.length,
         wantLen: wantSlice.length,
-      });
-      if (rngOk) savescum.reachable("s3_golden_registry_range_ok");
+      } })));
+      if (rngOk) markReachable("s3_golden_registry_range_ok");
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus(`GetObject(golden-range-${entry.id})`, rangeReader, st, err);
       if (st === 404 && !isClockSkewError(err)) {
-        savescum.always("s3_golden_registry_range_exact", false, {
+        assertAlways("s3_golden_registry_range_exact", false, undefined, oracleOpts(false, () => ({ details: {
           node: rangeReader.nodeId,
           id: entry.id,
           reason: "Range GET on acknowledged immutable golden object returned 404!",
-        });
+        } })));
       }
     }
   }

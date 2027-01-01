@@ -12,6 +12,7 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
 import { activeNodes, activeVoterIds, nodes, pickNode, type NodeTarget } from "../cluster";
 import { md5Etag } from "../crypto";
@@ -84,39 +85,54 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
     headers: getHdrs,
     timeoutMs: 2500,
   });
+  if (getRes !== null && getRes.status !== 503 && getRes.status !== 403) {
+    const no5xx = getRes.status < 500;
+    assertAlways(
+      "admin_shards_get_no_5xx",
+      no5xx,
+      undefined,
+      oracleOpts(no5xx, () => ({
+        expected: "HTTP < 500",
+        actual: `HTTP ${getRes.status}`,
+        details: {
+          node: node.nodeId,
+          status: getRes.status,
+        },
+      }))
+    );
+  }
   if (getRes === null || getRes.status !== 200) {
-    if (getRes !== null && getRes.status !== 503 && getRes.status !== 403) {
-      savescum.always("admin_shards_get_no_5xx", getRes.status < 500, {
-        node: node.nodeId,
-        status: getRes.status,
-      });
-    }
     return;
   }
 
   let parsed: ShardsResponseJson;
   try {
     parsed = JSON.parse(getRes.body.toString("utf8")) as ShardsResponseJson;
+    assertAlways("admin_shards_json_valid", true, undefined, oracleOpts(true, () => ({})));
   } catch {
-    savescum.always("admin_shards_json_valid", false, {
-      node: node.nodeId,
-      body: getRes.body.toString("utf8").slice(0, 200),
-    });
+    assertAlways("admin_shards_json_valid", false, undefined, oracleOpts(false, () => ({
+      expected: "valid JSON",
+      actual: "malformed JSON",
+      details: {
+        node: node.nodeId,
+        body: getRes.body.toString("utf8").slice(0, 200),
+      },
+    })));
     return;
   }
 
   const shards = Array.isArray(parsed.shards) ? (parsed.shards as ShardEntryJson[]) : [];
   const epoch = typeof parsed.epoch === "number" ? parsed.epoch : 0;
   const coverageOk = epoch >= 1 && shards.length >= 1 && validateShardCoverage(shards);
-  savescum.always("shard_map_hash_coverage_exact", coverageOk, {
+  assertAlways("shard_map_hash_coverage_exact", coverageOk, undefined, oracleOpts(coverageOk, () => ({ details: {
     node: node.nodeId,
     epoch,
     shardCount: shards.length,
-  });
+  } })));
   if (!coverageOk) {
     return;
   }
-  savescum.reachable("admin_shards_inspected");
+  markReachable("admin_shards_inspected");
   savescum.explore("shard_count", String(shards.length));
   savescum.maximize("shard_count", shards.length);
 
@@ -262,15 +278,23 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
       if (oRes !== null && oRes.status === 200) {
         try {
           const after = JSON.parse(oRes.body.toString("utf8")) as ShardsResponseJson;
+          assertAlways("shard_overlap_split_json_valid", true, undefined, oracleOpts(true, () => ({})));
           const afterShards = Array.isArray(after.shards) ? (after.shards as ShardEntryJson[]) : [];
-          savescum.always("shard_overlap_split_coverage_valid", validateShardCoverage(afterShards), {
+          {
+            const ok = validateShardCoverage(afterShards);
+            assertAlways("shard_overlap_split_coverage_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
             node: peerNode.nodeId,
             otherGid,
             afterShards,
-          });
-          savescum.reachable("shard_overlap_split_committed");
+          } })));
+          }
+          markReachable("shard_overlap_split_committed");
         } catch {
-          savescum.always("shard_overlap_split_json_valid", false, { node: peerNode.nodeId });
+          assertAlways("shard_overlap_split_json_valid", false, undefined, oracleOpts(false, () => ({
+            expected: "valid JSON",
+            actual: "malformed JSON",
+            details: { node: peerNode.nodeId },
+          })));
         }
       }
       return oRes;
@@ -370,13 +394,13 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
             assertAllowedHttpStatus("GetObject(split-policy-anon)", checkNode, anonGet.status, anonGet.body.toString("utf8"));
             if (anonGet.status !== 503) {
               const denied = anonGet.status === 403;
-              savescum.always("s3_split_concurrent_policy_deny_enforced", denied, {
+              assertAlways("s3_split_concurrent_policy_deny_enforced", denied, undefined, oracleOpts(denied, () => ({ details: {
                 node: checkNode.nodeId,
                 polBucket,
                 polKey,
                 status: anonGet.status,
-              });
-              if (denied) savescum.reachable("s3_split_concurrent_policy_deny_403");
+              } })));
+              if (denied) markReachable("s3_split_concurrent_policy_deny_403");
             }
           }
         }
@@ -399,12 +423,15 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
             { abortSignal: abortSignal(2000) }
           );
           const done = Bun.nanoseconds();
-          savescum.always("s3_split_concurrent_put_etag", r.ETag === wEtag, {
+          {
+            const ok = r.ETag === wEtag;
+            assertAlways("s3_split_concurrent_put_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
             node: wNode.nodeId,
             key: preKey,
             got: r.ETag,
             expected: wEtag,
-          });
+          } })));
+          }
           splitWrites.push({ seq: wSeq, invokeNs: inv, completeNs: done, confirmed: true });
         } catch (err) {
           const st = httpStatusOf(err);
@@ -429,11 +456,11 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
             const body = (await got.Body?.transformToString()) ?? "";
             const done = Bun.nanoseconds();
             const framed = verifyPayloadFraming(body, preKey) && got.ETag === md5Etag(body);
-            savescum.always("s3_split_concurrent_no_torn_read", framed, {
+            assertAlways("s3_split_concurrent_no_torn_read", framed, undefined, oracleOpts(framed, () => ({ details: {
               node: rNode.nodeId,
               key: preKey,
               gotEtag: got.ETag,
-            });
+            } })));
             const obsSeq = Number(body.split("|")[2] ?? "-1");
             splitReads.push({ nodeId: rNode.nodeId, invokeNs: inv, completeNs: done, observedSeq: obsSeq });
           } catch (err) {
@@ -468,23 +495,26 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
               break;
             }
           }
-          savescum.always("s3_split_concurrent_list_no_duplicates", strictlySorted, {
+          assertAlways("s3_split_concurrent_list_no_duplicates", strictlySorted, undefined, oracleOpts(strictlySorted, () => ({ details: {
             node: lister.nodeId,
             prefix,
             keys,
-          });
+          } })));
           if (untouchedConfirmed.size > 0) {
             const keySet = new Set(keys);
             const missing = Array.from(untouchedConfirmed).filter((k) => !keySet.has(k));
-            savescum.always("s3_split_concurrent_list_untouched_present", missing.length === 0, {
+            {
+              const ok = missing.length === 0;
+              assertAlways("s3_split_concurrent_list_untouched_present", ok, undefined, oracleOpts(ok, () => ({ details: {
               node: lister.nodeId,
               prefix,
               missing,
               gotKeys: keys,
-            });
+            } })));
+            }
           }
           if (strictlySorted && untouchedConfirmed.size > 0) {
-            savescum.reachable("s3_split_concurrent_list_ok");
+            markReachable("s3_split_concurrent_list_ok");
           }
         } catch (err) {
           assertAllowedHttpStatus("ListObjectsV2(split-conc)", lister, httpStatusOf(err), err);
@@ -507,22 +537,22 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
       for (const rd of splitReads) {
         if (rd.observedSeq === null) {
           if (tSeedDone < rd.invokeNs) {
-            savescum.always("s3_split_concurrent_lin_get", false, {
+            assertAlways("s3_split_concurrent_lin_get", false, undefined, oracleOpts(false, () => ({ details: {
               key: preKey,
               node: rd.nodeId,
               reason: "Concurrent read during SplitShard returned 404 for committed key",
-            });
+            } })));
           }
           continue;
         }
         const obsW = writeBySeq.get(rd.observedSeq);
         if (!obsW) {
-          savescum.always("s3_split_concurrent_lin_get", false, {
+          assertAlways("s3_split_concurrent_lin_get", false, undefined, oracleOpts(false, () => ({ details: {
             key: preKey,
             node: rd.nodeId,
             observedSeq: rd.observedSeq,
             reason: "Concurrent read during SplitShard observed unknown sequence",
-          });
+          } })));
           continue;
         }
         const superseded =
@@ -534,15 +564,40 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
               w2.invokeNs > obsW.completeNs &&
               w2.completeNs < rd.invokeNs
           );
-        savescum.always("s3_split_concurrent_lin_get", !superseded, {
+        {
+          const ok = !superseded;
+          assertAlways("s3_split_concurrent_lin_get", ok, undefined, oracleOpts(ok, () => ({ details: {
           key: preKey,
           node: rd.nodeId,
           observedSeq: rd.observedSeq,
           obsW,
           readInvokeNs: rd.invokeNs,
           reason: superseded ? "Stale read during SplitShard (fast-read race window!)" : "ok",
-        });
+        } })));
+        }
       }
+    }
+    if (
+      splitRes !== null &&
+      splitRes.status !== 409 &&
+      splitRes.status !== 503 &&
+      splitRes.status !== 403
+    ) {
+      const no5xx = splitRes.status < 500;
+      assertAlways(
+        "admin_shards_split_no_5xx",
+        no5xx,
+        undefined,
+        oracleOpts(no5xx, () => ({
+          expected: "HTTP < 500",
+          actual: `HTTP ${splitRes.status}`,
+          details: {
+            node: node.nodeId,
+            gid,
+            status: splitRes.status,
+          },
+        }))
+      );
     }
     if (splitRes !== null && splitRes.status === 200) {
       try {
@@ -553,34 +608,23 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
           afterEpoch > epoch &&
           afterShards.length > shards.length &&
           validateShardCoverage(afterShards);
-        savescum.always("shard_split_result_valid", splitOk, {
+        assertAlways("shard_split_result_valid", splitOk, undefined, oracleOpts(splitOk, () => ({ details: {
           node: node.nodeId,
           gid,
           beforeEpoch: epoch,
           afterEpoch,
           beforeCount: shards.length,
           afterCount: afterShards.length,
-        });
+        } })));
         if (splitOk) {
-          savescum.reachable("multi_raft_shard_split_committed");
+          markReachable("multi_raft_shard_split_committed");
         }
       } catch {
-        savescum.always("shard_split_result_valid", false, {
+        assertAlways("shard_split_result_valid", false, undefined, oracleOpts(false, () => ({ details: {
           node: node.nodeId,
           body: splitRes.body.toString("utf8").slice(0, 200),
-        });
+        } })));
       }
-    } else if (
-      splitRes !== null &&
-      splitRes.status !== 409 &&
-      splitRes.status !== 503 &&
-      splitRes.status !== 403
-    ) {
-      savescum.always("admin_shards_split_no_5xx", splitRes.status < 500, {
-        node: node.nodeId,
-        gid,
-        status: splitRes.status,
-      });
     }
 
     // Verify both SENTINEL_KEY and pre-split object remain linearizably readable on another node.
@@ -590,18 +634,26 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
         new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
         { abortSignal: abortSignal(2500) }
       );
+      assertAlways("s3_post_split_sentinel_durable", true, undefined, oracleOpts(true, () => ({})));
       const txt = (await gotSentinel.Body?.transformToString()) ?? "";
-      savescum.always("s3_post_split_sentinel_intact", txt === SENTINEL_BODY, {
+      {
+        const ok = txt === SENTINEL_BODY;
+        assertAlways("s3_post_split_sentinel_intact", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: reader.nodeId,
         got: txt,
-      });
+      } })));
+      }
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(post-split-sentinel)", reader, st, err);
       if (st === 404) {
-        savescum.always("s3_post_split_sentinel_durable", false, {
-          node: reader.nodeId,
-        });
+        assertAlways("s3_post_split_sentinel_durable", false, undefined, oracleOpts(false, () => ({
+          expected: "HTTP 200",
+          actual: "HTTP 404",
+          details: {
+            node: reader.nodeId,
+          },
+        })));
       }
     }
 
@@ -612,27 +664,31 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
           new GetObjectCommand({ Bucket: DATA_BUCKET, Key: preKey }),
           { abortSignal: abortSignal(2500) }
         );
+        assertAlways("s3_post_split_object_durable", true, undefined, oracleOpts(true, () => ({})));
         const body = (await gotPre.Body?.transformToString()) ?? "";
         const obsSeq = Number(body.split("|")[2] ?? "-1");
         const intact = verifyPayloadFraming(body, preKey) && gotPre.ETag === md5Etag(body) && validSeqs.has(obsSeq);
-        savescum.always("s3_post_split_object_intact", intact, {
+        assertAlways("s3_post_split_object_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
           node: reader.nodeId,
           key: preKey,
           obsSeq,
           gotEtag: gotPre.ETag,
           preEtag,
-        });
+        } })));
         if (intact) {
-          savescum.reachable("s3_post_split_linearizable_read");
+          markReachable("s3_post_split_linearizable_read");
         }
       } catch (err) {
         const st = httpStatusOf(err);
         assertAllowedHttpStatus("GetObject(post-split)", reader, st, err);
         if (st === 404) {
-          savescum.always("s3_post_split_object_durable", false, {
-            node: reader.nodeId,
+          assertAlways("s3_post_split_object_durable", false, undefined, oracleOpts(false, () => ({
+            expected: "HTTP 200",
+            actual: "HTTP 404",
+            details: {
+              node: reader.nodeId,
             key: preKey,
-          });
+          } })));
         }
       }
     }
@@ -647,11 +703,11 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
         );
         if (wrotePre) {
           const found = (lr.Contents ?? []).some((o) => o.Key === preKey);
-          savescum.always("s3_post_split_list_contains_key", found, {
+          assertAlways("s3_post_split_list_contains_key", found, undefined, oracleOpts(found, () => ({ details: {
             node: reader.nodeId,
             key: preKey,
             keys: (lr.Contents ?? []).map((o) => o.Key),
-          });
+          } })));
         }
         break;
       } catch (err) {
@@ -699,7 +755,7 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
       timeoutMs: 3500,
     });
     if (rebRes !== null && rebRes.status === 200) {
-      savescum.reachable("multi_raft_shard_rebalance_committed");
+      markReachable("multi_raft_shard_rebalance_committed");
     }
     return;
   }
@@ -738,44 +794,63 @@ export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void
     body: xferPayload,
     timeoutMs: 3500,
   });
-  if (xferRes !== null && xferRes.status === 200) {
-    savescum.reachable("raft_leader_transfer_ok");
-    const reader = nodes.find((n) => n.index === targetId) ?? pickNode();
-    try {
-      const got = await reader.client.send(
-        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
-        { abortSignal: abortSignal(2000) }
-      );
-      const txt = (await got.Body?.transformToString()) ?? "";
-      savescum.always("s3_post_transfer_sentinel_intact", txt === SENTINEL_BODY, {
-        node: reader.nodeId,
-        gid,
-        targetId,
-        got: txt,
-      });
-    } catch (err) {
-      const st = httpStatusOf(err);
-      assertAllowedHttpStatus("GetObject(post-transfer)", reader, st, err);
-      if (st === 404) {
-        savescum.always("s3_post_transfer_sentinel_durable", false, {
-          node: reader.nodeId,
-          gid,
-        });
-      }
-    }
-  } else if (
+  if (
     xferRes !== null &&
     xferRes.status !== 400 &&
     xferRes.status !== 409 &&
     xferRes.status !== 503 &&
     xferRes.status !== 403
   ) {
-    savescum.always("admin_shards_transfer_no_5xx", xferRes.status < 500, {
-      node: node.nodeId,
-      gid,
-      targetId,
-      status: xferRes.status,
-    });
+    const no5xx = xferRes.status < 500;
+    assertAlways(
+      "admin_shards_transfer_no_5xx",
+      no5xx,
+      undefined,
+      oracleOpts(no5xx, () => ({
+        expected: "HTTP < 500",
+        actual: `HTTP ${xferRes.status}`,
+        details: {
+          node: node.nodeId,
+          gid,
+          targetId,
+          status: xferRes.status,
+        },
+      }))
+    );
+  }
+  if (xferRes !== null && xferRes.status === 200) {
+    markReachable("raft_leader_transfer_ok");
+    const reader = nodes.find((n) => n.index === targetId) ?? pickNode();
+    try {
+      const got = await reader.client.send(
+        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
+        { abortSignal: abortSignal(2000) }
+      );
+      assertAlways("s3_post_transfer_sentinel_durable", true, undefined, oracleOpts(true, () => ({})));
+      const txt = (await got.Body?.transformToString()) ?? "";
+      {
+        const ok = txt === SENTINEL_BODY;
+        assertAlways("s3_post_transfer_sentinel_intact", ok, undefined, oracleOpts(ok, () => ({ details: {
+        node: reader.nodeId,
+        gid,
+        targetId,
+        got: txt,
+      } })));
+      }
+    } catch (err) {
+      const st = httpStatusOf(err);
+      assertAllowedHttpStatus("GetObject(post-transfer)", reader, st, err);
+      if (st === 404) {
+        assertAlways("s3_post_transfer_sentinel_durable", false, undefined, oracleOpts(false, () => ({
+          expected: "HTTP 200",
+          actual: "HTTP 404",
+          details: {
+            node: reader.nodeId,
+            gid,
+          },
+        })));
+      }
+    }
   }
 }
 
@@ -839,11 +914,11 @@ export async function doCrossShardListSnapshotCheck(): Promise<void> {
             break;
           }
         }
-        savescum.always("s3_cross_shard_list_no_duplicates", strictlySorted, {
+        assertAlways("s3_cross_shard_list_no_duplicates", strictlySorted, undefined, oracleOpts(strictlySorted, () => ({ details: {
           node: lNode.nodeId,
           prefix,
           gotKeys,
-        });
+        } })));
 
         const presentSet = new Set(gotKeys);
         let causalViolation: { seenKey: string; missingEarlierKey: string } | null = null;
@@ -857,14 +932,17 @@ export async function doCrossShardListSnapshotCheck(): Promise<void> {
           }
           if (causalViolation) break;
         }
-        savescum.always("s3_cross_shard_list_causal_snapshot", causalViolation === null, {
+        {
+          const ok = causalViolation === null;
+          assertAlways("s3_cross_shard_list_causal_snapshot", ok, undefined, oracleOpts(ok, () => ({ details: {
           node: lNode.nodeId,
           prefix,
           gotKeys,
           causalViolation,
-        });
+        } })));
+        }
         if (gotKeys.length >= 2 && gotKeys.length < totalKeys && causalViolation === null) {
-          savescum.reachable("s3_cross_shard_list_mid_write_consistent");
+          markReachable("s3_cross_shard_list_mid_write_consistent");
         }
       } catch (err) {
         assertAllowedHttpStatus("ListObjectsV2(xlist)", lNode, httpStatusOf(err), err);
@@ -955,7 +1033,7 @@ export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
 
   if (!deleteSucceeded && succeededPuts.length > 0) {
     if (deleteStatus === 409) {
-      savescum.reachable("s3_delete_bucket_rollback_race_409");
+      markReachable("s3_delete_bucket_rollback_race_409");
     }
 
     // 1. Bucket versioning config on Group 0 must still be Enabled.
@@ -963,12 +1041,15 @@ export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
       const ver = await n1.client.send(new GetBucketVersioningCommand({ Bucket: bucket }), {
         abortSignal: abortSignal(2000),
       });
-      savescum.always("s3_delete_bucket_rollback_preserves_versioning", ver.Status === "Enabled", {
+      {
+        const ok = ver.Status === "Enabled";
+        assertAlways("s3_delete_bucket_rollback_preserves_versioning", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: n1.nodeId,
         bucket,
         deleteStatus,
         gotStatus: ver.Status ?? null,
-      });
+      } })));
+      }
     } catch (err) {
       assertAllowedHttpStatus("GetBucketVersioning(rb-verify)", n1, httpStatusOf(err), err);
     }
@@ -981,22 +1062,22 @@ export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
       const hasRule = (cors.CORSRules ?? []).some((r) =>
         (r.AllowedOrigins ?? []).includes("https://rollback-check.example")
       );
-      savescum.always("s3_delete_bucket_rollback_preserves_cors", hasRule, {
+      assertAlways("s3_delete_bucket_rollback_preserves_cors", hasRule, undefined, oracleOpts(hasRule, () => ({ details: {
         node: n2.nodeId,
         bucket,
         deleteStatus,
         rules: cors.CORSRules ?? [],
-      });
+      } })));
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("GetBucketCors(rb-verify)", n2, st, err);
       if (st === 404 && !isClockSkewError(err)) {
-        savescum.always("s3_delete_bucket_rollback_preserves_cors", false, {
+        assertAlways("s3_delete_bucket_rollback_preserves_cors", false, undefined, oracleOpts(false, () => ({ details: {
           node: n2.nodeId,
           bucket,
           deleteStatus,
           reason: "Bucket CORS lost (404) after failed DeleteBucket rollback",
-        });
+        } })));
       }
     }
 
@@ -1013,13 +1094,13 @@ export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
             { abortSignal: abortSignal(2000) }
           );
           const hasVer = typeof r.VersionId === "string" && r.VersionId.length > 0 && r.VersionId !== "null";
-          savescum.always("s3_delete_bucket_rollback_shard_versioning_intact", hasVer, {
+          assertAlways("s3_delete_bucket_rollback_shard_versioning_intact", hasVer, undefined, oracleOpts(hasVer, () => ({ details: {
             node: target.nodeId,
             bucket,
             key: pk,
             deleteStatus,
             versionId: r.VersionId ?? null,
-          });
+          } })));
           return hasVer;
         } catch (err) {
           assertAllowedHttpStatus("PutObject(rb-probe)", target, httpStatusOf(err), err);
@@ -1028,7 +1109,7 @@ export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
       })
     );
     if (probeResults.some((x) => x === true)) {
-      savescum.reachable("s3_delete_bucket_rollback_verified");
+      markReachable("s3_delete_bucket_rollback_verified");
     }
   }
 
@@ -1097,7 +1178,7 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
   }
   if (shardCount < 2) return;
 
-  savescum.reachable("bucket_config_multishard_fanout_probed");
+  markReachable("bucket_config_multishard_fanout_probed");
   configFanoutSeq += 1;
   const seq = configFanoutSeq;
   const bucket = `sanguine-fanout-${seq}`;
@@ -1192,7 +1273,7 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
   if (tightenRes !== null) {
     assertAllowedHttpStatus("PutBucketPolicy(fanout-deny)", n2, tightenRes.status, tightenRes.body.toString("utf8"));
     if (tightenRes.status === 503) {
-      savescum.reachable("bucket_config_policy_fanout_503_observed");
+      markReachable("bucket_config_policy_fanout_503_observed");
     }
     if (tightenRes.status === 204 || tightenRes.status === 503) {
       const getPol = await signedRawRequest({
@@ -1217,15 +1298,15 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
             });
             if (anon !== null && anon.status !== 503) {
               const denied = anon.status === 403;
-              savescum.always("s3_policy_fanout_deny_enforced", denied, {
+              assertAlways("s3_policy_fanout_deny_enforced", denied, undefined, oracleOpts(denied, () => ({ details: {
                 node: checkNode.nodeId,
                 bucket,
                 key: k,
                 putPolicyStatus: tightenRes.status,
                 anonStatus: anon.status,
                 shardCount,
-              });
-              if (denied) savescum.reachable("s3_policy_fanout_deny_ok");
+              } })));
+              if (denied) markReachable("s3_policy_fanout_deny_ok");
             }
           })
         );
@@ -1250,7 +1331,7 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
   if (putVer !== null) {
     assertAllowedHttpStatus("PutBucketVersioning(fanout)", n1, putVer.status, putVer.body.toString("utf8"));
     if (putVer.status === 503) {
-      savescum.reachable("bucket_config_versioning_fanout_503_observed");
+      markReachable("bucket_config_versioning_fanout_503_observed");
     }
     if (putVer.status === 200 || putVer.status === 503) {
       const getVer = await signedRawRequest({
@@ -1276,15 +1357,15 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
             if (r !== null && r.status === 200) {
               const vid = r.headers["x-amz-version-id"] ?? "";
               const hasVer = vid.length > 0 && vid !== "null";
-              savescum.always("s3_versioning_fanout_enforced", hasVer, {
+              assertAlways("s3_versioning_fanout_enforced", hasVer, undefined, oracleOpts(hasVer, () => ({ details: {
                 node: target.nodeId,
                 bucket,
                 key: vk,
                 putVerStatus: putVer.status,
                 versionId: vid || null,
                 shardCount,
-              });
-              if (hasVer) savescum.reachable("s3_versioning_fanout_ok");
+              } })));
+              if (hasVer) markReachable("s3_versioning_fanout_ok");
             }
           })
         );

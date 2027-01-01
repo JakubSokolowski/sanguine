@@ -14,10 +14,10 @@ import {
   PutObjectTaggingCommand,
   UploadPartCopyCommand,
 } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET, SUSPENDED_BUCKET, VERSIONED_BUCKET } from "../config";
 import { ensureBucketCreated, pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
-import { abortSignal, assertAllowedHttpStatus, httpStatusOf } from "../http-raw";
+import { abortSignal, assertAllowedHttpStatus, errorNameOf, httpStatusOf } from "../http-raw";
 import { buildPayload } from "../payload";
 
 let verSeq = 0;
@@ -42,13 +42,16 @@ async function ensureVersionedBucket(node: NodeTarget): Promise<boolean> {
       new GetBucketVersioningCommand({ Bucket: VERSIONED_BUCKET }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_versioning_status_enabled", gv.Status === "Enabled", {
+    {
+      const ok = gv.Status === "Enabled";
+      assertAlways("s3_versioning_status_enabled", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       status: gv.Status ?? null,
-    });
+    } })));
+    }
     if (gv.Status === "Enabled") {
       verBucketReady = true;
-      savescum.reachable("s3_versioning_enabled_ok");
+      markReachable("s3_versioning_enabled_ok");
       return true;
     }
     return false;
@@ -80,8 +83,18 @@ export async function doBucketVersioningCheck(): Promise<void> {
     assertAllowedHttpStatus("PutObject(ver-v1)", n1, httpStatusOf(err), err);
     return;
   }
-  if (!v1 || v1 === "null") {
-    savescum.always("s3_versioning_generates_version_id", false, { node: n1.nodeId, key, v1: v1 ?? null });
+  const hasV1 = Boolean(v1 && v1 !== "null");
+  assertAlways(
+    "s3_versioning_generates_version_id",
+    hasV1,
+    undefined,
+    oracleOpts(hasV1, () => ({
+      expected: "non-null VersionId",
+      actual: v1 ?? "missing",
+      details: { node: n1.nodeId, key, v1: v1 ?? null },
+    }))
+  );
+  if (!hasV1) {
     return;
   }
 
@@ -95,10 +108,24 @@ export async function doBucketVersioningCheck(): Promise<void> {
     assertAllowedHttpStatus("PutObject(ver-v2)", n2, httpStatusOf(err), err);
     return;
   }
-  if (!v2 || v2 === "null") return;
+  const hasV2 = Boolean(v2 && v2 !== "null");
+  assertAlways(
+    "s3_versioning_generates_version_id",
+    hasV2,
+    undefined,
+    oracleOpts(hasV2, () => ({
+      expected: "non-null VersionId",
+      actual: v2 ?? "missing",
+      details: { node: n2.nodeId, key, v2: v2 ?? null },
+    }))
+  );
+  if (!hasV2) return;
 
-  savescum.always("s3_versioning_distinct_ids", v1 !== v2, { key, v1, v2 });
-  savescum.reachable("s3_versioning_put_ok");
+  {
+    const ok = v1 !== v2;
+    assertAlways("s3_versioning_distinct_ids", ok, undefined, oracleOpts(ok, () => ({ details: { key, v1, v2 } })));
+  }
+  markReachable("s3_versioning_put_ok");
 
   // Cross-node GET of noncurrent v1 and current v2.
   const n3 = pickNode(n2.index);
@@ -107,19 +134,23 @@ export async function doBucketVersioningCheck(): Promise<void> {
       new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key, VersionId: v1 }),
       { abortSignal: abortSignal() }
     );
+    assertAlways("s3_versioning_noncurrent_durable", true, undefined, oracleOpts(true, () => ({})));
     const t1 = (await g1.Body?.transformToString()) ?? "";
-    savescum.always("s3_versioning_get_exact", t1 === body1 && g1.VersionId === v1, {
+    {
+      const ok = t1 === body1 && g1.VersionId === v1;
+      assertAlways("s3_versioning_get_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n3.nodeId,
       key,
       wantVid: v1,
       gotVid: g1.VersionId ?? null,
-    });
-    if (t1 === body1) savescum.reachable("s3_versioning_noncurrent_read_ok");
+    } })));
+    }
+    if (t1 === body1) markReachable("s3_versioning_noncurrent_read_ok");
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(ver-v1)", n3, st, err);
     if (st === 404) {
-      savescum.always("s3_versioning_noncurrent_durable", false, { node: n3.nodeId, key, v1 });
+      assertAlways("s3_versioning_noncurrent_durable", false, undefined, oracleOpts(false, () => ({ details: { node: n3.nodeId, key, v1 } })));
     }
   }
 
@@ -130,14 +161,17 @@ export async function doBucketVersioningCheck(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     dmVid = dRes.VersionId;
-    savescum.always("s3_versioning_delete_creates_marker", dRes.DeleteMarker === true && !!dmVid, {
+    {
+      const ok = dRes.DeleteMarker === true && !!dmVid;
+      assertAlways("s3_versioning_delete_creates_marker", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       key,
       deleteMarker: dRes.DeleteMarker ?? null,
       dmVid: dmVid ?? null,
-    });
+    } })));
+    }
     if (dRes.DeleteMarker === true && dmVid) {
-      savescum.reachable("s3_versioning_delete_marker_created");
+      markReachable("s3_versioning_delete_marker_created");
     }
   } catch (err) {
     assertAllowedHttpStatus("DeleteObject(ver-dm)", n1, httpStatusOf(err), err);
@@ -150,16 +184,21 @@ export async function doBucketVersioningCheck(): Promise<void> {
       new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_versioning_dm_hides_key", false, {
-      node: n2.nodeId,
-      key,
-      reason: "GET succeeded even though current version is a Delete Marker",
-    });
+    assertAlways("s3_versioning_dm_hides_key", false, undefined, oracleOpts(false, () => ({
+      expected: "HTTP 404",
+      actual: "HTTP 200",
+      details: {
+        node: n2.nodeId,
+        key,
+        reason: "GET succeeded even though current version is a Delete Marker",
+      },
+    })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(ver-dm-404)", n2, st, err);
     if (st === 404) {
-      savescum.reachable("s3_versioning_dm_404_ok");
+      assertAlways("s3_versioning_dm_hides_key", true, undefined, oracleOpts(true, () => ({})));
+      markReachable("s3_versioning_dm_404_ok");
     }
   }
 
@@ -176,15 +215,18 @@ export async function doBucketVersioningCheck(): Promise<void> {
       if (dm.VersionId) dmVidsToRemove.add(dm.VersionId);
     }
     const hasDm = keyDms.some((x) => x.VersionId === dmVid && x.IsLatest === true);
-    savescum.always("s3_versioning_list_contains_all", hasV1 && hasV2 && hasDm, {
+    {
+      const ok = hasV1 && hasV2 && hasDm;
+      assertAlways("s3_versioning_list_contains_all", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       key,
       hasV1,
       hasV2,
       hasDm,
-    });
+    } })));
+    }
     if (hasV1 && hasV2 && hasDm) {
-      savescum.reachable("s3_versioning_list_ok");
+      markReachable("s3_versioning_list_ok");
     }
   } catch (err) {
     assertAllowedHttpStatus("ListObjectVersions", n2, httpStatusOf(err), err);
@@ -197,12 +239,17 @@ export async function doBucketVersioningCheck(): Promise<void> {
     await n1.client.send(new DeleteBucketCommand({ Bucket: VERSIONED_BUCKET }), {
       abortSignal: abortSignal(),
     });
-    savescum.always("s3_versioning_bucket_not_empty_enforced", false, { node: n1.nodeId });
+    assertAlways("s3_versioning_bucket_not_empty_enforced", false, undefined, oracleOpts(false, () => ({
+      expected: "HTTP 409 BucketNotEmpty",
+      actual: "HTTP 204",
+      details: { node: n1.nodeId },
+    })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("DeleteBucket(ver-nonempty)", n1, st, err);
     if (st === 409) {
-      savescum.reachable("s3_versioning_bucket_not_empty_409");
+      assertAlways("s3_versioning_bucket_not_empty_enforced", true, undefined, oracleOpts(true, () => ({})));
+      markReachable("s3_versioning_bucket_not_empty_409");
     }
   }
 
@@ -223,20 +270,21 @@ export async function doBucketVersioningCheck(): Promise<void> {
       new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: key }),
       { abortSignal: abortSignal() }
     );
+    assertAlways("s3_versioning_dm_restore_durable", true, undefined, oracleOpts(true, () => ({})));
     const txt = (await gRestored.Body?.transformToString()) ?? "";
     const ok = txt === body2 && gRestored.VersionId === v2;
-    savescum.always("s3_versioning_dm_restore_exact", ok, {
+    assertAlways("s3_versioning_dm_restore_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       key,
       gotVid: gRestored.VersionId ?? null,
       wantVid: v2,
-    });
-    if (ok) savescum.reachable("s3_versioning_dm_restored_ok");
+    } })));
+    if (ok) markReachable("s3_versioning_dm_restored_ok");
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(ver-restored)", n1, st, err);
     if (st === 404) {
-      savescum.always("s3_versioning_dm_restore_durable", false, { node: n1.nodeId, key, v2 });
+      assertAlways("s3_versioning_dm_restore_durable", false, undefined, oracleOpts(false, () => ({ details: { node: n1.nodeId, key, v2 } })));
     }
   }
 }
@@ -275,12 +323,12 @@ export async function doObjectTaggingCheck(): Promise<void> {
     );
     const map = new Map((gt.TagSet ?? []).map((t) => [t.Key ?? "", t.Value ?? ""]));
     const ok = map.size === 2 && map.get("env") === "chaos" && map.get("tier") === "hot";
-    savescum.always("s3_tagging_roundtrip_exact", ok, {
+    assertAlways("s3_tagging_roundtrip_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       key,
       tags: gt.TagSet ?? [],
-    });
-    if (ok) savescum.reachable("s3_tagging_put_get_ok");
+    } })));
+    if (ok) markReachable("s3_tagging_put_get_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObjectTagging", n2, httpStatusOf(err), err);
   }
@@ -304,12 +352,12 @@ export async function doObjectTaggingCheck(): Promise<void> {
       (gt2.TagSet ?? []).length === 1 &&
       gt2.TagSet?.[0]?.Key === "env" &&
       gt2.TagSet?.[0]?.Value === "updated";
-    savescum.always("s3_tagging_update_exact", ok, {
+    assertAlways("s3_tagging_update_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       key,
       tags: gt2.TagSet ?? [],
-    });
-    if (ok) savescum.reachable("s3_tagging_updated_ok");
+    } })));
+    if (ok) markReachable("s3_tagging_updated_ok");
   } catch (err) {
     assertAllowedHttpStatus("PutObjectTagging", n2, httpStatusOf(err), err);
   }
@@ -326,11 +374,24 @@ export async function doObjectTaggingCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_tagging_invalid_rejected", false, { node: n1.nodeId, key });
+    assertAlways("s3_tagging_invalid_rejected", false, undefined, oracleOpts(false, () => ({
+      expected: "HTTP 400 InvalidTag",
+      actual: "HTTP 200",
+      details: { node: n1.nodeId, key },
+    })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("PutObjectTagging(invalid)", n1, st, err);
-    if (st === 400) savescum.reachable("s3_tagging_invalid_400_ok");
+    if (st === 400) {
+      const code = errorNameOf(err);
+      const ok = code === "InvalidTag";
+      assertAlways("s3_tagging_invalid_rejected", ok, undefined, oracleOpts(ok, () => ({
+        expected: "HTTP 400 InvalidTag",
+        actual: `HTTP 400 ${code}`,
+        details: { node: n1.nodeId, key, error: code },
+      })));
+      if (ok) markReachable("s3_tagging_invalid_400_ok");
+    }
   }
 
   // DeleteObjectTagging clears tags cleanly.
@@ -344,12 +405,12 @@ export async function doObjectTaggingCheck(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const ok = (gt3.TagSet ?? []).length === 0;
-    savescum.always("s3_tagging_delete_exact", ok, {
+    assertAlways("s3_tagging_delete_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       key,
       tags: gt3.TagSet ?? [],
-    });
-    if (ok) savescum.reachable("s3_tagging_deleted_ok");
+    } })));
+    if (ok) markReachable("s3_tagging_deleted_ok");
   } catch (err) {
     assertAllowedHttpStatus("DeleteObjectTagging", n1, httpStatusOf(err), err);
   }
@@ -505,12 +566,12 @@ export async function checkVersionedCopyMetadata(): Promise<void> {
       );
       const fullBytes = Buffer.from(await fullGot.Body!.transformToByteArray());
       const fullOk = fullBytes.equals(wantFull) && fullGot.Metadata?.assembled === "cross-version";
-      savescum.always("s3_adv_ver_upc_assembled_exact", fullOk, {
+      assertAlways("s3_adv_ver_upc_assembled_exact", fullOk, undefined, oracleOpts(fullOk, () => ({ details: {
         node: n2.nodeId,
         dstKey,
         gotLen: fullBytes.length,
         wantLen: wantFull.length,
-      });
+      } })));
 
       const p2Got = await n3.client.send(
         new GetObjectCommand({ Bucket: VERSIONED_BUCKET, Key: dstKey, PartNumber: 2 }),
@@ -526,16 +587,16 @@ export async function checkVersionedCopyMetadata(): Promise<void> {
         p2Got.PartsCount === 3 &&
         p3Head.ContentLength === wantP3.length &&
         p3Head.PartsCount === 3;
-      savescum.always("s3_adv_ver_upc_parts_exact", partsOk, {
+      assertAlways("s3_adv_ver_upc_parts_exact", partsOk, undefined, oracleOpts(partsOk, () => ({ details: {
         node: n3.nodeId,
         dstKey,
         p2Len: p2Bytes.length,
         p2PartsCount: p2Got.PartsCount ?? null,
         p3Len: p3Head.ContentLength ?? null,
         p3PartsCount: p3Head.PartsCount ?? null,
-      });
+      } })));
       if (fullOk && partsOk) {
-        savescum.reachable("s3_adv_ver_upc_cross_version_ok");
+        markReachable("s3_adv_ver_upc_cross_version_ok");
       }
     } catch (err) {
       assertAllowedHttpStatus("Complete/Get(adv-ver-upc)", n1, httpStatusOf(err), err);
@@ -574,14 +635,14 @@ export async function checkVersionedCopyMetadata(): Promise<void> {
         g3.Metadata?.gen === "v3" &&
         t1.TagSet?.[0]?.Value === "v1" &&
         t2.TagSet?.[0]?.Value === "v2";
-      savescum.always("s3_adv_ver_isolation_exact", isoOk, {
+      assertAlways("s3_adv_ver_isolation_exact", isoOk, undefined, oracleOpts(isoOk, () => ({ details: {
         srcKey,
         dmCreated: !!dmRes?.DeleteMarker,
         m1: g1.Metadata,
         m2: g2.Metadata,
         m3: g3.Metadata,
-      });
-      if (isoOk) savescum.reachable("s3_adv_ver_isolation_ok");
+      } })));
+      if (isoOk) markReachable("s3_adv_ver_isolation_ok");
     }
   } catch (err) {
     assertAllowedHttpStatus("Verify(adv-ver-isolation)", n3, httpStatusOf(err), err);
@@ -645,11 +706,11 @@ export async function checkSuspendedVersioning(): Promise<void> {
     const curTxt = (await gCur.Body?.transformToString()) ?? "";
     const v1Txt = (await gV1.Body?.transformToString()) ?? "";
     const nullOk = curTxt === nullBody2 && gCur.VersionId === "null" && v1Txt === v1Body;
-    savescum.always("s3_adv_susp_null_replaces_null_keeps_v1", nullOk, {
+    assertAlways("s3_adv_susp_null_replaces_null_keeps_v1", nullOk, undefined, oracleOpts(nullOk, () => ({ details: {
       key,
       curVid: gCur.VersionId,
       v1Id,
-    });
+    } })));
 
     const del = await n2.client.send(
       new DeleteObjectCommand({ Bucket: SUSPENDED_BUCKET, Key: key }),
@@ -661,12 +722,12 @@ export async function checkSuspendedVersioning(): Promise<void> {
     );
     const v1AfterTxt = (await gV1After.Body?.transformToString()) ?? "";
     const dmOk = del.DeleteMarker === true && del.VersionId === "null" && v1AfterTxt === v1Body;
-    savescum.always("s3_adv_susp_dm_null_keeps_v1", dmOk, {
+    assertAlways("s3_adv_susp_dm_null_keeps_v1", dmOk, undefined, oracleOpts(dmOk, () => ({ details: {
       key,
       delDm: del.DeleteMarker,
       delVid: del.VersionId,
-    });
-    if (nullOk && dmOk) savescum.reachable("s3_adv_susp_versioning_ok");
+    } })));
+    if (nullOk && dmOk) markReachable("s3_adv_susp_versioning_ok");
 
     let keyMarker: string | undefined;
     let vidMarker: string | undefined;
@@ -695,12 +756,12 @@ export async function checkSuspendedVersioning(): Promise<void> {
       vidMarker = lv.NextVersionIdMarker;
     }
     const pagOk = foundV1 && foundNullDm;
-    savescum.always("s3_adv_susp_list_versions_paginated_exact", pagOk, {
+    assertAlways("s3_adv_susp_list_versions_paginated_exact", pagOk, undefined, oracleOpts(pagOk, () => ({ details: {
       key,
       foundV1,
       foundNullDm,
-    });
-    if (pagOk) savescum.reachable("s3_adv_susp_list_paginated_ok");
+    } })));
+    if (pagOk) markReachable("s3_adv_susp_list_paginated_ok");
   } catch (err) {
     assertAllowedHttpStatus("SuspendedGauntlet(adv)", n1, httpStatusOf(err), err);
   }

@@ -4,12 +4,12 @@ import {
   HeadObjectCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET } from "../config";
 import { pickNode, pickThreeNodes } from "../cluster";
 import { md5Base64 } from "../crypto";
 import { buildSigV4Headers } from "../sigv4";
-import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
+import { abortSignal, assertAllowedHttpStatus, errorNameOf, httpStatusOf, rawHttpRequest } from "../http-raw";
 
 let metaSeq = 0;
 let listEncSeq = 0;
@@ -60,15 +60,15 @@ export async function doObjectMetadataCheck(): Promise<void> {
       hd.Metadata?.mtime === mtimeVal &&
       hd.Metadata?.md5chksum === md5B64 &&
       hd.Metadata?.stage === "roundtrip";
-    savescum.always("s3_metadata_head_exact", headOk, {
+    assertAlways("s3_metadata_head_exact", headOk, undefined, oracleOpts(headOk, () => ({ details: {
       node: n2.nodeId,
       srcKey,
       cacheControl: hd.CacheControl,
       contentDisposition: hd.ContentDisposition,
       contentLanguage: hd.ContentLanguage,
       metadata: hd.Metadata ?? {},
-    });
-    if (headOk) savescum.reachable("s3_metadata_roundtrip_ok");
+    } })));
+    if (headOk) markReachable("s3_metadata_roundtrip_ok");
   } catch (err) {
     assertAllowedHttpStatus("HeadObject(metadata)", n2, httpStatusOf(err), err);
   }
@@ -84,11 +84,11 @@ export async function doObjectMetadataCheck(): Promise<void> {
       gt.CacheControl === "public, max-age=1800" &&
       gt.Metadata?.mtime === mtimeVal &&
       gt.Metadata?.md5chksum === md5B64;
-    savescum.always("s3_metadata_get_exact", getOk, {
+    assertAlways("s3_metadata_get_exact", getOk, undefined, oracleOpts(getOk, () => ({ details: {
       node: n3.nodeId,
       srcKey,
       metadata: gt.Metadata ?? {},
-    });
+    } })));
   } catch (err) {
     assertAllowedHttpStatus("GetObject(metadata)", n3, httpStatusOf(err), err);
   }
@@ -111,13 +111,13 @@ export async function doObjectMetadataCheck(): Promise<void> {
       hdKeep.CacheControl === "public, max-age=1800" &&
       hdKeep.Metadata?.mtime === mtimeVal &&
       hdKeep.Metadata?.stage === "roundtrip";
-    savescum.always("s3_copy_preserves_metadata", keepOk, {
+    assertAlways("s3_copy_preserves_metadata", keepOk, undefined, oracleOpts(keepOk, () => ({ details: {
       node: n3.nodeId,
       copyKeepKey,
       cacheControl: hdKeep.CacheControl,
       metadata: hdKeep.Metadata ?? {},
-    });
-    if (keepOk) savescum.reachable("s3_copy_metadata_preserved_ok");
+    } })));
+    if (keepOk) markReachable("s3_copy_metadata_preserved_ok");
   } catch (err) {
     assertAllowedHttpStatus("CopyObject(metadata-keep)", n2, httpStatusOf(err), err);
   }
@@ -145,14 +145,14 @@ export async function doObjectMetadataCheck(): Promise<void> {
       hdRepl.CacheControl === "no-cache" &&
       hdRepl.Metadata?.replaced === "yes" &&
       hdRepl.Metadata?.stage === undefined;
-    savescum.always("s3_copy_replaces_metadata", replOk, {
+    assertAlways("s3_copy_replaces_metadata", replOk, undefined, oracleOpts(replOk, () => ({ details: {
       node: n1.nodeId,
       copyReplKey,
       contentType: hdRepl.ContentType,
       cacheControl: hdRepl.CacheControl,
       metadata: hdRepl.Metadata ?? {},
-    });
-    if (replOk) savescum.reachable("s3_copy_metadata_replaced_ok");
+    } })));
+    if (replOk) markReachable("s3_copy_metadata_replaced_ok");
   } catch (err) {
     assertAllowedHttpStatus("CopyObject(metadata-replace)", n3, httpStatusOf(err), err);
   }
@@ -168,11 +168,24 @@ export async function doObjectMetadataCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_metadata_too_large_rejected", false, { node: n1.nodeId });
+    assertAlways("s3_metadata_too_large_rejected", false, undefined, oracleOpts(false, () => ({
+      expected: "HTTP 400 MetadataTooLarge",
+      actual: "HTTP 200",
+      details: { node: n1.nodeId },
+    })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("PutObject(metadata-toobig)", n1, st, err);
-    if (st === 400) savescum.reachable("s3_metadata_too_large_400_ok");
+    if (st === 400) {
+      const code = errorNameOf(err);
+      const ok = code === "MetadataTooLarge";
+      assertAlways("s3_metadata_too_large_rejected", ok, undefined, oracleOpts(ok, () => ({
+        expected: "HTTP 400 MetadataTooLarge",
+        actual: `HTTP 400 ${code}`,
+        details: { node: n1.nodeId, error: code },
+      })));
+      if (ok) markReachable("s3_metadata_too_large_400_ok");
+    }
   }
 }
 
@@ -219,17 +232,17 @@ export async function doListingEncodingAndOverridesCheck(): Promise<void> {
     const encodedKey = `listenc/item%20${listEncSeq}%2Bplus.txt`;
     const encOk = xml.includes("<EncodingType>url</EncodingType>") && xml.includes(`<Key>${encodedKey}</Key>`);
     const ownerOk = xml.includes("<Owner><ID>sanguine</ID><DisplayName>sanguine</DisplayName></Owner>");
-    savescum.always("s3_encoding_type_url_xml_valid", encOk, {
+    assertAlways("s3_encoding_type_url_xml_valid", encOk, undefined, oracleOpts(encOk, () => ({ details: {
       node: n2.nodeId,
       encodedKey,
       preview: xml.slice(0, 400),
-    });
-    savescum.always("s3_fetch_owner_valid", ownerOk, {
+    } })));
+    assertAlways("s3_fetch_owner_valid", ownerOk, undefined, oracleOpts(ownerOk, () => ({ details: {
       node: n2.nodeId,
       preview: xml.slice(0, 400),
-    });
-    if (encOk) savescum.reachable("s3_encoding_type_url_ok");
-    if (ownerOk) savescum.reachable("s3_fetch_owner_ok");
+    } })));
+    if (encOk) markReachable("s3_encoding_type_url_ok");
+    if (ownerOk) markReachable("s3_fetch_owner_ok");
   }
 
   try {
@@ -249,14 +262,14 @@ export async function doListingEncodingAndOverridesCheck(): Promise<void> {
       ov.ContentType === "application/pdf" &&
       ov.ContentDisposition === 'attachment; filename="custom.pdf"' &&
       ov.CacheControl === "no-store";
-    savescum.always("s3_response_overrides_exact", ok, {
+    assertAlways("s3_response_overrides_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       specialKey,
       contentType: ov.ContentType,
       contentDisposition: ov.ContentDisposition,
       cacheControl: ov.CacheControl,
-    });
-    if (ok) savescum.reachable("s3_response_overrides_ok");
+    } })));
+    if (ok) markReachable("s3_response_overrides_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObject(response-overrides)", n2, httpStatusOf(err), err);
   }

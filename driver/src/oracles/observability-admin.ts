@@ -1,5 +1,6 @@
 import { GetObjectCommand } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, nodeServedReachableId, oracleOpts } from "../assertions";
 import {
   DATA_BUCKET,
   EXPECTED_STORAGE_MODE,
@@ -22,6 +23,22 @@ export async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
     timeoutMs: 1200,
   });
   if (res !== null) {
+    if (res.status !== 503 && res.status !== 403) {
+      const no5xx = res.status < 500;
+      assertAlways(
+        "metrics_no_5xx",
+        no5xx,
+        undefined,
+        oracleOpts(no5xx, () => ({
+          expected: "HTTP < 500",
+          actual: `HTTP ${res.status}`,
+          details: {
+            node: node.nodeId,
+            status: res.status,
+          },
+        }))
+      );
+    }
     if (res.status === 200) {
       const text = res.body.toString("utf8");
       const valid =
@@ -33,19 +50,14 @@ export async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
         text.includes("sanguine_ec_objects_encoded_total") &&
         text.includes("sanguine_ec_shards_reconstructed_total") &&
         text.includes("sanguine_blob_gc_reclaimed_total");
-      savescum.always("metrics_endpoint_valid", valid, {
+      assertAlways("metrics_endpoint_valid", valid, undefined, oracleOpts(valid, () => ({ details: {
         node: node.nodeId,
         len: text.length,
         preview: text.slice(0, 240),
-      });
+      } })));
       if (valid) {
-        savescum.reachable("metrics_endpoint_scraped");
+        markReachable("metrics_endpoint_scraped");
       }
-    } else {
-      savescum.always("metrics_no_5xx", res.status < 500, {
-        node: node.nodeId,
-        status: res.status,
-      });
     }
   }
 
@@ -79,13 +91,13 @@ export async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
       parts[1] === traceId &&
       parts[2] !== parentSpan &&
       (parts[2]?.length ?? 0) === 16;
-    savescum.always("otel_traceparent_propagated", ok, {
+    assertAlways("otel_traceparent_propagated", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       incomingTp,
       outTp,
-    });
+    } })));
     if (ok) {
-      savescum.reachable("otel_traceparent_ok");
+      markReachable("otel_traceparent_ok");
     }
   }
 }
@@ -125,12 +137,15 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
       const votersOk =
         votersArr.length >= MIN_EXPECTED_VOTERS && votersArr.length <= nodes.length;
       const modeOk = parsed.storage_mode === EXPECTED_STORAGE_MODE;
-      savescum.always("admin_cluster_json_valid", votersOk && modeOk, {
+      {
+        const ok = votersOk && modeOk;
+        assertAlways("admin_cluster_json_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: node.nodeId,
         parsed,
-      });
+      } })));
+      }
       if (votersOk && modeOk) {
-        savescum.reachable("admin_cluster_inspected");
+        markReachable("admin_cluster_inspected");
         curVoters = votersArr;
         isJoint = parsed.is_joint === true;
         curLeaderId = typeof parsed.leader_id === "number" ? parsed.leader_id : null;
@@ -139,13 +154,13 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
         }
       }
       if (typeof parsed.joint_configs_committed === "number" && parsed.joint_configs_committed > 0) {
-        savescum.reachable("raft_joint_config_committed");
+        markReachable("raft_joint_config_committed");
       }
     } catch {
-      savescum.always("admin_cluster_json_valid", false, {
+      assertAlways("admin_cluster_json_valid", false, undefined, oracleOpts(false, () => ({ details: {
         node: node.nodeId,
         body: getRes.body.toString("utf8").slice(0, 200),
-      });
+      } })));
     }
   }
 
@@ -186,6 +201,23 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
       timeoutMs: 4000,
     });
     if (postRes !== null) {
+      if (postRes.status !== 409 && postRes.status !== 503 && postRes.status !== 403) {
+        const no5xx = postRes.status < 500;
+        assertAlways(
+          "admin_members_no_unexpected_error",
+          no5xx,
+          undefined,
+          oracleOpts(no5xx, () => ({
+            expected: "HTTP < 500",
+            actual: `HTTP ${postRes.status}`,
+            details: {
+              node: node.nodeId,
+              op: "add",
+              status: postRes.status,
+            },
+          }))
+        );
+      }
       if (postRes.status === 200) {
         try {
           const parsed = JSON.parse(postRes.body.toString("utf8")) as {
@@ -202,55 +234,57 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
             parsed.is_joint === false &&
             typeof parsed.joint_configs_committed === "number" &&
             parsed.joint_configs_committed >= 1;
-          savescum.always("raft_member_add_valid", ok, {
+          assertAlways("raft_member_add_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
             node: node.nodeId,
             added: standby.nodeId,
             parsed,
-          });
+          } })));
           if (ok) {
             setActiveVoterIds(newVoters);
-            savescum.reachable("raft_member_added");
-            savescum.reachable("raft_joint_config_committed");
+            markReachable("raft_member_added");
+            markReachable("raft_joint_config_committed");
             if (standby.index === 4) {
-              savescum.reachable("raft_node_4_joined");
+              markReachable("raft_node_4_joined");
             }
             try {
               const got = await standby.client.send(
                 new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
                 { abortSignal: abortSignal() }
               );
+              assertAlways("s3_joined_node_durable", true, undefined, oracleOpts(true, () => ({})));
               const txt = (await got.Body?.transformToString()) ?? "";
-              savescum.always("s3_joined_node_linearizable_get", txt === SENTINEL_BODY, {
+              {
+                const ok = txt === SENTINEL_BODY;
+                assertAlways("s3_joined_node_linearizable_get", ok, undefined, oracleOpts(ok, () => ({ details: {
                 node: standby.nodeId,
                 got: txt,
-              });
+              } })));
+              }
               if (txt === SENTINEL_BODY) {
-                savescum.reachable("s3_joined_member_served");
-                savescum.reachable(`s3_node_${standby.index}_served`);
+                markReachable("s3_joined_member_served");
+                markReachable(nodeServedReachableId(standby.index));
               }
             } catch (err) {
               const st = httpStatusOf(err);
               assertAllowedHttpStatus("GetObject(joined-node)", standby, st, err);
               if (st === 404) {
-                savescum.always("s3_joined_node_durable", false, {
-                  node: standby.nodeId,
-                  key: SENTINEL_KEY,
-                });
+                assertAlways("s3_joined_node_durable", false, undefined, oracleOpts(false, () => ({
+                  expected: "HTTP 200",
+                  actual: "HTTP 404",
+                  details: {
+                    node: standby.nodeId,
+                    key: SENTINEL_KEY,
+                  },
+                })));
               }
             }
           }
         } catch {
-          savescum.always("raft_member_add_valid", false, {
+          assertAlways("raft_member_add_valid", false, undefined, oracleOpts(false, () => ({ details: {
             node: node.nodeId,
             body: postRes.body.toString("utf8").slice(0, 200),
-          });
+          } })));
         }
-      } else if (postRes.status !== 409 && postRes.status !== 503 && postRes.status !== 403) {
-        savescum.always("admin_members_no_unexpected_error", postRes.status < 500, {
-          node: node.nodeId,
-          op: "add",
-          status: postRes.status,
-        });
       }
     }
   } else if (curVoters.length === 4) {
@@ -288,6 +322,23 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
       timeoutMs: 4000,
     });
     if (postRes !== null) {
+      if (postRes.status !== 409 && postRes.status !== 503 && postRes.status !== 403) {
+        const no5xx = postRes.status < 500;
+        assertAlways(
+          "admin_members_no_unexpected_error",
+          no5xx,
+          undefined,
+          oracleOpts(no5xx, () => ({
+            expected: "HTTP < 500",
+            actual: `HTTP ${postRes.status}`,
+            details: {
+              node: targetNode.nodeId,
+              op: "remove",
+              status: postRes.status,
+            },
+          }))
+        );
+      }
       if (postRes.status === 200) {
         try {
           const parsed = JSON.parse(postRes.body.toString("utf8")) as {
@@ -304,18 +355,18 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
             parsed.is_joint === false &&
             typeof parsed.joint_configs_committed === "number" &&
             parsed.joint_configs_committed >= 1;
-          savescum.always("raft_member_remove_valid", ok, {
+          assertAlways("raft_member_remove_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
             node: targetNode.nodeId,
             removed: victim.nodeId,
             removeLeader,
             parsed,
-          });
+          } })));
           if (ok) {
             setActiveVoterIds(newVoters);
-            savescum.reachable("raft_member_removed");
-            savescum.reachable("raft_joint_config_committed");
+            markReachable("raft_member_removed");
+            markReachable("raft_joint_config_committed");
             if (removeLeader) {
-              savescum.reachable("raft_leader_removed_stepdown");
+              markReachable("raft_leader_removed_stepdown");
             }
             const survivor = nodes.find((n) => newVoters.includes(n.index));
             if (survivor) {
@@ -327,24 +378,32 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
                     new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
                     { abortSignal: abortSignal() }
                   );
+                  assertAlways("s3_post_remove_durable", true, undefined, oracleOpts(true, () => ({})));
                   const txt = (await got.Body?.transformToString()) ?? "";
-                  savescum.always("s3_post_remove_linearizable_get", txt === SENTINEL_BODY, {
+                  {
+                    const ok = txt === SENTINEL_BODY;
+                    assertAlways("s3_post_remove_linearizable_get", ok, undefined, oracleOpts(ok, () => ({ details: {
                     node: survivor.nodeId,
                     removed: victim.nodeId,
                     got: txt,
-                  });
+                  } })));
+                  }
                   if (txt === SENTINEL_BODY) {
-                    savescum.reachable("s3_post_remove_served");
+                    markReachable("s3_post_remove_served");
                   }
                   break;
                 } catch (err) {
                   const st = httpStatusOf(err);
                   assertAllowedHttpStatus("GetObject(post-remove)", survivor, st, err);
                   if (st === 404) {
-                    savescum.always("s3_post_remove_durable", false, {
-                      node: survivor.nodeId,
-                      removed: victim.nodeId,
-                    });
+                    assertAlways("s3_post_remove_durable", false, undefined, oracleOpts(false, () => ({
+                      expected: "HTTP 200",
+                      actual: "HTTP 404",
+                      details: {
+                        node: survivor.nodeId,
+                        removed: victim.nodeId,
+                      },
+                    })));
                     break;
                   }
                   if (st === 503 && attempt < 2) {
@@ -357,17 +416,11 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
             }
           }
         } catch {
-          savescum.always("raft_member_remove_valid", false, {
+          assertAlways("raft_member_remove_valid", false, undefined, oracleOpts(false, () => ({ details: {
             node: targetNode.nodeId,
             body: postRes.body.toString("utf8").slice(0, 200),
-          });
+          } })));
         }
-      } else if (postRes.status !== 409 && postRes.status !== 503 && postRes.status !== 403) {
-        savescum.always("admin_members_no_unexpected_error", postRes.status < 500, {
-          node: targetNode.nodeId,
-          op: "remove",
-          status: postRes.status,
-        });
       }
     }
   }

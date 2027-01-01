@@ -7,7 +7,7 @@ import {
   PutObjectCommand,
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { ACCESS_KEY, DATA_BUCKET, REGION, SECRET_KEY } from "../config";
 import { pickThreeNodes } from "../cluster";
 import {
@@ -17,7 +17,7 @@ import {
   sha256Base64,
   sha256Hex,
 } from "../crypto";
-import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
+import { abortSignal, assertAllowedHttpStatus, errorNameOf, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { deriveSigningKey, formatAmzDate, sigv4Encode } from "../sigv4";
 
 let ckSeq = 0;
@@ -45,14 +45,17 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_checksum_put_crc32c_exact", putRes.ChecksumCRC32C === wantCrc32c, {
+    {
+      const ok = putRes.ChecksumCRC32C === wantCrc32c;
+      assertAlways("s3_checksum_put_crc32c_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       singleKey,
       got: putRes.ChecksumCRC32C ?? null,
       want: wantCrc32c,
-    });
+    } })));
+    }
     if (putRes.ChecksumCRC32C === wantCrc32c) {
-      savescum.reachable("s3_checksum_put_checksum_ok");
+      markReachable("s3_checksum_put_checksum_ok");
     }
   } catch (err) {
     assertAllowedHttpStatus("PutObject(checksum-crc32c)", n1, httpStatusOf(err), err);
@@ -69,13 +72,13 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const ok = hd.ChecksumCRC32C === wantCrc32c;
-    savescum.always("s3_checksum_head_checksum_enabled_exact", ok, {
+    assertAlways("s3_checksum_head_checksum_enabled_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       singleKey,
       got: hd.ChecksumCRC32C ?? null,
       want: wantCrc32c,
-    });
-    if (ok) savescum.reachable("s3_checksum_head_checksum_enabled_ok");
+    } })));
+    if (ok) markReachable("s3_checksum_head_checksum_enabled_ok");
   } catch (err) {
     assertAllowedHttpStatus("HeadObject(checksum-crc32c)", n2, httpStatusOf(err), err);
   }
@@ -91,13 +94,13 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
     );
     const gotBytes = Buffer.from(await gt.Body!.transformToByteArray());
     const ok = gotBytes.equals(payload) && gt.ChecksumCRC32C === wantCrc32c;
-    savescum.always("s3_checksum_get_checksum_enabled_exact", ok, {
+    assertAlways("s3_checksum_get_checksum_enabled_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n3.nodeId,
       singleKey,
       got: gt.ChecksumCRC32C ?? null,
       want: wantCrc32c,
       gotLen: gotBytes.length,
-    });
+    } })));
   } catch (err) {
     assertAllowedHttpStatus("GetObject(checksum-crc32c)", n3, httpStatusOf(err), err);
   }
@@ -113,15 +116,26 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_checksum_bad_digest_rejected", false, {
-      node: n2.nodeId,
-      reason: "PutObject accepted mismatched CRC32C checksum!",
-    });
+    assertAlways("s3_checksum_bad_digest_rejected", false, undefined, oracleOpts(false, () => ({
+      expected: "HTTP 400 BadDigest",
+      actual: "HTTP 200",
+      details: {
+        node: n2.nodeId,
+        reason: "PutObject accepted mismatched CRC32C checksum!",
+      },
+    })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("PutObject(checksum-baddigest)", n2, st, err);
     if (st === 400) {
-      savescum.reachable("s3_checksum_bad_digest_400_ok");
+      const code = errorNameOf(err);
+      const ok = code === "BadDigest";
+      assertAlways("s3_checksum_bad_digest_rejected", ok, undefined, oracleOpts(ok, () => ({
+        expected: "HTTP 400 BadDigest",
+        actual: `HTTP 400 ${code}`,
+        details: { node: n2.nodeId, error: code },
+      })));
+      if (ok) markReachable("s3_checksum_bad_digest_400_ok");
     }
   }
 
@@ -176,13 +190,13 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
   });
   if (trRes !== null && trRes.status === 200) {
     const trOk = trRes.headers["x-amz-checksum-crc32c"] === wantCrc32c;
-    savescum.always("s3_checksum_aws_chunked_trailer_put_exact", trOk, {
+    assertAlways("s3_checksum_aws_chunked_trailer_put_exact", trOk, undefined, oracleOpts(trOk, () => ({ details: {
       node: n2.nodeId,
       trailerKey,
       got: trRes.headers["x-amz-checksum-crc32c"] ?? null,
       want: wantCrc32c,
-    });
-    if (trOk) savescum.reachable("s3_checksum_aws_chunked_trailer_ok");
+    } })));
+    if (trOk) markReachable("s3_checksum_aws_chunked_trailer_ok");
   }
 
   const p1 = Buffer.from(`CK-MPU-P1-${ckSeq}-`.repeat(256), "utf8");
@@ -260,13 +274,13 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const compOk = comp.ChecksumSHA256 === wantCompSha;
-    savescum.always("s3_checksum_multipart_composite_checksum_exact", compOk, {
+    assertAlways("s3_checksum_multipart_composite_checksum_exact", compOk, undefined, oracleOpts(compOk, () => ({ details: {
       node: n1.nodeId,
       mpuKey,
       got: comp.ChecksumSHA256 ?? null,
       want: wantCompSha,
-    });
-    if (compOk) savescum.reachable("s3_checksum_multipart_composite_checksum_ok");
+    } })));
+    if (compOk) markReachable("s3_checksum_multipart_composite_checksum_ok");
   } catch (err) {
     assertAllowedHttpStatus("CompleteMultipartUpload(checksum-sha256)", n1, httpStatusOf(err), err);
   }
@@ -369,7 +383,7 @@ export async function doGetObjectAttributesCheck(): Promise<void> {
       attr1.ObjectParts?.Parts?.length === 1 &&
       attr1.ObjectParts?.Parts?.[0]?.PartNumber === 1 &&
       attr1.ObjectParts?.Parts?.[0]?.ChecksumSHA256 === p1Sha;
-    savescum.always("s3_checksum_get_object_attributes_page1_exact", p1Ok, {
+    assertAlways("s3_checksum_get_object_attributes_page1_exact", p1Ok, undefined, oracleOpts(p1Ok, () => ({ details: {
       node: n3.nodeId,
       mpuKey,
       etag: attr1.ETag ?? null,
@@ -377,8 +391,8 @@ export async function doGetObjectAttributesCheck(): Promise<void> {
       checksum: attr1.Checksum ?? null,
       parts: attr1.ObjectParts ?? null,
       objectSize: attr1.ObjectSize ?? null,
-    });
-    if (p1Ok) savescum.reachable("s3_checksum_get_object_attributes_ok");
+    } })));
+    if (p1Ok) markReachable("s3_checksum_get_object_attributes_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObjectAttributes(page1)", n3, httpStatusOf(err), err);
     return;
@@ -402,12 +416,12 @@ export async function doGetObjectAttributesCheck(): Promise<void> {
       attr2.ObjectParts?.Parts?.[0]?.PartNumber === 2 &&
       attr2.ObjectParts?.Parts?.[0]?.Size === p2.length &&
       attr2.ObjectParts?.Parts?.[0]?.ChecksumSHA256 === p2Sha;
-    savescum.always("s3_checksum_get_object_attributes_page2_exact", p2Ok, {
+    assertAlways("s3_checksum_get_object_attributes_page2_exact", p2Ok, undefined, oracleOpts(p2Ok, () => ({ details: {
       node: n1.nodeId,
       mpuKey,
       parts: attr2.ObjectParts ?? null,
-    });
-    if (p2Ok) savescum.reachable("s3_checksum_get_object_attributes_paginated_ok");
+    } })));
+    if (p2Ok) markReachable("s3_checksum_get_object_attributes_paginated_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObjectAttributes(page2)", n1, httpStatusOf(err), err);
   }

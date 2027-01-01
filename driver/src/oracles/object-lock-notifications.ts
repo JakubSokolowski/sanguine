@@ -1,4 +1,4 @@
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { pickNode } from "../cluster";
 import { signedRawRequest } from "../http-raw";
 
@@ -87,11 +87,11 @@ export async function doObjectLockWormCheck(): Promise<void> {
   });
   if (suspRes !== null && suspRes.status !== 503) {
     const ok = suspRes.status === 409 && suspRes.body.toString("utf8").includes("InvalidBucketState");
-    savescum.always("worm_forbids_versioning_suspend", ok, {
+    assertAlways("worm_forbids_versioning_suspend", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       status: suspRes.status,
-    });
-    if (ok) savescum.reachable("worm_suspend_blocked_ok");
+    } })));
+    if (ok) markReachable("worm_suspend_blocked_ok");
   }
 
   // 3. Put a COMPLIANCE + LegalHold=ON object far in the future (survives clock jumps!).
@@ -122,13 +122,13 @@ export async function doObjectLockWormCheck(): Promise<void> {
       });
       if (delComp !== null && delComp.status !== 503) {
         const blocked = delComp.status === 403 && delComp.body.toString("utf8").includes("AccessDenied");
-        savescum.always("worm_compliance_delete_blocked", blocked, {
+        assertAlways("worm_compliance_delete_blocked", blocked, undefined, oracleOpts(blocked, () => ({ details: {
           node: n2.nodeId,
           status: delComp.status,
           key: compKey,
           vid,
-        });
-        if (blocked) savescum.reachable("worm_compliance_protected_ok");
+        } })));
+        if (blocked) markReachable("worm_compliance_protected_ok");
       }
 
       // Locked version MUST still be readable by versionId on another node.
@@ -144,12 +144,12 @@ export async function doObjectLockWormCheck(): Promise<void> {
           getComp.body.equals(compBody) &&
           getComp.headers["x-amz-object-lock-mode"] === "COMPLIANCE" &&
           getComp.headers["x-amz-object-lock-legal-hold"] === "ON";
-        savescum.always("worm_compliance_version_intact", intact, {
+        assertAlways("worm_compliance_version_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
           node: n2.nodeId,
           status: getComp.status,
           key: compKey,
           vid,
-        });
+        } })));
       }
     }
   }
@@ -177,10 +177,10 @@ export async function doObjectLockWormCheck(): Promise<void> {
       });
       if (delNoBypass !== null && delNoBypass.status !== 503) {
         const blocked = delNoBypass.status === 403;
-        savescum.always("worm_governance_delete_blocked_without_bypass", blocked, {
+        assertAlways("worm_governance_delete_blocked_without_bypass", blocked, undefined, oracleOpts(blocked, () => ({ details: {
           node: n2.nodeId,
           status: delNoBypass.status,
-        });
+        } })));
       }
       const delWithBypass = await signedRawRequest({
         node: n1,
@@ -190,7 +190,7 @@ export async function doObjectLockWormCheck(): Promise<void> {
         extraHeaders: { "x-amz-bypass-governance-retention": "true" },
       });
       if (delWithBypass !== null && delWithBypass.status === 204) {
-        savescum.reachable("worm_governance_bypass_ok");
+        markReachable("worm_governance_bypass_ok");
       }
     }
   }
@@ -240,9 +240,9 @@ export async function doBucketNotificationCheck(): Promise<void> {
   });
   if (getCfg !== null && getCfg.status === 200) {
     const roundtripOk = getCfg.body.toString("utf8").includes(hookUrl);
-    savescum.always("s3_notification_config_roundtrip", roundtripOk, {
+    assertAlways("s3_notification_config_roundtrip", roundtripOk, undefined, oracleOpts(roundtripOk, () => ({ details: {
       node: n2.nodeId,
-    });
+    } })));
   }
 
   const key = `events/item-${wormSeq}.json`;
@@ -262,7 +262,7 @@ export async function doBucketNotificationCheck(): Promise<void> {
       (ev) => ev.bucket === NOTIF_BUCKET && ev.key === key && ev.eventName === "ObjectCreated:Put"
     );
     if (found) {
-      savescum.reachable("s3_notification_webhook_delivered");
+      markReachable("s3_notification_webhook_delivered");
       return;
     }
     await Bun.sleep(150);

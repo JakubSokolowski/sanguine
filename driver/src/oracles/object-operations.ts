@@ -9,6 +9,7 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, nodeServedReachableId, oracleOpts } from "../assertions";
 import { DATA_BUCKET, EPHEMERAL_BUCKET, KEY_SLOTS } from "../config";
 import { pickNode, type NodeTarget } from "../cluster";
 import { md5Etag, sha256Hex } from "../crypto";
@@ -116,13 +117,16 @@ export async function doBoundarySizeRoundtrip(): Promise<void> {
       }),
       { abortSignal: abortSignal(size >= 131_072 ? 5000 : undefined) }
     );
-    savescum.always("s3_boundary_put_etag_exact", (put.ETag ?? "") === wantEtag, {
+    {
+      const ok = (put.ETag ?? "") === wantEtag;
+      assertAlways("s3_boundary_put_etag_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: writer.nodeId,
       key,
       size,
       got: put.ETag ?? null,
       want: wantEtag,
-    });
+    } })));
+    }
   } catch (err) {
     assertAllowedHttpStatus("PutObject(boundary)", writer, httpStatusOf(err), err);
     return;
@@ -133,11 +137,10 @@ export async function doBoundarySizeRoundtrip(): Promise<void> {
       new HeadObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
       { abortSignal: abortSignal() }
     );
-    savescum.always(
-      "s3_boundary_head_exact",
-      hd.ContentLength === size && hd.ETag === wantEtag,
-      { node: reader.nodeId, key, size, gotLen: hd.ContentLength ?? null, gotEtag: hd.ETag ?? null }
-    );
+    {
+      const ok = hd.ContentLength === size && hd.ETag === wantEtag;
+      assertAlways("s3_boundary_head_exact", ok, undefined, oracleOpts(ok, () => ({ details: { node: reader.nodeId, key, size, gotLen: hd.ContentLength ?? null, gotEtag: hd.ETag ?? null } })));
+    }
   } catch (err) {
     assertAllowedHttpStatus("HeadObject(boundary)", reader, httpStatusOf(err), err);
   }
@@ -149,27 +152,27 @@ export async function doBoundarySizeRoundtrip(): Promise<void> {
     );
     const bytes = Buffer.from(await got.Body!.transformToByteArray());
     const exact = bytes.length === size && sha256Hex(bytes) === wantSha && got.ETag === wantEtag;
-    savescum.always("s3_boundary_get_exact", exact, {
+    assertAlways("s3_boundary_get_exact", exact, undefined, oracleOpts(exact, () => ({ details: {
       node: reader.nodeId,
       key,
       size,
       gotLen: bytes.length,
       gotEtag: got.ETag ?? null,
-    });
+    } })));
     if (exact) {
-      savescum.reachable("s3_boundary_size_roundtrip_ok");
+      markReachable("s3_boundary_size_roundtrip_ok");
       savescum.explore("boundary_size", String(size));
     }
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(boundary)", reader, st, err);
     if (st === 404) {
-      savescum.always("s3_boundary_get_exact", false, {
+      assertAlways("s3_boundary_get_exact", false, undefined, oracleOpts(false, () => ({ details: {
         node: reader.nodeId,
         key,
         size,
         reason: "Boundary object returned 404 after confirmed PUT",
-      });
+      } })));
     }
   }
 
@@ -191,7 +194,7 @@ export async function doBoundarySizeRoundtrip(): Promise<void> {
       const gotSlice = Buffer.from(await rRes.Body!.transformToByteArray());
       const wantSlice = payload.subarray(rStart, rEnd + 1);
       const rngOk = gotSlice.equals(wantSlice);
-      savescum.always("s3_boundary_range_exact", rngOk, {
+      assertAlways("s3_boundary_range_exact", rngOk, undefined, oracleOpts(rngOk, () => ({ details: {
         node: rngReader.nodeId,
         key,
         size,
@@ -199,8 +202,8 @@ export async function doBoundarySizeRoundtrip(): Promise<void> {
         rEnd,
         gotLen: gotSlice.length,
         wantLen: wantSlice.length,
-      });
-      if (rngOk) savescum.reachable("s3_boundary_range_ok");
+      } })));
+      if (rngOk) markReachable("s3_boundary_range_ok");
     } catch (err) {
       assertAllowedHttpStatus("GetObject(boundary-range)", rngReader, httpStatusOf(err), err);
     }
@@ -217,6 +220,38 @@ export async function doBoundarySizeRoundtrip(): Promise<void> {
       // Best-effort cleanup.
     }
   }
+}
+
+export type OracleVerdict = "pass" | "fail" | "inconclusive";
+
+/**
+ * Pure verdict for `s3_no_delete_resurrection`:
+ * Conclusive ONLY when the tracker confirms the key is absent with zero indeterminate writes
+ * in flight (returns `"pass"` on observed 404, `"fail"` on observed 200).
+ */
+export function evaluateNoDeleteResurrection(
+  tracker: KeyTracker,
+  observed: KeyValState
+): OracleVerdict {
+  if (tracker.confirmed.kind !== "absent" || tracker.indeterminate.size > 0) {
+    return "inconclusive";
+  }
+  return observed.kind === "absent" ? "pass" : "fail";
+}
+
+/**
+ * Pure verdict for `s3_durable_get`:
+ * Conclusive ONLY when the tracker confirms the key is present and no indeterminate delete
+ * (`"absent"`) is in flight (returns `"pass"` on observed 200, `"fail"` on observed 404).
+ */
+export function evaluateDurableGet(
+  tracker: KeyTracker,
+  observed: KeyValState
+): OracleVerdict {
+  if (tracker.confirmed.kind !== "present" || tracker.indeterminate.has("absent")) {
+    return "inconclusive";
+  }
+  return observed.kind === "present" ? "pass" : "fail";
 }
 
 export async function doPutObject(node: NodeTarget, key: string): Promise<boolean> {
@@ -244,19 +279,32 @@ export async function doPutObject(node: NodeTarget, key: string): Promise<boolea
       }),
       { abortSignal: abortSignal() }
     );
+    assertAlways("s3_put_data_bucket_exists", true, undefined, oracleOpts(true, () => ({})));
     const gotEtag = res.ETag ?? "";
-    savescum.always("s3_put_etag_valid", gotEtag === expectedEtag, {
-      node: node.nodeId,
-      key,
-      expectedEtag,
-      gotEtag,
-    });
+    {
+      const ok = gotEtag === expectedEtag;
+      assertAlways(
+        "s3_put_etag_valid",
+        ok,
+        undefined,
+        oracleOpts(ok, () => ({
+          expected: expectedEtag,
+          actual: gotEtag,
+          details: {
+            node: node.nodeId,
+            key,
+            expectedEtag,
+            gotEtag,
+          },
+        }))
+      );
+    }
     const wasOverwrite = tracker.confirmed.kind === "present";
     tracker.confirmed = targetState;
     tracker.everConfirmedPut = true;
-    savescum.reachable("s3_put_committed");
+    markReachable("s3_put_committed");
     if (wasOverwrite) {
-      savescum.reachable("s3_overwrite_committed");
+      markReachable("s3_overwrite_committed");
     }
     return true;
   } catch (err) {
@@ -265,12 +313,15 @@ export async function doPutObject(node: NodeTarget, key: string): Promise<boolea
     if (status === undefined || status >= 500) {
       tracker.indeterminate.set(stateId(targetState), targetState);
     } else if (!isClockSkewError(err)) {
-      savescum.always("s3_put_data_bucket_exists", status !== 404, {
+      {
+        const ok = status !== 404;
+        assertAlways("s3_put_data_bucket_exists", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: node.nodeId,
         key,
         status,
         error: errorNameOf(err),
-      });
+      } })));
+      }
     }
     return false;
   }
@@ -289,7 +340,9 @@ export async function doGetAndVerify(node: NodeTarget, key: string, afterWriterN
 
     const framedOk = verifyPayloadFraming(body, key);
     const etagOk = gotEtag === computedEtag;
-    savescum.always("s3_atomic_no_torn_read", framedOk && etagOk, {
+    {
+      const ok = framedOk && etagOk;
+      assertAlways("s3_atomic_no_torn_read", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       key,
       framedOk,
@@ -297,7 +350,8 @@ export async function doGetAndVerify(node: NodeTarget, key: string, afterWriterN
       gotEtag,
       computedEtag,
       bodyPreview: body.slice(0, 120),
-    });
+    } })));
+    }
 
     const seqNum = Number(body.split("|")[2] ?? "-1");
     const observed: KeyValState = {
@@ -309,20 +363,49 @@ export async function doGetAndVerify(node: NodeTarget, key: string, afterWriterN
     };
 
     const allowed = isStateAllowed(tracker, observed);
-    if (!allowed && tracker.confirmed.kind === "absent" && tracker.indeterminate.size === 0) {
-      savescum.always("s3_no_delete_resurrection", false, {
-        node: node.nodeId,
-        key,
-        observed: stateId(observed),
-        confirmed: stateId(tracker.confirmed),
-      });
+    const noResVerdict = evaluateNoDeleteResurrection(tracker, observed);
+    if (noResVerdict !== "inconclusive") {
+      const noResOk = noResVerdict === "pass";
+      assertAlways(
+        "s3_no_delete_resurrection",
+        noResOk,
+        undefined,
+        oracleOpts(noResOk, () => ({
+          message: `deleted key ${key} resurrected on ${node.nodeId}`,
+          expected: "absent(404)",
+          actual: stateId(observed),
+          details: {
+            node: node.nodeId,
+            key,
+            observed: stateId(observed),
+            confirmed: stateId(tracker.confirmed),
+          },
+        }))
+      );
     }
-    savescum.always("s3_linearizable_get", allowed, {
+    const durableVerdict = evaluateDurableGet(tracker, observed);
+    if (durableVerdict !== "inconclusive") {
+      const durableOk = durableVerdict === "pass";
+      assertAlways(
+        "s3_durable_get",
+        durableOk,
+        undefined,
+        oracleOpts(durableOk, () => ({
+          details: {
+            node: node.nodeId,
+            key,
+            confirmed: stateId(tracker.confirmed),
+            allowed: allowedSummary(tracker),
+          },
+        }))
+      );
+    }
+    assertAlways("s3_linearizable_get", allowed, undefined, oracleOpts(allowed, () => ({ details: {
       node: node.nodeId,
       key,
       observed: stateId(observed),
       allowed: allowedSummary(tracker),
-    });
+    } })));
 
     if (allowed && stateId(observed) !== stateId(tracker.confirmed)) {
       tracker.indeterminate.delete(stateId(observed));
@@ -330,9 +413,9 @@ export async function doGetAndVerify(node: NodeTarget, key: string, afterWriterN
     }
 
     if (allowed) {
-      savescum.reachable(`s3_node_${node.index}_served`);
+      markReachable(nodeServedReachableId(node.index));
       if (afterWriterNodeIdx !== undefined && afterWriterNodeIdx !== node.index) {
-        savescum.reachable("s3_cross_node_linearizable_get");
+        markReachable("s3_cross_node_linearizable_get");
       }
     }
   } catch (err) {
@@ -341,26 +424,55 @@ export async function doGetAndVerify(node: NodeTarget, key: string, afterWriterN
     if (status === 404) {
       const observed: KeyValState = { kind: "absent" };
       const allowed = isStateAllowed(tracker, observed);
-      if (!allowed && tracker.confirmed.kind === "present") {
-        savescum.always("s3_durable_get", false, {
-          node: node.nodeId,
-          key,
-          confirmed: stateId(tracker.confirmed),
-          allowed: allowedSummary(tracker),
-        });
+      const durableVerdict = evaluateDurableGet(tracker, observed);
+      if (durableVerdict !== "inconclusive") {
+        const durableOk = durableVerdict === "pass";
+        assertAlways(
+          "s3_durable_get",
+          durableOk,
+          undefined,
+          oracleOpts(durableOk, () => ({
+            message: `confirmed present key ${key} returned 404 on ${node.nodeId}`,
+            expected: stateId(tracker.confirmed),
+            actual: "absent(404)",
+            details: {
+              node: node.nodeId,
+              key,
+              confirmed: stateId(tracker.confirmed),
+              allowed: allowedSummary(tracker),
+            },
+          }))
+        );
       }
-      savescum.always("s3_linearizable_get", allowed, {
+      const noResVerdict = evaluateNoDeleteResurrection(tracker, observed);
+      if (noResVerdict !== "inconclusive") {
+        const noResOk = noResVerdict === "pass";
+        assertAlways(
+          "s3_no_delete_resurrection",
+          noResOk,
+          undefined,
+          oracleOpts(noResOk, () => ({
+            details: {
+              node: node.nodeId,
+              key,
+              observed: "absent(404)",
+              confirmed: stateId(tracker.confirmed),
+            },
+          }))
+        );
+      }
+      assertAlways("s3_linearizable_get", allowed, undefined, oracleOpts(allowed, () => ({ details: {
         node: node.nodeId,
         key,
         observed: "absent(404)",
         allowed: allowedSummary(tracker),
-      });
+      } })));
       if (allowed && tracker.confirmed.kind !== "absent") {
         tracker.indeterminate.delete("absent");
         tracker.confirmed = observed;
       }
       if (allowed && tracker.everConfirmedPut) {
-        savescum.reachable("s3_delete_verified_404");
+        markReachable("s3_delete_verified_404");
       }
     }
   }
@@ -382,27 +494,27 @@ export async function doHeadAndVerify(node: NodeTarget, key: string): Promise<vo
       Array.from(tracker.indeterminate.values()).some(
         (st) => st.kind === "present" && st.etag === gotEtag && st.size === gotLen
       );
-    savescum.always("s3_linearizable_head_object", matchesPresent, {
+    assertAlways("s3_linearizable_head_object", matchesPresent, undefined, oracleOpts(matchesPresent, () => ({ details: {
       node: node.nodeId,
       key,
       gotEtag,
       gotLen,
       allowed: allowedSummary(tracker),
-    });
+    } })));
     if (matchesPresent) {
-      savescum.reachable("s3_head_object_ok");
+      markReachable("s3_head_object_ok");
     }
   } catch (err) {
     const status = httpStatusOf(err);
     assertAllowedHttpStatus("HeadObject", node, status, err);
     if (status === 404) {
       const allowed = isStateAllowed(tracker, { kind: "absent" });
-      savescum.always("s3_linearizable_head_object", allowed, {
+      assertAlways("s3_linearizable_head_object", allowed, undefined, oracleOpts(allowed, () => ({ details: {
         node: node.nodeId,
         key,
         observed: "absent(404)",
         allowed: allowedSummary(tracker),
-      });
+      } })));
     }
   }
 }
@@ -415,7 +527,7 @@ export async function doDeleteObject(node: NodeTarget, key: string): Promise<boo
       { abortSignal: abortSignal() }
     );
     tracker.confirmed = { kind: "absent" };
-    savescum.reachable("s3_delete_committed");
+    markReachable("s3_delete_committed");
     return true;
   } catch (err) {
     const status = httpStatusOf(err);
@@ -433,6 +545,7 @@ export async function doListObjectsAndVerify(node: NodeTarget): Promise<void> {
       new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: "obj/", MaxKeys: 100 }),
       { abortSignal: abortSignal() }
     );
+    assertAlways("s3_list_data_bucket_exists", true, undefined, oracleOpts(true, () => ({})));
     const items = res.Contents ?? [];
     const keys = items.map((c) => c.Key ?? "");
 
@@ -443,47 +556,64 @@ export async function doListObjectsAndVerify(node: NodeTarget): Promise<void> {
         break;
       }
     }
-    savescum.always("s3_list_v2_sorted_and_named", res.Name === DATA_BUCKET && sorted, {
+    {
+      const ok = res.Name === DATA_BUCKET && sorted;
+      assertAlways("s3_list_v2_sorted_and_named", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       name: res.Name ?? null,
       keys,
-    });
+    } })));
+    }
 
     const listedByKey = new Map(items.map((c) => [c.Key ?? "", c]));
 
     for (const [k, tracker] of keyTrackers.entries()) {
       if (tracker.indeterminate.size > 0) continue;
       const entry = listedByKey.get(k);
-      if (tracker.confirmed.kind === "present") {
+      const confirmed = tracker.confirmed;
+      if (confirmed.kind === "present") {
         const ok =
           entry !== undefined &&
-          entry.ETag === tracker.confirmed.etag &&
-          entry.Size === tracker.confirmed.size;
-        savescum.always("s3_list_v2_consistent", ok, {
+          entry.ETag === confirmed.etag &&
+          entry.Size === confirmed.size;
+        assertAlways("s3_list_v2_consistent", ok, undefined, oracleOpts(ok, () => ({ details: {
           node: node.nodeId,
           key: k,
-          expected: stateId(tracker.confirmed),
-          expectedSize: tracker.confirmed.size,
+          expected: stateId(confirmed),
+          expectedSize: confirmed.size,
           gotEntry: entry ? { key: entry.Key, etag: entry.ETag, size: entry.Size } : null,
-        });
+        } })));
       } else {
-        savescum.always("s3_list_v2_consistent", entry === undefined, {
+        {
+          const ok = entry === undefined;
+          assertAlways("s3_list_v2_consistent", ok, undefined, oracleOpts(ok, () => ({ details: {
           node: node.nodeId,
           key: k,
           expected: "absent",
           gotEntry: entry ? { key: entry.Key, etag: entry.ETag, size: entry.Size } : null,
-        });
+        } })));
+        }
       }
     }
-    savescum.reachable("s3_list_v2_ok");
+    markReachable("s3_list_v2_ok");
   } catch (err) {
     const status = httpStatusOf(err);
     assertAllowedHttpStatus("ListObjectsV2", node, status, err);
-    if (!isClockSkewError(err)) {
-      savescum.always("s3_list_data_bucket_exists", status !== 404, {
-        node: node.nodeId,
-        status,
-      });
+    if (status !== undefined && !isClockSkewError(err)) {
+      const ok = status !== 404;
+      assertAlways(
+        "s3_list_data_bucket_exists",
+        ok,
+        undefined,
+        oracleOpts(ok, () => ({
+          expected: "HTTP != 404",
+          actual: `HTTP ${status}`,
+          details: {
+            node: node.nodeId,
+            status,
+          },
+        }))
+      );
     }
   }
 }
@@ -493,15 +623,26 @@ export async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promi
     await node.client.send(new CreateBucketCommand({ Bucket: DATA_BUCKET }), {
       abortSignal: abortSignal(),
     });
-    savescum.always("s3_create_existing_bucket_returns_409", false, {
-      node: node.nodeId,
-      bucket: DATA_BUCKET,
-    });
+    assertAlways(
+      "s3_create_existing_bucket_returns_409",
+      false,
+      undefined,
+      oracleOpts(false, () => ({
+        message: `CreateBucket(${DATA_BUCKET}) unexpectedly succeeded on ${node.nodeId}`,
+        expected: "HTTP 409 BucketAlreadyOwnedByYou",
+        actual: "HTTP 200",
+        details: {
+          node: node.nodeId,
+          bucket: DATA_BUCKET,
+        },
+      }))
+    );
   } catch (err) {
     const status = httpStatusOf(err);
     assertAllowedHttpStatus("CreateBucket(dup)", node, status, err);
     if (status === 409) {
-      savescum.reachable("s3_create_bucket_409_handled");
+      assertAlways("s3_create_existing_bucket_returns_409", true, undefined, oracleOpts(true, () => ({})));
+      markReachable("s3_create_bucket_409_handled");
     }
   }
 
@@ -513,23 +654,26 @@ export async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promi
       await node.client.send(new DeleteBucketCommand({ Bucket: DATA_BUCKET }), {
         abortSignal: abortSignal(),
       });
-      savescum.always("s3_bucket_not_empty_enforced", false, {
+      assertAlways("s3_bucket_not_empty_enforced", false, undefined, oracleOpts(false, () => ({ details: {
         node: node.nodeId,
         bucket: DATA_BUCKET,
         reason: "DeleteBucket succeeded on non-empty bucket!",
-      });
+      } })));
     } catch (err) {
       const status = httpStatusOf(err);
       assertAllowedHttpStatus("DeleteBucket(non-empty)", node, status, err);
       if (status !== undefined && status !== 503 && !isClockSkewError(err)) {
-        savescum.always("s3_bucket_not_empty_enforced", status === 409, {
+        {
+          const ok = status === 409;
+          assertAlways("s3_bucket_not_empty_enforced", ok, undefined, oracleOpts(ok, () => ({ details: {
           node: node.nodeId,
           bucket: DATA_BUCKET,
           status,
           error: errorNameOf(err),
-        });
+        } })));
+        }
         if (status === 409) {
-          savescum.reachable("s3_bucket_not_empty_409");
+          markReachable("s3_bucket_not_empty_409");
         }
       }
     }
@@ -579,19 +723,19 @@ export async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promi
     if (putOk) {
       try {
         await node.client.send(new DeleteBucketCommand({ Bucket: b }), { abortSignal: abortSignal() });
-        savescum.always("s3_ephem_bucket_not_empty_enforced", false, {
+        assertAlways("s3_ephem_bucket_not_empty_enforced", false, undefined, oracleOpts(false, () => ({ details: {
           node: node.nodeId,
           bucket: b,
-        });
+        } })));
       } catch (err) {
         const status = httpStatusOf(err);
         assertAllowedHttpStatus("DeleteBucket(ephem-nonempty)", node, status, err);
         if (status === 409) {
-          savescum.always("s3_ephem_bucket_not_empty_enforced", true, {
+          assertAlways("s3_ephem_bucket_not_empty_enforced", true, undefined, oracleOpts(true, () => ({ details: {
             node: node.nodeId,
             bucket: b,
-          });
-          savescum.reachable("s3_bucket_not_empty_409");
+          } })));
+          markReachable("s3_bucket_not_empty_409");
         }
       }
 
@@ -603,7 +747,7 @@ export async function doBucketNotEmptyAndConflictChecks(node: NodeTarget): Promi
           abortSignal: abortSignal(),
         });
         ephemeralBucketExists = "absent";
-        savescum.reachable("s3_bucket_lifecycle_complete");
+        markReachable("s3_bucket_lifecycle_complete");
       } catch (err) {
         const status = httpStatusOf(err);
         assertAllowedHttpStatus("Cleanup(ephem)", node, status, err);

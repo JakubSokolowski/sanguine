@@ -1,4 +1,4 @@
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { pickNode } from "../cluster";
 import { assertAllowedHttpStatus, rawHttpRequest, signedRawRequest } from "../http-raw";
 
@@ -37,11 +37,11 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     });
     if (getTag !== null && getTag.status === 200) {
       const ok = getTag.body.toString("utf8").includes(`<Value>r${authPolicySeq}</Value>`);
-      savescum.always("s3_auth_bucket_tagging_roundtrip", ok, {
+      assertAlways("s3_auth_bucket_tagging_roundtrip", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: n2.nodeId,
         seq: authPolicySeq,
-      });
-      if (ok) savescum.reachable("s3_auth_bucket_tagging_ok");
+      } })));
+      if (ok) markReachable("s3_auth_bucket_tagging_ok");
     }
   }
 
@@ -105,8 +105,8 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     });
     if (anonOk !== null && anonOk.status === 200) {
       const ok = anonOk.body.toString("utf8") === `public-data-${authPolicySeq}`;
-      savescum.always("s3_auth_policy_public_read_exact", ok, { node: n2.nodeId });
-      if (ok) savescum.reachable("s3_auth_policy_public_read_ok");
+      assertAlways("s3_auth_policy_public_read_exact", ok, undefined, oracleOpts(ok, () => ({ details: { node: n2.nodeId } })));
+      if (ok) markReachable("s3_auth_policy_public_read_ok");
     }
 
     // Anonymous GET on explicitly denied key MUST be 403 (never 200).
@@ -121,11 +121,11 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
       assertAllowedHttpStatus("GetObject(auth-anon-deny)", n2, anonDeny.status, anonDeny.body.toString("utf8"));
       if (anonDeny.status !== 503) {
         const ok = anonDeny.status === 403;
-        savescum.always("s3_auth_policy_explicit_deny_enforced", ok, {
+        assertAlways("s3_auth_policy_explicit_deny_enforced", ok, undefined, oracleOpts(ok, () => ({ details: {
           node: n2.nodeId,
           status: anonDeny.status,
-        });
-        if (ok) savescum.reachable("s3_auth_policy_explicit_deny_403");
+        } })));
+        if (ok) markReachable("s3_auth_policy_explicit_deny_403");
       }
     }
   }
@@ -168,7 +168,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     sessionToken: tok1,
   });
   if (okPut !== null && okPut.status === 200) {
-    savescum.reachable("s3_auth_scoped_sts_put_ok");
+    markReachable("s3_auth_scoped_sts_put_ok");
   }
 
   // Scoped key MUST be denied outside its prefix.
@@ -185,11 +185,11 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     assertAllowedHttpStatus("PutObject(auth-prefix-escape)", n2, escPut.status, escPut.body.toString("utf8"));
     if (escPut.status !== 503) {
       const ok = escPut.status === 403;
-      savescum.always("s3_auth_scoped_prefix_isolation", ok, {
+      assertAlways("s3_auth_scoped_prefix_isolation", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: n2.nodeId,
         status: escPut.status,
-      });
-      if (ok) savescum.reachable("s3_auth_scoped_prefix_denied_403");
+      } })));
+      if (ok) markReachable("s3_auth_scoped_prefix_denied_403");
     }
   }
 
@@ -221,11 +221,11 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
       assertAllowedHttpStatus("GetObject(auth-rotated-old)", n2, oldGet.status, oldGet.body.toString("utf8"));
       if (oldGet.status !== 503) {
         const ok = oldGet.status === 403;
-        savescum.always("s3_auth_rotated_old_secret_rejected", ok, {
+        assertAlways("s3_auth_rotated_old_secret_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
           node: n2.nodeId,
           status: oldGet.status,
-        });
-        if (ok) savescum.reachable("s3_auth_rotated_old_secret_403");
+        } })));
+        if (ok) markReachable("s3_auth_rotated_old_secret_403");
       }
     }
     const newGet = await signedRawRequest({
@@ -237,7 +237,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
       sessionToken: tok1,
     });
     if (newGet !== null && newGet.status === 200) {
-      savescum.reachable("s3_auth_rotated_new_secret_ok");
+      markReachable("s3_auth_rotated_new_secret_ok");
     }
   }
 
@@ -248,7 +248,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
     path: `/_admin/credentials/${ak}`,
   });
   if (delRes !== null && delRes.status === 200) {
-    savescum.reachable("s3_auth_credential_revoked_ok");
+    markReachable("s3_auth_credential_revoked_ok");
   }
 
   // 4. Bucket ACL check (?acl).
@@ -260,7 +260,7 @@ export async function doMultiTenantAuthAndPolicyCheck(): Promise<void> {
   });
   if (aclGet !== null && aclGet.status === 200) {
     const ok = aclGet.body.toString("utf8").includes("AccessControlPolicy");
-    savescum.always("s3_auth_bucket_acl_xml_valid", ok, { node: n2.nodeId });
-    if (ok) savescum.reachable("s3_auth_bucket_acl_ok");
+    assertAlways("s3_auth_bucket_acl_xml_valid", ok, undefined, oracleOpts(ok, () => ({ details: { node: n2.nodeId } })));
+    if (ok) markReachable("s3_auth_bucket_acl_ok");
   }
 }

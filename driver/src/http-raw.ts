@@ -1,6 +1,6 @@
 import net from "node:net";
 import { Readable } from "node:stream";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "./assertions";
 import { REQUEST_TIMEOUT_MS } from "./config";
 import type { NodeTarget } from "./cluster";
 import { buildSigV4Headers } from "./sigv4";
@@ -483,24 +483,26 @@ export function signedRawRequest(opts: {
 export function assertAllowedHttpStatus(op: string, node: NodeTarget, status: number | undefined, err: unknown): void {
   if (status === undefined) return;
   if (isClockSkewError(err)) {
-    savescum.reachable("s3_sigv4_clock_skew_403");
+    markReachable("s3_sigv4_clock_skew_403");
     return;
   }
   const ok = status < 500 || status === 503;
-  savescum.always("s3_no_unexpected_5xx", ok, {
-    title: "S3 operations never return unexpected 5xx",
-    description: "Every S3 HTTP response must be < 500 or transient 503 ServiceUnavailable.",
-    tags: ["s3", "http"],
-    message: ok ? undefined : `unexpected HTTP ${status} on ${op} (${node.nodeId})`,
-    expected: "HTTP < 500 or 503",
-    actual: `HTTP ${status}`,
-    details: {
-      op,
-      node: node.nodeId,
-      status,
-      error: errorNameOf(err),
-    },
-  });
+  assertAlways(
+    "s3_no_unexpected_5xx",
+    ok,
+    undefined,
+    oracleOpts(ok, () => ({
+      message: `unexpected HTTP ${status} on ${op} (${node.nodeId})`,
+      expected: "HTTP < 500 or 503",
+      actual: `HTTP ${status}`,
+      details: {
+        op,
+        node: node.nodeId,
+        status,
+        error: errorNameOf(err),
+      },
+    }))
+  );
 }
 
 export interface ParsedHttpFrame {

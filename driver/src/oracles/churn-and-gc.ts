@@ -7,6 +7,7 @@ import {
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET } from "../config";
 import { pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
 import { md5Etag, sha256Hex } from "../crypto";
@@ -56,12 +57,15 @@ export async function doChurnAndCompactionBurst(): Promise<void> {
           }),
           { abortSignal: abortSignal(4000) }
         );
-        savescum.always("s3_churn_put_etag_valid", (res.ETag ?? "") === expectedEtag, {
+        {
+          const ok = (res.ETag ?? "") === expectedEtag;
+          assertAlways("s3_churn_put_etag_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
           node: writer.nodeId,
           key,
           got: res.ETag,
           expected: expectedEtag,
-        });
+        } })));
+        }
         emptyKeys.push(key);
       } catch (err) {
         assertAllowedHttpStatus("PutObject(churn-empty)", writer, httpStatusOf(err), err);
@@ -123,12 +127,15 @@ export async function doChurnAndCompactionBurst(): Promise<void> {
         }),
         { abortSignal: abortSignal(4000) }
       );
-      savescum.always("s3_churn_put_etag_valid", (res.ETag ?? "") === expectedEtag, {
+      {
+        const ok = (res.ETag ?? "") === expectedEtag;
+        assertAlways("s3_churn_put_etag_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: writer.nodeId,
         key,
         got: res.ETag,
         expected: expectedEtag,
-      });
+      } })));
+      }
       lastKey = key;
       lastPayload = payload;
       lastEtag = expectedEtag;
@@ -188,20 +195,20 @@ export async function doChurnAndCompactionBurst(): Promise<void> {
         new GetObjectCommand({ Bucket: DATA_BUCKET, Key: lastKey }),
         { abortSignal: abortSignal(4000) }
       );
+      assertAlways("s3_churn_surviving_key_durable", true, undefined, oracleOpts(true, () => ({})));
       const body = (await got.Body?.transformToString()) ?? "";
-      savescum.always(
-        "s3_churn_surviving_key_exact",
-        body === lastPayload && got.ETag === lastEtag,
-        { node: reader.nodeId, key: lastKey, gotEtag: got.ETag, expectedEtag: lastEtag }
-      );
+      {
+        const ok = body === lastPayload && got.ETag === lastEtag;
+        assertAlways("s3_churn_surviving_key_exact", ok, undefined, oracleOpts(ok, () => ({ details: { node: reader.nodeId, key: lastKey, gotEtag: got.ETag, expectedEtag: lastEtag } })));
+      }
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(churn)", reader, st, err);
       if (st === 404) {
-        savescum.always("s3_churn_surviving_key_durable", false, {
+        assertAlways("s3_churn_surviving_key_durable", false, undefined, oracleOpts(false, () => ({ details: {
           node: reader.nodeId,
           key: lastKey,
-        });
+        } })));
       }
     }
   }
@@ -253,24 +260,24 @@ export async function doGcConcurrentReadRace(): Promise<void> {
           bytes.length === cand.payload.length &&
           sha256Hex(bytes) === cand.sha &&
           got.ETag === cand.etag;
-        savescum.always("s3_gc_dedup_resurrection_intact", intact, {
+        assertAlways("s3_gc_dedup_resurrection_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
           node: n3.nodeId,
           key: resurrectKey,
           gotLen: bytes.length,
           wantLen: cand.payload.length,
           gotEtag: got.ETag ?? null,
           wantEtag: cand.etag,
-        });
-        if (intact) savescum.reachable("gc_dedup_resurrection_ok");
+        } })));
+        if (intact) markReachable("gc_dedup_resurrection_ok");
       } catch (err) {
         const st = httpStatusOf(err);
         assertAllowedHttpStatus("GetObject(gcrace-dedup-verify)", n3, st, err);
         if (st === 404) {
-          savescum.always("s3_gc_dedup_resurrection_intact", false, {
+          assertAlways("s3_gc_dedup_resurrection_intact", false, undefined, oracleOpts(false, () => ({ details: {
             node: n3.nodeId,
             key: resurrectKey,
             reason: "Resurrected content-addressed object returned 404 after GC window",
-          });
+          } })));
         }
       }
       try {
@@ -342,13 +349,16 @@ export async function doGcConcurrentReadRace(): Promise<void> {
       const body = (await got.Body?.transformToString()) ?? "";
       const validV1 = body === v1 && got.ETag === etag1;
       const validV2 = body === v2 && got.ETag === etag2;
-      savescum.always("s3_gc_read_race_intact", validV1 || validV2, {
+      {
+        const ok = validV1 || validV2;
+        assertAlways("s3_gc_read_race_intact", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: reader.nodeId,
         key,
         gotEtag: got.ETag,
         etag1,
         etag2,
-      });
+      } })));
+      }
       return validV1 || validV2;
     } catch (err) {
       const st = httpStatusOf(err);
@@ -374,6 +384,6 @@ export async function doGcConcurrentReadRace(): Promise<void> {
 
   const [r2Ok, r3Ok] = await Promise.all([readOne(n2), readOne(n3), mutator()]);
   if (r2Ok && r3Ok) {
-    savescum.reachable("gc_concurrent_read_race_ok");
+    markReachable("gc_concurrent_read_race_ok");
   }
 }

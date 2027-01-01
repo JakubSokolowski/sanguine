@@ -29,7 +29,7 @@
 #endif
 
 /*
- * Savescum Assertions v2 C11 POSIX wire transport for Blood SUT SDK (`sdk/blood`).
+ * Savescum Assertions v2 C11 POSIX wire transport for the Blood SUT SDK.
  *
  * Strictly adheres to the SUT capability boundary:
  *   - Preferred transport: `/run/savescum/sdk.sock` (`SAVESCUM_SDK_SOCK`), newline-delimited
@@ -38,9 +38,9 @@
  *   - Fallback transport: `/dev/savescum` (`SAVESCUM_CHANNEL_PATH`), DMA-framed single write(2)
  *     used ONLY on transport/connect failure (NEVER on supervisor semantic `err` replies).
  *   - Separate lock (`g_rng_mu`) for `/dev/savescum-fault-rng` so socket I/O cannot block buggify.
- *   - Built-in pass deduplication table (boolean passes, bound margins, bitmask vectors) matching
- *     `sdk/ts` so hot-path Raft/storage checks stay zero-overhead after first pass.
- *   - Full `buggify` parity with `sdk/ts`: per-site 50% swarm coin flip, unconditional RNG draw
+ *   - Built-in pass deduplication table (boolean passes, bound margins, bitmask vectors)
+ *     so hot-path Raft/storage checks stay zero-overhead after first pass.
+ *   - Deterministic `buggify` protocol: per-site 50% swarm coin flip, unconditional RNG draw
  *     before override checks (keeps snapshot minimization in phase), 64 KiB looped `/dev/savescum-config`
  *     reads, and `buggify_enable` / `buggify_disable` / `fault_suppress_all` overrides.
  *   - Outside Savescum guests: atomic-int fast-path returns immediately with zero syscalls.
@@ -327,7 +327,7 @@ static int emit_via_unix_sock_locked(const uint8_t *data, size_t len) {
             close(g_sock_fd);
             g_sock_fd = -1;
             if (timed_out || fresh) {
-                /* Do not resend on a reply timeout (prevents duplicate sends & multi-thread stalls, M4). */
+                /* Do not resend on a reply timeout (prevents duplicate sends & multi-thread stalls). */
                 if (timed_out) {
                     atomic_store_explicit(
                         &g_sock_backoff_until_ns,
@@ -692,7 +692,7 @@ static int read_fault_rng_u32_locked(uint32_t *out) {
 }
 
 /*
- * Deterministic `buggify` matching `sdk/ts/src/sdk.ts`:
+ * Deterministic `buggify` evaluation:
  *   - Uses `g_rng_mu` (never contends with socket I/O).
  *   - First visit per site draws `swarmDraw` from `/dev/savescum-fault-rng` (50% gate) and
  *     sets bit 1 (`swarm_on`) or bit 2 (`swarm_off`) so Blood emits `swarm_buggify_on/off`.

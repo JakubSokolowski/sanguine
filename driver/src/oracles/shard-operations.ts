@@ -1062,7 +1062,7 @@ export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
 }
 
 /**
- * Partial Bucket-Config Fan-Out Consistency Oracle (B1):
+ * Partial Bucket-Config Fan-Out Consistency Oracle:
  * `propose_bucket_config_and_sync` commits policy/versioning updates to Group 0 and then
  * fans out `RestoreBucketConfig` to data shards. If fan-out fails partway (e.g., returns 503)
  * and Group 0 already committed the stricter config, `GetBucketPolicy` / `GetBucketVersioning`
@@ -1097,11 +1097,11 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
   }
   if (shardCount < 2) return;
 
-  savescum.reachable("b1_multishard_fanout_probed");
+  savescum.reachable("bucket_config_multishard_fanout_probed");
   configFanoutSeq += 1;
   const seq = configFanoutSeq;
-  const bucket = `sanguine-b1-${seq}`;
-  const keys = Array.from({ length: 8 }, (_, i) => `b1-k-${seq}-${i}.txt`);
+  const bucket = `sanguine-fanout-${seq}`;
+  const keys = Array.from({ length: 8 }, (_, i) => `fanout-k-${seq}-${i}.txt`);
 
   // Create fresh bucket ONCE (never retry CreateBucket on 409, which repairs shards).
   const mk = await signedRawRequest({
@@ -1121,7 +1121,7 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
         node: target,
         method: "PUT",
         path: `/${bucket}/${k}`,
-        body: Buffer.from(`b1-seed-${seq}-${idx}`, "utf8"),
+        body: Buffer.from(`fanout-seed-${seq}-${idx}`, "utf8"),
         timeoutMs: 2500,
       });
       if (put !== null && put.status === 200) {
@@ -1190,9 +1190,9 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
     timeoutMs: 2500,
   });
   if (tightenRes !== null) {
-    assertAllowedHttpStatus("PutBucketPolicy(b1-deny)", n2, tightenRes.status, tightenRes.body.toString("utf8"));
+    assertAllowedHttpStatus("PutBucketPolicy(fanout-deny)", n2, tightenRes.status, tightenRes.body.toString("utf8"));
     if (tightenRes.status === 503) {
-      savescum.reachable("b1_policy_fanout_503_observed");
+      savescum.reachable("bucket_config_policy_fanout_503_observed");
     }
     if (tightenRes.status === 204 || tightenRes.status === 503) {
       const getPol = await signedRawRequest({
@@ -1217,7 +1217,7 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
             });
             if (anon !== null && anon.status !== 503) {
               const denied = anon.status === 403;
-              savescum.always("s3_b1_policy_fanout_deny_enforced", denied, {
+              savescum.always("s3_policy_fanout_deny_enforced", denied, {
                 node: checkNode.nodeId,
                 bucket,
                 key: k,
@@ -1225,7 +1225,7 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
                 anonStatus: anon.status,
                 shardCount,
               });
-              if (denied) savescum.reachable("s3_b1_policy_fanout_deny_ok");
+              if (denied) savescum.reachable("s3_policy_fanout_deny_ok");
             }
           })
         );
@@ -1248,9 +1248,9 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
     timeoutMs: 2500,
   });
   if (putVer !== null) {
-    assertAllowedHttpStatus("PutBucketVersioning(b1)", n1, putVer.status, putVer.body.toString("utf8"));
+    assertAllowedHttpStatus("PutBucketVersioning(fanout)", n1, putVer.status, putVer.body.toString("utf8"));
     if (putVer.status === 503) {
-      savescum.reachable("b1_versioning_fanout_503_observed");
+      savescum.reachable("bucket_config_versioning_fanout_503_observed");
     }
     if (putVer.status === 200 || putVer.status === 503) {
       const getVer = await signedRawRequest({
@@ -1262,7 +1262,7 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
       });
       if (getVer !== null && getVer.status === 200 && getVer.body.toString("utf8").includes("<Status>Enabled</Status>")) {
         const pool = activeNodes();
-        const verKeys = Array.from({ length: 8 }, (_, i) => `b1-ver-${seq}-${i}.txt`);
+        const verKeys = Array.from({ length: 8 }, (_, i) => `fanout-ver-${seq}-${i}.txt`);
         await Promise.all(
           verKeys.map(async (vk, idx) => {
             const target = pool[idx % pool.length] ?? n2;
@@ -1270,13 +1270,13 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
               node: target,
               method: "PUT",
               path: `/${bucket}/${vk}`,
-              body: Buffer.from(`b1-ver-body-${idx}`, "utf8"),
+              body: Buffer.from(`fanout-ver-body-${idx}`, "utf8"),
               timeoutMs: 2500,
             });
             if (r !== null && r.status === 200) {
               const vid = r.headers["x-amz-version-id"] ?? "";
               const hasVer = vid.length > 0 && vid !== "null";
-              savescum.always("s3_b1_versioning_fanout_enforced", hasVer, {
+              savescum.always("s3_versioning_fanout_enforced", hasVer, {
                 node: target.nodeId,
                 bucket,
                 key: vk,
@@ -1284,7 +1284,7 @@ export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
                 versionId: vid || null,
                 shardCount,
               });
-              if (hasVer) savescum.reachable("s3_b1_versioning_fanout_ok");
+              if (hasVer) savescum.reachable("s3_versioning_fanout_ok");
             }
           })
         );

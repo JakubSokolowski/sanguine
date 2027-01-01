@@ -318,8 +318,8 @@ export async function doLargeObjectRoundtrip(): Promise<void> {
 
 export async function doUploadPartCopyCheck(): Promise<void> {
   uploadPartCopySeq += 1;
-  const srcKey = `m7upc/src-${uploadPartCopySeq}.bin`;
-  const dstKey = `m7upc/dst-${uploadPartCopySeq}.bin`;
+  const srcKey = `partcopy/src-${uploadPartCopySeq}.bin`;
+  const dstKey = `partcopy/dst-${uploadPartCopySeq}.bin`;
   const part1Size = 6144;
   const part2Size = 6144;
   const totalSize = part1Size + part2Size;
@@ -342,7 +342,7 @@ export async function doUploadPartCopyCheck(): Promise<void> {
       { abortSignal: abortSignal() }
     );
   } catch (err) {
-    assertAllowedHttpStatus("PutObject(m7-upc-src)", n1, httpStatusOf(err), err);
+    assertAllowedHttpStatus("PutObject(upload-part-copy-src)", n1, httpStatusOf(err), err);
     return;
   }
 
@@ -359,7 +359,7 @@ export async function doUploadPartCopyCheck(): Promise<void> {
     );
     uploadId = init.UploadId;
   } catch (err) {
-    assertAllowedHttpStatus("CreateMultipartUpload(m7-upc)", n2, httpStatusOf(err), err);
+    assertAllowedHttpStatus("CreateMultipartUpload(upload-part-copy)", n2, httpStatusOf(err), err);
     return;
   }
   if (!uploadId) return;
@@ -419,16 +419,16 @@ export async function doUploadPartCopyCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_m7_upc_complete_etag", comp.ETag === expectedComposite, {
+    savescum.always("s3_upload_part_copy_complete_etag", comp.ETag === expectedComposite, {
       node: n2.nodeId,
       got: comp.ETag,
       expected: expectedComposite,
     });
     if (comp.ETag === expectedComposite) {
-      savescum.reachable("s3_m7_upload_part_copy_ok");
+      savescum.reachable("s3_upload_part_copy_ok");
     }
   } catch (err) {
-    assertAllowedHttpStatus("CompleteMultipartUpload(m7-upc)", n2, httpStatusOf(err), err);
+    assertAllowedHttpStatus("CompleteMultipartUpload(upload-part-copy)", n2, httpStatusOf(err), err);
     return;
   }
 
@@ -442,7 +442,7 @@ export async function doUploadPartCopyCheck(): Promise<void> {
       bytes.equals(srcBuf) &&
       got.ETag === expectedComposite &&
       got.Metadata?.origin === "upload-part-copy";
-    savescum.always("s3_m7_upc_get_exact", ok, {
+    savescum.always("s3_upload_part_copy_get_exact", ok, {
       node: n3.nodeId,
       dstKey,
       gotLen: bytes.length,
@@ -450,7 +450,7 @@ export async function doUploadPartCopyCheck(): Promise<void> {
       metadata: got.Metadata ?? {},
     });
   } catch (err) {
-    assertAllowedHttpStatus("GetObject(m7-upc)", n3, httpStatusOf(err), err);
+    assertAllowedHttpStatus("GetObject(upload-part-copy)", n3, httpStatusOf(err), err);
   }
 
   try {
@@ -460,16 +460,16 @@ export async function doUploadPartCopyCheck(): Promise<void> {
     );
     const p1Bytes = Buffer.from(await gp1.Body!.transformToByteArray());
     const ok = p1Bytes.equals(p1Expected) && gp1.PartsCount === 2;
-    savescum.always("s3_m7_part_number_get_exact", ok, {
+    savescum.always("s3_part_number_get_exact", ok, {
       node: n1.nodeId,
       dstKey,
       gotLen: p1Bytes.length,
       wantLen: p1Expected.length,
       partsCount: gp1.PartsCount ?? null,
     });
-    if (ok) savescum.reachable("s3_m7_part_number_read_ok");
+    if (ok) savescum.reachable("s3_part_number_read_ok");
   } catch (err) {
-    assertAllowedHttpStatus("GetObject(m7-partNumber=1)", n1, httpStatusOf(err), err);
+    assertAllowedHttpStatus("GetObject(partNumber=1)", n1, httpStatusOf(err), err);
   }
 
   try {
@@ -478,14 +478,14 @@ export async function doUploadPartCopyCheck(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const ok = hp2.ContentLength === p2Expected.length && hp2.PartsCount === 2;
-    savescum.always("s3_m7_part_number_head_exact", ok, {
+    savescum.always("s3_part_number_head_exact", ok, {
       node: n2.nodeId,
       dstKey,
       contentLength: hp2.ContentLength ?? null,
       partsCount: hp2.PartsCount ?? null,
     });
   } catch (err) {
-    assertAllowedHttpStatus("HeadObject(m7-partNumber=2)", n2, httpStatusOf(err), err);
+    assertAllowedHttpStatus("HeadObject(partNumber=2)", n2, httpStatusOf(err), err);
   }
 }
 

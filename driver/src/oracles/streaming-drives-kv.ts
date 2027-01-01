@@ -71,7 +71,7 @@ export async function doStreamingPutAndRangeOracle(): Promise<void> {
   streamPutSeq += 1;
   const key = `stream-io/chunked-${streamPutSeq}.bin`;
   const payloadSize = 1_150_000; // > 4 chunks at 256 KiB
-  const payload = makeDeterministicPayload(payloadSize, 0x12150000 + streamPutSeq);
+  const payload = makeDeterministicPayload(payloadSize, 0x00100000 + streamPutSeq);
   const wantSha = sha256Hex(payload);
   const wantEtag = md5Etag(payload);
 
@@ -210,14 +210,14 @@ export async function doStreamingPutAndRangeOracle(): Promise<void> {
  * Independent Streaming Chunked Multipart Oracle: 2 parts > 256 KiB each, alternating
  * ChecksumAlgorithm=SHA256 without per-part ChecksumSHA256 headers so non-leader followers
  * streaming >256 KiB parts must resolve the upload's checksum algorithm cleanly.
- * Decoupled from `doStreamingPutAndRangeOracle` so stage-6 MPU is never starved by slice caps.
+ * Decoupled from `doStreamingPutAndRangeOracle` so chunked MPU is never starved by slice caps.
  */
 export async function doStreamingMultipartOracle(): Promise<void> {
   const [n1, n2, n3] = pickThreeNodes();
   streamMpuSeq += 1;
   const mpKey = `stream-io/mpu-${streamMpuSeq}.bin`;
-  const part1 = makeDeterministicPayload(320_000, 0x1215a000 + streamMpuSeq);
-  const part2 = makeDeterministicPayload(310_000, 0x1215b000 + streamMpuSeq);
+  const part1 = makeDeterministicPayload(320_000, 0x00200000 + streamMpuSeq);
+  const part2 = makeDeterministicPayload(310_000, 0x00300000 + streamMpuSeq);
   const combined = Buffer.concat([part1, part2]);
   const wantMpSha = sha256Hex(combined);
   const useStreamChecksum = streamMpuSeq % 2 === 1;
@@ -493,7 +493,7 @@ export async function checkDriveFaultIsolation(): Promise<void> {
         }
 
         const key = `jbod-test/degraded-${driveFaultSeq}.bin`;
-        const body = makeDeterministicPayload(40_960, 0x12160000 + driveFaultSeq);
+        const body = makeDeterministicPayload(40_960, 0x00400000 + driveFaultSeq);
         const wantSha = sha256Hex(body);
         try {
           await target.client.send(
@@ -528,7 +528,7 @@ export async function checkDriveFaultIsolation(): Promise<void> {
 }
 
 /**
- * Streaming Snapshot & KV Listing Oracle: On-disk `pkg/kv` ordered prefix listing (`ListObjectsV2` with delimiter +
+ * Streaming Snapshot & KV Listing Oracle: On-disk `DiskMetaStore` ordered prefix listing (`ListObjectsV2` with delimiter +
  * continuation token, `ListObjectVersions` with markers) and burst writes triggering
  * `SS3K` KV snapshot compaction + chunked `InstallSnapshot`.
  */

@@ -286,7 +286,7 @@ export async function checkConcurrentLinearizability(): Promise<void> {
   }
   await Promise.all(wave1Tasks);
 
-  // Phase 3: Write a final post-wave value vFinal STRICTLY AFTER wave 1 completes,
+  // Write a final value vFinal strictly after the concurrent burst completes,
   const finalWriter = pickNode();
   const finalSeq = baseSeq + 10;
   const finalBody = buildPayload(key, finalSeq, 8);
@@ -1092,10 +1092,10 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
     }
   };
 
-  // Wave 1: concurrent If-None-Match race + unconditional PUT + GET.
+  // Burst 1: concurrent If-None-Match race + unconditional PUT + GET.
   await Promise.all([runCasCreate(0), runCasCreate(1), runPut(2), runGet(3)]);
 
-  // Wave 2: concurrent If-Match (if a prior value is known) + DELETE + PUT + GET.
+  // Burst 2: concurrent If-Match (if a prior value is known) + DELETE + PUT + GET.
   const targetForCas = lastKnownWrite;
   await Promise.all([
     targetForCas !== null ? runCasUpdate(1, targetForCas) : runPut(1),
@@ -1104,7 +1104,7 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
     runGet(3),
   ]);
 
-  // Wave 3: post-wave cross-node GETs + fresh If-None-Match probe.
+  // Burst 3: post-burst cross-node GETs + fresh If-None-Match probe.
   await Promise.all([runGet(0), runGet(1), runCasCreate(2), runGet(3)]);
 
   const result = checkRegisterLinearizability(ops, { initialValue: null, maxSteps: 50_000 });

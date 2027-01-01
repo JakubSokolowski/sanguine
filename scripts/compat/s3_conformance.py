@@ -1842,13 +1842,13 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
 
 
 def test_streaming_drives_kv(c0: S3Client, c_alt: S3Client) -> None:
-    print("  [9/9] Streaming chunked I/O, drive fault isolation & pkg/kv listing...")
+    print("  [9/9] Streaming chunked I/O, drive fault isolation & DiskMetaStore listing...")
     bkt = f"compat-stream-{int(time.time())}"
     assert_eq(c0.request("PUT", f"/{bkt}")[0], 200, "Create streaming bucket")
     ver_xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
     assert_eq(c0.request("PUT", f"/{bkt}", query="versioning", body=ver_xml)[0], 200, "Enable versioning on streaming bucket")
 
-    # 10a. Multi-chunk streaming PUT (>1 MiB across 5 chunks at 256 KiB), GET, cross-chunk Range & multi-range
+    # 9a. Multi-chunk streaming PUT (>1 MiB across 5 chunks at 256 KiB), GET, cross-chunk Range & multi-range
     big = bytes(((i * 131 + 17) & 0xFF) for i in range(1_150_000))
     st, h_put, _ = c_alt.request("PUT", f"/{bkt}/stream/big.bin", body=big, headers={"Content-Type": "application/octet-stream"})
     assert_eq(st, 200, "Streaming multi-chunk PutObject via follower")
@@ -1873,7 +1873,7 @@ def test_streaming_drives_kv(c0: S3Client, c_alt: S3Client) -> None:
     assert "multipart/byteranges" in h_mr.get("content-type", "").lower(), "Streaming multi-range content-type"
     assert big[100:4096] in got_mr and big[260000:270001] in got_mr and big[800000:804096] in got_mr, "Streaming multi-range slices exact"
 
-    # 10b. Multi-chunk streaming UploadPart + CompleteMultipartUpload
+    # 9b. Multi-chunk streaming UploadPart + CompleteMultipartUpload
     st, _, b_init = c0.request("POST", f"/{bkt}/stream/mpu.bin", query="uploads=")
     assert_eq(st, 200, "Streaming MPU init")
     uid = parse_xml(b_init).findtext("s3:UploadId", namespaces=NS)
@@ -1926,7 +1926,7 @@ def test_streaming_drives_kv(c0: S3Client, c_alt: S3Client) -> None:
             f"Expected all drives healthy after online+probe, got: {rec}"
         )
 
-    # 10d. On-disk pkg/kv paginated ListObjectsV2 (with delimiter) & ListObjectVersions across snapshot burst
+    # 9d. On-disk DiskMetaStore paginated ListObjectsV2 (with delimiter) & ListObjectVersions across snapshot burst
     for i in range(12):
         assert_eq(c0.request("PUT", f"/{bkt}/kv/a/k-{i:02d}", body=b"a")[0], 200, "KV seed a")
         assert_eq(c0.request("PUT", f"/{bkt}/kv/b/k-{i:02d}", body=b"b")[0], 200, "KV seed b")

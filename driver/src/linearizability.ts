@@ -1,5 +1,5 @@
 /**
- * Exact Wing-Gong / Porcupine-style backtracking linearizability checker for a
+ * Exact Wing-Gong backtracking linearizability checker for a
  * single-key unversioned S3 register with unique write value tokens.
  *
  * Semantics modeled faithfully for S3:

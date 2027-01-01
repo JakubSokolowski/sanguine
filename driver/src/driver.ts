@@ -297,7 +297,7 @@ const weightedActions: WeightedAction[] = [
     run: doDeleteBucketRollbackMetadataCheck,
   },
   {
-    id: "bucket_config_fanout_b1",
+    id: "bucket_config_fanout_consistency",
     enabled: () => features.sharding_and_membership,
     weight: 3,
     run: doBucketConfigFanoutConsistencyCheck,

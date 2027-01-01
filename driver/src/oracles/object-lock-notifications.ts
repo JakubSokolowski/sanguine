@@ -4,6 +4,9 @@ import { signedRawRequest } from "../http-raw";
 
 const WORM_BUCKET = "sanguine-worm-lock";
 const NOTIF_BUCKET = "sanguine-notif-events";
+const RETENTION_HORIZON_MS = 365 * 24 * 3600 * 1000;
+const WEBHOOK_DELIVERY_POLL_ATTEMPTS = 12;
+const WEBHOOK_DELIVERY_POLL_INTERVAL_MS = 150;
 let wormSeq = 0;
 
 interface ReceivedWebhookEvent {
@@ -62,7 +65,6 @@ export async function doObjectLockWormCheck(): Promise<void> {
   const n1 = pickNode();
   const n2 = pickNode(n1.index);
 
-  // 1. Ensure Object Lock bucket exists (with x-amz-bucket-object-lock-enabled: true).
   const mk = await signedRawRequest({
     node: n1,
     method: "PUT",
@@ -73,7 +75,6 @@ export async function doObjectLockWormCheck(): Promise<void> {
     return;
   }
 
-  // 2. Suspending versioning on an Object Lock bucket MUST fail with 409 InvalidBucketState.
   const suspXml = Buffer.from(
     `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>`,
     "utf8"
@@ -94,8 +95,7 @@ export async function doObjectLockWormCheck(): Promise<void> {
     if (ok) markReachable("worm_suspend_blocked_ok");
   }
 
-  // 3. Put a COMPLIANCE + LegalHold=ON object far in the future (survives clock jumps!).
-  const futureDate = new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString();
+  const futureDate = new Date(Date.now() + RETENTION_HORIZON_MS).toISOString();
   const compKey = `worm/comp-${wormSeq}.txt`;
   const compBody = Buffer.from(`worm-immutable-payload-${wormSeq}`, "utf8");
   const putComp = await signedRawRequest({
@@ -112,7 +112,6 @@ export async function doObjectLockWormCheck(): Promise<void> {
   if (putComp !== null && putComp.status === 200) {
     const vid = putComp.headers["x-amz-version-id"];
     if (vid) {
-      // Permanent delete WITH bypass-governance MUST be rejected with 403 AccessDenied.
       const delComp = await signedRawRequest({
         node: n2,
         method: "DELETE",
@@ -131,7 +130,6 @@ export async function doObjectLockWormCheck(): Promise<void> {
         if (blocked) markReachable("worm_compliance_protected_ok");
       }
 
-      // Locked version MUST still be readable by versionId on another node.
       const getComp = await signedRawRequest({
         node: n2,
         method: "GET",
@@ -154,7 +152,6 @@ export async function doObjectLockWormCheck(): Promise<void> {
     }
   }
 
-  // 4. GOVERNANCE lock: blocked without bypass, allowed with bypass.
   const govKey = `worm/gov-${wormSeq}.txt`;
   const putGov = await signedRawRequest({
     node: n1,
@@ -256,8 +253,7 @@ export async function doBucketNotificationCheck(): Promise<void> {
     return;
   }
 
-  // Poll briefly for asynchronous background webhook delivery (tolerant of leader failover / faults).
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < WEBHOOK_DELIVERY_POLL_ATTEMPTS; i++) {
     const found = receivedEvents.find(
       (ev) => ev.bucket === NOTIF_BUCKET && ev.key === key && ev.eventName === "ObjectCreated:Put"
     );
@@ -265,6 +261,6 @@ export async function doBucketNotificationCheck(): Promise<void> {
       markReachable("s3_notification_webhook_delivered");
       return;
     }
-    await Bun.sleep(150);
+    await Bun.sleep(WEBHOOK_DELIVERY_POLL_INTERVAL_MS);
   }
 }

@@ -22,10 +22,6 @@ export type KeyValState =
 
 export interface KeyTracker {
   confirmed: KeyValState;
-  /**
-   * Revision-pinned states from ambiguous (timed-out / 503 / TCP-reset) writes or deletes
-   * that may still commit out-of-band after the client stopped waiting.
-   */
   indeterminate: Map<string, KeyValState>;
   everConfirmedPut: boolean;
 }
@@ -65,6 +61,8 @@ for (let i = 0; i < KEY_SLOTS; i++) {
 let writeSeq = 0;
 let boundarySeq = 0;
 let ephemeralBucketExists: "absent" | "present" | "indeterminate" = "absent";
+const BOUNDARY_RANGE_HALF_WINDOW_BYTES = 32;
+const BOUNDARY_CLEANUP_MIN_BYTES = 16_383;
 
 export function pickCleanPresentKey(): { key: string; payload: string; etag: string } | null {
   for (const [k, t] of keyTrackers.entries()) {
@@ -75,10 +73,6 @@ export function pickCleanPresentKey(): { key: string; payload: string; etag: str
   return null;
 }
 
-/**
- * Picks a confirmed-present key when one exists so DELETE rounds reliably exercise
- * live-key deletion and `s3_delete_verified_404`, falling back to any slot otherwise.
- */
 export function pickKeyPreferPresent(): string {
   const present: string[] = [];
   for (const [k, t] of keyTrackers.entries()) {
@@ -92,11 +86,6 @@ export function pickKeyPreferPresent(): string {
   return keyNames[savescum.randomInt(keyNames.length)]!;
 }
 
-/**
- * Sweeps explicit Sanguine size boundaries (0 B, 1 B, 16 KiB±1 WAL-inline, 64 KiB±1 CRC32C block,
- * 128 KiB±1 EC 2+1 64 KiB shard, 256 KiB±1 streaming chunk) with cross-node PUT, HEAD, GET,
- * and cross-boundary Range verification.
- */
 export async function doBoundarySizeRoundtrip(): Promise<void> {
   boundarySeq += 1;
   const size = BOUNDARY_PAYLOAD_SIZES[savescum.randomInt(BOUNDARY_PAYLOAD_SIZES.length)]!;
@@ -176,11 +165,10 @@ export async function doBoundarySizeRoundtrip(): Promise<void> {
     }
   }
 
-  // Exercise a partial Range read straddling the middle / block boundary on non-empty payloads.
   if (size >= 2) {
     const mid = Math.floor(size / 2);
-    const rStart = Math.max(0, mid - 32);
-    const rEnd = Math.min(size - 1, mid + 31);
+    const rStart = Math.max(0, mid - BOUNDARY_RANGE_HALF_WINDOW_BYTES);
+    const rEnd = Math.min(size - 1, mid + BOUNDARY_RANGE_HALF_WINDOW_BYTES - 1);
     const rngReader = pickNode(reader.index);
     try {
       const rRes = await rngReader.client.send(
@@ -209,26 +197,18 @@ export async function doBoundarySizeRoundtrip(): Promise<void> {
     }
   }
 
-  // Clean up >= 16 KiB boundary objects so crash volumes stay lean.
-  if (size >= 16_383) {
+  if (size >= BOUNDARY_CLEANUP_MIN_BYTES) {
     try {
       await writer.client.send(
         new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
         { abortSignal: abortSignal() }
       );
-    } catch {
-      // Best-effort cleanup.
-    }
+    } catch {}
   }
 }
 
 export type OracleVerdict = "pass" | "fail" | "inconclusive";
 
-/**
- * Pure verdict for `s3_no_delete_resurrection`:
- * Conclusive ONLY when the tracker confirms the key is absent with zero indeterminate writes
- * in flight (returns `"pass"` on observed 404, `"fail"` on observed 200).
- */
 export function evaluateNoDeleteResurrection(
   tracker: KeyTracker,
   observed: KeyValState
@@ -239,11 +219,6 @@ export function evaluateNoDeleteResurrection(
   return observed.kind === "absent" ? "pass" : "fail";
 }
 
-/**
- * Pure verdict for `s3_durable_get`:
- * Conclusive ONLY when the tracker confirms the key is present and no indeterminate delete
- * (`"absent"`) is in flight (returns `"pass"` on observed 200, `"fail"` on observed 404).
- */
 export function evaluateDurableGet(
   tracker: KeyTracker,
   observed: KeyValState

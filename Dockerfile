@@ -20,7 +20,6 @@ RUN apt-get update \
 ENV BLOOD_CC=clang-18
 ENV BLOOD_CPU=generic
 
-# Install pinned Blood toolchain with fail-closed in-repo SHA-256 verification.
 RUN set -eu; \
     if [ "${BLOOD_VERSION}" != "0.0.26" ]; then \
         echo "update pinned Blood SHA-256 digests in Dockerfile for ${BLOOD_VERSION}" >&2; \

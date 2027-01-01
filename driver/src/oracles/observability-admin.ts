@@ -12,8 +12,10 @@ import { nodes, setActiveVoterIds, type NodeTarget } from "../cluster";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers } from "../sigv4";
 
+const POST_REMOVE_ELECTION_RETRY_ATTEMPTS = 3;
+const POST_REMOVE_RETRY_BACKOFF_MS = 150;
+
 export async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
-  // 1. Scrape Prometheus text exposition on GET /metrics.
   const res = await rawHttpRequest({
     host: node.host,
     port: node.port,
@@ -61,7 +63,6 @@ export async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
     }
   }
 
-  // 2. Verify W3C OTel traceparent propagation across S3 requests & leader forwarding.
   const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
   const parentSpan = "00f067aa0ba902b7";
   const incomingTp = `00-${traceId}-${parentSpan}-01`;
@@ -103,7 +104,6 @@ export async function doMetricsAndOtelCheck(node: NodeTarget): Promise<void> {
 }
 
 export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<void> {
-  // 1. Inspect GET /_admin/cluster (SigV4 authenticated) to read live Raft voter set & leader.
   const getHdrs = buildSigV4Headers({
     method: "GET",
     path: "/_admin/cluster",
@@ -168,9 +168,6 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
     return;
   }
 
-  // 2. Live membership reconfiguration stress via POST /_admin/cluster/members:
-  //    - When at 3 voters: ADD the 4th standby node (3 -> 4), then immediately serve linearizable
-  //    - When at 4 voters: REMOVE either the current Raft leader (50%: tests live leader self-removal
   if (curVoters.length === 3) {
     const standby = nodes.find((n) => !curVoters!.includes(n.index));
     if (!standby) return;
@@ -370,9 +367,7 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
             }
             const survivor = nodes.find((n) => newVoters.includes(n.index));
             if (survivor) {
-              // Leader self-removal triggers a brief election handoff; retry transient 503s
-              // so `s3_post_remove_linearizable_get` / `s3_post_remove_served` are exercised cleanly.
-              for (let attempt = 0; attempt < 3; attempt++) {
+              for (let attempt = 0; attempt < POST_REMOVE_ELECTION_RETRY_ATTEMPTS; attempt++) {
                 try {
                   const got = await survivor.client.send(
                     new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
@@ -406,8 +401,8 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
                     })));
                     break;
                   }
-                  if (st === 503 && attempt < 2) {
-                    await Bun.sleep(150);
+                  if (st === 503 && attempt + 1 < POST_REMOVE_ELECTION_RETRY_ATTEMPTS) {
+                    await Bun.sleep(POST_REMOVE_RETRY_BACKOFF_MS);
                     continue;
                   }
                   break;

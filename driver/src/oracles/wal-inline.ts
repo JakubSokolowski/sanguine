@@ -12,21 +12,22 @@ import { md5Etag, sha256Hex } from "../crypto";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError } from "../http-raw";
 import { buildExactBytes } from "../payload";
 
-/**
- * Single-node Replicated + WAL-inline (`PutObjectWalInline`) durability oracle.
- *
- * Targets the exact eligibility boundary in `apps/server/raft/raft_handle.blood`:
- * - Eligible inline writes: `<= 16,384 B` (0 B, 64 B, 4 KiB, 16,383 B, 16,384 B)
- *   exercising both WAL co-commit AND `sanguine_wal_inline_force_fallback` (2-sync fallback).
- * - Ineligible 2-sync writes: `> 16,384 B` (16,385 B, 32 KiB, 64 KiB, 262,145 B)
- *   exercising Replicated-mode PackStore writes alongside WAL-inline traffic.
- * - Maintains a persistent ring of committed inline objects re-verified across rounds so
- *   power-loss / restart materialization (`SyncMode.Ordered` -> `SyncMode.Stable` barrier)
- *   and WAL stripping bugs are caught immediately.
- */
-
-export const INLINE_TEST_SIZES: readonly number[] = [0, 64, 4_096, 16_383, 16_384];
-const NON_INLINE_TEST_SIZES: readonly number[] = [16_385, 32_768, 65_537, 262_145];
+const WAL_INLINE_MAX_BYTES = 16_384;
+export const INLINE_TEST_SIZES: readonly number[] = [
+  0,
+  64,
+  4_096,
+  WAL_INLINE_MAX_BYTES - 1,
+  WAL_INLINE_MAX_BYTES,
+];
+const NON_INLINE_TEST_SIZES: readonly number[] = [
+  WAL_INLINE_MAX_BYTES + 1,
+  32_768,
+  65_537,
+  262_145,
+];
+const INLINE_BURST_WRITE_COUNT = 4;
+const PERSISTED_INLINE_VERIFY_SAMPLE_COUNT = 3;
 
 interface PersistedInlineEntry {
   key: string;
@@ -41,14 +42,8 @@ const MAX_PERSISTED_INLINE = 16;
 let walInlineSeq = 0;
 let inlineSizeCursor = 0;
 
-export async function doWalInlineAndReplicatedCheck(): Promise<void> {
-  const node = pickNode();
-
-  // 1. Burst 4 small (<= 16 KiB) writes + 1 over-threshold write to trigger WAL-inline
-  //    co-commits, `sanguine_wal_inline_force_fallback`, and snapshot/strip barriers
-  //    (SANGUINE_SNAPSHOT_THRESHOLD=12). Independent cursor ensures all 5 sizes (including
-  //    exact 16,384 B inclusive max) are exercised evenly.
-  for (let i = 0; i < 4; i++) {
+async function writeWalInlineBurst(node: ReturnType<typeof pickNode>): Promise<void> {
+  for (let i = 0; i < INLINE_BURST_WRITE_COUNT; i++) {
     walInlineSeq += 1;
     const size = INLINE_TEST_SIZES[inlineSizeCursor % INLINE_TEST_SIZES.length]!;
     inlineSizeCursor += 1;
@@ -84,14 +79,15 @@ export async function doWalInlineAndReplicatedCheck(): Promise<void> {
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("PutObject(wal-inline)", node, st, err);
-      // Ambiguous overwrite on an existing slot invalidates our expected value for that slot.
-      if (st === undefined || st >= 500) {
+      const overwriteOutcomeAmbiguous = st === undefined || st >= 500;
+      if (overwriteOutcomeAmbiguous) {
         persistedInline.delete(key);
       }
     }
   }
+}
 
-  // 2. Write one > 16 KiB object (exercises 2-sync Replicated PackStore path), verify, then delete.
+async function verifyNonInlineReplicatedRoundtrip(node: ReturnType<typeof pickNode>): Promise<void> {
   walInlineSeq += 1;
   const bigSize = NON_INLINE_TEST_SIZES[walInlineSeq % NON_INLINE_TEST_SIZES.length]!;
   const bigKey = `wal-inline/replicated-${walInlineSeq}.bin`;
@@ -146,11 +142,11 @@ export async function doWalInlineAndReplicatedCheck(): Promise<void> {
       } })));
     }
   }
+}
 
-  // 3. Re-read up to 3 previously committed inline objects across rounds to catch post-crash
-  //    or post-WAL-strip materialization loss.
+async function verifyPersistedInlineSample(node: ReturnType<typeof pickNode>): Promise<void> {
   const entries = Array.from(persistedInline.values());
-  const checks = Math.min(3, entries.length);
+  const checks = Math.min(PERSISTED_INLINE_VERIFY_SAMPLE_COUNT, entries.length);
   for (let i = 0; i < checks; i++) {
     const entry = entries[savescum.randomInt(entries.length)]!;
     try {
@@ -191,4 +187,11 @@ export async function doWalInlineAndReplicatedCheck(): Promise<void> {
       }
     }
   }
+}
+
+export async function doWalInlineAndReplicatedCheck(): Promise<void> {
+  const node = pickNode();
+  await writeWalInlineBurst(node);
+  await verifyNonInlineReplicatedRoundtrip(node);
+  await verifyPersistedInlineSample(node);
 }

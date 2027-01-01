@@ -19,22 +19,6 @@
 #include <sys/syscall.h>
 #endif
 
-/*
- * Dedicated page-locked, zero-allocation SIGTERM/SIGINT guard thread for Linux
- * cgroup v2 memory.high throttling.
- *
- * Under Linux cgroup v2 memory.high pressure, any thread that takes a page fault
- * (including a filemap fault on reclaimed .text pages) or allocates memory while
- * memory.current > memory.high is placed into uninterruptible-by-SIGTERM
- * TASK_KILLABLE sleep inside __mem_cgroup_handle_over_high() for up to 2 seconds.
- *
- * Running this watcher on its own OS pthread outside Blood's PoolTasks scheduler:
- *   1. Consumes zero PoolTasks runnable tokens (safe on 1-vCPU guests).
- *   2. Pins its ~24 KiB of code, state, and active stack frame with mlock().
- *   3. Blocks indefinitely in inline SYS_ppoll on (signalfd, eventfd) with zero
- *      libc/PLT/heap calls in the hot path, guaranteeing <=36 ms clean SIGTERM exit.
- */
-
 struct SanguineGuardState {
     _Atomic int shutdown_requested;
     _Atomic int boot_done;
@@ -262,22 +246,13 @@ static void *guard_thread_main(void *arg) {
 
     atomic_store_explicit(&g_guard.shutdown_requested, 1, memory_order_release);
 
-    /*
-     * Wait up to 36 ms in a single SYS_ppoll on wake_fd instead of 18x
-     * SYS_nanosleep(2ms): under heavy 1-vCPU runqueue contention (e.g.
-     * simultaneous node reboots after power_loss), 18 separate wakeups pay
-     * CFS scheduling latency 18 times (~30 ms each -> >500 ms SIGKILL).
-     * A single relative ppoll timeout pays wakeup latency once, wakes
-     * immediately when sanguine_sigterm_guard_stop() sets boot_done and
-     * writes wake_fd, uses the kernel's monotonic hrtimer (immune to
-     * CLOCK_REALTIME clock_jump), and bounds EINTR retries via CLOCK_MONOTONIC.
-     */
-    const int64_t drain_budget_ns = 36000000LL;
-    int64_t rem_ns = drain_budget_ns;
+    const int64_t guard_drain_budget_ns = 36000000LL;
+    const int guard_drain_max_attempts = 4;
+    int64_t rem_ns = guard_drain_budget_ns;
 #ifdef SYS_clock_gettime
     int have_mono = (raw_syscall2(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&frame.start_ts) == 0);
 #endif
-    for (int attempt = 0; attempt < 4 && rem_ns > 0; attempt++) {
+    for (int attempt = 0; attempt < guard_drain_max_attempts && rem_ns > 0; attempt++) {
         if (atomic_load_explicit(&g_guard.boot_done, memory_order_acquire) != 0) {
             break;
         }
@@ -305,10 +280,10 @@ static void *guard_thread_main(void *arg) {
         }
         int64_t elapsed_ns = (int64_t)(frame.now_ts.tv_sec - frame.start_ts.tv_sec) * 1000000000LL
             + (int64_t)(frame.now_ts.tv_nsec - frame.start_ts.tv_nsec);
-        if (elapsed_ns < 0 || elapsed_ns >= drain_budget_ns) {
+        if (elapsed_ns < 0 || elapsed_ns >= guard_drain_budget_ns) {
             break;
         }
-        rem_ns = drain_budget_ns - elapsed_ns;
+        rem_ns = guard_drain_budget_ns - elapsed_ns;
 #else
         break;
 #endif
@@ -334,7 +309,17 @@ static void *guard_thread_main(void *arg) {
     }
 }
 
-#endif /* __linux__ */
+static void wait_for_guard_ready(void) {
+    const int max_yield_attempts = 200;
+    for (int i = 0; i < max_yield_attempts; i++) {
+        if (atomic_load_explicit(&g_guard.ready, memory_order_acquire) != 0) {
+            break;
+        }
+        (void)sched_yield();
+    }
+}
+
+#endif
 
 int32_t sanguine_sigterm_guard_start(int32_t sig_fd, const uint8_t *line, size_t line_len) {
     atomic_store_explicit(&g_guard.shutdown_requested, 0, memory_order_release);
@@ -375,10 +360,11 @@ int32_t sanguine_sigterm_guard_start(int32_t sig_fd, const uint8_t *line, size_t
         (uintptr_t)__stop_sanguine_sigterm_text,
         g_guard.page_size);
 
+    const size_t guard_thread_stack_bytes = 131072u;
     pthread_attr_t attr;
     int attr_ok = (pthread_attr_init(&attr) == 0);
     if (attr_ok) {
-        (void)pthread_attr_setstacksize(&attr, 131072u);
+        (void)pthread_attr_setstacksize(&attr, guard_thread_stack_bytes);
     }
 
     int rc = pthread_create(&g_guard.tid, attr_ok ? &attr : NULL, guard_thread_main, NULL);
@@ -393,13 +379,7 @@ int32_t sanguine_sigterm_guard_start(int32_t sig_fd, const uint8_t *line, size_t
     }
 
     g_guard.thread_started = 1;
-    /* Wait briefly for the guard thread to mlock its stack frame and enter SYS_ppoll. */
-    for (int i = 0; i < 200; i++) {
-        if (atomic_load_explicit(&g_guard.ready, memory_order_acquire) != 0) {
-            break;
-        }
-        (void)sched_yield();
-    }
+    wait_for_guard_ready();
     return 0;
 #else
     (void)sig_fd;

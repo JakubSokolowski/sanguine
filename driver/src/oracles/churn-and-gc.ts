@@ -28,94 +28,22 @@ interface PendingDedupResurrection {
 }
 
 const pendingDedupCandidates: PendingDedupResurrection[] = [];
-const GC_GRACE_WAIT_NS = 1_100_000_000; // > SANGUINE_GC_GRACE_MS=1000
+const SERVER_GC_GRACE_MS = 1_000;
+const GC_GRACE_SAFETY_MARGIN_MS = 100;
+const GC_GRACE_WAIT_NS = (SERVER_GC_GRACE_MS + GC_GRACE_SAFETY_MARGIN_MS) * 1_000_000;
+const GC_TICK_WAIT_MS = 60;
+const EMPTY_RECLAIM_OBJECT_BYTES = 40_960;
+const COMPACTION_CHURN_MIN_BYTES = 36_864;
+const COMPACTION_CHURN_STEP_BYTES = 3_072;
+const ABORTED_MULTIPART_PART_BYTES = 24_576;
+const DEDUP_RESURRECTION_OBJECT_BYTES = 24_576;
 
-export async function doChurnAndCompactionBurst(): Promise<void> {
-  const writer = pickNode();
-  churnBurstCount += 1;
-
-  // Alternate between:
-  //  - Even bursts: empty-segment reclaim wave (write & delete 4x ~40 KiB objects so
-  //    each EC 2+1 shard is ~20 KiB > PACK_COMPACT_MIN_BYTES=16384 and segment can hit 0 live).
-  //  - Odd bursts: underutilized-segment compaction wave (pin 1 small live sentinel + overwrite
-  //    churn with ~36-48 KiB payloads so closed/active segments exceed PACK_COMPACT_MIN_BYTES
-  //    with >50% dead bytes and >= 1 live blob).
-  if (churnBurstCount % 2 === 0) {
-    const emptyKeys: string[] = [];
-    for (let i = 0; i < 4; i++) {
-      churnSeq += 1;
-      const key = `churn/empty-${churnSeq}.dat`;
-      const payload = buildSizedPayload(key, churnSeq, 40_960);
-      const expectedEtag = md5Etag(payload);
-      try {
-        const res = await writer.client.send(
-          new PutObjectCommand({
-            Bucket: DATA_BUCKET,
-            Key: key,
-            Body: payload,
-            ContentType: "application/octet-stream",
-          }),
-          { abortSignal: abortSignal(4000) }
-        );
-        {
-          const ok = (res.ETag ?? "") === expectedEtag;
-          assertAlways("s3_churn_put_etag_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
-          node: writer.nodeId,
-          key,
-          got: res.ETag,
-          expected: expectedEtag,
-        } })));
-        }
-        emptyKeys.push(key);
-      } catch (err) {
-        assertAllowedHttpStatus("PutObject(churn-empty)", writer, httpStatusOf(err), err);
-        break;
-      }
-    }
-    for (const k of emptyKeys) {
-      try {
-        await writer.client.send(
-          new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: k }),
-          { abortSignal: abortSignal() }
-        );
-      } catch (err) {
-        assertAllowedHttpStatus("DeleteObject(churn-empty)", writer, httpStatusOf(err), err);
-      }
-    }
-    return;
-  }
-
-  // Keep 1 live pinned blob in the pack segment so GC cannot rely on empty-segment unlink
-  // (`seg_live == 0`) and must compact partial-churn segments.
-  if (!churnPinReady) {
-    try {
-      await writer.client.send(
-        new PutObjectCommand({
-          Bucket: DATA_BUCKET,
-          Key: "churn/pin-live.dat",
-          Body: "pack-compaction-pin-live-sentinel",
-          ContentType: "text/plain",
-        }),
-        { abortSignal: abortSignal() }
-      );
-      churnPinReady = true;
-    } catch (err) {
-      assertAllowedHttpStatus("PutObject(churn-pin)", writer, httpStatusOf(err), err);
-    }
-  }
-
-  // True 36-48 KiB payloads ensure each EC 2+1 shard is 18-24 KiB (> PACK_COMPACT_MIN_BYTES=16384).
-  const burstOps = 5 + savescum.randomInt(3);
-  let lastKey = "churn/c0.dat";
-  let lastPayload = "";
-  let lastEtag = "";
-  let lastCommitted = false;
-
-  for (let i = 0; i < burstOps; i++) {
+async function runEmptySegmentReclaimBurst(writer: NodeTarget): Promise<void> {
+  const emptyKeys: string[] = [];
+  for (let i = 0; i < 4; i++) {
     churnSeq += 1;
-    const key = `churn/c${i % 2}.dat`;
-    const targetBytes = 36_864 + ((churnSeq % 4) * 3_072);
-    const payload = buildSizedPayload(key, churnSeq, targetBytes);
+    const key = `churn/empty-${churnSeq}.dat`;
+    const payload = buildSizedPayload(key, churnSeq, EMPTY_RECLAIM_OBJECT_BYTES);
     const expectedEtag = md5Etag(payload);
     try {
       const res = await writer.client.send(
@@ -130,33 +58,49 @@ export async function doChurnAndCompactionBurst(): Promise<void> {
       {
         const ok = (res.ETag ?? "") === expectedEtag;
         assertAlways("s3_churn_put_etag_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
-        node: writer.nodeId,
-        key,
-        got: res.ETag,
-        expected: expectedEtag,
-      } })));
+          node: writer.nodeId,
+          key,
+          got: res.ETag,
+          expected: expectedEtag,
+        } })));
       }
-      lastKey = key;
-      lastPayload = payload;
-      lastEtag = expectedEtag;
-      lastCommitted = true;
+      emptyKeys.push(key);
     } catch (err) {
-      assertAllowedHttpStatus("PutObject(churn)", writer, httpStatusOf(err), err);
+      assertAllowedHttpStatus("PutObject(churn-empty)", writer, httpStatusOf(err), err);
       break;
     }
   }
+  for (const k of emptyKeys) {
+    try {
+      await writer.client.send(
+        new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: k }),
+        { abortSignal: abortSignal() }
+      );
+    } catch (err) {
+      assertAllowedHttpStatus("DeleteObject(churn-empty)", writer, httpStatusOf(err), err);
+    }
+  }
+}
 
-  // Delete the alternate scratch key and abort a multipart upload to generate orphan blobs for GC.
-  const delKey = lastKey === "churn/c0.dat" ? "churn/c1.dat" : "churn/c0.dat";
+async function ensureLivePackSegmentPin(writer: NodeTarget): Promise<void> {
+  if (churnPinReady) return;
   try {
     await writer.client.send(
-      new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: delKey }),
+      new PutObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: "churn/pin-live.dat",
+        Body: "pack-compaction-pin-live-sentinel",
+        ContentType: "text/plain",
+      }),
       { abortSignal: abortSignal() }
     );
+    churnPinReady = true;
   } catch (err) {
-    assertAllowedHttpStatus("DeleteObject(churn)", writer, httpStatusOf(err), err);
+    assertAllowedHttpStatus("PutObject(churn-pin)", writer, httpStatusOf(err), err);
   }
+}
 
+async function createAndAbortMultipartOrphan(writer: NodeTarget): Promise<void> {
   try {
     const abKey = `churn/aborted-${churnSeq}.bin`;
     const init = await writer.client.send(
@@ -170,7 +114,7 @@ export async function doChurnAndCompactionBurst(): Promise<void> {
           Key: abKey,
           UploadId: init.UploadId,
           PartNumber: 1,
-          Body: buildExactBytes(24_576, 0x51a00000 + churnSeq),
+          Body: buildExactBytes(ABORTED_MULTIPART_PART_BYTES, 0x51a00000 + churnSeq),
         }),
         { abortSignal: abortSignal(4000) }
       );
@@ -186,8 +130,72 @@ export async function doChurnAndCompactionBurst(): Promise<void> {
   } catch (err) {
     assertAllowedHttpStatus("AbortMultipart(churn)", writer, httpStatusOf(err), err);
   }
+}
 
-  // Verify the surviving scratch key on a DIFFERENT node (exercises cross-node read + snapshot/repair integrity).
+export async function doChurnAndCompactionBurst(): Promise<void> {
+  const writer = pickNode();
+  churnBurstCount += 1;
+
+  if (churnBurstCount % 2 === 0) {
+    await runEmptySegmentReclaimBurst(writer);
+    return;
+  }
+
+  await ensureLivePackSegmentPin(writer);
+
+  const burstOps = 5 + savescum.randomInt(3);
+  let lastKey = "churn/c0.dat";
+  let lastPayload = "";
+  let lastEtag = "";
+  let lastCommitted = false;
+
+  for (let i = 0; i < burstOps; i++) {
+    churnSeq += 1;
+    const key = `churn/c${i % 2}.dat`;
+    const targetBytes = COMPACTION_CHURN_MIN_BYTES + (churnSeq % 4) * COMPACTION_CHURN_STEP_BYTES;
+    const payload = buildSizedPayload(key, churnSeq, targetBytes);
+    const expectedEtag = md5Etag(payload);
+    try {
+      const res = await writer.client.send(
+        new PutObjectCommand({
+          Bucket: DATA_BUCKET,
+          Key: key,
+          Body: payload,
+          ContentType: "application/octet-stream",
+        }),
+        { abortSignal: abortSignal(4000) }
+      );
+      {
+        const ok = (res.ETag ?? "") === expectedEtag;
+        assertAlways("s3_churn_put_etag_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
+          node: writer.nodeId,
+          key,
+          got: res.ETag,
+          expected: expectedEtag,
+        } })));
+      }
+      lastKey = key;
+      lastPayload = payload;
+      lastEtag = expectedEtag;
+      lastCommitted = true;
+    } catch (err) {
+      assertAllowedHttpStatus("PutObject(churn)", writer, httpStatusOf(err), err);
+      break;
+    }
+  }
+
+  const delKey = lastKey === "churn/c0.dat" ? "churn/c1.dat" : "churn/c0.dat";
+  try {
+    await writer.client.send(
+      new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: delKey }),
+      { abortSignal: abortSignal() }
+    );
+  } catch (err) {
+    assertAllowedHttpStatus("DeleteObject(churn)", writer, httpStatusOf(err), err);
+  }
+
+  await createAndAbortMultipartOrphan(writer);
+
   if (lastCommitted) {
     const reader = pickNode(writer.index);
     try {
@@ -214,13 +222,42 @@ export async function doChurnAndCompactionBurst(): Promise<void> {
   }
 }
 
-export async function doGcConcurrentReadRace(): Promise<void> {
-  gcRaceSeq += 1;
-  const [n1, n2, n3] = pickThreeNodes();
+async function seedDedupResurrectionCandidate(n1: NodeTarget, n2: NodeTarget): Promise<void> {
+  const dedupKey = `gcrace/dedup-a-${gcRaceSeq}.bin`;
+  const dedupBuf = buildExactBytes(DEDUP_RESURRECTION_OBJECT_BYTES, 0x9c000000 + gcRaceSeq);
+  const dedupEtag = md5Etag(dedupBuf);
+  const dedupSha = sha256Hex(dedupBuf);
+  try {
+    await n1.client.send(
+      new PutObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: dedupKey,
+        Body: dedupBuf,
+        ContentType: "application/octet-stream",
+      }),
+      { abortSignal: abortSignal(4000) }
+    );
+    await n2.client.send(
+      new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: dedupKey }),
+      { abortSignal: abortSignal() }
+    );
+    pendingDedupCandidates.push({
+      seq: gcRaceSeq,
+      payload: dedupBuf,
+      etag: dedupEtag,
+      sha: dedupSha,
+      deletedAtNs: Bun.nanoseconds(),
+    });
+  } catch (err) {
+    assertAllowedHttpStatus("Seed(gcrace-dedup)", n1, httpStatusOf(err), err);
+  }
+}
 
-  // Phase A: Delayed content-addressed dedup ABA race past SANGUINE_GC_GRACE_MS.
-  // Re-PUTting identical bytes (same SHA-256) right as GC marks & sweeps the deleted
-  // digest exercises `try_acquire_sweep_permit` refusal under pin/lease/recent-write.
+async function runDedupResurrectionRace(
+  n1: NodeTarget,
+  n2: NodeTarget,
+  n3: NodeTarget
+): Promise<void> {
   const nowNs = Bun.nanoseconds();
   const readyIdx = pendingDedupCandidates.findIndex(
     (c) => nowNs - c.deletedAtNs >= GC_GRACE_WAIT_NS
@@ -247,9 +284,7 @@ export async function doGcConcurrentReadRace(): Promise<void> {
     });
     const putOutcomes = await Promise.all(rePutTasks);
     if (putOutcomes.some(Boolean)) {
-      // Wait briefly across a GC tick, then read from a third node to confirm GC did NOT unlink
-      // the resurrected content-addressed blob.
-      await Bun.sleep(60);
+      await Bun.sleep(GC_TICK_WAIT_MS);
       try {
         const got = await n3.client.send(
           new GetObjectCommand({ Bucket: DATA_BUCKET, Key: resurrectKey }),
@@ -285,44 +320,18 @@ export async function doGcConcurrentReadRace(): Promise<void> {
           new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: resurrectKey }),
           { abortSignal: abortSignal() }
         );
-      } catch {
-        // Best-effort cleanup.
-      }
+      } catch {}
     }
   } else if (pendingDedupCandidates.length < 4) {
-    // Seed a fresh content-addressed 24 KiB object and immediately delete it so it ages
-    // past SANGUINE_GC_GRACE_MS=1000 across subsequent rounds.
-    const dedupKey = `gcrace/dedup-a-${gcRaceSeq}.bin`;
-    const dedupBuf = buildExactBytes(24_576, 0x9c000000 + gcRaceSeq);
-    const dedupEtag = md5Etag(dedupBuf);
-    const dedupSha = sha256Hex(dedupBuf);
-    try {
-      await n1.client.send(
-        new PutObjectCommand({
-          Bucket: DATA_BUCKET,
-          Key: dedupKey,
-          Body: dedupBuf,
-          ContentType: "application/octet-stream",
-        }),
-        { abortSignal: abortSignal(4000) }
-      );
-      await n2.client.send(
-        new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: dedupKey }),
-        { abortSignal: abortSignal() }
-      );
-      pendingDedupCandidates.push({
-        seq: gcRaceSeq,
-        payload: dedupBuf,
-        etag: dedupEtag,
-        sha: dedupSha,
-        deletedAtNs: Bun.nanoseconds(),
-      });
-    } catch (err) {
-      assertAllowedHttpStatus("Seed(gcrace-dedup)", n1, httpStatusOf(err), err);
-    }
+    await seedDedupResurrectionCandidate(n1, n2);
   }
+}
 
-  // Phase B: Concurrent read vs overwrite+delete integrity race.
+async function runConcurrentReadOverwriteDeleteRace(
+  n1: NodeTarget,
+  n2: NodeTarget,
+  n3: NodeTarget
+): Promise<void> {
   const key = `gcrace/k-${gcRaceSeq}.dat`;
   const v1 = buildPayload(key, gcRaceSeq * 10 + 1, 16);
   const v2 = buildPayload(key, gcRaceSeq * 10 + 2, 16);
@@ -339,7 +348,6 @@ export async function doGcConcurrentReadRace(): Promise<void> {
     return;
   }
 
-  // Any read returning 200 MUST return intact v1 or v2 (never torn/corrupt/500).
   const readOne = async (reader: NodeTarget): Promise<boolean> => {
     try {
       const got = await reader.client.send(
@@ -352,12 +360,12 @@ export async function doGcConcurrentReadRace(): Promise<void> {
       {
         const ok = validV1 || validV2;
         assertAlways("s3_gc_read_race_intact", ok, undefined, oracleOpts(ok, () => ({ details: {
-        node: reader.nodeId,
-        key,
-        gotEtag: got.ETag,
-        etag1,
-        etag2,
-      } })));
+          node: reader.nodeId,
+          key,
+          gotEtag: got.ETag,
+          etag1,
+          etag2,
+        } })));
       }
       return validV1 || validV2;
     } catch (err) {
@@ -386,4 +394,11 @@ export async function doGcConcurrentReadRace(): Promise<void> {
   if (r2Ok && r3Ok) {
     markReachable("gc_concurrent_read_race_ok");
   }
+}
+
+export async function doGcConcurrentReadRace(): Promise<void> {
+  gcRaceSeq += 1;
+  const [n1, n2, n3] = pickThreeNodes();
+  await runDedupResurrectionRace(n1, n2, n3);
+  await runConcurrentReadOverwriteDeleteRace(n1, n2, n3);
 }

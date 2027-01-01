@@ -29,6 +29,20 @@ import { validateShardCoverage } from "./shard-operations";
 let protoSeq = 0;
 let wipeCompletedCount = 0;
 
+const POST_HEAL_SETTLE_POLL_ATTEMPTS = 6;
+const POST_HEAL_LIST_POLL_ATTEMPTS = 3;
+const POST_HEAL_POLL_INTERVAL_MS = 150;
+const POST_HEAL_GOLDEN_SAMPLE_LIMIT = 2;
+const MAX_DESTRUCTIVE_WIPES_PER_BRANCH = 1;
+const MIN_SURVIVING_SHARD_VOTERS = 3;
+const WIPED_NODE_BOOT_POLL_ATTEMPTS = 10;
+const WIPED_NODE_BOOT_POLL_INTERVAL_MS = 200;
+const TRUNCATED_UPLOAD_PARTIAL_BYTES = 307_200;
+const TRUNCATED_UPLOAD_DECLARED_BYTES = 786_432;
+const TRUNCATED_UPLOAD_BURST_COUNT = 3;
+const POST_ABORT_DRAIN_MS = 150;
+const POST_ABORT_STREAMING_PROBE_BYTES = 290_000;
+
 interface ShardSnapshot {
   epoch: number;
   shardCount: number;
@@ -74,17 +88,170 @@ async function fetchShardSnapshot(node: NodeTarget): Promise<ShardSnapshot | nul
   }
 }
 
-/**
- * Exclusive evidence-gated post-heal convergence sweep:
- * - Only runs when `faultState().available === true` and exclusively (no concurrent driver ops).
- * - Requires positive post-heal evidence (zero active faults + every active voter reports
- *   `x-sanguine-health: healthy`, non-null leader, and non-joint membership) before asserting
- *   convergence; returns inconclusive (never false-positive) if prerequisites do not settle.
- * - Verifies:
- *   1. Per-shard epoch, hash tiling, and per-shard voter set convergence across active voters.
- *   2. Frozen-prefix `golden/` cross-node `ListObjectsV2` exact agreement across active voters.
- *   3. Full GET SHA-256 + ETag integrity on committed Golden Registry entries across active voters.
- */
+async function waitForHealthyQuorumSettle(voters: readonly NodeTarget[]): Promise<boolean> {
+  for (let attempt = 0; attempt < POST_HEAL_SETTLE_POLL_ATTEMPTS; attempt++) {
+    const healths = await Promise.all(voters.map((n) => probeHealthz(n, false)));
+    const allHealthy = healths.every(
+      (h) =>
+        h.ok &&
+        h.clusterHealth === "healthy" &&
+        h.leaderId !== null &&
+        h.leaderId !== undefined &&
+        h.isJoint === false
+    );
+    if (allHealthy) {
+      return true;
+    }
+    await Bun.sleep(POST_HEAL_POLL_INTERVAL_MS);
+  }
+  return false;
+}
+
+async function verifyShardMapConvergence(
+  voters: readonly NodeTarget[]
+): Promise<"verified" | "inconclusive" | "violation"> {
+  let shardSnaps: Array<ShardSnapshot | null> = [];
+  for (let attempt = 0; attempt < POST_HEAL_SETTLE_POLL_ATTEMPTS; attempt++) {
+    shardSnaps = await Promise.all(voters.map((n) => fetchShardSnapshot(n)));
+    if (shardSnaps.every((s): s is ShardSnapshot => s !== null)) {
+      const validSnaps: ShardSnapshot[] = shardSnaps;
+      const allValid = validSnaps.every((s) => s.valid);
+      if (!allValid) {
+        assertAlways("s3_post_heal_shard_map_converged", false, undefined, oracleOpts(false, () => ({ details: {
+          voters: voters.map((n) => n.nodeId),
+          signatures: validSnaps.map((s) => s.signature),
+          reason: "Invalid shard hash coverage after heal",
+        } })));
+        return "violation";
+      }
+      const first = validSnaps[0]!;
+      if (validSnaps.every((s) => s.signature === first.signature)) {
+        assertAlways("s3_post_heal_shard_map_converged", true, undefined, oracleOpts(true, () => ({ details: {
+          voters: voters.map((n) => n.nodeId),
+          signature: first.signature,
+        } })));
+        markReachable("post_heal_shard_map_converged_ok");
+        return "verified";
+      }
+    }
+    if (attempt + 1 < POST_HEAL_SETTLE_POLL_ATTEMPTS) {
+      await Bun.sleep(POST_HEAL_POLL_INTERVAL_MS);
+    } else if (shardSnaps.every((s): s is ShardSnapshot => s !== null)) {
+      const validSnaps: ShardSnapshot[] = shardSnaps;
+      const first = validSnaps[0]!;
+      const converged = validSnaps.every((s) => s.signature === first.signature);
+      assertAlways("s3_post_heal_shard_map_converged", converged, undefined, oracleOpts(converged, () => ({ details: {
+        voters: voters.map((n) => n.nodeId),
+        signatures: validSnaps.map((s) => s.signature),
+      } })));
+      return converged ? "verified" : "violation";
+    }
+  }
+  return "inconclusive";
+}
+
+async function verifyGoldenListingAgreement(
+  voters: readonly NodeTarget[]
+): Promise<"verified" | "inconclusive" | "violation"> {
+  for (let attempt = 0; attempt < POST_HEAL_LIST_POLL_ATTEMPTS; attempt++) {
+    const listSnaps = await Promise.all(
+      voters.map(async (n) => {
+        try {
+          const res = await n.client.send(
+            new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: "golden/", MaxKeys: 100 }),
+            { abortSignal: abortSignal(2500) }
+          );
+          return (res.Contents ?? []).map((c) => `${c.Key ?? ""}:${c.ETag ?? ""}:${c.Size ?? -1}`);
+        } catch (err) {
+          assertAllowedHttpStatus("ListObjectsV2(post-heal)", n, httpStatusOf(err), err);
+          return null;
+        }
+      })
+    );
+    if (listSnaps.every((l): l is string[] => l !== null)) {
+      const baseline = JSON.stringify(listSnaps[0]);
+      const allMatch = listSnaps.every((l) => JSON.stringify(l) === baseline);
+      if (allMatch) {
+        assertAlways("s3_post_heal_golden_list_consistent", true, undefined, oracleOpts(true, () => ({ details: {
+          voters: voters.map((n) => n.nodeId),
+        } })));
+        markReachable("post_heal_golden_list_ok");
+        return "verified";
+      }
+      if (attempt + 1 === POST_HEAL_LIST_POLL_ATTEMPTS) {
+        assertAlways("s3_post_heal_golden_list_consistent", false, undefined, oracleOpts(false, () => ({ details: {
+          voters: voters.map((n) => n.nodeId),
+          lists: listSnaps,
+        } })));
+        return "violation";
+      }
+    }
+    if (attempt + 1 < POST_HEAL_LIST_POLL_ATTEMPTS) {
+      await Bun.sleep(POST_HEAL_POLL_INTERVAL_MS);
+    }
+  }
+  return "inconclusive";
+}
+
+async function verifyGoldenEntriesAcrossVoters(
+  voters: readonly NodeTarget[],
+  diskCorruptInjected: boolean
+): Promise<{ violation: boolean; verifiedEntries: number }> {
+  const goldenEntries = getCommittedGoldenEntries();
+  const sample = goldenEntries.slice(0, Math.min(POST_HEAL_GOLDEN_SAMPLE_LIMIT, goldenEntries.length));
+  let verifiedEntries = 0;
+  for (const entry of sample) {
+    let entryVerifiedNodes = 0;
+    for (const voter of voters) {
+      try {
+        const got = await voter.client.send(
+          new GetObjectCommand({
+            Bucket: entry.bucket,
+            Key: entry.key,
+            ...(entry.versionId ? { VersionId: entry.versionId } : {}),
+          }),
+          { abortSignal: abortSignal(entry.size >= 131_072 ? 5000 : 2500) }
+        );
+        const bytes = Buffer.from(await got.Body!.transformToByteArray());
+        const intact =
+          bytes.length === entry.size &&
+          sha256Hex(bytes) === entry.sha256 &&
+          (got.ETag ?? "") === entry.etag;
+        assertAlways("s3_post_heal_golden_all_nodes_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
+          node: voter.nodeId,
+          id: entry.id,
+          gotLen: bytes.length,
+          wantLen: entry.size,
+          gotEtag: got.ETag ?? null,
+          wantEtag: entry.etag,
+        } })));
+        if (!intact) return { violation: true, verifiedEntries };
+        entryVerifiedNodes += 1;
+      } catch (err) {
+        const st = httpStatusOf(err);
+        assertAllowedHttpStatus(`GetObject(post-heal-${entry.id})`, voter, st, err);
+        if (st === 404 && !isClockSkewError(err)) {
+          assertAlways("s3_post_heal_golden_all_nodes_intact", false, undefined, oracleOpts(false, () => ({ details: {
+            node: voter.nodeId,
+            id: entry.id,
+            reason: "Committed golden object returned 404 after heal!",
+          } })));
+          return { violation: true, verifiedEntries };
+        }
+        const isExpectedFailClosedUnderDiskCorrupt =
+          diskCorruptInjected && (st === 503 || st === 500);
+        if (isExpectedFailClosedUnderDiskCorrupt) {
+          continue;
+        }
+      }
+    }
+    if (entryVerifiedNodes === voters.length) {
+      verifiedEntries += 1;
+    }
+  }
+  return { violation: false, verifiedEntries };
+}
+
 export async function doPostHealConvergenceSweep(): Promise<void> {
   const preState = await savescum.faultState();
   if (!preState.available) return;
@@ -107,164 +274,27 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
         return true;
       }
 
-      // Bounded settle poll: require EVERY active voter to report `healthy`, leader present, !isJoint.
-      let settled = false;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const healths = await Promise.all(voters.map((n) => probeHealthz(n, false)));
-        const allHealthy = healths.every(
-          (h) =>
-            h.ok &&
-            h.clusterHealth === "healthy" &&
-            h.leaderId !== null &&
-            h.leaderId !== undefined &&
-            h.isJoint === false
-        );
-        if (allHealthy) {
-          settled = true;
-          break;
-        }
-        await Bun.sleep(150);
-      }
-
-      if (!settled) {
+      if (!(await waitForHealthyQuorumSettle(voters))) {
         markReachable("post_heal_sweep_inconclusive");
         return true;
       }
 
-      // 1. Per-shard map convergence across all active voters (bounded settle retry for
-      //    post-split / post-membership propagation lag before asserting convergence).
       let verifiedChecks = 0;
-      let shardSnaps: Array<ShardSnapshot | null> = [];
-      for (let attempt = 0; attempt < 6; attempt++) {
-        shardSnaps = await Promise.all(voters.map((n) => fetchShardSnapshot(n)));
-        if (shardSnaps.every((s): s is ShardSnapshot => s !== null)) {
-          const validSnaps: ShardSnapshot[] = shardSnaps;
-          const allValid = validSnaps.every((s) => s.valid);
-          if (!allValid) {
-            // Malformed hash tiling is immediately a hard safety violation.
-            assertAlways("s3_post_heal_shard_map_converged", false, undefined, oracleOpts(false, () => ({ details: {
-              voters: voters.map((n) => n.nodeId),
-              signatures: validSnaps.map((s) => s.signature),
-              reason: "Invalid shard hash coverage after heal",
-            } })));
-            return false;
-          }
-          const first = validSnaps[0]!;
-          if (validSnaps.every((s) => s.signature === first.signature)) {
-            assertAlways("s3_post_heal_shard_map_converged", true, undefined, oracleOpts(true, () => ({ details: {
-              voters: voters.map((n) => n.nodeId),
-              signature: first.signature,
-            } })));
-            markReachable("post_heal_shard_map_converged_ok");
-            verifiedChecks += 1;
-            break;
-          }
-        }
-        if (attempt < 5) {
-          await Bun.sleep(150);
-        } else if (shardSnaps.every((s): s is ShardSnapshot => s !== null)) {
-          const validSnaps: ShardSnapshot[] = shardSnaps;
-          const first = validSnaps[0]!;
-          const converged = validSnaps.every((s) => s.signature === first.signature);
-          assertAlways("s3_post_heal_shard_map_converged", converged, undefined, oracleOpts(converged, () => ({ details: {
-            voters: voters.map((n) => n.nodeId),
-            signatures: validSnaps.map((s) => s.signature),
-          } })));
-          if (!converged) return false;
-          verifiedChecks += 1;
-        }
-      }
 
-      // 2. Frozen-prefix `golden/` cross-node ListObjectsV2 agreement (exclusive round = quiescent).
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const listSnaps = await Promise.all(
-          voters.map(async (n) => {
-            try {
-              const res = await n.client.send(
-                new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: "golden/", MaxKeys: 100 }),
-                { abortSignal: abortSignal(2500) }
-              );
-              return (res.Contents ?? []).map((c) => `${c.Key ?? ""}:${c.ETag ?? ""}:${c.Size ?? -1}`);
-            } catch (err) {
-              assertAllowedHttpStatus("ListObjectsV2(post-heal)", n, httpStatusOf(err), err);
-              return null;
-            }
-          })
-        );
-        if (listSnaps.every((l): l is string[] => l !== null)) {
-          const baseline = JSON.stringify(listSnaps[0]);
-          const allMatch = listSnaps.every((l) => JSON.stringify(l) === baseline);
-          if (allMatch) {
-            assertAlways("s3_post_heal_golden_list_consistent", true, undefined, oracleOpts(true, () => ({ details: {
-              voters: voters.map((n) => n.nodeId),
-            } })));
-            markReachable("post_heal_golden_list_ok");
-            verifiedChecks += 1;
-            break;
-          }
-          if (attempt === 2) {
-            assertAlways("s3_post_heal_golden_list_consistent", false, undefined, oracleOpts(false, () => ({ details: {
-              voters: voters.map((n) => n.nodeId),
-              lists: listSnaps,
-            } })));
-            return false;
-          }
-        }
-        if (attempt < 2) await Bun.sleep(150);
-      }
+      const shardResult = await verifyShardMapConvergence(voters);
+      if (shardResult === "violation") return false;
+      if (shardResult === "verified") verifiedChecks += 1;
 
-      // 3. Cross-node Golden Registry integrity check (up to 2 committed entries).
-      const goldenEntries = getCommittedGoldenEntries();
-      const diskCorruptInjected = postState.anyEverInjected("disk_corrupt");
-      const sample = goldenEntries.slice(0, Math.min(2, goldenEntries.length));
-      for (const entry of sample) {
-        let entryVerifiedNodes = 0;
-        for (const voter of voters) {
-          try {
-            const got = await voter.client.send(
-              new GetObjectCommand({
-                Bucket: entry.bucket,
-                Key: entry.key,
-                ...(entry.versionId ? { VersionId: entry.versionId } : {}),
-              }),
-              { abortSignal: abortSignal(entry.size >= 131_072 ? 5000 : 2500) }
-            );
-            const bytes = Buffer.from(await got.Body!.transformToByteArray());
-            const intact =
-              bytes.length === entry.size &&
-              sha256Hex(bytes) === entry.sha256 &&
-              (got.ETag ?? "") === entry.etag;
-            assertAlways("s3_post_heal_golden_all_nodes_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
-              node: voter.nodeId,
-              id: entry.id,
-              gotLen: bytes.length,
-              wantLen: entry.size,
-              gotEtag: got.ETag ?? null,
-              wantEtag: entry.etag,
-            } })));
-            if (!intact) return false;
-            entryVerifiedNodes += 1;
-          } catch (err) {
-            const st = httpStatusOf(err);
-            assertAllowedHttpStatus(`GetObject(post-heal-${entry.id})`, voter, st, err);
-            if (st === 404 && !isClockSkewError(err)) {
-              assertAlways("s3_post_heal_golden_all_nodes_intact", false, undefined, oracleOpts(false, () => ({ details: {
-                node: voter.nodeId,
-                id: entry.id,
-                reason: "Committed golden object returned 404 after heal!",
-              } })));
-              return false;
-            }
-            // Under prior disk_corrupt, 503/500 fail-closed on a multi-shard corrupt stripe is inconclusive.
-            if (diskCorruptInjected && (st === 503 || st === 500)) {
-              continue;
-            }
-          }
-        }
-        if (entryVerifiedNodes === voters.length) {
-          verifiedChecks += 1;
-        }
-      }
+      const listResult = await verifyGoldenListingAgreement(voters);
+      if (listResult === "violation") return false;
+      if (listResult === "verified") verifiedChecks += 1;
+
+      const goldenResult = await verifyGoldenEntriesAcrossVoters(
+        voters,
+        postState.anyEverInjected("disk_corrupt")
+      );
+      if (goldenResult.violation) return false;
+      verifiedChecks += goldenResult.verifiedEntries;
 
       if (verifiedChecks >= 2) {
         markReachable("post_heal_convergence_sweep_ok");
@@ -277,68 +307,11 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
   );
 }
 
-/**
- * Safe Raft-compliant node wipe & replacement oracle:
- * 1. Only runs on 4-voter clusters (`nodes.length >= 4 && activeVoterIds.size >= 4`).
- * 2. Removes a non-leader voter first via `POST /_admin/cluster/members`.
- * 3. Confirms via `/_admin/cluster/shards` that the victim has left EVERY shard's voter set
- *    (preventing Raft stable-storage identity violation).
- * 4. Calls `savescum.wipeRestart(victim.nodeId)`, waits for `/healthz`, re-adds it as voter,
- *    and verifies sentinel + golden reads from the wiped node (proving local rebuild via
- *    temporary peer partition rather than a second unsafe wipe).
- */
-export async function doSafeNodeWipeAndReplace(): Promise<void> {
-  // At most ONE destructive wipe per branch lifetime: a second wipe under EC 2+1 before
-  // full background repair finishes could legitimately destroy 2 of 3 shards of a stripe.
-  if (nodes.length < 4 || activeVoterIds.size < 4 || wipeCompletedCount >= 1) {
-    return;
-  }
-  const fs = await savescum.faultState();
-  if (!fs.available) return;
-
-  const currentVoters = activeNodes();
-  const survivorProbe = currentVoters[0]!;
-  const hz = await probeHealthz(survivorProbe, false);
-  if (!hz.ok || hz.isJoint) return;
-
-  // Pick a non-leader voter so removal stays clean and fast.
-  const nonLeaders = currentVoters.filter((n) => n.index !== hz.leaderId);
-  if (nonLeaders.length === 0) return;
-  const victim = nonLeaders[savescum.randomInt(nonLeaders.length)]!;
-  const coordinator = currentVoters.find((n) => n.index !== victim.index) ?? survivorProbe;
-
-  // Step 1: Remove victim from cluster membership.
-  const remBody = Buffer.from(JSON.stringify({ action: "remove", node_id: victim.nodeId }), "utf8");
-  const remRes = await signedRawRequest({
-    node: coordinator,
-    method: "POST",
-    path: "/_admin/cluster/members",
-    body: remBody,
-    extraHeaders: { "Content-Type": "application/json" },
-    timeoutMs: 4000,
-  });
-  if (remRes === null || remRes.status !== 200) return;
-
-  try {
-    const parsed = JSON.parse(remRes.body.toString("utf8")) as { voters?: unknown; is_joint?: unknown };
-    const newVoters = Array.isArray(parsed.voters)
-      ? parsed.voters.filter((x): x is number => typeof x === "number")
-      : [];
-    if (newVoters.length !== 3 || newVoters.includes(victim.index) || parsed.is_joint === true) {
-      return;
-    }
-    setActiveVoterIds(newVoters);
-  } catch {
-    return;
-  }
-
-  // Step 2: Confirm victim has exited EVERY shard's voter set across ALL surviving voters.
-  // Require every shard to report non-empty `voters` (`>= 3`), non-joint, valid hash coverage,
-  // and absence of `victim.index` so unavailable shards returning `voters: []` are NEVER mistaken
-  // for committed removal.
-  const survivors = currentVoters.filter((n) => n.index !== victim.index);
-  let removedFromAllShards = false;
-  for (let attempt = 0; attempt < 6; attempt++) {
+async function confirmVictimExitedAllShards(
+  survivors: readonly NodeTarget[],
+  victimIndex: number
+): Promise<boolean> {
+  for (let attempt = 0; attempt < POST_HEAL_SETTLE_POLL_ATTEMPTS; attempt++) {
     const checks = await Promise.all(
       survivors.map(async (surv) => {
         const shardRes = await signedRawRequest({
@@ -366,39 +339,90 @@ export async function doSafeNodeWipeAndReplace(): Promise<void> {
             const v = Array.isArray(s.voters)
               ? s.voters.filter((x): x is number => typeof x === "number")
               : [];
-            return v.length >= 3 && s.is_joint !== true && !v.includes(victim.index);
+            return (
+              v.length >= MIN_SURVIVING_SHARD_VOTERS &&
+              s.is_joint !== true &&
+              !v.includes(victimIndex)
+            );
           });
         } catch {
           return false;
         }
       })
     );
-    if (checks.length >= 3 && checks.every(Boolean)) {
-      removedFromAllShards = true;
-      break;
+    if (checks.length >= MIN_SURVIVING_SHARD_VOTERS && checks.every(Boolean)) {
+      return true;
     }
-    await Bun.sleep(150);
+    await Bun.sleep(POST_HEAL_POLL_INTERVAL_MS);
   }
-  if (!removedFromAllShards) return;
+  return false;
+}
 
-  // Step 3: Safe volume wipe + restart of the removed node.
+async function waitForNodeBoot(node: NodeTarget): Promise<boolean> {
+  for (let attempt = 0; attempt < WIPED_NODE_BOOT_POLL_ATTEMPTS; attempt++) {
+    const health = await probeHealthz(node, false);
+    if (health.ok) {
+      return true;
+    }
+    await Bun.sleep(WIPED_NODE_BOOT_POLL_INTERVAL_MS);
+  }
+  return false;
+}
+
+export async function doSafeNodeWipeAndReplace(): Promise<void> {
+  if (
+    nodes.length < 4 ||
+    activeVoterIds.size < 4 ||
+    wipeCompletedCount >= MAX_DESTRUCTIVE_WIPES_PER_BRANCH
+  ) {
+    return;
+  }
+  const fs = await savescum.faultState();
+  if (!fs.available) return;
+
+  const currentVoters = activeNodes();
+  const survivorProbe = currentVoters[0]!;
+  const hz = await probeHealthz(survivorProbe, false);
+  if (!hz.ok || hz.isJoint) return;
+
+  const nonLeaders = currentVoters.filter((n) => n.index !== hz.leaderId);
+  if (nonLeaders.length === 0) return;
+  const victim = nonLeaders[savescum.randomInt(nonLeaders.length)]!;
+  const coordinator = currentVoters.find((n) => n.index !== victim.index) ?? survivorProbe;
+
+  const remBody = Buffer.from(JSON.stringify({ action: "remove", node_id: victim.nodeId }), "utf8");
+  const remRes = await signedRawRequest({
+    node: coordinator,
+    method: "POST",
+    path: "/_admin/cluster/members",
+    body: remBody,
+    extraHeaders: { "Content-Type": "application/json" },
+    timeoutMs: 4000,
+  });
+  if (remRes === null || remRes.status !== 200) return;
+
+  try {
+    const parsed = JSON.parse(remRes.body.toString("utf8")) as { voters?: unknown; is_joint?: unknown };
+    const newVoters = Array.isArray(parsed.voters)
+      ? parsed.voters.filter((x): x is number => typeof x === "number")
+      : [];
+    if (newVoters.length !== 3 || newVoters.includes(victim.index) || parsed.is_joint === true) {
+      return;
+    }
+    setActiveVoterIds(newVoters);
+  } catch {
+    return;
+  }
+
+  const survivors = currentVoters.filter((n) => n.index !== victim.index);
+  if (!(await confirmVictimExitedAllShards(survivors, victim.index))) return;
+
   const wiped = await savescum.wipeRestart(victim.nodeId);
   if (!wiped) return;
   markReachable("raft_removed_node_wiped");
 
-  // Wait for wiped node to boot cleanly.
-  let booted = false;
-  for (let attempt = 0; attempt < 10; attempt++) {
-    const vhz = await probeHealthz(victim, false);
-    if (vhz.ok) {
-      booted = true;
-      break;
-    }
-    await Bun.sleep(200);
-  }
-  if (!booted) return;
+  if (!(await waitForNodeBoot(victim))) return;
 
-  // Step 4: Re-add wiped node as voter so it catches up via Raft InstallSnapshot + EC repair.
   const addBody = Buffer.from(
     JSON.stringify({
       action: "add",
@@ -439,8 +463,6 @@ export async function doSafeNodeWipeAndReplace(): Promise<void> {
     return;
   }
 
-  // Step 5: Verify the wiped & rejoined node serves SENTINEL_KEY (and a golden entry while
-  // briefly partitioning one non-coordinator peer to exercise degraded/rebuilt reads safely).
   try {
     const got = await victim.client.send(
       new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
@@ -510,27 +532,14 @@ export async function doSafeNodeWipeAndReplace(): Promise<void> {
   }
 }
 
-/**
- * Raw-socket adversarial HTTP oracle:
- * A. Mid-stream truncated/RST upload burst (3 x 512 KiB declared, aborted after 128 KiB) followed
- *    by a queue-drain pause and healthy PUT+GET on the same node (catches ByteReservation leaks
- *    and wedged streaming upload workers).
- * B. Persistent `Connection: keep-alive` socket reuse across 5 mixed requests
- *    (`PUT 200 -> HEAD 200 -> Range GET 206 -> missing GET 404 -> full GET 200`) to stress
- *    `http_codec.blood` framing and body-drain invariants.
- */
 export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
   protoSeq += 1;
   const seq = protoSeq;
   const targetNode = pickNode();
   const peerNode = pickNode(targetNode.index);
 
-  // --- Part A: Mid-stream truncated streaming uploads ---
-  // Send > 1 full streaming chunk (300 KiB > SANGUINE_CHUNK_SIZE=262 KiB) of a 768 KiB declared
-  // body so the server actually enters the streaming chunk pipeline and acquires `ByteReservation`,
-  // then abort mid-stream and verify recovery via a real streaming PUT (> 256 KiB).
-  const partialChunk = buildExactBytes(307_200, 0xab000000 + seq);
-  const abortTasks = Array.from({ length: 3 }, (_, idx) => {
+  const partialChunk = buildExactBytes(TRUNCATED_UPLOAD_PARTIAL_BYTES, 0xab000000 + seq);
+  const abortTasks = Array.from({ length: TRUNCATED_UPLOAD_BURST_COUNT }, (_, idx) => {
     const path = `/${DATA_BUCKET}/abort-test/trunc-${seq}-${idx}.bin`;
     const hdrs = buildSigV4Headers({
       method: "PUT",
@@ -545,7 +554,7 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
       method: "PUT",
       target: path,
       headers: hdrs,
-      declaredLength: 786_432,
+      declaredLength: TRUNCATED_UPLOAD_DECLARED_BYTES,
       partialBody: partialChunk,
       timeoutMs: 3000,
     });
@@ -553,11 +562,10 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
   const abortResults = await Promise.all(abortTasks);
   if (abortResults.some(Boolean)) {
     markReachable("http_midstream_abort_sent");
-    // Allow queued pack frames to drain and release ByteReservation cleanly before probing.
-    await Bun.sleep(150);
+    await Bun.sleep(POST_ABORT_DRAIN_MS);
 
     const probeKey = `abort-test/probe-${seq}.bin`;
-    const probeSize = 290_000; // > SANGUINE_CHUNK_SIZE=262,144 -> exercises streaming admission!
+    const probeSize = POST_ABORT_STREAMING_PROBE_BYTES;
     const probeBody = buildExactBytes(probeSize, 0xab100000 + seq);
     const probeEtag = md5Etag(probeBody);
     const probeSha = sha256Hex(probeBody);
@@ -593,7 +601,6 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
     }
   }
 
-  // --- Part B: Persistent Connection: keep-alive reuse across 5 mixed requests ---
   const kaKey = `ka-test/obj-${seq}.txt`;
   const kaMissingKey = `ka-test/missing-${seq}.txt`;
   const kaBody = Buffer.from(`KEEPALIVE-FRAMING-PAYLOAD-${seq}-0123456789abcdef`, "utf8");
@@ -717,7 +724,6 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
     }
   }
 
-  // Cleanup keep-alive key best-effort.
   try {
     const delHdrs = buildSigV4Headers({
       method: "DELETE",
@@ -733,7 +739,5 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
       headers: delHdrs,
       timeoutMs: 2500,
     });
-  } catch {
-    // Best-effort cleanup.
-  }
+  } catch {}
 }

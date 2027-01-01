@@ -1,26 +1,3 @@
-/**
- * Exact Wing-Gong backtracking linearizability checker for a
- * single-key unversioned S3 register with unique write value tokens.
- *
- * Semantics modeled faithfully for S3:
- * - `put(value)`: unconditionally sets register to `value` on `ok`.
- * - `delete()`: unconditionally sets register to `null` on `ok` (S3 DELETE is
- *   idempotent and returns 204 even when the key was already absent).
- * - `cas_create(value)` (`PutObject If-None-Match: *`):
- *     - `ok`: valid iff register is `null`; transitions to `value`.
- *     - `precondition_failed` (412): valid iff register is non-`null`; state unchanged.
- * - `cas_update(expectedValue, value)` (`PutObject If-Match: <etag>`):
- *     - `ok`: valid iff register equals `expectedValue`; transitions to `value`.
- *     - `precondition_failed` (412): valid iff register !== `expectedValue`; state unchanged.
- * - `get()`:
- *     - `ok`: valid iff register equals `observedValue` (`string | null`); state unchanged.
- * - `indeterminate` mutating ops (timeout / TCP RST / 5xx): treated as open-ended
- *   (`completeNs = +Infinity`) and optional — they may linearize at any eligible step
- *   `>= invokeNs` (with their precondition satisfied) OR never take effect at all.
- * - `fail` (definite 4xx rejection like 400 / 403-skew) and `indeterminate` reads
- *   have no register effect and are filtered out before search.
- */
-
 export type RegisterOpKind = "put" | "delete" | "cas_create" | "cas_update" | "get";
 
 export type RegisterOpOutcome = "ok" | "precondition_failed" | "indeterminate" | "fail";
@@ -30,33 +7,24 @@ export interface RegisterHistoryOp {
   clientId: string;
   kind: RegisterOpKind;
   outcome: RegisterOpOutcome;
-  /** Value written by `put`, `cas_create`, or `cas_update`. */
   value?: string;
-  /** Expected prior value for `cas_update` (`If-Match`). */
   expectedValue?: string | null;
-  /** Value observed by `get` (`null` means HTTP 404). */
   observedValue?: string | null;
-  /** Monotonic invocation timestamp (`Bun.nanoseconds()`). */
   invokeNs: number;
-  /** Monotonic completion timestamp (`Bun.nanoseconds()`). */
   completeNs: number;
 }
 
 export interface LinearizabilityOptions {
-  /** Initial state of the register before any operation in `ops` (default `null`). */
   initialValue?: string | null;
-  /** Hard search step cap to bound CPU cost inside simulation slices (default `50_000`). */
   maxSteps?: number;
 }
 
 export type LinearizabilityResult =
   | {
       kind: "ok";
-      /** Operation IDs in one valid linearization order. */
       order: number[];
       steps: number;
       checkedOps: number;
-      /** Count of non-indeterminate operations in `active` that were constrained by the check. */
       completedOps: number;
     }
   | {
@@ -75,6 +43,7 @@ export type LinearizabilityResult =
     };
 
 const MAX_BITMASK_OPS = 24;
+const DEFAULT_MAX_SEARCH_STEPS = 50_000;
 
 function stepRegister(
   state: string | null,
@@ -122,29 +91,106 @@ function stepRegister(
   }
 }
 
-export function checkRegisterLinearizability(
-  rawOps: readonly RegisterHistoryOp[],
-  options: LinearizabilityOptions = {}
-): LinearizabilityResult {
-  const initialValue = options.initialValue ?? null;
-  const maxSteps = options.maxSteps ?? 50_000;
-
-  // Drop definite 4xx rejections (`fail`) and indeterminate reads (they cannot mutate state
-  // and produced no observation). Keep completed ops and indeterminate mutating ops.
+function filterActiveHistoryOps(rawOps: readonly RegisterHistoryOp[]): RegisterHistoryOp[] {
   const active: RegisterHistoryOp[] = [];
   for (const op of rawOps) {
     if (op.outcome === "fail") continue;
     if (op.outcome === "indeterminate" && op.kind === "get") continue;
     active.push(op);
   }
+  return active;
+}
 
+function countCompletedOps(active: readonly RegisterHistoryOp[]): number {
   let completedOps = 0;
   for (const op of active) {
     if (op.outcome !== "indeterminate") {
       completedOps += 1;
     }
   }
+  return completedOps;
+}
 
+function collectKnownWriteValues(
+  initialValue: string | null,
+  active: readonly RegisterHistoryOp[]
+): Set<string> {
+  const knownValues = new Set<string>();
+  if (initialValue !== null) knownValues.add(initialValue);
+  for (const op of active) {
+    if (
+      (op.kind === "put" || op.kind === "cas_create" || op.kind === "cas_update") &&
+      op.outcome !== "precondition_failed" &&
+      op.value !== undefined
+    ) {
+      knownValues.add(op.value);
+    }
+  }
+  return knownValues;
+}
+
+function findPhantomObservedRead(
+  active: readonly RegisterHistoryOp[],
+  knownValues: ReadonlySet<string>
+): { opId: number; value: string } | null {
+  for (const op of active) {
+    if (op.kind === "get" && op.outcome === "ok") {
+      const observed = op.observedValue ?? null;
+      if (observed !== null && !knownValues.has(observed)) {
+        return { opId: op.id, value: observed };
+      }
+    }
+  }
+  return null;
+}
+
+function effectiveCompletionNs(op: RegisterHistoryOp): number {
+  return op.outcome === "indeterminate" ? Number.POSITIVE_INFINITY : op.completeNs;
+}
+
+function compareByCompletionThenInvoke(a: RegisterHistoryOp, b: RegisterHistoryOp): number {
+  const completionDiff = effectiveCompletionNs(a) - effectiveCompletionNs(b);
+  if (completionDiff !== 0) return completionDiff;
+  return a.invokeNs - b.invokeNs;
+}
+
+function buildHappensBeforeMasks(active: readonly RegisterHistoryOp[]): Int32Array {
+  const count = active.length;
+  const happensBeforeMasks = new Int32Array(count);
+  for (let i = 0; i < count; i++) {
+    let mask = 0;
+    const invokeNs = active[i]!.invokeNs;
+    for (let j = 0; j < count; j++) {
+      if (i === j) continue;
+      const priorOp = active[j]!;
+      if (priorOp.outcome !== "indeterminate" && priorOp.completeNs < invokeNs) {
+        mask |= 1 << j;
+      }
+    }
+    happensBeforeMasks[i] = mask;
+  }
+  return happensBeforeMasks;
+}
+
+function buildStateIdMap(knownValues: ReadonlySet<string>): Map<string | null, number> {
+  const stateToId = new Map<string | null, number>();
+  stateToId.set(null, 0);
+  let nextStateId = 1;
+  for (const value of knownValues) {
+    stateToId.set(value, nextStateId++);
+  }
+  return stateToId;
+}
+
+export function checkRegisterLinearizability(
+  rawOps: readonly RegisterHistoryOp[],
+  options: LinearizabilityOptions = {}
+): LinearizabilityResult {
+  const initialValue = options.initialValue ?? null;
+  const maxSteps = options.maxSteps ?? DEFAULT_MAX_SEARCH_STEPS;
+
+  const active = filterActiveHistoryOps(rawOps);
+  const completedOps = countCompletedOps(active);
   if (active.length === 0) {
     return { kind: "ok", order: [], steps: 0, checkedOps: 0, completedOps: 0 };
   }
@@ -158,81 +204,38 @@ export function checkRegisterLinearizability(
     };
   }
 
-  // Fast phantom-value sanity check: every non-null observed GET value must come from
-  // either `initialValue` or some write in `active`.
-  const knownValues = new Set<string>();
-  if (initialValue !== null) knownValues.add(initialValue);
-  for (const op of active) {
-    if (
-      (op.kind === "put" || op.kind === "cas_create" || op.kind === "cas_update") &&
-      op.outcome !== "precondition_failed" &&
-      op.value !== undefined
-    ) {
-      knownValues.add(op.value);
-    }
-  }
-  for (const op of active) {
-    if (op.kind === "get" && op.outcome === "ok") {
-      const obs = op.observedValue ?? null;
-      if (obs !== null && !knownValues.has(obs)) {
-        return {
-          kind: "violation",
-          reason: `GET op ${op.id} observed phantom value '${obs}' never written in history`,
-          steps: 1,
-          checkedOps: active.length,
-          completedOps,
-        };
-      }
-    }
+  const knownValues = collectKnownWriteValues(initialValue, active);
+  const phantomRead = findPhantomObservedRead(active, knownValues);
+  if (phantomRead !== null) {
+    return {
+      kind: "violation",
+      reason: `GET op ${phantomRead.opId} observed phantom value '${phantomRead.value}' never written in history`,
+      steps: 1,
+      checkedOps: active.length,
+      completedOps,
+    };
   }
 
-  // Sort by completion time so earliest-completing ops are tried first (faster search).
-  active.sort((a, b) => {
-    const ca = a.outcome === "indeterminate" ? Number.POSITIVE_INFINITY : a.completeNs;
-    const cb = b.outcome === "indeterminate" ? Number.POSITIVE_INFINITY : b.completeNs;
-    if (ca !== cb) return ca - cb;
-    return a.invokeNs - b.invokeNs;
-  });
+  active.sort(compareByCompletionThenInvoke);
 
-  const n = active.length;
+  const count = active.length;
   let completedMask = 0;
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < count; i++) {
     if (active[i]!.outcome !== "indeterminate") {
       completedMask |= 1 << i;
     }
   }
 
-  // Precompute real-time happens-before prerequisite bitmasks:
-  // `prereqMask[i]` has bit `j` set iff completed op `j` finished strictly before op `i` started.
-  const prereqMask = new Int32Array(n);
-  for (let i = 0; i < n; i++) {
-    let mask = 0;
-    const invI = active[i]!.invokeNs;
-    for (let j = 0; j < n; j++) {
-      if (i === j) continue;
-      const opJ = active[j]!;
-      if (opJ.outcome !== "indeterminate" && opJ.completeNs < invI) {
-        mask |= 1 << j;
-      }
-    }
-    prereqMask[i] = mask;
-  }
-
-  // Map distinct register states (null + knownValues) to compact integers for fast memoization.
-  const stateToId = new Map<string | null, number>();
-  stateToId.set(null, 0);
-  let nextStateId = 1;
-  for (const v of knownValues) {
-    stateToId.set(v, nextStateId++);
-  }
+  const happensBeforeMasks = buildHappensBeforeMasks(active);
+  const stateToId = buildStateIdMap(knownValues);
 
   const visited = new Set<string>();
   const order: number[] = [];
   let steps = 0;
   let budgetHit = false;
 
-  function dfs(linMask: number, state: string | null): boolean {
-    if ((linMask & completedMask) === completedMask) {
+  function searchLinearization(linearizedMask: number, state: string | null): boolean {
+    if ((linearizedMask & completedMask) === completedMask) {
       return true;
     }
     if (steps >= maxSteps) {
@@ -241,25 +244,25 @@ export function checkRegisterLinearizability(
     }
     steps += 1;
 
-    const memoKey = `${linMask}:${stateToId.get(state) ?? -1}`;
+    const memoKey = `${linearizedMask}:${stateToId.get(state) ?? -1}`;
     if (visited.has(memoKey)) {
       return false;
     }
     visited.add(memoKey);
 
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < count; i++) {
       const bit = 1 << i;
-      if ((linMask & bit) !== 0) continue;
-      // Real-time constraint: every completed op `j` that finished before `i` started must
-      // already be linearized.
-      if ((linMask & prereqMask[i]!) !== prereqMask[i]!) continue;
+      if ((linearizedMask & bit) !== 0) continue;
+      const happensBeforeSatisfied =
+        (linearizedMask & happensBeforeMasks[i]!) === happensBeforeMasks[i]!;
+      if (!happensBeforeSatisfied) continue;
 
       const op = active[i]!;
       const transition = stepRegister(state, op);
       if (!transition.valid) continue;
 
       order.push(op.id);
-      if (dfs(linMask | bit, transition.nextState)) {
+      if (searchLinearization(linearizedMask | bit, transition.nextState)) {
         return true;
       }
       order.pop();
@@ -269,23 +272,23 @@ export function checkRegisterLinearizability(
     return false;
   }
 
-  if (dfs(0, initialValue)) {
-    return { kind: "ok", order, steps, checkedOps: n, completedOps };
+  if (searchLinearization(0, initialValue)) {
+    return { kind: "ok", order, steps, checkedOps: count, completedOps };
   }
   if (budgetHit) {
     return {
       kind: "budget_exceeded",
-      reason: `linearizability search exceeded ${maxSteps} steps on ${n} active ops`,
+      reason: `linearizability search exceeded ${maxSteps} steps on ${count} active ops`,
       steps,
-      checkedOps: n,
+      checkedOps: count,
       completedOps,
     };
   }
   return {
     kind: "violation",
-    reason: `no valid linearization exists for ${n} active ops (possible stale read, read-inversion, or CAS conflict)`,
+    reason: `no valid linearization exists for ${count} active ops (possible stale read, read-inversion, or CAS conflict)`,
     steps,
-    checkedOps: n,
+    checkedOps: count,
     completedOps,
   };
 }

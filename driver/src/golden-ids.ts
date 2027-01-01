@@ -1,10 +1,3 @@
-/**
- * Canonical Golden Registry entry identifiers shared between the assertion catalog
- * (`assertions.ts`) and the Golden Registry oracle (`oracles/golden-registry.ts`).
- *
- * Kept dependency-free so `assertions.ts` can enumerate every concrete
- * `s3_golden_scrub_<id>_ok` reachable witness without introducing import cycles.
- */
 export const GOLDEN_ENTRY_IDS = [
   "small_256b",
   "ec_medium_40k",

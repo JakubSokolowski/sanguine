@@ -48,7 +48,6 @@ def main() -> None:
     bkt = f"boto3-compat-{suffix}"
     s3.create_bucket(Bucket=bkt)
     try:
-        # 1. Put/Get/Head/Metadata/Tagging/Checksums
         payload = b"hello-from-boto3-sdk"
         put = s3.put_object(
             Bucket=bkt,
@@ -73,7 +72,6 @@ def main() -> None:
         tags = {t["Key"]: t["Value"] for t in s3.get_object_tagging(Bucket=bkt, Key="dir/hello.txt")["TagSet"]}
         assert tags == {"env": "ci", "suite": "boto3"}
 
-        # 2. Multipart upload + UploadPartCopy + ListParts
         big_part = b"A" * (5 * 1024 * 1024)
         small_part = b"B" * 4096
         mpu = s3.create_multipart_upload(Bucket=bkt, Key="mpu/file.bin")
@@ -96,7 +94,6 @@ def main() -> None:
         got_range = s3.get_object(Bucket=bkt, Key="mpu/file.bin", Range="bytes=5242880-5242889")["Body"].read()
         assert got_range == b"B" * 10
 
-        # 3. Bucket Policy + Tagging + Lifecycle + Notification
         s3.put_bucket_tagging(Bucket=bkt, Tagging={"TagSet": [{"Key": "owner", "Value": "sanguine"}]})
         btags = {t["Key"]: t["Value"] for t in s3.get_bucket_tagging(Bucket=bkt)["TagSet"]}
         assert btags == {"owner": "sanguine"}
@@ -134,7 +131,6 @@ def main() -> None:
         assert len(ncfg.get("TopicConfigurations", [])) == 1
         s3.put_bucket_notification_configuration(Bucket=bkt, NotificationConfiguration={})
 
-        # 4. Object Lock (WORM) via boto3
         worm_bkt = f"boto3-worm-{suffix}"
         s3.create_bucket(Bucket=worm_bkt, ObjectLockEnabledForBucket=True)
         s3.put_object_lock_configuration(

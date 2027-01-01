@@ -14,14 +14,7 @@ export interface CatalogMeta {
   readonly topology?: AssertionTopology;
 }
 
-/**
- * Complete catalog of boolean `always` invariants emitted by the Sanguine driver.
- * Every key is registered upfront via `savescum.declareAssertions({ definitions })` before
- * `setupComplete()` so Savescum has full titles, descriptions, tags, and origins even on runs
- * that do not fail (or do not visit every swarm group).
- */
 export const BOOLEAN_ASSERTION_CATALOG = {
-  // --- Health, metrics, tracing, and cluster admin ---
   healthz_no_5xx: {
     title: "/healthz never returns 5xx",
     description: "Every HTTP response from a node's local /healthz liveness probe must have status < 500.",
@@ -105,7 +98,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     topology: "four_node",
   },
 
-  // --- Core KV, boundary sizes, and bucket lifecycle ---
   s3_boundary_put_etag_exact: {
     title: "Boundary-size PutObject returns exact MD5 ETag",
     description: "Single-shot PutObject across storage tier boundaries (0B through 320 KiB) must return the exact MD5 ETag of the uploaded buffer.",
@@ -192,7 +184,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "bucket"],
   },
 
-  // --- CAS, conditional requests, and concurrency ---
   s3_cas_winner_read_exact: {
     title: "If-None-Match winner body is readable identically across nodes",
     description: "After a concurrent If-None-Match='*' race produces a winner, GetObject must return that exact winner payload.",
@@ -272,7 +263,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "linearizability", "cas"],
   },
 
-  // --- Golden Registry ---
   s3_golden_seed_etag_exact: {
     title: "Golden registry object seed returns exact expected ETag",
     description: "Seeding an immutable Golden Registry recipe (single-shot or multipart) must return the exact computed MD5 or composite ETag.",
@@ -294,7 +284,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "golden", "range", "integrity"],
   },
 
-  // --- WAL-inline (single-node replicated mode) ---
   s3_wal_inline_put_etag_exact: {
     title: "WAL-inline PutObject returns exact MD5 ETag",
     description: "A small PutObject eligible for the WAL-inline fast path must return the exact MD5 ETag of the uploaded payload.",
@@ -320,7 +309,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     topology: "single_node",
   },
 
-  // --- Recovery, post-heal convergence, wipe/rejoin, HTTP protocol ---
   s3_post_heal_shard_map_converged: {
     title: "All active voters converge to identical shard map after heal",
     description: "Once faults heal and all active voters report healthy, every voter's /_admin/cluster/shards epoch, ranges, and voter sets must match identically.",
@@ -370,7 +358,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["http", "protocol", "integrity"],
   },
 
-  // --- Churn and GC ---
   s3_churn_put_etag_valid: {
     title: "Churn burst PutObject returns exact MD5 ETag",
     description: "Every committed PutObject during a churn/compaction burst must return the exact MD5 ETag of its payload.",
@@ -397,7 +384,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "gc", "concurrency", "integrity"],
   },
 
-  // --- Multipart and large objects ---
   s3_multipart_part1_etag: {
     title: "Multipart UploadPart 1 returns exact MD5 ETag",
     description: "UploadPart for part 1 must return the exact MD5 ETag of part 1 bytes.",
@@ -514,7 +500,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "multipart", "integrity"],
   },
 
-  // --- Range, Copy, Batch Delete ---
   s3_range_206_exact: {
     title: "Single-range GET returns HTTP 206 with exact slice and Content-Range",
     description: "A valid byte-range GetObject must return 206 Partial Content with exact bytes matching the requested range.",
@@ -551,7 +536,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "batch_delete", "linearizability"],
   },
 
-  // --- Auth, SigV4, Presigned, Multi-tenant Policy & ACL ---
   s3_sigv4_rejects_bad_signature: {
     title: "SigV4 rejects tampered request signature with 403",
     description: "A request carrying a corrupted SigV4 signature must be rejected with HTTP 403 SignatureDoesNotMatch.",
@@ -628,7 +612,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "auth", "acl"],
   },
 
-  // --- Browser compatibility (CORS, Presigned POST, Multi-range, Conditional DELETE) ---
   s3_cors_get_exact: {
     title: "PutBucketCors/GetBucketCors round-trips exact CORS rules",
     description: "GetBucketCors after PutBucketCors must return the configured AllowedOrigins, AllowedMethods, and ExposeHeaders.",
@@ -700,7 +683,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "cas", "delete"],
   },
 
-  // --- Checksums and GetObjectAttributes ---
   s3_checksum_put_crc32c_exact: {
     title: "PutObject with CRC32C returns exact ChecksumCRC32C",
     description: "PutObject supplying a valid CRC32C checksum must echo the exact ChecksumCRC32C in the response.",
@@ -742,7 +724,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "checksum", "attributes"],
   },
 
-  // --- Lifecycle ---
   s3_lifecycle_config_roundtrip: {
     title: "PutBucketLifecycleConfiguration/GetBucketLifecycleConfiguration round-trips rules",
     description: "GetBucketLifecycleConfiguration must return the configured expiration rules with matching IDs and prefixes.",
@@ -759,7 +740,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "lifecycle", "versioning", "durability"],
   },
 
-  // --- Metadata, encoding, response overrides ---
   s3_metadata_head_exact: {
     title: "HeadObject returns exact user metadata, Cache-Control, and Content-Disposition",
     description: "HeadObject must preserve custom x-amz-meta-* entries and standard HTTP metadata headers exactly as uploaded.",
@@ -801,7 +781,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "metadata", "http"],
   },
 
-  // --- Object Lock (WORM) and Notifications ---
   worm_forbids_versioning_suspend: {
     title: "Object Lock bucket rejects suspending versioning with 409",
     description: "PutBucketVersioning(Suspended) on an Object-Lock-enabled bucket must be rejected with HTTP 409 InvalidBucketState.",
@@ -828,7 +807,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "notifications"],
   },
 
-  // --- Multi-Raft sharding, splits, transfers, cross-shard snapshots, bucket-config fan-out ---
   admin_shards_get_no_5xx: {
     title: "GET /_admin/cluster/shards never returns 5xx",
     description: "GET /_admin/cluster/shards (excluding transient 503/403) must return HTTP status < 500.",
@@ -973,7 +951,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["sharding", "versioning", "fanout"],
   },
 
-  // --- Streaming, JBOD drives, KV pagination ---
   stream_put_etag_exact: {
     title: "Streaming chunked PutObject returns exact MD5 ETag",
     description: "A large streaming PutObject (spanning multiple stream chunks) must return the exact MD5 ETag.",
@@ -1021,7 +998,7 @@ export const BOOLEAN_ASSERTION_CATALOG = {
   },
   jbod_metrics_exposed: {
     title: "/metrics exposes JBOD drive health gauges",
-    description: "When JBOD drives are configured, /metrics must expose sanguine_jbod_drives_total, sanguine_jbod_drives_healthy, and sanguine_jbod_drives_offline series.",
+    description: "When JBOD drives are configured, /metrics must expose sanguine_jbod_drives_configured, sanguine_jbod_drives_healthy, and sanguine_jbod_drives_offline series.",
     tags: ["observability", "jbod", "metrics"],
   },
   jbod_drive_marked_offline: {
@@ -1045,7 +1022,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
     tags: ["s3", "listing", "versioning", "kv"],
   },
 
-  // --- Versioning and Tagging ---
   s3_versioning_status_enabled: {
     title: "GetBucketVersioning reports Enabled after PutBucketVersioning",
     description: "After PutBucketVersioning(Enabled) succeeds, GetBucketVersioning must return Status='Enabled'.",
@@ -1153,10 +1129,6 @@ export const BOOLEAN_ASSERTION_CATALOG = {
   },
 } as const satisfies Record<string, CatalogMeta>;
 
-/**
- * Bound-LTE (`always` with `bound_lte` guidance) assertions emitted by the driver.
- * Gives Savescum's explorer distance-to-violation guidance.
- */
 export const BOUND_LTE_ASSERTION_CATALOG = {
   raft_log_bounded_after_compaction: {
     title: "Raft in-memory log stays bounded after compaction",
@@ -1191,10 +1163,6 @@ export const BOUND_LTE_ASSERTION_CATALOG = {
   },
 } as const satisfies Record<string, CatalogMeta>;
 
-/**
- * Assertions driven through `savescum.afterHealInvariant(...)` (separate union so `assertAlways`
- * cannot accidentally emit a second independent evaluation of the same ID).
- */
 export const AFTER_HEAL_ASSERTION_CATALOG = {
   s3_post_heal_convergence_sweep: {
     title: "Post-heal convergence sweep observes no cluster or data divergence",
@@ -1203,11 +1171,6 @@ export const AFTER_HEAL_ASSERTION_CATALOG = {
   },
 } as const satisfies Record<string, CatalogMeta>;
 
-/**
- * Static `reachable` coverage witnesses emitted by the driver.
- * Dynamic node (`healthz_node_N_ok`, `s3_node_N_served`) and Golden Registry
- * (`s3_golden_scrub_<id>_ok`) witnesses are generated from topology/shared IDs below.
- */
 export const STATIC_REACHABLE_CATALOG = {
   all_three_nodes_ready: {
     title: "Configured Sanguine cluster passed initial readiness checks",
@@ -2181,14 +2144,6 @@ export function currentAssertionContext(): savescum.AssertionContext | undefined
   return ctx;
 }
 
-/**
- * Builds v2 `AssertionOptions` BEFORE calling `assertAlways` / `assertAlwaysLte` so no wrapper
- * stack frame sits between the oracle callsite and `@savescum/sdk`.
- *
- * Passing evaluations emit lean `{ origin, context }` (omitting `details`/`message`/`expected`/`actual`
- * so `emitCanonicalAssert` stays compact on passes); failing evaluations lazily construct full
- * diagnostics with AsyncLocalStorage `context: { op, features }`.
- */
 export function oracleOpts(
   ok: boolean,
   onFail: () => OracleFailDiagnostics,
@@ -2209,12 +2164,6 @@ export function oracleOpts(
   return opts;
 }
 
-/**
- * Zero-frame narrowed aliases to `@savescum/sdk` so:
- * 1. `captureCallStack()` reports the exact oracle file/line rather than `assertions.ts`.
- * 2. Unregistered IDs, kind/guidance mismatches, and options smuggled into the `detail` slot
- *    are rejected at compile time.
- */
 export const assertAlways: (
   id: BooleanAssertionId,
   ok: boolean,

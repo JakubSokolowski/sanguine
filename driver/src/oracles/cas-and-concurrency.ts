@@ -27,6 +27,16 @@ let concurrentLinearizabilitySeq = 0;
 let wingGongLinearizabilitySeq = 0;
 let selfCopySeq = 0;
 
+const CAS_CONTENTION_CONCURRENCY = 16;
+const IF_MATCH_CONTENTION_ROUNDS = 2;
+const MIN_HEALTHY_QUORUM_NODES = 3;
+const MIN_LIVE_QUORUM_RESPONSES = 4;
+const FAST_ADMISSION_503_THRESHOLD_MS = 150;
+
+function monotonicNowNs(): number {
+  return Bun.nanoseconds();
+}
+
 export async function doConditionalCasRace(): Promise<void> {
   casSeq += 1;
   const key = `cas/race-${casSeq}.dat`;
@@ -73,7 +83,6 @@ export async function doConditionalCasRace(): Promise<void> {
     markReachable("s3_cas_if_none_match_won");
     const reader = pickNode(win.node.index);
 
-    // 1. Verify cross-node GET returns the exact winner payload (never a loser).
     try {
       const got = await reader.client.send(
         new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
@@ -176,7 +185,7 @@ export async function doConditionalCasRace(): Promise<void> {
   }
 }
 
-interface LinWriteEvent {
+interface ConcurrentWriteEvent {
   seq: number;
   etag: string;
   invokeNs: number;
@@ -184,12 +193,30 @@ interface LinWriteEvent {
   confirmed: boolean;
 }
 
-interface LinReadEvent {
+type ObservedReadValue =
+  | { kind: "present"; seq: number; etag: string | null }
+  | { kind: "not_found" };
+
+interface ConcurrentReadEvent {
   nodeId: string;
   invokeNs: number;
   completeNs: number;
-  observedSeq: number | null; // null = 404
-  observedEtag: string | null;
+  observed: ObservedReadValue;
+}
+
+function isStrictlySupersededByConfirmedWrite(
+  observedWrite: ConcurrentWriteEvent,
+  readInvokeNs: number,
+  allWrites: readonly ConcurrentWriteEvent[]
+): boolean {
+  if (!observedWrite.confirmed) return false;
+  return allWrites.some(
+    (other) =>
+      other.confirmed &&
+      other.seq !== observedWrite.seq &&
+      other.invokeNs > observedWrite.completeNs &&
+      other.completeNs < readInvokeNs
+  );
 }
 
 export async function checkConcurrentLinearizability(): Promise<void> {
@@ -198,14 +225,11 @@ export async function checkConcurrentLinearizability(): Promise<void> {
   const pool = activeNodes();
   const baseSeq = concurrentLinearizabilitySeq * 100;
 
-  // Phase 1: Seed initial committed value v1 on a random node so we have a known baseline.
-  // Use monotonic `Bun.nanoseconds()` (CLOCK_MONOTONIC) so system `clock_jump` / `clock_skew`
-  // faults cannot invert happens-before intervals in the real-time linearizability oracle.
   const seedNode = pickNode();
   const v1Seq = baseSeq + 1;
   const v1Body = buildPayload(key, v1Seq, 6);
   const v1Etag = md5Etag(v1Body);
-  const t0 = Bun.nanoseconds();
+  const t0 = monotonicNowNs();
   try {
     const r = await seedNode.client.send(
       new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: v1Body }),
@@ -224,15 +248,13 @@ export async function checkConcurrentLinearizability(): Promise<void> {
     assertAllowedHttpStatus("PutObject(adv-lin-seed)", seedNode, httpStatusOf(err), err);
     return;
   }
-  const tSeedDone = Bun.nanoseconds();
+  const tSeedDone = monotonicNowNs();
 
-  const writes: LinWriteEvent[] = [
+  const writes: ConcurrentWriteEvent[] = [
     { seq: v1Seq, etag: v1Etag, invokeNs: t0, completeNs: tSeedDone, confirmed: true },
   ];
-  const reads: LinReadEvent[] = [];
+  const reads: ConcurrentReadEvent[] = [];
 
-  // Writers write monotonic strictly distinct sequences (baseSeq+2, baseSeq+3, baseSeq+4),
-  // followed by a second wave of readers starting STRICTLY AFTER the concurrent wave finishes.
   const wave1Tasks: Array<Promise<void>> = [];
   for (let wi = 0; wi < 3; wi++) {
     const wNode = pool[wi % pool.length]!;
@@ -241,13 +263,13 @@ export async function checkConcurrentLinearizability(): Promise<void> {
     const etag = md5Etag(payload);
     wave1Tasks.push(
       (async () => {
-        const inv = Bun.nanoseconds();
+        const inv = monotonicNowNs();
         try {
           const res = await wNode.client.send(
             new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: payload }),
             { abortSignal: abortSignal() }
           );
-          const done = Bun.nanoseconds();
+          const done = monotonicNowNs();
           {
             const ok = res.ETag === etag;
             assertAlways("s3_adv_conc_put_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
@@ -262,7 +284,7 @@ export async function checkConcurrentLinearizability(): Promise<void> {
           const st = httpStatusOf(err);
           assertAllowedHttpStatus("PutObject(adv-lin-conc)", wNode, st, err);
           if (st === undefined || st >= 500) {
-            writes.push({ seq, etag, invokeNs: inv, completeNs: Bun.nanoseconds(), confirmed: false });
+            writes.push({ seq, etag, invokeNs: inv, completeNs: monotonicNowNs(), confirmed: false });
           }
         }
       })()
@@ -272,14 +294,14 @@ export async function checkConcurrentLinearizability(): Promise<void> {
     const rNode = pool[(ri + 1) % pool.length]!;
     wave1Tasks.push(
       (async () => {
-        const inv = Bun.nanoseconds();
+        const inv = monotonicNowNs();
         try {
           const got = await rNode.client.send(
             new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
             { abortSignal: abortSignal() }
           );
           const body = (await got.Body?.transformToString()) ?? "";
-          const done = Bun.nanoseconds();
+          const done = monotonicNowNs();
           const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
           assertAlways("s3_adv_conc_no_torn_read", framed, undefined, oracleOpts(framed, () => ({ details: {
             node: rNode.nodeId,
@@ -291,8 +313,7 @@ export async function checkConcurrentLinearizability(): Promise<void> {
             nodeId: rNode.nodeId,
             invokeNs: inv,
             completeNs: done,
-            observedSeq: seqNum,
-            observedEtag: got.ETag ?? null,
+            observed: { kind: "present", seq: seqNum, etag: got.ETag ?? null },
           });
         } catch (err) {
           const st = httpStatusOf(err);
@@ -301,9 +322,8 @@ export async function checkConcurrentLinearizability(): Promise<void> {
             reads.push({
               nodeId: rNode.nodeId,
               invokeNs: inv,
-              completeNs: Bun.nanoseconds(),
-              observedSeq: null,
-              observedEtag: null,
+              completeNs: monotonicNowNs(),
+              observed: { kind: "not_found" },
             });
           }
         }
@@ -312,19 +332,18 @@ export async function checkConcurrentLinearizability(): Promise<void> {
   }
   await Promise.all(wave1Tasks);
 
-  // Write a final value vFinal strictly after the concurrent burst completes,
   const finalWriter = pickNode();
   const finalSeq = baseSeq + 10;
   const finalBody = buildPayload(key, finalSeq, 8);
   const finalEtag = md5Etag(finalBody);
-  const invFinal = Bun.nanoseconds();
+  const invFinal = monotonicNowNs();
   let finalCommitted = false;
   try {
     const r = await finalWriter.client.send(
       new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: finalBody }),
       { abortSignal: abortSignal() }
     );
-    const doneFinal = Bun.nanoseconds();
+    const doneFinal = monotonicNowNs();
     {
       const ok = r.ETag === finalEtag;
       assertAlways("s3_adv_conc_put_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
@@ -350,7 +369,7 @@ export async function checkConcurrentLinearizability(): Promise<void> {
         seq: finalSeq,
         etag: finalEtag,
         invokeNs: invFinal,
-        completeNs: Bun.nanoseconds(),
+        completeNs: monotonicNowNs(),
         confirmed: false,
       });
     }
@@ -359,14 +378,14 @@ export async function checkConcurrentLinearizability(): Promise<void> {
   if (finalCommitted) {
     await Promise.all(
       pool.map(async (rNode) => {
-        const inv = Bun.nanoseconds();
+        const inv = monotonicNowNs();
         try {
           const got = await rNode.client.send(
             new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
             { abortSignal: abortSignal() }
           );
           const body = (await got.Body?.transformToString()) ?? "";
-          const done = Bun.nanoseconds();
+          const done = monotonicNowNs();
           const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
           assertAlways("s3_adv_conc_no_torn_read", framed, undefined, oracleOpts(framed, () => ({ details: {
             node: rNode.nodeId,
@@ -378,8 +397,7 @@ export async function checkConcurrentLinearizability(): Promise<void> {
             nodeId: rNode.nodeId,
             invokeNs: inv,
             completeNs: done,
-            observedSeq: seqNum,
-            observedEtag: got.ETag ?? null,
+            observed: { kind: "present", seq: seqNum, etag: got.ETag ?? null },
           });
         } catch (err) {
           const st = httpStatusOf(err);
@@ -388,9 +406,8 @@ export async function checkConcurrentLinearizability(): Promise<void> {
             reads.push({
               nodeId: rNode.nodeId,
               invokeNs: inv,
-              completeNs: Bun.nanoseconds(),
-              observedSeq: null,
-              observedEtag: null,
+              completeNs: monotonicNowNs(),
+              observed: { kind: "not_found" },
             });
           }
         }
@@ -398,14 +415,10 @@ export async function checkConcurrentLinearizability(): Promise<void> {
     );
   }
 
-  // Real-time linearizability check:
-  // For every read R:
-  //  2) R's observed write W must exist in `writes` and must have been invoked before R completed.
-  //  3) There cannot exist any confirmed write W2 that completed strictly BEFORE R was invoked AND
   const writeBySeq = new Map(writes.map((w) => [w.seq, w]));
   let allLinOk = true;
   for (const r of reads) {
-    if (r.observedSeq === null) {
+    if (r.observed.kind === "not_found") {
       if (tSeedDone < r.invokeNs) {
         allLinOk = false;
         assertAlways("s3_adv_conc_lin_realtime", false, undefined, oracleOpts(false, () => ({ details: {
@@ -416,35 +429,25 @@ export async function checkConcurrentLinearizability(): Promise<void> {
       }
       continue;
     }
-    const obsW = writeBySeq.get(r.observedSeq);
+    const observedSeq = r.observed.seq;
+    const obsW = writeBySeq.get(observedSeq);
     if (!obsW) {
       allLinOk = false;
       assertAlways("s3_adv_conc_lin_realtime", false, undefined, oracleOpts(false, () => ({ details: {
         key,
         node: r.nodeId,
         reason: "Read returned unknown seq never written!",
-        observedSeq: r.observedSeq,
+        observedSeq,
       } })));
       continue;
     }
-    // Only confirmed writes have a known server-side completion upper bound; an unconfirmed
-    // write (client saw TCP reset / 5xx / timeout) may still be in-flight on the leader and
-    // legally linearize after a subsequent confirmed write.
-    const superseded =
-      obsW.confirmed &&
-      writes.some(
-        (w2) =>
-          w2.confirmed &&
-          w2.seq !== obsW.seq &&
-          w2.invokeNs > obsW.completeNs &&
-          w2.completeNs < r.invokeNs
-      );
+    const superseded = isStrictlySupersededByConfirmedWrite(obsW, r.invokeNs, writes);
     if (superseded) {
       allLinOk = false;
       assertAlways("s3_adv_conc_lin_realtime", false, undefined, oracleOpts(false, () => ({ details: {
         key,
         node: r.nodeId,
-        observedSeq: r.observedSeq,
+        observedSeq,
         obsW,
         readInvokeMs: r.invokeNs,
         reason: "Stale read: observed write was strictly overwritten before read started!",
@@ -610,17 +613,27 @@ export async function doSelfCopyAndCasMultipart(): Promise<void> {
   }
 }
 
-/**
- * High-concurrency (c=16) hot-key CAS contention oracle:
- * Exercises 16 simultaneous `If-None-Match: *` and `If-Match` counter writers spread across
- * active nodes (matching real benchmark contention levels above `max_total_s3 = 11`).
- *
- * Fault-sound 503 storm check: ONLY fires `s3_cas_c16_healthy_no_503_storm` when:
- *  - All 3 initial voters return 200 `/healthz` with matching term & active leader before and after;
- *  - Zero transport timeouts/resets, zero 403 clock-skew, and zero 500s occurred in the burst;
- *  - At least 4 requests in the same burst returned 200/412 (proving live shard quorum);
- *  - Yet requests in that exact burst got instant (<150 ms) HTTP 503 admission-control shedding.
- */
+function isHealthyQuorumSameTerm(
+  preHealth: readonly Awaited<ReturnType<typeof probeHealthz>>[],
+  postHealth: readonly Awaited<ReturnType<typeof probeHealthz>>[]
+): boolean {
+  if (preHealth.length < MIN_HEALTHY_QUORUM_NODES || postHealth.length !== preHealth.length) {
+    return false;
+  }
+  return preHealth.every((pre, idx) => {
+    const post = postHealth[idx]!;
+    return (
+      pre.ok &&
+      pre.leaderId !== null &&
+      pre.leaderId !== undefined &&
+      post.ok &&
+      post.leaderId !== null &&
+      post.leaderId !== undefined &&
+      (post.term ?? -2) === (pre.term ?? -1)
+    );
+  });
+}
+
 export async function doHighConcurrencyCasContention(): Promise<void> {
   casC16Seq += 1;
   const key = `cas-c16/hot-${casC16Seq}.dat`;
@@ -628,18 +641,14 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
   if (pool.length === 0) return;
 
   const preHealth = await Promise.all(pool.map((n) => probeHealthz(n, false)));
-  const preAllHealthy =
-    preHealth.length >= 3 &&
-    preHealth.every((h) => h.ok && h.leaderId !== null && h.leaderId !== undefined);
-  const preTerms = preHealth.map((h) => h.term ?? -1);
 
-  const concurrency = 16;
+  const concurrency = CAS_CONTENTION_CONCURRENCY;
   const attempts = await Promise.all(
     Array.from({ length: concurrency }, async (_, wi) => {
       const node = pool[wi % pool.length]!;
       const payload = `CAS16-INIT|${key}|w=${wi}|node=${node.index}`;
       const expectedEtag = md5Etag(payload);
-      const t0 = Bun.nanoseconds();
+      const t0 = monotonicNowNs();
       try {
         const res = await node.client.send(
           new PutObjectCommand({
@@ -651,7 +660,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
           }),
           { abortSignal: abortSignal() }
         );
-        const latencyMs = (Bun.nanoseconds() - t0) / 1e6;
+        const latencyMs = (monotonicNowNs() - t0) / 1e6;
         return {
           kind: "won" as const,
           status: 200 as number | undefined,
@@ -663,7 +672,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
           etag: res.ETag ?? expectedEtag,
         };
       } catch (err) {
-        const latencyMs = (Bun.nanoseconds() - t0) / 1e6;
+        const latencyMs = (monotonicNowNs() - t0) / 1e6;
         const status = httpStatusOf(err);
         const errCode = String(
           (err as { Code?: unknown; name?: unknown } | null)?.Code ??
@@ -684,14 +693,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
   );
 
   const postHealth = await Promise.all(pool.map((n) => probeHealthz(n, false)));
-  const postAllHealthy =
-    postHealth.length >= 3 &&
-    postHealth.every((h) => h.ok && h.leaderId !== null && h.leaderId !== undefined);
-  const sameTerms =
-    preAllHealthy &&
-    postAllHealthy &&
-    postHealth.length === preTerms.length &&
-    postHealth.every((h, idx) => (h.term ?? -2) === preTerms[idx]);
+  const sameTerms = isHealthyQuorumSameTerm(preHealth, postHealth);
 
   const winners = attempts.filter((a) => a.kind === "won");
   assertAlwaysLte("s3_cas_c16_unique_winner", winners.length, 1, undefined, oracleOpts(winners.length <= 1, () => ({ expected: "winners <= 1", actual: `winners=${winners.length}`, details: {
@@ -707,11 +709,13 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
       a.clockSkew ||
       (a.status !== 200 && a.status !== 412 && a.status !== 503)
   );
-  const fast503 = attempts.filter((a) => a.status === 503 && a.latencyMs < 150);
+  const fast503 = attempts.filter(
+    (a) => a.status === 503 && a.latencyMs < FAST_ADMISSION_503_THRESHOLD_MS
+  );
   const slowDown503 = attempts.filter((a) => a.status === 503 && a.errCode === "SlowDown");
   const total503 = attempts.filter((a) => a.status === 503);
 
-  if (sameTerms && transportOrOtherErr.length === 0 && okOr412.length >= 4) {
+  if (sameTerms && transportOrOtherErr.length === 0 && okOr412.length >= MIN_LIVE_QUORUM_RESPONSES) {
     {
       const ok = slowDown503.length === 0;
       assertAlways("s3_cas_c16_healthy_no_503_storm", ok, undefined, oracleOpts(ok, () => ({ details: {
@@ -734,13 +738,8 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
   let currentEtag = winners[0]!.etag;
   let currentVal = 0;
 
-  // Phase 2: 2 rounds of 16-way concurrent If-Match compare-and-swap counter increments.
-  for (let step = 1; step <= 2; step++) {
+  for (let step = 1; step <= IF_MATCH_CONTENTION_ROUNDS; step++) {
     const preH2 = await Promise.all(pool.map((n) => probeHealthz(n, false)));
-    const preOk2 =
-      preH2.length >= 3 &&
-      preH2.every((h) => h.ok && h.leaderId !== null && h.leaderId !== undefined);
-    const preT2 = preH2.map((h) => h.term ?? -1);
 
     const nextVal = currentVal + 1;
     const roundRes = await Promise.all(
@@ -748,7 +747,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
         const node = pool[(wi + step) % pool.length]!;
         const payload = `CAS16-CTR|${key}|val=${nextVal}|w=${wi}`;
         const expectedEtag = md5Etag(payload);
-        const t0 = Bun.nanoseconds();
+        const t0 = monotonicNowNs();
         try {
           const res = await node.client.send(
             new PutObjectCommand({
@@ -764,7 +763,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
             kind: "won" as const,
             status: 200 as number | undefined,
             errCode: "",
-            latencyMs: (Bun.nanoseconds() - t0) / 1e6,
+            latencyMs: (monotonicNowNs() - t0) / 1e6,
             clockSkew: false,
             node,
             payload,
@@ -782,7 +781,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
             kind: "lost" as const,
             status,
             errCode,
-            latencyMs: (Bun.nanoseconds() - t0) / 1e6,
+            latencyMs: (monotonicNowNs() - t0) / 1e6,
             clockSkew: isClockSkewError(err),
             node,
           };
@@ -791,17 +790,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
     );
 
     const postH2 = await Promise.all(pool.map((n) => probeHealthz(n, false)));
-    const sameTerms2 =
-      preOk2 &&
-      postH2.length >= 3 &&
-      postH2.length === preT2.length &&
-      postH2.every(
-        (h, idx) =>
-          h.ok &&
-          h.leaderId !== null &&
-          h.leaderId !== undefined &&
-          (h.term ?? -2) === preT2[idx]
-      );
+    const sameTerms2 = isHealthyQuorumSameTerm(preH2, postH2);
 
     const roundWinners = roundRes.filter((r) => r.kind === "won");
     assertAlwaysLte("s3_cas_c16_if_match_unique_winner", roundWinners.length, 1, undefined, oracleOpts(roundWinners.length <= 1, () => ({ expected: "winners <= 1", actual: `winners=${roundWinners.length}`, details: {
@@ -817,9 +806,11 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
         r.clockSkew ||
         (r.status !== 200 && r.status !== 412 && r.status !== 503)
     );
-    const fast503_2 = roundRes.filter((r) => r.status === 503 && r.latencyMs < 150);
+    const fast503_2 = roundRes.filter(
+      (r) => r.status === 503 && r.latencyMs < FAST_ADMISSION_503_THRESHOLD_MS
+    );
     const slowDown503_2 = roundRes.filter((r) => r.status === 503 && r.errCode === "SlowDown");
-    if (sameTerms2 && otherErr2.length === 0 && okOr412_2.length >= 4) {
+    if (sameTerms2 && otherErr2.length === 0 && okOr412_2.length >= MIN_LIVE_QUORUM_RESPONSES) {
       {
         const ok = slowDown503_2.length === 0;
         assertAlways("s3_cas_c16_if_match_healthy_no_503_storm", ok, undefined, oracleOpts(ok, () => ({ details: {
@@ -849,7 +840,7 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
         const ok = body === rw.payload && got.ETag === rw.etag;
         assertAlways("s3_cas_c16_if_match_linearizable", ok, undefined, oracleOpts(ok, () => ({ details: { key, step, reader: reader.nodeId, gotEtag: got.ETag, expectedEtag: rw.etag } })));
       }
-      if (step === 2 && body === rw.payload && fast503_2.length === 0) {
+      if (step === IF_MATCH_CONTENTION_ROUNDS && body === rw.payload && fast503_2.length === 0) {
         markReachable("s3_cas_c16_if_match_clean_ok");
       }
     } catch (err) {
@@ -859,14 +850,6 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
   }
 }
 
-/**
- * Exact Wing-Gong single-key register linearizability oracle across 3 overlapping waves
- * (12 ops total) mixing `If-None-Match: *`, `If-Match`, unconditional `PutObject`,
- * `DeleteObject`, and `GetObject` across active nodes.
- *
- * Catches read-to-read inversions (including those involving indeterminate writes),
- * stale reads after DELETE/PUT, double-winner CAS, and bogus 412 rejections.
- */
 export async function doWingGongLinearizabilityCheck(): Promise<void> {
   wingGongLinearizabilitySeq += 1;
   const seq = wingGongLinearizabilitySeq;
@@ -1130,10 +1113,8 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
     }
   };
 
-  // Burst 1: concurrent If-None-Match race + unconditional PUT + GET.
   await Promise.all([runCasCreate(0), runCasCreate(1), runPut(2), runGet(3)]);
 
-  // Burst 2: concurrent If-Match (if a prior value is known) + DELETE + PUT + GET.
   const targetForCas = lastKnownWrite;
   await Promise.all([
     targetForCas !== null ? runCasUpdate(1, targetForCas) : runPut(1),
@@ -1142,7 +1123,6 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
     runGet(3),
   ]);
 
-  // Burst 3: post-burst cross-node GETs + fresh If-None-Match probe.
   await Promise.all([runGet(0), runGet(1), runCasCreate(2), runGet(3)]);
 
   const result = checkRegisterLinearizability(ops, { initialValue: null, maxSteps: 50_000 });

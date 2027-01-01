@@ -22,23 +22,8 @@ import {
 } from "../http-raw";
 import { buildExactBytes } from "../payload";
 
-/**
- * Small Immutable Golden Registry (< 1 MiB total live payload across 8 recipes).
- *
- * Design rules (informed by Savescum DST constraints):
- * - Dedicated immutable keys/prefixes that NO other oracle ever overwrites, deletes, or expires
- *   (strictly outside LIFECYCLE_BUCKET).
- * - Lazily seeded 1-2 recipes per round AFTER `setupComplete()` so boot instruction budgets
- *   stay untouched and objects age across real crashes, splits, compactions, and GC ticks.
- * - Only acknowledged (HTTP 200) writes are entered into `committed`.
- * - Each round scrubs 1-2 committed entries on a rotating peer via full GET, HEAD, and
- *   boundary-straddling Range GET:
- *     - 404, wrong bytes, wrong SHA-256, wrong ETag, wrong Content-Length, or missing
- *       VersionId/WORM header = HARD safety violation.
- *     - 503, transport timeout, or 403 RequestTimeTooSkewed = inconclusive (never false-positive).
- */
-
 const WORM_BUCKET = "sanguine-worm-lock";
+const CROSS_PART_BOUNDARY_HALF_WINDOW_BYTES = 64;
 
 export interface GoldenEntry {
   id: GoldenEntryId;
@@ -51,7 +36,6 @@ export interface GoldenEntry {
   versionId?: string;
   checksumCrc32c?: string;
   wormCompliance?: boolean;
-  /** Optional deterministic byte range to verify on every scrub. */
   rangeStart?: number;
   rangeEnd?: number;
 }
@@ -259,9 +243,8 @@ async function seedMultipartRecipe(): Promise<boolean> {
       etag: wantCompEtag,
       sha256: wantSha,
       seed,
-      // Cross-part boundary range.
-      rangeStart: p1Size - 64,
-      rangeEnd: p1Size + 63,
+      rangeStart: p1Size - CROSS_PART_BOUNDARY_HALF_WINDOW_BYTES,
+      rangeEnd: p1Size + CROSS_PART_BOUNDARY_HALF_WINDOW_BYTES - 1,
     });
     seededRecipes.add("multipart_2x40k");
     return true;
@@ -426,7 +409,6 @@ async function scrubEntry(entry: GoldenEntry): Promise<void> {
   const rangeReader = pickNode(reader.index);
   const timeoutMs = entry.size >= 131_072 ? 6000 : 3000;
 
-  // 1. Full GetObject check (SHA-256, ETag, VersionId, optional CRC32C/WORM headers).
   try {
     const res = await reader.client.send(
       new GetObjectCommand({
@@ -478,7 +460,6 @@ async function scrubEntry(entry: GoldenEntry): Promise<void> {
     }
   }
 
-  // 2. HeadObject check on another peer.
   try {
     const hd = await rangeReader.client.send(
       new HeadObjectCommand({
@@ -509,7 +490,6 @@ async function scrubEntry(entry: GoldenEntry): Promise<void> {
     }
   }
 
-  // 3. Cross-boundary Range GET check (verifies partial CRC32C / EC / chunked / multipart slices).
   if (entry.rangeStart !== undefined && entry.rangeEnd !== undefined) {
     try {
       const rRes = await rangeReader.client.send(
@@ -555,10 +535,6 @@ export function getCommittedGoldenEntries(): readonly GoldenEntry[] {
   return Array.from(committed.values());
 }
 
-/**
- * Lazily seeds 1 unseeded golden recipe per call (until all 8 are durable) and scrubs
- * 1-2 previously committed golden entries on rotating peers.
- */
 export async function doGoldenRegistrySeedAndScrub(): Promise<void> {
   const unseeded = ALL_RECIPES.filter((r) => !seededRecipes.has(r));
   if (unseeded.length > 0) {

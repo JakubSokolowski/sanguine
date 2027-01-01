@@ -65,7 +65,6 @@ priv enum MaintenanceCoverage {
 
 priv struct CollectedMaintenanceState {
     coverage: MaintenanceCoverage,
-    // Fence of the very state each group's `refs` were read from.
     fences: Map<u64, u64>,
     refs: Vec<str>,
     ec_manifests: Vec<sanguine.erasure.EcManifest>,
@@ -136,9 +135,6 @@ priv struct RemoteCollectionBatch {
     missing_group_ids: Vec<u64>,
 }
 
-// Confirms via linearizable `ReadIndex` (or active leader lease) that a local committed
-// voter's `msnap` is fresh relative to the shard's current leader AND does not regress
-// below our monotonic high-water mark or published PinStripes fence.
 priv fn local_voter_snapshot_is_fresh(
     server: RuntimeRef,
     group_id: u64,
@@ -161,11 +157,6 @@ priv fn local_voter_snapshot_is_fresh(
         if maintenance_summary.term == 0u64 || server.handle.status_for(group_id).term != maintenance_summary.term {
             return false
         }
-        // Always compare `maintenance_summary.applied_index` against a linearizable
-        // `GetShardAppliedIndex` read in this leader's term (never short-circuit on
-        // `is_lease_read_ready_for` alone), so a snapshot taken before the leader's
-        // current-term no-op committed can never be accepted once a later proposal
-        // establishes the lease.
         let leader_applied_index_opt: Option<u64> = match bounds.pre_leader_applied_index {
             .Some(li) => .Some(li),
             .None => match server.handle.read_linearizable_for(group_id, .GetShardAppliedIndex) {
@@ -182,18 +173,15 @@ priv fn local_voter_snapshot_is_fresh(
             .None => false,
         }
     }
-    // Follower: compare against the linearizable leader applied_index captured BEFORE
-    // scanning local MetaKv so continuous write traffic during the scan never falsely
-    // marks a healthy follower stale.
-    let leader_aidx_opt: Option<u64> = match bounds.pre_leader_applied_index {
+    let leader_applied_index_opt: Option<u64> = match bounds.pre_leader_applied_index {
         .Some(li) => .Some(li),
         .None => match shard_read_op(server, group_id, .GetShardAppliedIndex) {
             .ShardAppliedIndex(li) => .Some(li),
             _ => .None,
         },
     }
-    match leader_aidx_opt {
-        .Some(leader_aidx) => maintenance_summary.applied_index >= leader_aidx,
+    match leader_applied_index_opt {
+        .Some(leader_applied_index) => maintenance_summary.applied_index >= leader_applied_index,
         .None => false,
     }
 }
@@ -230,10 +218,6 @@ priv fn select_remote_gc_candidates(
     out
 }
 
-// Single-ReadIndex bounded liveness query against a remote shard leader.
-// Sends at most `MAX_REMOTE_GC_CANDIDATES` local sweep candidates and receives only the
-// subset still live on the remote shard, avoiding multi-page drift under heavy write load
-// and keeping wire size + memory strictly O(candidates.len()) at any shard scale.
 priv fn fetch_remote_maintenance_state(
     server: RuntimeRef,
     group_id: u64,
@@ -327,13 +311,6 @@ priv enum CatalogBucketStepOutcome {
     Abort,
 }
 
-// Reconciles up to `max_buckets` of a data shard leader's local bucket configs against
-// Group 0's authoritative `BucketConfig.config_revision` using `.UpdateExisting` (never
-// resurrecting a bucket undergoing `DeleteBucket`), and safely reaps empty orphaned buckets
-// absent from Group 0 via `DeleteBucket { max_config_revision: .Some(local_rev) }` (which
-// can never delete a recreated bucket at a higher revision or a non-empty bucket). Aborts
-// immediately on the first Group 0 `.Unavailable` so an unreachable catalog never stalls the
-// maintenance loop across buckets.
 priv fn reconcile_data_shard_bucket_configs(
     server: RuntimeRef,
     group_id: u64,
@@ -471,24 +448,24 @@ priv fn reconcile_catalog_active_bucket(
         return .Continue
     }
     let catalog = read_catalog_bucket_config(server, bh.name)
-    let active_cfg = match catalog {
-        .Present(cfg) if cfg.lifecycle_state == .Active => move cfg,
+    let active_config = match catalog {
+        .Present(config) if config.lifecycle_state == .Active => move config,
         .Unavailable => {
             outcome.all_converged = false
             return .Abort
         },
         _ => return .Continue,
     }
-    for gid in shards_to_check {
+    for group_id in shards_to_check {
         if is_shutdown(server.handle.shutdown) {
             outcome.all_converged = false
             return .Abort
         }
         match ensure_shard_bucket_config_synced(
             server,
-            gid,
+            group_id,
             bh.name,
-            CatalogSyncHint.from_config(.Some(active_cfg.clone())),
+            CatalogSyncHint.from_config(.Some(active_config.clone())),
         ) {
             .Ready(_) => { outcome.synced_shards += 1u64 },
             .RetryEpoch | .Err(.ServiceUnavailable) => {
@@ -501,9 +478,6 @@ priv fn reconcile_catalog_active_bucket(
     .Continue
 }
 
-// Completes or rolls back an interrupted `.Deleting` bucket on Group 0 using two-phase
-// data-shard fencing (`SetBucketDeleting(.Begin)` across all data shards BEFORE any
-// destructive `DeleteBucket`) bound to the `PartialBucketDelete` linear obligation.
 priv fn reconcile_catalog_deleting_bucket(
     server: RuntimeRef,
     bh: LocalBucketConfigHeader,
@@ -511,14 +485,11 @@ priv fn reconcile_catalog_deleting_bucket(
     mut outcome: CatalogReconcileOutcome,
 ) -> CatalogBucketStepOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let seen_del_rev = bh.config_revision
-    let seen_prev = pending_deletes.lookup(bh.name) is .Some(prev_rev) && prev_rev == seen_del_rev
-    if !seen_prev {
+    let observed_across_two_cycles = pending_deletes.lookup(bh.name) is .Some(prev_rev) && prev_rev == seen_del_rev
+    if !observed_across_two_cycles {
         pending_deletes.insert(bh.name.clone(), seen_del_rev)
         return .Continue
     }
-    // Atomically take exclusive ownership of `.Deleting` on Group 0 by bumping
-    // `seen_del_rev -> del_rev` via CAS. This fails closed if the HTTP handler already rolled
-    // back to `.Active`, and fences out any stalled HTTP handler still holding `seen_del_rev`.
     let del_rev = match server.handle.propose(.SetBucketDeleting {
         bucket: bh.name.clone(),
         transition: .Takeover { expected_del_rev: seen_del_rev },
@@ -549,9 +520,6 @@ priv fn complete_reconciler_deleting_bucket(
     let ep_before = cur_sm.epoch()
     let partial = partial_bucket_delete_begin(bucket, ep_before, del_rev)
 
-    // Phase 1: Fence every data shard to `.Deleting` at `>= del_rev` (verifying emptiness while
-    // preserving multipart uploads, and keeping a non-evictable `.Deleting` entry on absent shards)
-    // BEFORE committing `DeleteBucket` on Group 0.
     match fence_data_shards_for_bucket_delete(server, cur_sm, mut partial) {
         .AllFenced => (),
         .RollbackNonEmpty =>
@@ -562,8 +530,6 @@ priv fn complete_reconciler_deleting_bucket(
             return .Continue
         },
         .RetryEpoch | .FailClosed(_) => {
-            // Transient shard outage or split during Phase 1: keep Group 0 `.Deleting`
-            // so a later cycle retries once the shard recovers (zero shards were deleted).
             partial_bucket_delete_defer_to_reconciler(move partial)
             outcome.all_converged = false
             return .Abort
@@ -575,8 +541,6 @@ priv fn complete_reconciler_deleting_bucket(
         return .Abort
     }
 
-    // Phase 2 (Commit point): Commit final `DeleteBucket` on Group 0 FIRST (fenced to `del_rev`)
-    // while every data shard still holds its non-evictable `.Deleting` fence and untouched uploads.
     let commit_order = sanguine.shard.decide_bucket_delete_commit_order()
     if commit_order == .DeleteDataBeforeCatalogCommit {
         cleanup_bucket_on_data_shards(server, bucket, del_rev)
@@ -589,9 +553,6 @@ priv fn complete_reconciler_deleting_bucket(
         .Applied(.Ok(_)) | .Applied(.Err(.NoSuchBucket)) => {
             partial_bucket_delete_complete(move partial)
             let _ = pending_deletes.remove(bucket)
-            // Phase 3: Post-commit data-shard cleanup (any transiently unreachable shard stays
-            // `.Deleting` at `del_rev` and is reaped by `reconcile_data_shard_bucket_configs`,
-            // or purged on incarnation change if the bucket is recreated first).
             if commit_order == .CommitCatalogBeforeDataCleanup {
                 cleanup_bucket_on_data_shards(server, bucket, del_rev)
             }
@@ -613,13 +574,6 @@ priv fn complete_reconciler_deleting_bucket(
     }
 }
 
-// Reconciles Group 0's authoritative bucket catalog to data shards (runs on Group 0 leader):
-// - `.Active` buckets: ensures every data shard has the bucket at `>= config_revision` (self-heals
-//   partial `CreateBucket` 503 fan-out even with zero object traffic; skips shards already confirmed
-//   locally in RAM with zero RPCs).
-// - `.Deleting` buckets: after observing the same `(bucket, config_revision)` across two cycles
-//   (so in-flight HTTP `DeleteBucket` handlers finish without contention), fences all data shards
-//   to `.Deleting` before deleting, or rolls back to `.Active` preserving all multipart uploads.
 priv fn reconcile_catalog_buckets_to_data_shards(
     server: RuntimeRef,
     max_buckets: u64,
@@ -635,15 +589,14 @@ priv fn reconcile_catalog_buckets_to_data_shards(
         pending_deletes.clear()
         return CatalogReconcileOutcome {}
     }
-    // Prune `pending_deletes` in O(pending_deletes.len()) instead of scanning the full catalog.
     let stale_pending: Vec<str> = []
-    for k in pending_deletes.keys_view() {
-        if !server.handle.local_bucket_is_deleting(0u64, k) {
-            stale_pending.push(k.clone())
+    for bucket in pending_deletes.keys_view() {
+        if !server.handle.local_bucket_is_deleting(0u64, bucket) {
+            stale_pending.push(bucket.clone())
         }
     }
-    for k in stale_pending {
-        let _ = pending_deletes.remove(k)
+    for bucket in stale_pending {
+        let _ = pending_deletes.remove(bucket)
     }
 
     let (buckets, total) = server.handle.local_bucket_revisions_window(0u64, cursor, max_buckets)
@@ -702,13 +655,6 @@ priv fn propose_bucket_lifecycle_sweep(
     }
 }
 
-// Proposes Raft-replicated `ApplyLifecycleExpiration` on `group_id`.
-// - On Group 0 (`group_id == 0`), sweeps all buckets in a single authoritative proposal.
-// - On data shards (`group_id > 0`), checks ONLY local buckets in `due_buckets` that have an
-//   enabled lifecycle rule against Group 0, sweeping each bucket immediately after confirming
-//   or syncing its config with `target_bucket` and `min_config_revision`. Orphans absent on
-//   Group 0 are skipped without blocking healthy buckets, and an unreachable Group 0 or failed
-//   local shard proposal aborts immediately.
 priv fn sweep_lifecycle_on_shard(
     server: RuntimeRef,
     group_id: u64,
@@ -871,9 +817,6 @@ priv fn process_leader_maintenance_actions(
         let _ = uploads.cursors.remove(group_id)
     }
 
-    // Leader-proposed Raft-replicated bucket lifecycle expiration sweeper (never mutates locally).
-    // On data shards (`group_id > 0`), checks and syncs each lifecycle-bearing bucket against
-    // Group 0 immediately before sweeping that bucket with `min_config_revision`.
     let can_propose_lifecycle = maintenance_summary.role == .Leader
         && maintenance_summary.has_due_lifecycle
         && wall_ms > 0u64
@@ -912,9 +855,6 @@ priv fn collect_remote_maintenance_reports(
         if fetch_remote_maintenance_state(server, group_id, candidates) is .Some(rm) {
             gc_collection.watermark.observe(group_id, rm.applied_index, rm.gc_fence)
             batch.fences.insert(group_id, rm.gc_fence)
-            // Remote `live_digests` authorize GC safety ONLY — never add them to
-            // `refs` (replication repair), because EC shards have no remote manifest
-            // here and would otherwise be replicated to every peer as regular blobs.
             batch.reports.push(sanguine.server.gc.GroupMaintenanceReport {
                 group_id: group_id,
                 owned_range: rm.owned_range,
@@ -955,9 +895,6 @@ priv fn collect_maintenance_snapshots(
     let collect_uploads = config.upload_ttl_s > 0u64
     let published_fences = server.handle.pins.current_fences()
 
-    // Pass 1: collect local snapshots (capturing a linearizable leader ReadIndex BEFORE
-    // scanning local MetaKv on both leaders and followers so continuous write traffic never
-    // invalidates healthy replicas, while pre-no-op leader snapshots are always rejected).
     for group_id in group_ids {
         let st_before = server.handle.status_for(group_id)
         let (pre_leader_applied_index, pre_leader_read_failed) =
@@ -973,17 +910,11 @@ priv fn collect_maintenance_snapshots(
                 upload_cursor: move u_cur,
             },
         )
-        // Sample monotonic timestamp immediately after this group's snapshot returns so slow
-        // earlier groups never backdate newly created uploads in later groups.
         let group_mono = mono_now()
         let .Some(maintenance_summary) = msnap_opt else {
-            // Only clear idle-upload timers on actual leader step-down, never on a transient
-            // local snapshot timeout while this node is still leader.
             if server.handle.status_for(group_id).role != .Leader {
                 uploads.idle_uploads.clear_group(group_id)
                 let _ = uploads.cursors.remove(group_id)
-                // Fall back to a linearizable remote ReadIndex against the shard's leader when
-                // a follower/non-voter's local MetaKv replica is fail-closed or unavailable.
                 remote_gids.push(group_id)
             } else {
                 batch.missing_group_ids.push(group_id)
@@ -1054,14 +985,10 @@ priv fn collect_maintenance_snapshots(
                 checked_candidates: .None,
             })
         } else {
-            // Never feed stale/non-fresh local snapshots into pull/push repair or EC heal
-            // (a removed voter's frozen local metadata would resurrect deleted blobs!).
             remote_gids.push(group_id)
         }
     }
 
-    // Pass 2: for any non-voter, stale follower, or regressed local replica, issue a single
-    // ReadIndex bounded candidate check against the shard's leader.
     if !remote_gids.is_empty() {
         collect_remote_maintenance_reports(
             server,
@@ -1204,8 +1131,6 @@ priv fn repair_local_ec_shards(
     if ec_len == 0u64 || is_shutdown(server.handle.shutdown) {
         return
     }
-    // Single-node multi-drive JBOD4-EC healing: when a degraded write occurred or a failed
-    // drive returns healthy, reconstruct missing shards onto distinct healthy drives!
     if peers.is_empty() {
         if !server.handle.pack.is_multi_drive() {
             return
@@ -1264,9 +1189,6 @@ priv fn repair_local_ec_shards(
     }
     repair.ec = (repair.ec + ec_budget) % ec_len
 
-    // Budgeted bit-rot scrubber: verify 1 local EC shard per scrub interval (SHA-256 + CRC32C)
-    // so silent platter bitrot in parity/data shards is detected and healed without contending
-    // with foreground GET/PUT throughput.
     if scrub_now && !is_shutdown(server.handle.shutdown) && my_pos < active_voters.len() {
         let sm = ec_manifests[repair.ec_scrub % ec_len]
         repair.ec_scrub = (repair.ec_scrub + 1u64) % ec_len
@@ -1332,7 +1254,6 @@ priv fn repair_local_blobs_pull(
     }
     repair.pull = (repair.pull + pull_budget) % rep_len
 
-    // Budgeted bit-rot scrubber for replicated blobs: verify 1 blob per scrub interval.
     if scrub_now && !is_shutdown(server.handle.shutdown) {
         let s_idx = repair.rep_scrub % rep_len
         repair.rep_scrub = (repair.rep_scrub + 1u64) % rep_len
@@ -1427,16 +1348,9 @@ priv fn push_missing_blobs_to_peers(
     }
 }
 
-// Shortest time between two moves of a group's GC fence. Writers renew their leases once per move, so
-// a commit is refused only when it takes longer than a whole period from its last renewal.
 priv const MIN_GC_FENCE_PERIOD_NS: u64 = 1_000_000_000u64
-// Maximum unreferenced blobs deleted per maintenance cycle (bounded in wall time below).
 priv const DEFAULT_GC_MAX_SWEEP_COUNT: u64 = 256u64
-// Wall-clock budget for blob deletions inside a single maintenance cycle so slow disk I/O
-// cannot stall maintenance for `DEFAULT_GC_MAX_SWEEP_COUNT` * pack-writer timeout.
 priv const GC_SWEEP_CYCLE_BUDGET_NS: u64 = 1_500_000_000u64
-// Per-digest backoff after a failed or timed-out delete so one stuck pack writer cannot
-// starve all other sweep candidates on subsequent cycles.
 priv const GC_DELETE_FAIL_BACKOFF_NS: u64 = 10_000_000_000u64
 priv const MAX_GC_DELETE_BACKOFF_COUNT: u64 = 1024u64
 
@@ -1449,9 +1363,6 @@ priv fn make_maintenance_gc_tracker(grace_ns: u64) -> sanguine.s3.BlobGcTracker 
     })
 }
 
-// Moves the fences on while something waits for them: leases that have to run out, or unreferenced
-// blobs this node may not judge yet because it has only just started. Any node may ask; a group moves
-// once per period however many do.
 priv fn advance_gc_fences(
     server: RuntimeRef,
     mut gate: sanguine.s3.GcReadiness,
@@ -1487,7 +1398,29 @@ priv fn advance_gc_fences(
     }
 }
 
-// Collects unreferenced blobs. Returns whether some are left that only wait for a fence to move.
+priv fn prune_and_collect_deferred_delete_digests(
+    mut delete_retry_ns: Map<str, u64>,
+    now_ns: u64,
+) -> Option<Set<str>> {
+    let expired_retry_digests: Vec<str> = []
+    for digest in delete_retry_ns.keys_view() {
+        if now_ns >= (delete_retry_ns.lookup(digest) ?? 0u64) {
+            expired_retry_digests.push(digest.clone())
+        }
+    }
+    for digest in expired_retry_digests {
+        let _ = delete_retry_ns.remove(digest)
+    }
+    if delete_retry_ns.is_empty() {
+        return .None
+    }
+    let deferred: Set<str> = Set.new()
+    for digest in delete_retry_ns.keys_view() {
+        let _ = deferred.insert(digest.clone())
+    }
+    .Some(move deferred)
+}
+
 priv fn run_local_blob_gc(
     server: RuntimeRef,
     state: CollectedMaintenanceState,
@@ -1513,27 +1446,7 @@ priv fn run_local_blob_gc(
         bs.live_blob_count = ref_len
     })
     let now_ns = std.sys.Clock.now()
-    // Prune expired delete-failure backoffs before planning so backed-off digests are excluded
-    // prior to `plan_sweep`'s 256-item truncation (preventing >=256 stuck digests from starving
-    // healthy orphans) while recovered drives retry once backoff expires.
-    let expired_retry_digests: Vec<str> = []
-    for k in gc.delete_retry_ns.keys_view() {
-        if now_ns >= (gc.delete_retry_ns.lookup(k) ?? 0u64) {
-            expired_retry_digests.push(k.clone())
-        }
-    }
-    for k in expired_retry_digests {
-        let _ = gc.delete_retry_ns.remove(k)
-    }
-    let deferred_digests: Option<Set<str>> = if gc.delete_retry_ns.is_empty() {
-        .None
-    } else {
-        let deferred: Set<str> = Set.new()
-        for k in gc.delete_retry_ns.keys_view() {
-            let _ = deferred.insert(k.clone())
-        }
-        .Some(move deferred)
-    }
+    let deferred_digests = prune_and_collect_deferred_delete_digests(mut gc.delete_retry_ns, now_ns)
 
     let (upload_used, upload_limit): (u64, u64) =
         Shared.with_mutex(server.handle.upload_budget.uploads, { mut b =>
@@ -1557,9 +1470,6 @@ priv fn run_local_blob_gc(
     )
     if !gate.is_open(covered.group_ids()) {
         observe_gc_lifecycle_bits(gc_bits)
-        // Blobs from before the last restart may be leased without a record. Keep them on
-        // disk until the fence gate opens, while letting `gc.tracker` age unreferenced marks
-        // in parallel so sweeping begins immediately once pre-restart leases expire.
         return covered.has_unreferenced_checked(disk_blobs) || server.handle.pins.has_leases()
     }
 
@@ -1646,10 +1556,6 @@ priv fn run_local_blob_gc(
     server.handle.pins.has_leases()
 }
 
-// Executes repair/heal over all known-live manifests/refs collected from healthy shards
-// (never gated on every shard succeeding), and gates GC sweep strictly on full linearizable
-// `VerifiedLiveBlobs` coverage (`state.coverage is .Complete(_)`), while allowing healthy shards
-// to keep advancing fences when leases or a closed restart gate wait.
 priv fn run_maintenance_post_collect(
     server: RuntimeRef,
     state: CollectedMaintenanceState,
@@ -1682,10 +1588,6 @@ priv fn run_maintenance_post_collect(
     for group_id in state.fences.keys_view() {
         let fence = state.fences.lookup(group_id) ?? 0u64
         gate.observe(group_id, fence, now_ns)
-        // Every entry in `state.fences` comes from a linearizable ReadIndex (verified via
-        // `applied_index >= li` on a fresh local voter or remote shard leader) after this
-        // node started, so it is guaranteed >= any fence this node could have granted before
-        // restarting.
         if gate.needs_base(group_id) {
             gate.set_base(group_id, fence)
         }
@@ -1693,16 +1595,11 @@ priv fn run_maintenance_post_collect(
     }
 
     if state.coverage is .Partial {
-        // Settle expired leases for the healthy shards observed in `state.fences` before
-        // checking `has_leases()` (leases for missing shards remain intact), so idle healthy
-        // shards stop proposing fence advances once their leases have expired.
         server.handle.pins.settle_leases(state.fences)
         let has_disk_blobs = match disk_blobs_opt {
             .Some(bs) => !bs.is_empty(),
             .None => false,
         }
-        // Never sweep without full hash-space coverage across every shard, but keep
-        // advancing fences for healthy shards when leases or a closed restart gate wait.
         if !observed_group_ids.is_empty() {
             let gate_waiting = has_disk_blobs && !gate.is_open(observed_group_ids)
             if gate_waiting || server.handle.pins.has_leases() {

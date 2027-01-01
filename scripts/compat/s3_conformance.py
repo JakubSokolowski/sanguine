@@ -316,7 +316,6 @@ def send_aws_chunked_trailer(
 
 
 def test_core_buckets_and_sigv4(c0: S3Client, c_alt: S3Client) -> None:
-    # 1. Bucket lifecycle + LocationConstraint + ListObjects v1/v2 + vhost routing
     bkt = f"compat-bkt-{int(time.time())}"
     st, hdrs, body = c0.request("PUT", f"/{bkt}")
     assert_eq(st, 200, "CreateBucket")
@@ -325,7 +324,6 @@ def test_core_buckets_and_sigv4(c0: S3Client, c_alt: S3Client) -> None:
     root = parse_xml(body)
     assert_eq(root.tag, f"{{{S3_NS}}}LocationConstraint", "LocationConstraint XML ns")
 
-    # Put with special-character key & spaces, read via vhost + follower
     key_special = "folder/hello world+1.txt"
     enc_path = f"/{bkt}/folder/hello%20world%2B1.txt"
     payload = b"0123456789abcdefghijklmnopqrstuvwxyz"
@@ -334,18 +332,15 @@ def test_core_buckets_and_sigv4(c0: S3Client, c_alt: S3Client) -> None:
     etag = hdrs["etag"]
     assert etag.startswith('"') and etag.endswith('"'), f"ETag must be quoted: {etag}"
 
-    # Bad Content-MD5 -> 400 BadDigest
     st, _, body = c0.request("PUT", f"/{bkt}/badmd5.txt", body=b"abc", headers={"Content-MD5": md5_b64(b"xyz")})
     assert_eq(st, 400, "PutObject bad Content-MD5")
     assert_eq(parse_xml(body).findtext("Code"), "BadDigest", "BadDigest code")
 
-    # Virtual-hosted GET
     st, hdrs, body = c_alt.request("GET", "/folder/hello%20world%2B1.txt", host_override=f"{bkt}.s3.localhost:{c_alt.port}")
     assert_eq(st, 200, "Vhost GetObject")
     assert_eq(body, payload, "Vhost body")
     assert_eq(hdrs.get("accept-ranges"), "bytes", "Accept-Ranges")
 
-    # Range 206 & 416
     st, hdrs, body = c0.request("GET", enc_path, headers={"Range": "bytes=10-19"})
     assert_eq(st, 206, "Range 206")
     assert_eq(body, payload[10:20], "Range slice")
@@ -354,13 +349,11 @@ def test_core_buckets_and_sigv4(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 416, "Range 416")
     assert_eq(parse_xml(body).findtext("Code"), "InvalidRange", "InvalidRange")
 
-    # Conditional write (If-None-Match: *) and read (If-None-Match -> 304)
     st, _, _ = c0.request("PUT", enc_path, body=b"overwrite", headers={"If-None-Match": "*"})
     assert_eq(st, 412, "If-None-Match * on existing")
     st, _, _ = c0.request("GET", enc_path, headers={"If-None-Match": etag})
     assert_eq(st, 304, "GET If-None-Match 304")
 
-    # ListObjects v1 (no list-type=2) vs v2 (list-type=2)
     st, _, body = c0.request("GET", f"/{bkt}", query="prefix=folder/")
     assert_eq(st, 200, "ListObjects v1")
     r_v1 = parse_xml(body)
@@ -372,7 +365,6 @@ def test_core_buckets_and_sigv4(c0: S3Client, c_alt: S3Client) -> None:
     r_v2 = parse_xml(body)
     assert_eq(r_v2.findtext("s3:KeyCount", namespaces=NS), "1", "ListObjectsV2 KeyCount")
 
-    # SigV4 negative cases
     st, _, body = c0.request("GET", f"/{bkt}", bad_sig=True)
     assert_eq(st, 403, "SigV4 bad signature")
     assert_eq(parse_xml(body).findtext("Code"), "SignatureDoesNotMatch", "SignatureDoesNotMatch")
@@ -384,7 +376,6 @@ def test_core_buckets_and_sigv4(c0: S3Client, c_alt: S3Client) -> None:
 
 
 def test_versioning_and_tagging(c0: S3Client, c_alt: S3Client) -> None:
-    # 2. Versioning, Delete Markers, Restoration, ListObjectVersions, BucketNotEmpty, Batch DeleteObjects
     ver_bkt = f"compat-ver-{int(time.time())}"
     assert_eq(c0.request("PUT", f"/{ver_bkt}")[0], 200, "Create versioned bucket")
     st, _, body = c0.request("GET", f"/{ver_bkt}", query="versioning")
@@ -405,38 +396,32 @@ def test_versioning_and_tagging(c0: S3Client, c_alt: S3Client) -> None:
     v2 = h2["x-amz-version-id"]
     assert v1 != v2, "Distinct VersionIds"
 
-    # GET specific version + tagging count header
     st, h_get1, b_get1 = c_alt.request("GET", f"/{ver_bkt}/doc.txt", query=f"versionId={v1}")
     assert_eq(st, 200, "Get v1")
     assert_eq(b_get1, b"gen-1", "v1 body")
     assert_eq(h_get1.get("x-amz-version-id"), v1, "v1 header")
     assert_eq(h_get1.get("x-amz-tagging-count"), "2", "v1 tagging count")
 
-    # Delete without versionId -> Delete Marker
     st, h_del, _ = c_alt.request("DELETE", f"/{ver_bkt}/doc.txt")
     assert_eq(st, 204, "Delete creates Delete Marker")
     assert_eq(h_del.get("x-amz-delete-marker"), "true", "x-amz-delete-marker")
     dm_vid = h_del["x-amz-version-id"]
 
-    # GET without versionId -> 404 NoSuchKey + x-amz-delete-marker: true
     st, h_404, b_404 = c0.request("GET", f"/{ver_bkt}/doc.txt")
     assert_eq(st, 404, "GET shadowed by Delete Marker")
     assert_eq(h_404.get("x-amz-delete-marker"), "true", "404 x-amz-delete-marker")
     assert_eq(h_404.get("x-amz-version-id"), dm_vid, "404 x-amz-version-id")
     assert_eq(parse_xml(b_404).findtext("Code"), "NoSuchKey", "404 NoSuchKey")
 
-    # GET targeting Delete Marker versionId -> 405 MethodNotAllowed + x-amz-delete-marker: true
     st, h_405, b_405 = c_alt.request("GET", f"/{ver_bkt}/doc.txt", query=f"versionId={dm_vid}")
     assert_eq(st, 405, "GET Delete Marker versionId -> 405")
     assert_eq(h_405.get("x-amz-delete-marker"), "true", "405 x-amz-delete-marker")
     assert_eq(parse_xml(b_405).findtext("Code"), "MethodNotAllowed", "405 MethodNotAllowed")
 
-    # DeleteBucket while versions + delete marker exist -> 409 BucketNotEmpty
     st, _, b_ne = c0.request("DELETE", f"/{ver_bkt}")
     assert_eq(st, 409, "DeleteBucket non-empty versioned")
     assert_eq(parse_xml(b_ne).findtext("Code"), "BucketNotEmpty", "BucketNotEmpty")
 
-    # ListObjectVersions pagination (max-keys=2 then next page)
     st, _, b_lv1 = c0.request("GET", f"/{ver_bkt}", query="versions=&max-keys=2")
     assert_eq(st, 200, "ListObjectVersions page 1")
     lv1 = parse_xml(b_lv1)
@@ -456,7 +441,6 @@ def test_versioning_and_tagging(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(b_rest, b"gen-2-longer", "Restored v2 body")
     assert_eq(h_rest.get("x-amz-version-id"), v2, "Restored v2 vid")
 
-    # 3. Object Tagging (Put/Get/Delete + CopyObject COPY/REPLACE + InvalidTag)
     tag_xml = b'<Tagging><TagSet><Tag><Key>k1</Key><Value>v1</Value></Tag><Tag><Key>k2</Key><Value>v2</Value></Tag></TagSet></Tagging>'
     st, _, _ = c_alt.request("PUT", f"/{ver_bkt}/doc.txt", query=f"tagging=&versionId={v1}", body=tag_xml, headers={"Content-MD5": md5_b64(tag_xml)})
     assert_eq(st, 200, "PutObjectTagging on v1")
@@ -465,7 +449,6 @@ def test_versioning_and_tagging(c0: S3Client, c_alt: S3Client) -> None:
     tags_found = {(t.findtext("s3:Key", namespaces=NS), t.findtext("s3:Value", namespaces=NS)) for t in parse_xml(b_gt).findall("s3:TagSet/s3:Tag", NS)}
     assert_eq(tags_found, {("k1", "v1"), ("k2", "v2")}, "v1 updated tags")
 
-    # CopyObject from v1 with COPY directive preserves tags; REPLACE replaces tags
     st, h_cp1, _ = c0.request("PUT", f"/{ver_bkt}/copy-keep.txt", headers={"x-amz-copy-source": f"/{ver_bkt}/doc.txt?versionId={v1}"})
     assert_eq(st, 200, "CopyObject versioned COPY tags")
     assert_eq(h_cp1.get("x-amz-copy-source-version-id"), v1, "x-amz-copy-source-version-id")
@@ -483,13 +466,11 @@ def test_versioning_and_tagging(c0: S3Client, c_alt: S3Client) -> None:
     tags_cp2 = {(t.findtext("s3:Key", namespaces=NS), t.findtext("s3:Value", namespaces=NS)) for t in parse_xml(b_gt_cp2).findall("s3:TagSet/s3:Tag", NS)}
     assert_eq(tags_cp2, {("replaced", "yes")}, "Replaced tags")
 
-    # >10 tags -> 400 InvalidTag
     too_many_xml = ("<Tagging><TagSet>" + "".join(f"<Tag><Key>k{i}</Key><Value>v{i}</Value></Tag>" for i in range(11)) + "</TagSet></Tagging>").encode()
     st, _, b_inv = c0.request("PUT", f"/{ver_bkt}/doc.txt", query="tagging=", body=too_many_xml)
     assert_eq(st, 400, ">10 tags -> 400")
     assert_eq(parse_xml(b_inv).findtext("Code"), "InvalidTag", "InvalidTag code")
 
-    # DeleteObjectTagging
     st, _, _ = c0.request("DELETE", f"/{ver_bkt}/copy-repl.txt", query="tagging=")
     assert_eq(st, 204, "DeleteObjectTagging")
     st, _, b_gt_del = c0.request("GET", f"/{ver_bkt}/copy-repl.txt", query="tagging=")
@@ -498,7 +479,6 @@ def test_versioning_and_tagging(c0: S3Client, c_alt: S3Client) -> None:
 
 
 def test_lifecycle(c0: S3Client, c_alt: S3Client) -> None:
-    # 4. Bucket Lifecycle Configuration + Live Raft-Driven Expiration
     lc_bkt = f"compat-lc-{int(time.time())}"
     assert_eq(c0.request("PUT", f"/{lc_bkt}")[0], 200, "Create lifecycle bucket")
     st, _, b_nolc = c0.request("GET", f"/{lc_bkt}", query="lifecycle=")
@@ -507,7 +487,6 @@ def test_lifecycle(c0: S3Client, c_alt: S3Client) -> None:
 
     assert_eq(c0.request("PUT", f"/{lc_bkt}/exp/goner.txt", body=b"expire-me", headers={"x-amz-tagging": "ttl=short"})[0], 200, "Put exp/goner")
     assert_eq(c0.request("PUT", f"/{lc_bkt}/exp/keeper.txt", body=b"keep-me", headers={"x-amz-tagging": "ttl=long"})[0], 200, "Put exp/keeper")
-    # Also create an incomplete multipart upload to be aborted by lifecycle
     st, _, b_mpu = c0.request("POST", f"/{lc_bkt}/mpu/abort-me.bin", query="uploads=")
     assert_eq(st, 200, "CreateMultipartUpload for lifecycle")
 
@@ -537,7 +516,6 @@ def test_lifecycle(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "GetBucketLifecycleConfiguration")
     assert_eq(len(parse_xml(b_glc).findall("s3:Rule", NS)), 2, "2 lifecycle rules")
 
-    # Wait up to 8s for leader maintenance loop to propose ApplyLifecycleExpiration through Raft
     expired_ok = False
     for _ in range(32):
         st_g, _, _ = c0.request("GET", f"/{lc_bkt}/exp/goner.txt")
@@ -552,7 +530,6 @@ def test_lifecycle(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st_k, 200, "Untagged/non-matching keeper still alive")
     assert_eq(b_k, b"keep-me", "Keeper payload intact")
 
-    # Delete lifecycle configuration
     st, _, _ = c0.request("DELETE", f"/{lc_bkt}", query="lifecycle=")
     assert_eq(st, 204, "DeleteBucketLifecycleConfiguration")
     st, _, _ = c0.request("GET", f"/{lc_bkt}", query="lifecycle=")
@@ -586,7 +563,6 @@ def test_metadata_and_upload_part_copy(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "PutObject with metadata via follower")
     meta_src_vid = h_mput["x-amz-version-id"]
 
-    # HEAD & GET via follower preserve all x-amz-meta-* & HTTP headers
     st, h_mhead, _ = c_alt.request("HEAD", f"/{meta_bkt}/meta/file%20one%2B1.txt")
     assert_eq(st, 200, "HeadObject via follower")
     assert_eq(h_mhead.get("cache-control"), "public, max-age=1800", "Head Cache-Control")
@@ -597,7 +573,6 @@ def test_metadata_and_upload_part_copy(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(h_mhead.get("x-amz-meta-mtime"), "1767225600.25", "Head x-amz-meta-mtime")
     assert_eq(h_mhead.get("x-amz-meta-author"), "sanguine-meta", "Head x-amz-meta-author")
 
-    # 2 KiB user metadata limit -> 400 MetadataTooLarge
     st, _, b_mtl = c0.request(
         "PUT",
         f"/{meta_bkt}/meta/too-big.txt",
@@ -607,7 +582,6 @@ def test_metadata_and_upload_part_copy(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 400, ">2KiB user metadata -> 400")
     assert_eq(parse_xml(b_mtl).findtext("Code"), "MetadataTooLarge", "MetadataTooLarge code")
 
-    # CopyObject COPY preserves metadata; REPLACE replaces metadata & HTTP headers
     st, _, _ = c_alt.request(
         "PUT",
         f"/{meta_bkt}/meta/copy-keep.txt",
@@ -657,7 +631,6 @@ def test_metadata_and_upload_part_copy(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "CreateMultipartUpload for UploadPartCopy")
     upc_uid = parse_xml(b_init_upc).findtext("s3:UploadId", namespaces=NS)
 
-    # Invalid copy-source-range -> 400/416
     st, _, _ = c0.request(
         "PUT",
         f"/{meta_bkt}/upc/assembled.bin",
@@ -669,7 +642,6 @@ def test_metadata_and_upload_part_copy(c0: S3Client, c_alt: S3Client) -> None:
     )
     assert st in (400, 416), f"Expected 400/416 for OOB copy-source-range, got {st}"
 
-    # Unmet copy-source precondition -> 412
     st, _, _ = c0.request(
         "PUT",
         f"/{meta_bkt}/upc/assembled.bin",
@@ -681,7 +653,6 @@ def test_metadata_and_upload_part_copy(c0: S3Client, c_alt: S3Client) -> None:
     )
     assert_eq(st, 412, "UploadPartCopy unmet precondition -> 412")
 
-    # Part 1: bytes=0-25 (26 bytes), Part 2: bytes=26-61 (36 bytes) via follower
     st, h_upc1, b_upc1 = c_alt.request(
         "PUT",
         f"/{meta_bkt}/upc/assembled.bin",
@@ -732,7 +703,6 @@ def test_metadata_and_upload_part_copy(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(h_hp2.get("content-length"), str(len(meta_payload) - 26), "HEAD ?partNumber=2 Content-Length")
     assert_eq(h_hp2.get("x-amz-mp-parts-count"), "2", "HEAD ?partNumber=2 x-amz-mp-parts-count")
 
-    # Out-of-bounds ?partNumber=3 -> 416 InvalidRange; ?partNumber=0 -> 400 InvalidPartNumber
     st, _, b_p3 = c0.request("GET", f"/{meta_bkt}/upc/assembled.bin", query="partNumber=3")
     assert_eq(st, 416, "GET ?partNumber=3 OOB -> 416")
     assert_eq(parse_xml(b_p3).findtext("Code"), "InvalidRange", "OOB partNumber InvalidRange")
@@ -740,12 +710,10 @@ def test_metadata_and_upload_part_copy(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 400, "GET ?partNumber=0 -> 400")
     assert_eq(parse_xml(b_p0).findtext("Code"), "InvalidPartNumber", "partNumber=0 InvalidPartNumber")
 
-    # Single-part object ?partNumber=1 -> 200
     st, _, b_sp1 = c0.request("GET", f"/{meta_bkt}/meta/file%20one%2B1.txt", query="partNumber=1")
     assert_eq(st, 200, "Single-part GET ?partNumber=1 -> 200")
     assert_eq(b_sp1, meta_payload, "Single-part ?partNumber=1 body")
 
-    # 5e. Listing encoding-type=url + fetch-owner=true across v1, v2, versions, uploads + invalid encoding-type -> 400
     st, _, b_bad_et = c0.request("GET", f"/{meta_bkt}", query="list-type=2&encoding-type=base64")
     assert_eq(st, 400, "Invalid encoding-type -> 400")
     assert_eq(parse_xml(b_bad_et).findtext("Code"), "InvalidArgument", "Invalid encoding-type code")
@@ -797,7 +765,6 @@ def test_checksums_and_attributes(c0: S3Client, c_alt: S3Client) -> None:
         assert_eq(h_put.get(hdr), want_ck, f"PutObject {algo} response header")
         assert_eq(h_put.get("x-amz-checksum-type"), "FULL_OBJECT", f"PutObject {algo} checksum type")
 
-        # Without checksum-mode, HeadObject/GetObject MUST NOT return x-amz-checksum-*
         st, h_nomode, _ = c0.request("HEAD", f"/{ck_bkt}/algo/{algo.lower()}.txt")
         assert_eq(st, 200, f"HeadObject {algo} no mode")
         assert hdr not in h_nomode, f"Expected no {hdr} without x-amz-checksum-mode"
@@ -818,7 +785,6 @@ def test_checksums_and_attributes(c0: S3Client, c_alt: S3Client) -> None:
         assert_eq(b_gmode, ck_data, f"GetObject {algo} body")
         assert_eq(h_gmode.get(hdr), want_ck, f"GetObject {algo} value")
 
-    # Server-computed checksum when only x-amz-sdk-checksum-algorithm is sent
     st, h_auto, _ = c0.request(
         "PUT",
         f"/{ck_bkt}/algo/auto-crc32c.txt",
@@ -829,7 +795,6 @@ def test_checksums_and_attributes(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(h_auto.get("x-amz-checksum-crc32c"), "4waSgw==", "server-computed CRC32C value")
     auto_vid = h_auto["x-amz-version-id"]
 
-    # Negative checksum cases: BadDigest (400), unsupported algo (400), conflicting algos (400)
     st, _, b_bad = c_alt.request(
         "PUT",
         f"/{ck_bkt}/algo/bad.txt",
@@ -866,19 +831,16 @@ def test_checksums_and_attributes(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(b_str_get, tr_payload, "signed trailer decoded bytes exact")
     assert_eq(h_str_get.get("x-amz-checksum-crc32c"), tr_crc32c, "signed trailer stored checksum")
 
-    # Tampered trailer signature -> 403 SignatureDoesNotMatch
     st, _, b_tsig = send_aws_chunked_trailer(c0, f"/{ck_bkt}/stream/tampered.txt", tr_payload, "x-amz-checksum-crc32c", tr_crc32c, True, tamper_trailer_sig=True)
     assert_eq(st, 403, "tampered x-amz-trailer-signature -> 403")
     assert_eq(parse_xml(b_tsig).findtext("Code"), "SignatureDoesNotMatch", "tampered trailer sig code")
 
-    # Unsigned trailer valid + bad digest rejection
     st, _, _ = send_aws_chunked_trailer(c_alt, f"/{ck_bkt}/stream/unsigned.txt", tr_payload, "x-amz-checksum-crc32c", tr_crc32c, False)
     assert_eq(st, 200, "unsigned aws-chunked trailer PUT via follower")
     st, _, b_ubad = send_aws_chunked_trailer(c0, f"/{ck_bkt}/stream/unsigned-bad.txt", tr_payload, "x-amz-checksum-crc32c", "AAAAAA==", False)
     assert_eq(st, 400, "unsigned trailer bad checksum -> 400")
     assert_eq(parse_xml(b_ubad).findtext("Code"), "BadDigest", "unsigned trailer BadDigest")
 
-    # 6c. Multipart Upload with SHA256 Composite Checksum + CopyObject recompute + GetObjectAttributes
     st, h_ck_init, b_ck_init = c_alt.request(
         "POST",
         f"/{ck_bkt}/mpu/ck-sha256.bin",
@@ -895,7 +857,6 @@ def test_checksums_and_attributes(c0: S3Client, c_alt: S3Client) -> None:
     mp2_sha = sha256_b64(mp2)
     want_comp_sha = composite_ck_b64(sha256_raw, [mp1, mp2])
 
-    # Bad part checksum -> 400 BadDigest
     st, _, b_mpbad = c0.request(
         "PUT",
         f"/{ck_bkt}/mpu/ck-sha256.bin",
@@ -927,14 +888,12 @@ def test_checksums_and_attributes(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "UploadPart 2 SHA256")
     mp2_et = h_up2["etag"]
 
-    # ListParts exposes ChecksumAlgorithm and per-part ChecksumSHA256
     st, _, b_lp8 = c0.request("GET", f"/{ck_bkt}/mpu/ck-sha256.bin", query=f"uploadId={ck_uid}")
     assert_eq(st, 200, "ListParts")
     lp8_xml = parse_xml(b_lp8)
     assert_eq(lp8_xml.findtext("s3:ChecksumAlgorithm", namespaces=NS), "SHA256", "ListParts ChecksumAlgorithm")
     assert_eq(lp8_xml.findall("s3:Part", NS)[0].findtext("s3:ChecksumSHA256", namespaces=NS), mp1_sha, "ListParts part 1 checksum")
 
-    # CompleteMultipartUpload with bad per-part checksum -> 400 BadDigest
     bad_comp_xml = (
         f"<CompleteMultipartUpload>"
         f"<Part><PartNumber>1</PartNumber><ETag>{mp1_et}</ETag><ChecksumSHA256>{sha256_b64(b'bad')}</ChecksumSHA256></Part>"
@@ -1022,7 +981,6 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     st, _, _ = c0.request("PUT", f"/{mt_bkt}")
     assert_eq(st, 200, "Create multi-tenant auth bucket")
 
-    # 7a. Bucket Tagging: 404 NoSuchTagSet when empty, PUT -> 204, GET -> 200, DELETE -> 204
     st, _, b_notags = c_alt.request("GET", f"/{mt_bkt}", query="tagging=")
     assert_eq(st, 404, "GET empty bucket tagging -> 404")
     assert_eq(parse_xml(b_notags).findtext("Code"), "NoSuchTagSet", "NoSuchTagSet code")
@@ -1050,7 +1008,6 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     st, _, _ = c0.request("GET", f"/{mt_bkt}", query="tagging=")
     assert_eq(st, 404, "GET deleted bucket tagging -> 404")
 
-    # 7b. Bucket & Object ACLs (?acl + x-amz-acl)
     st, _, b_acl = c0.request("GET", f"/{mt_bkt}", query="acl=")
     assert_eq(st, 200, "GET default bucket ACL")
     assert b"FULL_CONTROL" in b_acl, "owner FULL_CONTROL grant present"
@@ -1059,18 +1016,15 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     st, _, _ = c0.request("PUT", f"/{mt_bkt}/public-acl.txt", body=b"acl-public-body", headers={"x-amz-acl": "public-read"})
     assert_eq(st, 200, "PUT object with x-amz-acl: public-read")
 
-    # Anonymous GET succeeds on object with public-read ACL
     st, _, b_anon_acl = c_alt.request("GET", f"/{mt_bkt}/public-acl.txt", sign=False)
     assert_eq(st, 200, "Anonymous GET on public-read object ACL")
     assert_eq(b_anon_acl, b"acl-public-body", "Anonymous GET body exact")
 
-    # Switch object ACL back to private via ?acl -> anonymous GET denied
     st, _, _ = c_alt.request("PUT", f"/{mt_bkt}/public-acl.txt", query="acl=", headers={"x-amz-acl": "private"})
     assert_eq(st, 200, "PUT object ACL -> private")
     st, _, _ = c0.request("GET", f"/{mt_bkt}/public-acl.txt", sign=False)
     assert_eq(st, 403, "Anonymous GET denied after private ACL")
 
-    # Bucket ACL round-trip via XML body
     st, _, _ = c0.request("PUT", f"/{mt_bkt}", query="acl=", headers={"x-amz-acl": "public-read"})
     assert_eq(st, 200, "PUT bucket ACL -> public-read")
     st, _, b_pub_acl = c_alt.request("GET", f"/{mt_bkt}", query="acl=")
@@ -1079,7 +1033,6 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     st, _, _ = c0.request("PUT", f"/{mt_bkt}", query="acl=", headers={"x-amz-acl": "private"})
     assert_eq(st, 200, "Reset bucket ACL -> private")
 
-    # 7c. Multi-credential key store: create scoped tenant keys + STS session token + rotate + revoke
     create_a = json.dumps({
         "action": "create",
         "access_key": "ak-compat-tenant-a",
@@ -1111,11 +1064,9 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     assert "sk-compat-a-v1" not in b_list.decode(), "secrets never leaked in list response"
 
     c_ta = S3Client(f"http://{c_alt.host_port}", "ak-compat-tenant-a", "sk-compat-a-v1")
-    # Non-admin key cannot access /_admin/credentials
     st, _, _ = c_ta.request("GET", "/_admin/credentials")
     assert_eq(st, 403, "Scoped key denied on /_admin/credentials")
 
-    # Prefix isolation: tenant-a can write tenant-a/*, denied on tenant-b/*
     st, _, _ = c_ta.request("PUT", f"/{mt_bkt}/tenant-a/file.txt", body=b"tenant-a-data")
     assert_eq(st, 200, "Tenant A PUT inside tenant-a/")
     st, _, b_ta = c_ta.request("GET", f"/{mt_bkt}/tenant-a/file.txt")
@@ -1124,7 +1075,6 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     st, _, _ = c_ta.request("PUT", f"/{mt_bkt}/tenant-b/escape.txt", body=b"nope")
     assert_eq(st, 403, "Tenant A denied on tenant-b/")
 
-    # STS key: missing token -> 400 InvalidToken; valid token -> GET 200, PUT 403 (read_only)
     c_sts = S3Client(f"http://{c0.host_port}", "ak-compat-sts", "sk-compat-sts-v1")
     st, _, b_notok = c_sts.request("GET", f"/{mt_bkt}/tenant-a/file.txt")
     assert_eq(st, 400, "STS key without x-amz-security-token -> 400")
@@ -1144,7 +1094,6 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     )
     assert_eq(st, 403, "STS read-only key denied PUT")
 
-    # Online key rotation: old secret fails 403, new secret succeeds 200
     rot_a = json.dumps({
         "action": "rotate",
         "access_key": "ak-compat-tenant-a",
@@ -1158,7 +1107,6 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     st, _, _ = c_ta_v2.request("GET", f"/{mt_bkt}/tenant-a/file.txt")
     assert_eq(st, 200, "New rotated secret accepted")
 
-    # 7d. Bucket Policy (?policy): 404 absent, 400 malformed, public-read vs explicit Deny
     st, _, b_nopol = c0.request("GET", f"/{mt_bkt}", query="policy=")
     assert_eq(st, 404, "GET absent bucket policy -> 404")
     assert_eq(parse_xml(b_nopol).findtext("Code"), "NoSuchBucketPolicy", "NoSuchBucketPolicy code")
@@ -1198,7 +1146,6 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     assert_eq(st, 200, "GET bucket policy")
     assert_eq(json.loads(b_gotpol.decode())["Version"], "2012-10-17", "Policy JSON roundtrip")
 
-    # Anonymous GET on public/hello.txt -> 200, anonymous GET on public/secret.txt -> 403 (Deny wins!)
     st, _, b_pub_ok = c_alt.request("GET", f"/{mt_bkt}/public/hello.txt", sign=False)
     assert_eq(st, 200, "Anonymous GET allowed by bucket policy")
     assert_eq(b_pub_ok, b"public-policy-ok", "Anonymous GET policy body exact")
@@ -1207,13 +1154,11 @@ def test_multi_tenant_auth_policy_acl_tagging(c0: S3Client, c_alt: S3Client) -> 
     st, _, _ = c0.request("PUT", f"/{mt_bkt}/public/anon-write.txt", body=b"nope", sign=False)
     assert_eq(st, 403, "Anonymous PUT denied by bucket policy")
 
-    # Delete policy -> anonymous GET now 403
     st, _, _ = c0.request("DELETE", f"/{mt_bkt}", query="policy=")
     assert_eq(st, 204, "DELETE bucket policy")
     st, _, _ = c0.request("GET", f"/{mt_bkt}/public/hello.txt", sign=False)
     assert_eq(st, 403, "Anonymous GET denied after policy deletion")
 
-    # Revoke both managed credentials -> rejected immediately
     st, _, _ = c0.request("DELETE", "/_admin/credentials/ak-compat-tenant-a")
     assert_eq(st, 200, "DELETE credential ak-compat-tenant-a")
     st, _, _ = c_ta_v2.request("GET", f"/{mt_bkt}/tenant-a/file.txt")
@@ -1229,7 +1174,6 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     suffix = f"{int(time.time())}-{os.getpid()}"
     ol_bkt = f"s3-worm-{suffix}"
 
-    # 8a. Create bucket with Object Lock enabled (auto-enables versioning, forbids suspension).
     st, _, _ = c0.request("PUT", f"/{ol_bkt}", headers={"x-amz-bucket-object-lock-enabled": "true"})
     assert_eq(st, 200, "CreateBucket with x-amz-bucket-object-lock-enabled: true")
 
@@ -1237,13 +1181,11 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "GET versioning on object-lock bucket via follower")
     assert_eq(parse_xml(b_ver).findtext("s3:Status", namespaces=NS), "Enabled", "Object Lock auto-enables versioning")
 
-    # Suspending versioning must be rejected with 409 InvalidBucketState
     susp_xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Suspended</Status></VersioningConfiguration>'
     st, _, b_susp = c0.request("PUT", f"/{ol_bkt}", query="versioning=", body=susp_xml)
     assert_eq(st, 409, "Suspend versioning on object-lock bucket -> 409")
     assert_eq(parse_xml(b_susp).findtext("Code"), "InvalidBucketState", "InvalidBucketState error code")
 
-    # Configure default GOVERNANCE 1-day retention via follower
     ol_xml = (
         b'<ObjectLockConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
         b"<ObjectLockEnabled>Enabled</ObjectLockEnabled>"
@@ -1260,7 +1202,6 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(ol_root.findtext("s3:Rule/s3:DefaultRetention/s3:Mode", namespaces=NS), "GOVERNANCE", "Default mode")
     assert_eq(ol_root.findtext("s3:Rule/s3:DefaultRetention/s3:Days", namespaces=NS), "1", "Default days")
 
-    # Put object inheriting default GOVERNANCE retention
     st, h_gov, _ = c0.request("PUT", f"/{ol_bkt}/gov.txt", body=b"gov-worm-payload")
     assert_eq(st, 200, "PUT object inheriting default GOVERNANCE retention")
     vid_gov = h_gov.get("x-amz-version-id", "")
@@ -1275,7 +1216,6 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "GET ?retention on gov.txt")
     assert_eq(parse_xml(b_ret).findtext("s3:Mode", namespaces=NS), "GOVERNANCE", "GET ?retention mode")
 
-    # Deleting GOVERNANCE version without bypass -> 403; with bypass -> 204
     st, _, b_del_deny = c0.request("DELETE", f"/{ol_bkt}/gov.txt", query=f"versionId={vid_gov}")
     assert_eq(st, 403, "DELETE GOVERNANCE version without bypass -> 403")
     assert_eq(parse_xml(b_del_deny).findtext("Code"), "AccessDenied", "AccessDenied on locked version")
@@ -1288,7 +1228,6 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     )
     assert_eq(st, 204, "DELETE GOVERNANCE version with bypass via follower -> 204")
 
-    # Explicit COMPLIANCE retention + LegalHold=ON (use +3600s future date)
     future_1 = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
@@ -1323,7 +1262,6 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "GET ?legal-hold")
     assert_eq(parse_xml(b_lh).findtext("s3:Status", namespaces=NS), "ON", "LegalHold status ON")
 
-    # Shortening COMPLIANCE must fail 403 even with bypass; extending must succeed 200
     short_xml = f'<Retention xmlns="{S3_NS}"><Mode>COMPLIANCE</Mode><RetainUntilDate>{shorter_1}</RetainUntilDate></Retention>'.encode()
     st, _, _ = c0.request(
         "PUT",
@@ -1343,7 +1281,6 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     )
     assert_eq(st, 200, "Extend COMPLIANCE retention -> 200")
 
-    # Deleting COMPLIANCE + LegalHold=ON version fails 403 even with bypass, both single and batch
     st, _, _ = c0.request(
         "DELETE",
         f"/{ol_bkt}/comp.txt",
@@ -1365,7 +1302,6 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(len(db_root.findall("s3:Deleted", NS)), 0, "COMPLIANCE version not in Deleted")
     assert_eq(db_root.findtext("s3:Error/s3:Code", namespaces=NS), "AccessDenied", "Batch reports AccessDenied")
 
-    # Unversioned DELETE creates a delete marker while keeping the COMPLIANCE version intact
     st, h_dm, _ = c0.request("DELETE", f"/{ol_bkt}/comp.txt")
     assert_eq(st, 204, "Unversioned DELETE creates delete marker")
     assert_eq(h_dm.get("x-amz-delete-marker"), "true", "x-amz-delete-marker=true")
@@ -1373,14 +1309,12 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "COMPLIANCE version still readable by versionId")
     assert_eq(b_still, b"compliance-immutable", "COMPLIANCE body intact")
 
-    # Toggle LegalHold OFF via ?legal-hold (note: COMPLIANCE retention still protects it!)
     lh_off = f'<LegalHold xmlns="{S3_NS}"><Status>OFF</Status></LegalHold>'.encode()
     st, _, _ = c_alt.request("PUT", f"/{ol_bkt}/comp.txt", query=f"legal-hold=&versionId={vid_comp}", body=lh_off)
     assert_eq(st, 200, "PUT ?legal-hold OFF")
     st, _, b_lh2 = c0.request("GET", f"/{ol_bkt}/comp.txt", query=f"legal-hold=&versionId={vid_comp}")
     assert_eq(parse_xml(b_lh2).findtext("s3:Status", namespaces=NS), "OFF", "LegalHold status OFF")
 
-    # 8b. Bucket Event Notifications (?notification) with real HTTP webhook receiver + retry proof
     notif_bkt = f"s3-notif-{suffix}"
     st, _, _ = c0.request("PUT", f"/{notif_bkt}")
     assert_eq(st, 200, "CreateBucket for notification tests")
@@ -1397,7 +1331,6 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
             eid = self.headers.get("X-Sanguine-Event-Id", "")
             with received_lock:
                 seen_ids_attempts[eid] = seen_ids_attempts.get(eid, 0) + 1
-                # Inject a single transient 500 on the very first webhook delivery to verify idempotent retry!
                 if not fail_first_done[0]:
                     fail_first_done[0] = True
                     self.send_response(500)
@@ -1442,11 +1375,9 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
         assert_eq(st, 200, "GET ?notification")
         assert hook_url.encode() in b_ncfg, "GET ?notification echoes endpoint"
 
-        # Non-matching key should NOT fire webhook
         st, _, _ = c0.request("PUT", f"/{notif_bkt}/ignored/a.txt", body=b"skip")
         assert_eq(st, 200, "PUT non-matching key")
 
-        # Matching PutObject + CopyObject + DeleteObject should fire 3 events (with retry on 1st)
         st, _, _ = c0.request("PUT", f"/{notif_bkt}/incoming/order-1.json", body=b'{"id":1}')
         assert_eq(st, 200, "PUT matching notification key")
         st, _, _ = c0.request(
@@ -1482,7 +1413,6 @@ def test_object_lock_and_notifications(c0: S3Client, c_alt: S3Client) -> None:
         assert all(k.startswith("incoming/") and k.endswith(".json") for k in got_keys), "Only matching keys delivered"
         assert retried_any, "Transient 500 webhook delivery retried with identical eventId"
 
-        # Clear notification config with empty <NotificationConfiguration/>
         st, _, _ = c0.request("PUT", f"/{notif_bkt}", query="notification=", body=b"<NotificationConfiguration/>")
         assert_eq(st, 200, "Clear ?notification config")
     finally:
@@ -1499,7 +1429,6 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
     b_bkt = f"compat-cors-{int(time.time())}-{os.getpid()}"
     assert_eq(c0.request("PUT", f"/{b_bkt}")[0], 200, "Create CORS compat bucket")
 
-    # 9a. Bucket CORS (`?cors`), unauthenticated OPTIONS preflight & live Origin headers
     st, _, b_nocors = c_alt.request("GET", f"/{b_bkt}", query="cors")
     assert_eq(st, 404, "GetBucketCors before PutBucketCors -> 404")
     assert_eq(parse_xml(b_nocors).findtext("Code"), "NoSuchCORSConfiguration", "NoSuchCORSConfiguration code")
@@ -1578,7 +1507,6 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
         "OPTIONS disallowed header -> 403",
     )
 
-    # 9b. Browser Presigned POST (`multipart/form-data` + SigV4 Policy)
     def build_presigned_post_body(
         bucket_name: str,
         key_template: str,
@@ -1703,7 +1631,6 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
     assert loc303.startswith("https://callback.example.com/done?bucket="), f"303 Location prefix: {loc303}"
     assert "key=browser%2Fredir.txt" in loc303, f"303 Location key: {loc303}"
 
-    # Presigned POST negative security checks
     ct_exp, bd_exp = build_presigned_post_body(b_bkt, "browser/exp.txt", "e.txt", b"expired-body", expiration="2020-01-01T00:00:00Z")
     assert_eq(c_alt.request("POST", f"/{b_bkt}", body=bd_exp, headers={"Content-Type": ct_exp}, sign=False)[0], 403, "Expired POST policy -> 403")
     ct_tmp, bd_tmp = build_presigned_post_body(b_bkt, "browser/tmp.txt", "t.txt", b"tampered-body", tamper_sig=True)
@@ -1725,7 +1652,6 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
     assert_eq(st, 400, "EntityTooLarge -> 400")
     assert_eq(parse_xml(b_lg).findtext("Code"), "EntityTooLarge", "EntityTooLarge XML code")
 
-    # 9c. Multi-Range (`Range: bytes=0-4, 10-14, -5` -> 206 multipart/byteranges)
     st, h_mr, b_mr = c_alt.request("GET", f"/{b_bkt}/browser/photo.bin", headers={"Range": "bytes=0-4, 10-14, -5"})
     assert_eq(st, 206, "Multi-Range 206 via follower")
     mr_ct = h_mr.get("content-type", "")
@@ -1755,7 +1681,6 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
     st, _, _ = c_alt.request("GET", f"/{b_bkt}/browser/photo.bin", headers={"Range": "bytes=999-1000, 2000-3000"})
     assert_eq(st, 416, "Multi-Range all unsatisfiable -> 416")
 
-    # 9d. Expect: 100-continue on leader and follower + 417 on unsupported Expect
     for cli_lbl, cli in [("leader", c0), ("follower", c_alt)]:
         exp_body = f"expect-100-continue-payload-{cli_lbl}".encode("utf-8")
         exp_path = f"/{b_bkt}/expect-{cli_lbl}.txt"
@@ -1788,7 +1713,6 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
     st, _, _ = c0.request("PUT", f"/{b_bkt}/bad-expect.txt", body=b"abc", headers={"Expect": "bogus-token"})
     assert_eq(st, 417, "Unsupported Expect token -> 417")
 
-    # 9e. Conditional DeleteObject (`If-Match`, `x-amz-if-match-size`, `x-amz-if-match-last-modified-time`)
     st, h_hd, _ = c_alt.request("HEAD", f"/{b_bkt}/browser/photo.bin")
     assert_eq(st, 200, "HEAD for conditional delete")
     photo_etag = h_hd["etag"]
@@ -1811,7 +1735,6 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
     )
     assert_eq(c0.request("GET", f"/{b_bkt}/browser/photo.bin")[0], 404, "Conditionally deleted object is gone")
 
-    # Conditional CompleteMultipartUpload (`If-None-Match: *` and `If-Match`) via follower
     st, _, b_cinit = c0.request("POST", f"/{b_bkt}/browser/default204.txt", query="uploads=")
     assert_eq(st, 200, "Init conditional MPU")
     c_uid = parse_xml(b_cinit).findtext("s3:UploadId", namespaces=NS)
@@ -1829,7 +1752,6 @@ def test_browser_compat(c0: S3Client, c_alt: S3Client, ak: str, sk: str) -> None
         "CompleteMultipartUpload matching If-Match succeeds via follower",
     )
 
-    # DeleteBucketCors -> 204 -> GetBucketCors -> 404 -> OPTIONS -> 403
     assert_eq(c_alt.request("DELETE", f"/{b_bkt}", query="cors")[0], 204, "DeleteBucketCors via follower")
     assert_eq(c0.request("GET", f"/{b_bkt}", query="cors")[0], 404, "GetBucketCors after delete -> 404")
     assert_eq(
@@ -1848,7 +1770,6 @@ def test_streaming_drives_kv(c0: S3Client, c_alt: S3Client) -> None:
     ver_xml = b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>'
     assert_eq(c0.request("PUT", f"/{bkt}", query="versioning", body=ver_xml)[0], 200, "Enable versioning on streaming bucket")
 
-    # 9a. Multi-chunk streaming PUT (>1 MiB across 5 chunks at 256 KiB), GET, cross-chunk Range & multi-range
     big = bytes(((i * 131 + 17) & 0xFF) for i in range(1_150_000))
     st, h_put, _ = c_alt.request("PUT", f"/{bkt}/stream/big.bin", body=big, headers={"Content-Type": "application/octet-stream"})
     assert_eq(st, 200, "Streaming multi-chunk PutObject via follower")
@@ -1873,7 +1794,6 @@ def test_streaming_drives_kv(c0: S3Client, c_alt: S3Client) -> None:
     assert "multipart/byteranges" in h_mr.get("content-type", "").lower(), "Streaming multi-range content-type"
     assert big[100:4096] in got_mr and big[260000:270001] in got_mr and big[800000:804096] in got_mr, "Streaming multi-range slices exact"
 
-    # 9b. Multi-chunk streaming UploadPart + CompleteMultipartUpload
     st, _, b_init = c0.request("POST", f"/{bkt}/stream/mpu.bin", query="uploads=")
     assert_eq(st, 200, "Streaming MPU init")
     uid = parse_xml(b_init).findtext("s3:UploadId", namespaces=NS)
@@ -1895,7 +1815,6 @@ def test_streaming_drives_kv(c0: S3Client, c_alt: S3Client) -> None:
     assert_eq(st, 200, "GET streaming chunked MPU")
     assert got_mpu == p1 + p2, "Streaming chunked MPU bytes exact"
 
-    # 9c. Drive pool /_admin/drives fault isolation & recovery
     st, _, b_drv = c0.request("GET", "/_admin/drives")
     assert_eq(st, 200, "GET /_admin/drives")
     drv_info = json.loads(b_drv.decode("utf-8"))
@@ -1926,7 +1845,6 @@ def test_streaming_drives_kv(c0: S3Client, c_alt: S3Client) -> None:
             f"Expected all drives healthy after online+probe, got: {rec}"
         )
 
-    # 9d. On-disk DiskMetaStore paginated ListObjectsV2 (with delimiter) & ListObjectVersions across snapshot burst
     for i in range(12):
         assert_eq(c0.request("PUT", f"/{bkt}/kv/a/k-{i:02d}", body=b"a")[0], 200, "KV seed a")
         assert_eq(c0.request("PUT", f"/{bkt}/kv/b/k-{i:02d}", body=b"b")[0], 200, "KV seed b")

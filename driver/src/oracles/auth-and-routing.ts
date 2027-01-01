@@ -109,7 +109,6 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
     if (expRes.status === 403) markReachable("s3_presigned_expired_403");
   }
 
-  // 5. Virtual-hosted-style GET (`Host: sanguine-data.s3.localhost:9000`, path `/sentinel/keep.txt`).
   const vhostHeader = `${DATA_BUCKET}.s3.localhost:${node.port}`;
   const vpath = `/${SENTINEL_KEY}`;
   const vhHdrs = buildSigV4Headers({
@@ -137,8 +136,6 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
     if (body === SENTINEL_BODY) markReachable("s3_vhost_get_ok");
   }
 
-  // 6. Adversarial SigV4 completeness: valid HMAC signature omitting `host` from SignedHeaders
-  //    MUST be rejected with 403.
   const noHostHdrs = buildSigV4Headers({
     method: "GET",
     path,
@@ -168,8 +165,6 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
     }
   }
 
-  // 7. Adversarial SigV4 completeness: valid HMAC signature with an unsigned `x-amz-*` header
-  //    injected on the wire (omitted from SignedHeaders) MUST be rejected with 403.
   const unsignedAmzHdrs = buildSigV4Headers({
     method: "GET",
     path,

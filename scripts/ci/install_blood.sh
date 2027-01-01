@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Install (if not cached) and configure the pinned Blood toolchain for CI.
-
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 BLOOD_VERSION="${BLOOD_VERSION:-$(tr -d '[:space:]' < "$ROOT_DIR/.blood-version")}"
 INSTALL_DIR="${BLOOD_INSTALL_DIR:-$HOME/.local/blood}"

@@ -42,6 +42,13 @@ export interface RawHttpResult {
 
 const CRLF2 = Buffer.from("\r\n\r\n", "ascii");
 const CRLF = Buffer.from("\r\n", "ascii");
+const CR_BYTE = 0x0d;
+const LF_BYTE = 0x0a;
+const PRE_RESET_SERVER_READ_DELAY_MS = 25;
+
+function hasCrlfAt(buf: Buffer, offset: number): boolean {
+  return buf[offset] === CR_BYTE && buf[offset + 1] === LF_BYTE;
+}
 
 function decodeChunkedBody(buf: Buffer): { ok: true; body: Buffer } | { ok: false } {
   const out: Buffer[] = [];
@@ -54,9 +61,8 @@ function decodeChunkedBody(buf: Buffer): { ok: true; body: Buffer } | { ok: fals
     const chunkLen = parseInt(sizeLine, 16);
     off = lineEnd + 2;
     if (chunkLen === 0) {
-      // Terminating chunk must end with CRLF (or trailers + CRLFCRLF).
       if (buf.length < off + 2) return { ok: false };
-      if (buf[off] === 13 && buf[off + 1] === 10) {
+      if (hasCrlfAt(buf, off)) {
         return { ok: true, body: Buffer.concat(out) };
       }
       const trailerEnd = buf.indexOf(CRLF2, off);
@@ -66,23 +72,11 @@ function decodeChunkedBody(buf: Buffer): { ok: true; body: Buffer } | { ok: fals
     if (buf.length < off + chunkLen + 2) return { ok: false };
     out.push(buf.subarray(off, off + chunkLen));
     off += chunkLen;
-    if (buf[off] !== 13 || buf[off + 1] !== 10) return { ok: false };
+    if (!hasCrlfAt(buf, off)) return { ok: false };
     off += 2;
   }
 }
 
-/**
- * Strict, single-attempt HTTP/1.1 client over raw `node:net` TCP.
- *
- * Avoids Bun 1.2.9's `node:http` / `fetch` keep-alive auto-retry bug where a mid-response
- * TCP RST causes Bun to silently re-send the request (even POST/PUT) and splice the second
- * response's body onto the first response's status/headers.
- *
- * Guarantees:
- * - Always sends `Connection: close` and never silently retries.
- * - Strictly verifies `Content-Length` / `Transfer-Encoding: chunked` framing and returns
- *   `null` on any premature EOF, truncation, or transport error.
- */
 export interface SignalLike {
   readonly aborted: boolean;
   onabort?: unknown;
@@ -202,8 +196,8 @@ export function rawHttpRequest(opts: {
         }
         const status = Number(m[1]);
         const reason = (m[2] ?? "").trim();
-        // Skip interim 1xx responses (e.g., 100 Continue).
-        if (status >= 100 && status < 200) {
+        const isInterimInformationalStatus = status >= 100 && status < 200;
+        if (isInterimInformationalStatus) {
           start = hdrEnd + 4;
           continue;
         }
@@ -274,7 +268,6 @@ export function rawHttpRequest(opts: {
             body: exactBody,
           });
         } else if (isEof) {
-          // Premature EOF / mid-stream truncation: reject cleanly as transport fault!
           fail();
         }
         return;
@@ -377,20 +370,12 @@ async function bodyToBuffer(body: unknown): Promise<Buffer> {
   return Buffer.from(String(body), "utf8");
 }
 
-/**
- * Custom AWS SDK v3 `HttpHandler` backed by `rawHttpRequest` (`node:net`),
- * eliminating Bun 1.2.9's `node:http` / `fetch` mid-stream retry-splice bug.
- */
 export class RawNetHttpHandler {
   readonly metadata = { handlerProtocol: "http/1.1" };
 
-  destroy(): void {
-    // No persistent sockets to tear down.
-  }
+  destroy(): void {}
 
-  updateHttpClientConfig(): void {
-    // Stateless per-request TCP handler.
-  }
+  updateHttpClientConfig(): void {}
 
   httpHandlerConfigs(): Record<string, unknown> {
     return {};
@@ -510,12 +495,6 @@ export interface ParsedHttpFrame {
   bytesConsumed: number;
 }
 
-/**
- * Pure incremental HTTP/1.1 response frame parser for `Connection: keep-alive` sockets.
- * Returns `null` when more bytes are needed, `"invalid"` on malformed framing, or the
- * parsed `RawHttpResult` with exact `bytesConsumed` so the next response on the same
- * socket starts cleanly at `buf.subarray(bytesConsumed)`.
- */
 export function tryConsumeHttpResponseFrame(
   buf: Buffer,
   method: string
@@ -565,7 +544,7 @@ export function tryConsumeHttpResponseFrame(
         off = lineEnd + 2;
         if (chunkLen === 0) {
           if (buf.length < off + 2) return null;
-          if (buf[off] === 13 && buf[off + 1] === 10) {
+          if (hasCrlfAt(buf, off)) {
             return {
               result: { status, reason, headers, body: Buffer.concat(out) },
               bytesConsumed: off + 2,
@@ -581,7 +560,7 @@ export function tryConsumeHttpResponseFrame(
         if (buf.length < off + chunkLen + 2) return null;
         out.push(buf.subarray(off, off + chunkLen));
         off += chunkLen;
-        if (buf[off] !== 13 || buf[off + 1] !== 10) return "invalid";
+        if (!hasCrlfAt(buf, off)) return "invalid";
         off += 2;
       }
     }
@@ -604,10 +583,6 @@ export function tryConsumeHttpResponseFrame(
   }
 }
 
-/**
- * Sends a deliberately truncated upload over raw TCP (`partialBody.length < declaredLength`)
- * and forcefully closes the socket mid-stream to exercise server upload-budget cleanup.
- */
 export function rawTruncatedUpload(opts: {
   host: string;
   port: number;
@@ -651,8 +626,7 @@ export function rawTruncatedUpload(opts: {
       if (settled) return;
       sock.write(reqHead);
       sock.write(opts.partialBody, () => {
-        // Brief pause so server reads into streaming upload pipeline before aborting the socket.
-        setTimeout(() => finish(true, true), 25);
+        setTimeout(() => finish(true, true), PRE_RESET_SERVER_READ_DELAY_MS);
       });
     });
     sock.on("error", () => finish(false));
@@ -672,12 +646,6 @@ export type KeepAliveSequenceResult =
   | { kind: "transport" }
   | { kind: "framing_violation"; step: number; reason: string; preview: string };
 
-/**
- * Executes a sequential (non-pipelined) series of HTTP/1.1 requests over ONE persistent
- * `Connection: keep-alive` TCP socket, distinguishing transport faults (`transport`) from
- * HTTP framing violations (`framing_violation`, including malformed headers or unexpected
- * surplus bytes after a completed response such as a stray HEAD body).
- */
 export function rawKeepAliveSequence(opts: {
   host: string;
   port: number;
@@ -749,9 +717,6 @@ export function rawKeepAliveSequence(opts: {
       }
       results.push(parsed.result);
       recvBuf = recvBuf.subarray(parsed.bytesConsumed);
-      // Because requests are sent strictly sequentially (non-pipelined), any leftover bytes
-      // already sitting in `recvBuf` right after a completed response indicate framing desync
-      // (e.g. stray body emitted on HEAD or surplus bytes past Content-Length).
       if (recvBuf.length > 0) {
         finish({
           kind: "framing_violation",
@@ -766,9 +731,10 @@ export function rawKeepAliveSequence(opts: {
         finish({ kind: "ok", responses: results });
         return;
       }
-      const connHdr = (parsed.result.headers["connection"] ?? "").toLowerCase();
-      if (connHdr.includes("close")) {
-        // Server legitimately closed connection (e.g. during 503/shutdown); treat as transport inconclusive.
+      const serverClosedConnection = (parsed.result.headers["connection"] ?? "")
+        .toLowerCase()
+        .includes("close");
+      if (serverClosedConnection) {
         finish({ kind: "transport" });
         return;
       }

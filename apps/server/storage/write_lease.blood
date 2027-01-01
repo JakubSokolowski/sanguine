@@ -1,25 +1,13 @@
 namespace sanguine.server.lease
 
-// The blobs one request has written, kept safe from garbage collection until the command that
-// references them has committed or can no longer commit. `libs/engine/state/blob_lease.blood` explains the
-// protocol; this is the writer's side of it, on this node and on its peers.
-//
-// Placed in a dedicated sub-namespace (`sanguine.server.lease`) so `sanguine.server` cannot forge
-// `SecuredWrite` tokens or propose blob-referencing Raft commands without passing `secure(...)`.
-
 pub linear struct WriteLeases {
-    priv group_id: u64, // whose log the command goes to
-    // Write pins held on this node: collection waits for them while the request runs.
-    priv pins: Vec<str>,
-    // Smallest fence value this node granted for `pins`.
-    priv local_fence: Option<u64>,
+    priv group_id: u64,
+    priv local_write_pins: Vec<str>,
+    priv min_local_granted_fence: Option<u64>,
     priv placements: Vec<sanguine.server.PlacementProof>,
-    // Before this time `renew` does not ask peers again: one could not be reached.
-    priv retry_ns: u64,
+    priv peer_retry_after_ns: u64,
 }
 
-// Sealed proof that `leases` has been renewed for `group_id`, every lease still holds against the
-// group's current fence, and every local drive copy remains healthy in its write generation.
 pub linear struct SecuredWrite {
     priv leases: WriteLeases,
     priv group_id: u64,
@@ -32,8 +20,6 @@ priv fn SecuredWrite.unseal(move sw: SecuredWrite) -> (WriteLeases, u64, sanguin
     (move leases, group_id, move command)
 }
 
-// Aborts a `SecuredWrite` without proposing it, stripping its granted GC fence so an unsealed
-// fence-bearing `Command` can never escape `sanguine.server.lease`.
 pub fn SecuredWrite.abort(move sw: SecuredWrite) -> (WriteLeases, sanguine.s3.Command) {
     let SecuredWrite { leases, group_id: _, command, granted_gc_fence: _ } = move sw
     (move leases, command.with_granted_gc_fence(.None))
@@ -130,11 +116,16 @@ pub fn AbsorbError.release(move err: AbsorbError, pins: sanguine.server.pins.Pin
     }
 }
 
-// Pause after a peer did not answer a renewal. A renewal has at least a whole fence period to succeed.
-priv const BLOB_LEASE_RETRY_NS: u64 = 250_000_000u64
+priv const PEER_RENEWAL_BACKOFF_NS: u64 = 250_000_000u64
 
 pub fn WriteLeases.new(group_id: u64) -> WriteLeases {
-    WriteLeases { group_id, pins: [], local_fence: .None, placements: [], retry_ns: 0u64 }
+    WriteLeases {
+        group_id,
+        local_write_pins: [],
+        min_local_granted_fence: .None,
+        placements: [],
+        peer_retry_after_ns: 0u64,
+    }
 }
 
 priv fn min_fence(a: Option<u64>, b: Option<u64>) -> Option<u64> {
@@ -145,17 +136,14 @@ priv fn min_fence(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
-// Pins and leases `digests` on this node. Must come before any deduplication or write of them. On
-// `false` some may be pinned already; `release` lets go of exactly what is held.
 pub fn WriteLeases.pin_local(mut l: WriteLeases, pins: sanguine.server.pins.PinStripes, digests: [str], now_ns: u64) -> bool {
     let .Some(fence) = pins.current_fence(l.group_id) else { return false }
-    l.local_fence = min_fence(l.local_fence, .Some(fence))
-    sanguine.server.pins.pin_write_digests(pins, digests, mut l.pins, now_ns, .Some(sanguine.s3.BlobLease { group_id: l.group_id, fence }))
+    l.min_local_granted_fence = min_fence(l.min_local_granted_fence, .Some(fence))
+    sanguine.server.pins.pin_write_digests(pins, digests, mut l.local_write_pins, now_ns, .Some(sanguine.s3.BlobLease { group_id: l.group_id, fence }))
 }
 
-// The lease to ask other holders for: for this group, at the value this node knows.
 pub fn WriteLeases.lease(l: WriteLeases) -> Option<sanguine.s3.BlobLease> {
-    match l.local_fence {
+    match l.min_local_granted_fence {
         .Some(fence) => .Some(sanguine.s3.BlobLease { group_id: l.group_id, fence }),
         .None => .None,
     }
@@ -165,31 +153,37 @@ pub fn WriteLeases.add_placement(mut l: WriteLeases, move p: sanguine.server.Pla
     l.placements.push(move p)
 }
 
-// Absorbs `other` into `l` iff both leases belong to the same Raft group; otherwise returns `other`
-// untouched inside `AbsorbError.GroupMismatch` so cross-group leases are never silently discarded.
 pub fn WriteLeases.absorb(mut l: WriteLeases, move other: WriteLeases) -> Result<(), AbsorbError> {
     if other.group_id != l.group_id {
         let got = other.group_id
         return .Err(.GroupMismatch { expected: l.group_id, got, other: move other })
     }
-    let WriteLeases { group_id: _, pins: other_pins, local_fence: other_fence, placements: other_placements, retry_ns: _ } = move other
-    for d in move other_pins { l.pins.push(move d) }
-    l.local_fence = min_fence(l.local_fence, other_fence)
+    let WriteLeases {
+        group_id: _,
+        local_write_pins: other_pins,
+        min_local_granted_fence: other_fence,
+        placements: other_placements,
+        peer_retry_after_ns: _,
+    } = move other
+    for d in move other_pins { l.local_write_pins.push(move d) }
+    l.min_local_granted_fence = min_fence(l.min_local_granted_fence, other_fence)
     for p in move other_placements { l.placements.push(move p) }
     .Ok(())
 }
 
-// Drops the write pins. Consumes ownership so a set of leases cannot be released twice or
-// used after release. The leases stay on record at every holder and run out by themselves, so a
-// command whose proposal timed out is still covered if it commits later.
 pub fn WriteLeases.release(move l: WriteLeases, pins: sanguine.server.pins.PinStripes, now_ns: u64) {
-    let WriteLeases { group_id: _, pins: held_pins, local_fence: _, placements: _, retry_ns: _ } = move l
+    let WriteLeases {
+        group_id: _,
+        local_write_pins: held_pins,
+        min_local_granted_fence: _,
+        placements: _,
+        peer_retry_after_ns: _,
+    } = move l
     sanguine.server.pins.unpin_write_digests(pins, held_pins, now_ns)
 }
 
-// The fence value the command has to carry: the smallest one any holder granted.
 pub fn WriteLeases.granted_gc_fence(l: WriteLeases) -> Option<u64> {
-    let t = l.local_fence
+    let t = l.min_local_granted_fence
     for p in l.placements {
         if p.remote_acks_view() is .Some(acks) {
             for r in acks { t = min_fence(t, .Some(r.fence())) }
@@ -198,20 +192,14 @@ pub fn WriteLeases.granted_gc_fence(l: WriteLeases) -> Option<u64> {
     t
 }
 
-// Renews what has aged. Cheap when nothing has, so callers run it whenever they are waiting anyway.
-//
-// A lease only needs renewal once the fence has moved past the value it was granted at. `.Err` when a
-// peer has lost a blob. A peer that cannot be reached leaves its leases as they are, and `secure` or
-// the fence decides whether that is still good enough.
 pub fn WriteLeases.renew(
     mut l: WriteLeases,
     server: sanguine.server.RuntimeRef,
     all: bool = false,
 ) -> Result<(), sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let .Some(fence) = server.handle.pins.current_fence(l.group_id) else { return .Err(.ServiceUnavailable) }
-    if !all {
-        // A holder that is ahead of this node has already seen a later value. With `all` the grants on
-        // record may be for another group, whose values mean nothing here.
+    let force_regrant_all_holders = all
+    if !force_regrant_all_holders {
         for p in l.placements {
             if p.remote_acks_view() is .Some(acks) {
                 for r in acks { fence = std.num.max(fence, r.fence()) }
@@ -219,20 +207,20 @@ pub fn WriteLeases.renew(
         }
     }
     let lease = sanguine.s3.BlobLease { group_id: l.group_id, fence }
-    if l.local_fence is .Some(held) && (all || held < fence) {
-        server.handle.pins.regrant(l.pins, lease)
-        l.local_fence = .Some(fence)
+    if l.min_local_granted_fence is .Some(held) && (force_regrant_all_holders || held < fence) {
+        server.handle.pins.regrant(l.local_write_pins, lease)
+        l.min_local_granted_fence = .Some(fence)
     }
 
     let now_ns = std.sys.Clock.now()
-    if now_ns < l.retry_ns && !all {
+    if now_ns < l.peer_retry_after_ns && !force_regrant_all_holders {
         return .Ok(())
     }
     let by_peer: Map<u64, Vec<str>> = Map.new()
     for p in l.placements {
         if p.remote_acks_view() is .Some(acks) {
             for r in acks {
-                if all || r.fence() < fence { by_peer.push_entry(r.peer_id(), r.digest().clone()) }
+                if force_regrant_all_holders || r.fence() < fence { by_peer.push_entry(r.peer_id(), r.digest().clone()) }
             }
         }
     }
@@ -252,7 +240,7 @@ pub fn WriteLeases.renew(
                     for i in 0u64..digests.len() { let _ = renewed.insert(digests[i].clone()) }
                     updates.insert(pid, (move renewed, ans.fence))
                 },
-                .None => { l.retry_ns = std.sys.Clock.now() + BLOB_LEASE_RETRY_NS },
+                .None => { l.peer_retry_after_ns = std.sys.Clock.now() + PEER_RENEWAL_BACKOFF_NS },
             }
         }
     }
@@ -262,31 +250,24 @@ pub fn WriteLeases.renew(
     .Ok(())
 }
 
-// Final gate before the command is proposed to `group_id`: consumes `WriteLeases` and `command`
-// and returns a sealed `SecuredWrite` binding the granted GC fence onto that exact command iff
-// every digest referenced by `command` is pinned and leased for `group_id`, every lease is recent,
-// and every local copy is on a drive that has stayed healthy since the write. On refusal, hands
-// `leases` and `command` back cleanly so the caller can still release held pins.
 pub fn secure(
     move l: WriteLeases,
     move command: sanguine.s3.Command,
     server: sanguine.server.RuntimeRef,
     group_id: u64,
 ) -> Result<SecuredWrite, RefusedWrite> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    // After a shard split the key may belong to another group, whose fence is a counter of its own.
-    // Leases for the old group prove nothing there, so every holder has to grant a new one now.
-    let moved = l.group_id != group_id
-    let asked_ns = std.sys.Clock.now()
+    let target_group_changed = l.group_id != group_id
+    let renewal_started_ns = std.sys.Clock.now()
     l.group_id = group_id
-    l.retry_ns = 0u64
-    if l.renew(server, moved) is .Err(err) {
+    l.peer_retry_after_ns = 0u64
+    if l.renew(server, target_group_changed) is .Err(err) {
         return .Err(RefusedWrite { err, leases: move l, command: move command })
     }
-    if moved {
+    if target_group_changed {
         for p in l.placements {
             if p.remote_acks_view() is .Some(acks) {
                 for r in acks {
-                    if r.since_ns() < asked_ns {
+                    if r.since_ns() < renewal_started_ns {
                         return .Err(RefusedWrite { err: .ServiceUnavailable, leases: move l, command: move command })
                     }
                 }
@@ -300,7 +281,7 @@ pub fn secure(
             return .Err(RefusedWrite { err: .ServiceUnavailable, leases: move l, command: move command })
         }
         let held_pins: Set<str> = Set.new()
-        for p in l.pins {
+        for p in l.local_write_pins {
             let _ = held_pins.insert(p.clone())
         }
         for d in req_digests {
@@ -323,9 +304,6 @@ pub fn secure(
     .Ok(SecuredWrite { leases: move l, group_id, command: move secured_command, granted_gc_fence })
 }
 
-// Leases blobs that some other object already references, so a new reference can be committed without
-// copying them. Returns `false`, leaving the caller to store the bytes again, unless each digest is
-// held and leased by at least `copies` nodes.
 pub fn WriteLeases.adopt(
     mut l: WriteLeases,
     server: sanguine.server.RuntimeRef,
@@ -416,7 +394,6 @@ pub fn commit_secured_to_shard(
     (sanguine.server.shard_propose_command(server, group_id, command), move leases)
 }
 
-// Proposes a command that references leased blobs to the group that owns the key, on this node.
 pub fn propose_leased(
     server: sanguine.server.RuntimeRef,
     target: sanguine.protocol.ObjectRef,
@@ -471,7 +448,6 @@ pub fn propose_leased(
     (group_id, .Unavailable)
 }
 
-// The same through the group's leader, wherever it is, without forwarding any payload bytes.
 pub fn commit_leased_to_shard(
     server: sanguine.server.RuntimeRef,
     target: sanguine.protocol.ObjectRef,

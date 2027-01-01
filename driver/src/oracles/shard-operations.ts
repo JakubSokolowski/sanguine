@@ -16,7 +16,15 @@ import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
 import { activeNodes, activeVoterIds, nodes, pickNode, type NodeTarget } from "../cluster";
 import { md5Etag } from "../crypto";
-import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError, rawHttpRequest, signedRawRequest } from "../http-raw";
+import {
+  abortSignal,
+  assertAllowedHttpStatus,
+  httpStatusOf,
+  isClockSkewError,
+  rawHttpRequest,
+  signedRawRequest,
+  type RawHttpResult,
+} from "../http-raw";
 import { buildPayload, verifyPayloadFraming } from "../payload";
 import { buildSigV4Headers } from "../sigv4";
 
@@ -36,10 +44,142 @@ interface ShardsResponseJson {
   shards?: unknown;
 }
 
+interface SplitWriteEvent {
+  seq: number;
+  invokeNs: number;
+  completeNs: number;
+  confirmed: boolean;
+}
+
+interface SplitReadEvent {
+  nodeId: string;
+  invokeNs: number;
+  completeNs: number;
+  observedSeq: number | null;
+}
+
+interface SeededSplitProbe {
+  mutatedKey: string;
+  initialWriteSequence: number;
+  initialEtag: string;
+  wroteMutatedKey: boolean;
+  seedStartNs: number;
+  seedDoneNs: number;
+  untouchedCommittedKeys: Set<string>;
+}
+
+const HTTP_OK = 200;
+const HTTP_NO_CONTENT = 204;
+const HTTP_BAD_REQUEST = 400;
+const HTTP_FORBIDDEN = 403;
+const HTTP_NOT_FOUND = 404;
+const HTTP_CONFLICT = 409;
+const HTTP_SERVER_ERROR = 500;
+const HTTP_SERVICE_UNAVAILABLE = 503;
+
+const ADMIN_SHARDS_PATH = "/_admin/cluster/shards";
+const MAX_SHARDS_FOR_ONLINE_SPLIT = 5;
+const UNTOUCHED_SPLIT_PROBE_KEY_COUNT = 5;
+const SPLIT_CONCURRENT_OVERWRITE_END = 4;
+const SPLIT_CONCURRENT_READ_ITERATIONS = 5;
+const SPLIT_CONCURRENT_LIST_ITERATIONS = 4;
+const POST_SPLIT_ELECTION_RETRY_ATTEMPTS = 4;
+const POST_SPLIT_ELECTION_RETRY_DELAY_MS = 180;
+const MIN_NODES_FOR_SHARD_REBALANCE = 4;
+const CAUSAL_CHAIN_KEY_COUNT = 8;
+const CROSS_SHARD_LIST_ITERATIONS = 6;
+const DELETE_BUCKET_RACE_KEY_COUNT = 6;
+const ALL_SHARD_VERSIONING_PROBE_KEY_COUNT = 8;
+const MIN_SHARDS_FOR_FANOUT_CHECK = 2;
+const FANOUT_SEED_KEY_COUNT = 8;
+const MIN_SEEDED_KEYS_FOR_FANOUT = 4;
+const FANOUT_VERSIONING_PROBE_KEY_COUNT = 8;
+
 let shardOpSeq = 0;
 let crossShardListSeq = 0;
 let rollbackBucketSeq = 0;
 let configFanoutSeq = 0;
+
+function isStrictlySortedUnique(keys: string[]): boolean {
+  for (let i = 1; i < keys.length; i++) {
+    if (keys[i - 1]! >= keys[i]!) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isValidVersionId(versionId: string | undefined): boolean {
+  return typeof versionId === "string" && versionId.length > 0 && versionId !== "null";
+}
+
+async function postAdminShardAction(
+  node: NodeTarget,
+  payloadObject: Record<string, unknown>,
+  timeoutMs: number
+): Promise<RawHttpResult | null> {
+  const payload = Buffer.from(JSON.stringify(payloadObject), "utf8");
+  const headers = {
+    ...buildSigV4Headers({
+      method: "POST",
+      path: ADMIN_SHARDS_PATH,
+      hostHeader: node.hostHeader,
+      body: payload,
+      date: new Date(),
+    }),
+    "Content-Type": "application/json",
+  };
+  return rawHttpRequest({
+    host: node.host,
+    port: node.port,
+    method: "POST",
+    target: ADMIN_SHARDS_PATH,
+    headers,
+    body: payload,
+    timeoutMs,
+  });
+}
+
+async function bestEffortDeleteVersionedBucket(
+  node: NodeTarget,
+  bucket: string
+): Promise<void> {
+  try {
+    const listedVersions = await node.client.send(
+      new ListObjectVersionsCommand({ Bucket: bucket }),
+      { abortSignal: abortSignal(2000) }
+    );
+    for (const version of listedVersions.Versions ?? []) {
+      if (version.Key) {
+        await node.client.send(
+          new DeleteObjectCommand({
+            Bucket: bucket,
+            Key: version.Key,
+            VersionId: version.VersionId,
+          }),
+          { abortSignal: abortSignal(1500) }
+        );
+      }
+    }
+    for (const deleteMarker of listedVersions.DeleteMarkers ?? []) {
+      if (deleteMarker.Key) {
+        await node.client.send(
+          new DeleteObjectCommand({
+            Bucket: bucket,
+            Key: deleteMarker.Key,
+            VersionId: deleteMarker.VersionId,
+          }),
+          { abortSignal: abortSignal(1500) }
+        );
+      }
+    }
+    await node.client.send(new DeleteBucketCommand({ Bucket: bucket }), {
+      abortSignal: abortSignal(2000),
+    });
+  } catch {
+    return;
+  }
+}
 
 export function validateShardCoverage(shards: ShardEntryJson[]): boolean {
   if (shards.length === 0) return false;
@@ -47,15 +187,15 @@ export function validateShardCoverage(shards: ShardEntryJson[]): boolean {
   let expect = 0n;
   const seen = new Set<number>();
   for (let i = 0; i < shards.length; i++) {
-    const s = shards[i]!;
-    if (typeof s.group_id !== "number" || seen.has(s.group_id)) return false;
-    seen.add(s.group_id);
-    if (typeof s.start_hash !== "string" || typeof s.end_hash !== "string") return false;
+    const entry = shards[i]!;
+    if (typeof entry.group_id !== "number" || seen.has(entry.group_id)) return false;
+    seen.add(entry.group_id);
+    if (typeof entry.start_hash !== "string" || typeof entry.end_hash !== "string") return false;
     let start: bigint;
     let end: bigint;
     try {
-      start = BigInt(s.start_hash);
-      end = BigInt(s.end_hash);
+      start = BigInt(entry.start_hash);
+      end = BigInt(entry.end_hash);
     } catch {
       return false;
     }
@@ -69,915 +209,1127 @@ export function validateShardCoverage(shards: ShardEntryJson[]): boolean {
   return true;
 }
 
-export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void> {
-  // 1. Inspect GET /_admin/cluster/shards (SigV4 authenticated).
-  const getHdrs = buildSigV4Headers({
+async function fetchAndValidateShardMap(
+  node: NodeTarget
+): Promise<{ epoch: number; shards: ShardEntryJson[] } | null> {
+  const headers = buildSigV4Headers({
     method: "GET",
-    path: "/_admin/cluster/shards",
+    path: ADMIN_SHARDS_PATH,
     hostHeader: node.hostHeader,
     date: new Date(),
   });
-  const getRes = await rawHttpRequest({
+  const getResponse = await rawHttpRequest({
     host: node.host,
     port: node.port,
     method: "GET",
-    target: "/_admin/cluster/shards",
-    headers: getHdrs,
+    target: ADMIN_SHARDS_PATH,
+    headers,
     timeoutMs: 2500,
   });
-  if (getRes !== null && getRes.status !== 503 && getRes.status !== 403) {
-    const no5xx = getRes.status < 500;
+  if (
+    getResponse !== null &&
+    getResponse.status !== HTTP_SERVICE_UNAVAILABLE &&
+    getResponse.status !== HTTP_FORBIDDEN
+  ) {
+    const no5xx = getResponse.status < HTTP_SERVER_ERROR;
     assertAlways(
       "admin_shards_get_no_5xx",
       no5xx,
       undefined,
       oracleOpts(no5xx, () => ({
         expected: "HTTP < 500",
-        actual: `HTTP ${getRes.status}`,
+        actual: `HTTP ${getResponse.status}`,
         details: {
           node: node.nodeId,
-          status: getRes.status,
+          status: getResponse.status,
         },
       }))
     );
   }
-  if (getRes === null || getRes.status !== 200) {
-    return;
+  if (getResponse === null || getResponse.status !== HTTP_OK) {
+    return null;
   }
 
   let parsed: ShardsResponseJson;
   try {
-    parsed = JSON.parse(getRes.body.toString("utf8")) as ShardsResponseJson;
+    parsed = JSON.parse(getResponse.body.toString("utf8")) as ShardsResponseJson;
     assertAlways("admin_shards_json_valid", true, undefined, oracleOpts(true, () => ({})));
   } catch {
-    assertAlways("admin_shards_json_valid", false, undefined, oracleOpts(false, () => ({
-      expected: "valid JSON",
-      actual: "malformed JSON",
-      details: {
-        node: node.nodeId,
-        body: getRes.body.toString("utf8").slice(0, 200),
-      },
-    })));
-    return;
+    assertAlways(
+      "admin_shards_json_valid",
+      false,
+      undefined,
+      oracleOpts(false, () => ({
+        expected: "valid JSON",
+        actual: "malformed JSON",
+        details: {
+          node: node.nodeId,
+          body: getResponse.body.toString("utf8").slice(0, 200),
+        },
+      }))
+    );
+    return null;
   }
 
   const shards = Array.isArray(parsed.shards) ? (parsed.shards as ShardEntryJson[]) : [];
   const epoch = typeof parsed.epoch === "number" ? parsed.epoch : 0;
   const coverageOk = epoch >= 1 && shards.length >= 1 && validateShardCoverage(shards);
-  assertAlways("shard_map_hash_coverage_exact", coverageOk, undefined, oracleOpts(coverageOk, () => ({ details: {
-    node: node.nodeId,
-    epoch,
-    shardCount: shards.length,
-  } })));
+  assertAlways(
+    "shard_map_hash_coverage_exact",
+    coverageOk,
+    undefined,
+    oracleOpts(coverageOk, () => ({
+      details: {
+        node: node.nodeId,
+        epoch,
+        shardCount: shards.length,
+      },
+    }))
+  );
   if (!coverageOk) {
-    return;
+    return null;
   }
   markReachable("admin_shards_inspected");
   savescum.explore("shard_count", String(shards.length));
   savescum.maximize("shard_count", shards.length);
+  return { epoch, shards };
+}
 
-  // 2. Alternate between TimeoutNow leader transfer and online range split (bounded to 5 shards).
-  const doSplit = shards.length < 5 && savescum.randomInt(2) === 0;
-  if (doSplit) {
-    const pick = shards[savescum.randomInt(shards.length)]!;
-    const gid = pick.group_id as number;
-    const splitLeaderId = typeof pick.leader_id === "number" ? pick.leader_id : null;
-    const seq = ++shardOpSeq;
-    const prefix = `split-probe/s${seq}-`;
-    const preKey = `${prefix}k0.txt`;
-    const v1Seq = seq * 100 + 1;
-    const preBody = buildPayload(preKey, v1Seq, 4);
-    const preEtag = md5Etag(preBody);
-    let wrotePre = false;
-    let tSeedDone = 0;
+async function seedSplitProbeKeys(
+  node: NodeTarget,
+  prefix: string,
+  sequence: number
+): Promise<SeededSplitProbe> {
+  const mutatedKey = `${prefix}k0.txt`;
+  const initialWriteSequence = sequence * 100 + 1;
+  const initialBody = buildPayload(mutatedKey, initialWriteSequence, 4);
+  const initialEtag = md5Etag(initialBody);
+  let wroteMutatedKey = false;
+  let seedDoneNs = 0;
 
-    // Seed 6 keys so keys land on BOTH left and right halves of the split.
-    // k0 is mutated concurrently during the split; k1..k5 remain untouched and must never vanish
-    // or appear duplicated in concurrent ListObjectsV2 responses.
-    const untouchedConfirmed = new Set<string>();
-    const tSeedStart = Bun.nanoseconds();
-    try {
-      await node.client.send(
-        new PutObjectCommand({
-          Bucket: DATA_BUCKET,
-          Key: preKey,
-          Body: preBody,
-          ContentType: "text/plain",
-        }),
-        { abortSignal: abortSignal(2000) }
-      );
-      wrotePre = true;
-      tSeedDone = Bun.nanoseconds();
-    } catch (err) {
-      assertAllowedHttpStatus("PutObject(pre-split)", node, httpStatusOf(err), err);
-    }
-
-    await Promise.all(
-      Array.from({ length: 5 }, async (_, idx) => {
-        const uk = `${prefix}k${idx + 1}.txt`;
-        try {
-          await node.client.send(
-            new PutObjectCommand({
-              Bucket: DATA_BUCKET,
-              Key: uk,
-              Body: buildPayload(uk, seq * 100 + 10 + idx, 3),
-              ContentType: "text/plain",
-            }),
-            { abortSignal: abortSignal(2000) }
-          );
-          untouchedConfirmed.add(uk);
-        } catch (err) {
-          assertAllowedHttpStatus("PutObject(pre-split-untouched)", node, httpStatusOf(err), err);
-        }
-      })
-    );
-
-    const splitPayload = Buffer.from(
-      JSON.stringify({ action: "split", group_id: gid }),
-      "utf8"
-    );
-    const splitHdrs = {
-      ...buildSigV4Headers({
-        method: "POST",
-        path: "/_admin/cluster/shards",
-        hostHeader: node.hostHeader,
-        body: splitPayload,
-        date: new Date(),
+  const untouchedCommittedKeys = new Set<string>();
+  const seedStartNs = Bun.nanoseconds();
+  try {
+    await node.client.send(
+      new PutObjectCommand({
+        Bucket: DATA_BUCKET,
+        Key: mutatedKey,
+        Body: initialBody,
+        ContentType: "text/plain",
       }),
-      "Content-Type": "application/json",
-    };
+      { abortSignal: abortSignal(2000) }
+    );
+    wroteMutatedKey = true;
+    seedDoneNs = Bun.nanoseconds();
+  } catch (err) {
+    assertAllowedHttpStatus("PutObject(pre-split)", node, httpStatusOf(err), err);
+  }
 
-    // Launch SplitShard CONCURRENTLY with:
-    //  (a) sequential overwrites + parallel multi-node GetObject readers (including the splitting
-    //      shard leader's fast-read path!) checking real-time linearizability;
-    //  (b) concurrent ListObjectsV2 calls checking sort order, uniqueness (no left+right dupes),
-    //      and continuous visibility of all untouched pre-split committed keys.
-    interface SplitWriteEvt {
-      seq: number;
-      invokeNs: number;
-      completeNs: number;
-      confirmed: boolean;
-    }
-    interface SplitReadEvt {
-      nodeId: string;
-      invokeNs: number;
-      completeNs: number;
-      observedSeq: number | null;
-    }
-    const splitWrites: SplitWriteEvt[] = wrotePre
-      ? [{ seq: v1Seq, invokeNs: tSeedStart, completeNs: tSeedDone, confirmed: true }]
-      : [];
-    const splitReads: SplitReadEvt[] = [];
-    const pool = activeNodes();
-    const splitLeaderNode =
-      (splitLeaderId !== null ? nodes.find((n) => n.index === splitLeaderId) : undefined) ??
-      pickNode();
+  await Promise.all(
+    Array.from({ length: UNTOUCHED_SPLIT_PROBE_KEY_COUNT }, async (_, index) => {
+      const untouchedKey = `${prefix}k${index + 1}.txt`;
+      try {
+        await node.client.send(
+          new PutObjectCommand({
+            Bucket: DATA_BUCKET,
+            Key: untouchedKey,
+            Body: buildPayload(untouchedKey, sequence * 100 + 10 + index, 3),
+            ContentType: "text/plain",
+          }),
+          { abortSignal: abortSignal(2000) }
+        );
+        untouchedCommittedKeys.add(untouchedKey);
+      } catch (err) {
+        assertAllowedHttpStatus("PutObject(pre-split-untouched)", node, httpStatusOf(err), err);
+      }
+    })
+  );
 
-    const splitTask = rawHttpRequest({
+  return {
+    mutatedKey,
+    initialWriteSequence,
+    initialEtag,
+    wroteMutatedKey,
+    seedStartNs,
+    seedDoneNs,
+    untouchedCommittedKeys,
+  };
+}
+
+async function runOverlappingPeerShardSplit(
+  primaryNode: NodeTarget,
+  primaryGroupId: number,
+  shards: ShardEntryJson[]
+): Promise<RawHttpResult | null> {
+  const otherShards = shards.filter((entry) => entry.group_id !== primaryGroupId);
+  const shouldOverlapSplit =
+    otherShards.length > 0 &&
+    shards.length + 1 < MAX_SHARDS_FOR_ONLINE_SPLIT &&
+    savescum.randomInt(2) === 0;
+  if (!shouldOverlapSplit) {
+    return null;
+  }
+
+  const otherGroupId = otherShards[savescum.randomInt(otherShards.length)]!.group_id as number;
+  const peerNode = pickNode(primaryNode.index);
+  const overlapResponse = await postAdminShardAction(
+    peerNode,
+    { action: "split", group_id: otherGroupId },
+    4000
+  );
+  if (overlapResponse !== null && overlapResponse.status === HTTP_OK) {
+    try {
+      const after = JSON.parse(overlapResponse.body.toString("utf8")) as ShardsResponseJson;
+      assertAlways("shard_overlap_split_json_valid", true, undefined, oracleOpts(true, () => ({})));
+      const afterShards = Array.isArray(after.shards) ? (after.shards as ShardEntryJson[]) : [];
+      const coverageValid = validateShardCoverage(afterShards);
+      assertAlways(
+        "shard_overlap_split_coverage_valid",
+        coverageValid,
+        undefined,
+        oracleOpts(coverageValid, () => ({
+          details: {
+            node: peerNode.nodeId,
+            otherGid: otherGroupId,
+            afterShards,
+          },
+        }))
+      );
+      markReachable("shard_overlap_split_committed");
+    } catch {
+      assertAlways(
+        "shard_overlap_split_json_valid",
+        false,
+        undefined,
+        oracleOpts(false, () => ({
+          expected: "valid JSON",
+          actual: "malformed JSON",
+          details: { node: peerNode.nodeId },
+        }))
+      );
+    }
+  }
+  return overlapResponse;
+}
+
+async function raceExplicitDenyPolicyAgainstSplit(
+  node: NodeTarget,
+  sequence: number
+): Promise<void> {
+  const policyBucket = `sanguine-split-pol-${sequence}`;
+  const policyKey = `secret-${sequence}.txt`;
+  try {
+    const createHeaders = buildSigV4Headers({
+      method: "PUT",
+      path: `/${policyBucket}`,
+      hostHeader: node.hostHeader,
+      date: new Date(),
+    });
+    const createResponse = await rawHttpRequest({
       host: node.host,
       port: node.port,
-      method: "POST",
-      target: "/_admin/cluster/shards",
-      headers: splitHdrs,
-      body: splitPayload,
-      timeoutMs: 4000,
+      method: "PUT",
+      target: `/${policyBucket}`,
+      headers: createHeaders,
+      timeoutMs: 2500,
     });
+    if (
+      createResponse === null ||
+      (createResponse.status !== HTTP_OK && createResponse.status !== HTTP_CONFLICT)
+    ) {
+      return;
+    }
 
-    // When >=2 shards exist, also fire an overlapping concurrent split on a different shard
-    // through another peer node (testing stale-map / concurrent split group_id collision safety).
-    const otherShards = shards.filter((s) => s.group_id !== gid);
-    const doOverlapSplit =
-      otherShards.length > 0 && shards.length + 1 < 5 && savescum.randomInt(2) === 0;
-    const overlapSplitTask = (async () => {
-      if (!doOverlapSplit) return null;
-      const otherGid = otherShards[savescum.randomInt(otherShards.length)]!.group_id as number;
-      const peerNode = pickNode(node.index);
-      const oPayload = Buffer.from(
-        JSON.stringify({ action: "split", group_id: otherGid }),
-        "utf8"
-      );
-      const oHdrs = {
-        ...buildSigV4Headers({
-          method: "POST",
-          path: "/_admin/cluster/shards",
-          hostHeader: peerNode.hostHeader,
-          body: oPayload,
-          date: new Date(),
-        }),
-        "Content-Type": "application/json",
-      };
-      const oRes = await rawHttpRequest({
-        host: peerNode.host,
-        port: peerNode.port,
-        method: "POST",
-        target: "/_admin/cluster/shards",
-        headers: oHdrs,
-        body: oPayload,
-        timeoutMs: 4000,
-      });
-      if (oRes !== null && oRes.status === 200) {
-        try {
-          const after = JSON.parse(oRes.body.toString("utf8")) as ShardsResponseJson;
-          assertAlways("shard_overlap_split_json_valid", true, undefined, oracleOpts(true, () => ({})));
-          const afterShards = Array.isArray(after.shards) ? (after.shards as ShardEntryJson[]) : [];
+    const putBody = Buffer.from(`deny-check-${sequence}`, "utf8");
+    const putHeaders = buildSigV4Headers({
+      method: "PUT",
+      path: `/${policyBucket}/${policyKey}`,
+      hostHeader: node.hostHeader,
+      body: putBody,
+      date: new Date(),
+    });
+    const putResponse = await rawHttpRequest({
+      host: node.host,
+      port: node.port,
+      method: "PUT",
+      target: `/${policyBucket}/${policyKey}`,
+      headers: putHeaders,
+      body: putBody,
+      timeoutMs: 2500,
+    });
+    if (putResponse === null || putResponse.status !== HTTP_OK) {
+      return;
+    }
+
+    const policyBody = Buffer.from(
+      JSON.stringify({
+        Version: "2012-10-17",
+        Statement: [
           {
-            const ok = validateShardCoverage(afterShards);
-            assertAlways("shard_overlap_split_coverage_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
-            node: peerNode.nodeId,
-            otherGid,
-            afterShards,
-          } })));
-          }
-          markReachable("shard_overlap_split_committed");
-        } catch {
-          assertAlways("shard_overlap_split_json_valid", false, undefined, oracleOpts(false, () => ({
-            expected: "valid JSON",
-            actual: "malformed JSON",
-            details: { node: peerNode.nodeId },
-          })));
-        }
-      }
-      return oRes;
-    })();
-
-    // Race PutBucketPolicy (explicit Deny on a dedicated bucket) against the concurrent split so
-    // any child shard spawned mid-fan-out must enforce Deny once PutBucketPolicy returns 204.
-    const polBucket = `sanguine-split-pol-${seq}`;
-    const polKey = `secret-${seq}.txt`;
-    const policyRaceTask = (async () => {
-      try {
-        const mkHdrs = buildSigV4Headers({
-          method: "PUT",
-          path: `/${polBucket}`,
-          hostHeader: node.hostHeader,
-          date: new Date(),
-        });
-        const mk = await rawHttpRequest({
-          host: node.host,
-          port: node.port,
-          method: "PUT",
-          target: `/${polBucket}`,
-          headers: mkHdrs,
-          timeoutMs: 2500,
-        });
-        if (mk === null || (mk.status !== 200 && mk.status !== 409)) return;
-        const putBody = Buffer.from(`deny-check-${seq}`, "utf8");
-        const putHdrs = buildSigV4Headers({
-          method: "PUT",
-          path: `/${polBucket}/${polKey}`,
-          hostHeader: node.hostHeader,
-          body: putBody,
-          date: new Date(),
-        });
-        const put = await rawHttpRequest({
-          host: node.host,
-          port: node.port,
-          method: "PUT",
-          target: `/${polBucket}/${polKey}`,
-          headers: putHdrs,
-          body: putBody,
-          timeoutMs: 2500,
-        });
-        if (put === null || put.status !== 200) return;
-
-        const polBody = Buffer.from(
-          JSON.stringify({
-            Version: "2012-10-17",
-            Statement: [
-              {
-                Sid: "AllowAll",
-                Effect: "Allow",
-                Principal: "*",
-                Action: "s3:GetObject",
-                Resource: `arn:aws:s3:::${polBucket}/*`,
-              },
-              {
-                Sid: "DenyKey",
-                Effect: "Deny",
-                Principal: "*",
-                Action: "s3:GetObject",
-                Resource: `arn:aws:s3:::${polBucket}/${polKey}`,
-              },
-            ],
-          }),
-          "utf8"
-        );
-        const polNode = pickNode(node.index);
-        const polHdrs = buildSigV4Headers({
-          method: "PUT",
-          path: `/${polBucket}`,
-          query: "policy=",
-          hostHeader: polNode.hostHeader,
-          body: polBody,
-          date: new Date(),
-        });
-        const putPol = await rawHttpRequest({
-          host: polNode.host,
-          port: polNode.port,
-          method: "PUT",
-          target: `/${polBucket}?policy=`,
-          headers: polHdrs,
-          body: polBody,
-          timeoutMs: 3000,
-        });
-        if (putPol !== null && putPol.status === 204) {
-          const checkNode = pickNode(polNode.index);
-          const anonGet = await rawHttpRequest({
-            host: checkNode.host,
-            port: checkNode.port,
-            method: "GET",
-            target: `/${polBucket}/${polKey}`,
-            headers: { Host: checkNode.hostHeader },
-            timeoutMs: 2500,
-          });
-          if (anonGet !== null) {
-            assertAllowedHttpStatus("GetObject(split-policy-anon)", checkNode, anonGet.status, anonGet.body.toString("utf8"));
-            if (anonGet.status !== 503) {
-              const denied = anonGet.status === 403;
-              assertAlways("s3_split_concurrent_policy_deny_enforced", denied, undefined, oracleOpts(denied, () => ({ details: {
-                node: checkNode.nodeId,
-                polBucket,
-                polKey,
-                status: anonGet.status,
-              } })));
-              if (denied) markReachable("s3_split_concurrent_policy_deny_403");
-            }
-          }
-        }
-      } catch {
-        // Best-effort chaos race.
-      }
-    })();
-
-    const mutWriterTask = (async () => {
-      if (!wrotePre) return;
-      for (let w = 2; w <= 4; w++) {
-        const wNode = pool[(w + seq) % pool.length] ?? node;
-        const wSeq = seq * 100 + w;
-        const wBody = buildPayload(preKey, wSeq, 4 + w);
-        const wEtag = md5Etag(wBody);
-        const inv = Bun.nanoseconds();
-        try {
-          const r = await wNode.client.send(
-            new PutObjectCommand({ Bucket: DATA_BUCKET, Key: preKey, Body: wBody }),
-            { abortSignal: abortSignal(2000) }
-          );
-          const done = Bun.nanoseconds();
+            Sid: "AllowAll",
+            Effect: "Allow",
+            Principal: "*",
+            Action: "s3:GetObject",
+            Resource: `arn:aws:s3:::${policyBucket}/*`,
+          },
           {
-            const ok = r.ETag === wEtag;
-            assertAlways("s3_split_concurrent_put_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
-            node: wNode.nodeId,
-            key: preKey,
-            got: r.ETag,
-            expected: wEtag,
-          } })));
-          }
-          splitWrites.push({ seq: wSeq, invokeNs: inv, completeNs: done, confirmed: true });
-        } catch (err) {
-          const st = httpStatusOf(err);
-          assertAllowedHttpStatus("PutObject(split-conc)", wNode, st, err);
-          if (st === undefined || st >= 500) {
-            splitWrites.push({ seq: wSeq, invokeNs: inv, completeNs: Bun.nanoseconds(), confirmed: false });
-          }
-        }
-      }
-    })();
-
-    const concReaderTasks = [splitLeaderNode, pickNode(splitLeaderNode.index)].map(
-      async (rNode) => {
-        if (!wrotePre) return;
-        for (let r = 0; r < 5; r++) {
-          const inv = Bun.nanoseconds();
-          try {
-            const got = await rNode.client.send(
-              new GetObjectCommand({ Bucket: DATA_BUCKET, Key: preKey }),
-              { abortSignal: abortSignal(2000) }
-            );
-            const body = (await got.Body?.transformToString()) ?? "";
-            const done = Bun.nanoseconds();
-            const framed = verifyPayloadFraming(body, preKey) && got.ETag === md5Etag(body);
-            assertAlways("s3_split_concurrent_no_torn_read", framed, undefined, oracleOpts(framed, () => ({ details: {
-              node: rNode.nodeId,
-              key: preKey,
-              gotEtag: got.ETag,
-            } })));
-            const obsSeq = Number(body.split("|")[2] ?? "-1");
-            splitReads.push({ nodeId: rNode.nodeId, invokeNs: inv, completeNs: done, observedSeq: obsSeq });
-          } catch (err) {
-            const st = httpStatusOf(err);
-            assertAllowedHttpStatus("GetObject(split-conc)", rNode, st, err);
-            if (st === 404) {
-              splitReads.push({
-                nodeId: rNode.nodeId,
-                invokeNs: inv,
-                completeNs: Bun.nanoseconds(),
-                observedSeq: null,
-              });
-            }
-          }
-        }
-      }
+            Sid: "DenyKey",
+            Effect: "Deny",
+            Principal: "*",
+            Action: "s3:GetObject",
+            Resource: `arn:aws:s3:::${policyBucket}/${policyKey}`,
+          },
+        ],
+      }),
+      "utf8"
     );
-
-    const concListTask = (async () => {
-      const lister = pickNode(node.index);
-      for (let li = 0; li < 4; li++) {
-        try {
-          const lr = await lister.client.send(
-            new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: prefix }),
-            { abortSignal: abortSignal(2500) }
+    const policyNode = pickNode(node.index);
+    const policyHeaders = buildSigV4Headers({
+      method: "PUT",
+      path: `/${policyBucket}`,
+      query: "policy=",
+      hostHeader: policyNode.hostHeader,
+      body: policyBody,
+      date: new Date(),
+    });
+    const putPolicyResponse = await rawHttpRequest({
+      host: policyNode.host,
+      port: policyNode.port,
+      method: "PUT",
+      target: `/${policyBucket}?policy=`,
+      headers: policyHeaders,
+      body: policyBody,
+      timeoutMs: 3000,
+    });
+    if (putPolicyResponse !== null && putPolicyResponse.status === HTTP_NO_CONTENT) {
+      const checkNode = pickNode(policyNode.index);
+      const anonymousRead = await rawHttpRequest({
+        host: checkNode.host,
+        port: checkNode.port,
+        method: "GET",
+        target: `/${policyBucket}/${policyKey}`,
+        headers: { Host: checkNode.hostHeader },
+        timeoutMs: 2500,
+      });
+      if (anonymousRead !== null) {
+        assertAllowedHttpStatus(
+          "GetObject(split-policy-anon)",
+          checkNode,
+          anonymousRead.status,
+          anonymousRead.body.toString("utf8")
+        );
+        if (anonymousRead.status !== HTTP_SERVICE_UNAVAILABLE) {
+          const denied = anonymousRead.status === HTTP_FORBIDDEN;
+          assertAlways(
+            "s3_split_concurrent_policy_deny_enforced",
+            denied,
+            undefined,
+            oracleOpts(denied, () => ({
+              details: {
+                node: checkNode.nodeId,
+                polBucket: policyBucket,
+                polKey: policyKey,
+                status: anonymousRead.status,
+              },
+            }))
           );
-          const keys = (lr.Contents ?? []).map((o) => o.Key ?? "");
-          let strictlySorted = true;
-          for (let i = 1; i < keys.length; i++) {
-            if (keys[i - 1]! >= keys[i]!) {
-              strictlySorted = false;
-              break;
-            }
-          }
-          assertAlways("s3_split_concurrent_list_no_duplicates", strictlySorted, undefined, oracleOpts(strictlySorted, () => ({ details: {
+          if (denied) markReachable("s3_split_concurrent_policy_deny_403");
+        }
+      }
+    }
+  } catch {
+    return;
+  }
+}
+
+async function runSplitConcurrentWrites(
+  pool: NodeTarget[],
+  fallbackNode: NodeTarget,
+  mutatedKey: string,
+  sequence: number,
+  wroteMutatedKey: boolean,
+  splitWrites: SplitWriteEvent[]
+): Promise<void> {
+  if (!wroteMutatedKey) return;
+  for (let writeStep = 2; writeStep <= SPLIT_CONCURRENT_OVERWRITE_END; writeStep++) {
+    const writerNode = pool[(writeStep + sequence) % pool.length] ?? fallbackNode;
+    const writeSequence = sequence * 100 + writeStep;
+    const writeBody = buildPayload(mutatedKey, writeSequence, 4 + writeStep);
+    const writeEtag = md5Etag(writeBody);
+    const invokeNs = Bun.nanoseconds();
+    try {
+      const putResult = await writerNode.client.send(
+        new PutObjectCommand({ Bucket: DATA_BUCKET, Key: mutatedKey, Body: writeBody }),
+        { abortSignal: abortSignal(2000) }
+      );
+      const completeNs = Bun.nanoseconds();
+      const etagMatches = putResult.ETag === writeEtag;
+      assertAlways(
+        "s3_split_concurrent_put_etag",
+        etagMatches,
+        undefined,
+        oracleOpts(etagMatches, () => ({
+          details: {
+            node: writerNode.nodeId,
+            key: mutatedKey,
+            got: putResult.ETag,
+            expected: writeEtag,
+          },
+        }))
+      );
+      splitWrites.push({ seq: writeSequence, invokeNs, completeNs, confirmed: true });
+    } catch (err) {
+      const status = httpStatusOf(err);
+      assertAllowedHttpStatus("PutObject(split-conc)", writerNode, status, err);
+      if (status === undefined || status >= HTTP_SERVER_ERROR) {
+        splitWrites.push({
+          seq: writeSequence,
+          invokeNs,
+          completeNs: Bun.nanoseconds(),
+          confirmed: false,
+        });
+      }
+    }
+  }
+}
+
+function runSplitConcurrentReads(
+  readerNodes: NodeTarget[],
+  mutatedKey: string,
+  wroteMutatedKey: boolean,
+  splitReads: SplitReadEvent[]
+): Promise<void>[] {
+  return readerNodes.map(async (readerNode) => {
+    if (!wroteMutatedKey) return;
+    for (let iteration = 0; iteration < SPLIT_CONCURRENT_READ_ITERATIONS; iteration++) {
+      const invokeNs = Bun.nanoseconds();
+      try {
+        const getResult = await readerNode.client.send(
+          new GetObjectCommand({ Bucket: DATA_BUCKET, Key: mutatedKey }),
+          { abortSignal: abortSignal(2000) }
+        );
+        const body = (await getResult.Body?.transformToString()) ?? "";
+        const completeNs = Bun.nanoseconds();
+        const framed = verifyPayloadFraming(body, mutatedKey) && getResult.ETag === md5Etag(body);
+        assertAlways(
+          "s3_split_concurrent_no_torn_read",
+          framed,
+          undefined,
+          oracleOpts(framed, () => ({
+            details: {
+              node: readerNode.nodeId,
+              key: mutatedKey,
+              gotEtag: getResult.ETag,
+            },
+          }))
+        );
+        const observedSeq = Number(body.split("|")[2] ?? "-1");
+        splitReads.push({
+          nodeId: readerNode.nodeId,
+          invokeNs,
+          completeNs,
+          observedSeq,
+        });
+      } catch (err) {
+        const status = httpStatusOf(err);
+        assertAllowedHttpStatus("GetObject(split-conc)", readerNode, status, err);
+        if (status === HTTP_NOT_FOUND) {
+          splitReads.push({
+            nodeId: readerNode.nodeId,
+            invokeNs,
+            completeNs: Bun.nanoseconds(),
+            observedSeq: null,
+          });
+        }
+      }
+    }
+  });
+}
+
+async function runSplitConcurrentListChecks(
+  node: NodeTarget,
+  prefix: string,
+  untouchedCommittedKeys: Set<string>
+): Promise<void> {
+  const lister = pickNode(node.index);
+  for (let iteration = 0; iteration < SPLIT_CONCURRENT_LIST_ITERATIONS; iteration++) {
+    try {
+      const listResponse = await lister.client.send(
+        new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: prefix }),
+        { abortSignal: abortSignal(2500) }
+      );
+      const keys = (listResponse.Contents ?? []).map((entry) => entry.Key ?? "");
+      const strictlySorted = isStrictlySortedUnique(keys);
+      assertAlways(
+        "s3_split_concurrent_list_no_duplicates",
+        strictlySorted,
+        undefined,
+        oracleOpts(strictlySorted, () => ({
+          details: {
             node: lister.nodeId,
             prefix,
             keys,
-          } })));
-          if (untouchedConfirmed.size > 0) {
-            const keySet = new Set(keys);
-            const missing = Array.from(untouchedConfirmed).filter((k) => !keySet.has(k));
-            {
-              const ok = missing.length === 0;
-              assertAlways("s3_split_concurrent_list_untouched_present", ok, undefined, oracleOpts(ok, () => ({ details: {
+          },
+        }))
+      );
+      if (untouchedCommittedKeys.size > 0) {
+        const keySet = new Set(keys);
+        const missing = Array.from(untouchedCommittedKeys).filter((key) => !keySet.has(key));
+        const allPresent = missing.length === 0;
+        assertAlways(
+          "s3_split_concurrent_list_untouched_present",
+          allPresent,
+          undefined,
+          oracleOpts(allPresent, () => ({
+            details: {
               node: lister.nodeId,
               prefix,
               missing,
               gotKeys: keys,
-            } })));
-            }
-          }
-          if (strictlySorted && untouchedConfirmed.size > 0) {
-            markReachable("s3_split_concurrent_list_ok");
-          }
-        } catch (err) {
-          assertAllowedHttpStatus("ListObjectsV2(split-conc)", lister, httpStatusOf(err), err);
-        }
+            },
+          }))
+        );
       }
-    })();
-
-    const [splitRes] = await Promise.all([
-      splitTask,
-      overlapSplitTask,
-      policyRaceTask,
-      mutWriterTask,
-      ...concReaderTasks,
-      concListTask,
-    ]);
-
-    // Real-time linearizability check for all concurrent reads during SplitShard.
-    if (wrotePre && splitReads.length > 0) {
-      const writeBySeq = new Map(splitWrites.map((w) => [w.seq, w]));
-      for (const rd of splitReads) {
-        if (rd.observedSeq === null) {
-          if (tSeedDone < rd.invokeNs) {
-            assertAlways("s3_split_concurrent_lin_get", false, undefined, oracleOpts(false, () => ({ details: {
-              key: preKey,
-              node: rd.nodeId,
-              reason: "Concurrent read during SplitShard returned 404 for committed key",
-            } })));
-          }
-          continue;
-        }
-        const obsW = writeBySeq.get(rd.observedSeq);
-        if (!obsW) {
-          assertAlways("s3_split_concurrent_lin_get", false, undefined, oracleOpts(false, () => ({ details: {
-            key: preKey,
-            node: rd.nodeId,
-            observedSeq: rd.observedSeq,
-            reason: "Concurrent read during SplitShard observed unknown sequence",
-          } })));
-          continue;
-        }
-        const superseded =
-          obsW.confirmed &&
-          splitWrites.some(
-            (w2) =>
-              w2.confirmed &&
-              w2.seq !== obsW.seq &&
-              w2.invokeNs > obsW.completeNs &&
-              w2.completeNs < rd.invokeNs
-          );
-        {
-          const ok = !superseded;
-          assertAlways("s3_split_concurrent_lin_get", ok, undefined, oracleOpts(ok, () => ({ details: {
-          key: preKey,
-          node: rd.nodeId,
-          observedSeq: rd.observedSeq,
-          obsW,
-          readInvokeNs: rd.invokeNs,
-          reason: superseded ? "Stale read during SplitShard (fast-read race window!)" : "ok",
-        } })));
-        }
+      if (strictlySorted && untouchedCommittedKeys.size > 0) {
+        markReachable("s3_split_concurrent_list_ok");
       }
+    } catch (err) {
+      assertAllowedHttpStatus("ListObjectsV2(split-conc)", lister, httpStatusOf(err), err);
     }
-    if (
-      splitRes !== null &&
-      splitRes.status !== 409 &&
-      splitRes.status !== 503 &&
-      splitRes.status !== 403
-    ) {
-      const no5xx = splitRes.status < 500;
+  }
+}
+
+function assertSplitReadLinearizability(
+  mutatedKey: string,
+  seedDoneNs: number,
+  splitWrites: SplitWriteEvent[],
+  splitReads: SplitReadEvent[]
+): void {
+  const writeBySequence = new Map(splitWrites.map((write) => [write.seq, write]));
+  for (const read of splitReads) {
+    if (read.observedSeq === null) {
+      if (seedDoneNs < read.invokeNs) {
+        assertAlways(
+          "s3_split_concurrent_lin_get",
+          false,
+          undefined,
+          oracleOpts(false, () => ({
+            details: {
+              key: mutatedKey,
+              node: read.nodeId,
+              reason: "Concurrent read during SplitShard returned 404 for committed key",
+            },
+          }))
+        );
+      }
+      continue;
+    }
+
+    const observedWrite = writeBySequence.get(read.observedSeq);
+    if (!observedWrite) {
       assertAlways(
-        "admin_shards_split_no_5xx",
-        no5xx,
+        "s3_split_concurrent_lin_get",
+        false,
         undefined,
-        oracleOpts(no5xx, () => ({
-          expected: "HTTP < 500",
-          actual: `HTTP ${splitRes.status}`,
+        oracleOpts(false, () => ({
+          details: {
+            key: mutatedKey,
+            node: read.nodeId,
+            observedSeq: read.observedSeq,
+            reason: "Concurrent read during SplitShard observed unknown sequence",
+          },
+        }))
+      );
+      continue;
+    }
+
+    const superseded =
+      observedWrite.confirmed &&
+      splitWrites.some(
+        (laterWrite) =>
+          laterWrite.confirmed &&
+          laterWrite.seq !== observedWrite.seq &&
+          laterWrite.invokeNs > observedWrite.completeNs &&
+          laterWrite.completeNs < read.invokeNs
+      );
+    const linearizable = !superseded;
+    assertAlways(
+      "s3_split_concurrent_lin_get",
+      linearizable,
+      undefined,
+      oracleOpts(linearizable, () => ({
+        details: {
+          key: mutatedKey,
+          node: read.nodeId,
+          observedSeq: read.observedSeq,
+          obsW: observedWrite,
+          readInvokeNs: read.invokeNs,
+          reason: superseded ? "Stale read during SplitShard (fast-read race window!)" : "ok",
+        },
+      }))
+    );
+  }
+}
+
+function verifySplitResponseResult(
+  node: NodeTarget,
+  groupId: number,
+  beforeEpoch: number,
+  beforeShardCount: number,
+  splitResponse: RawHttpResult | null
+): void {
+  if (
+    splitResponse !== null &&
+    splitResponse.status !== HTTP_CONFLICT &&
+    splitResponse.status !== HTTP_SERVICE_UNAVAILABLE &&
+    splitResponse.status !== HTTP_FORBIDDEN
+  ) {
+    const no5xx = splitResponse.status < HTTP_SERVER_ERROR;
+    assertAlways(
+      "admin_shards_split_no_5xx",
+      no5xx,
+      undefined,
+      oracleOpts(no5xx, () => ({
+        expected: "HTTP < 500",
+        actual: `HTTP ${splitResponse.status}`,
+        details: {
+          node: node.nodeId,
+          gid: groupId,
+          status: splitResponse.status,
+        },
+      }))
+    );
+  }
+
+  if (splitResponse !== null && splitResponse.status === HTTP_OK) {
+    try {
+      const after = JSON.parse(splitResponse.body.toString("utf8")) as ShardsResponseJson;
+      const afterShards = Array.isArray(after.shards) ? (after.shards as ShardEntryJson[]) : [];
+      const afterEpoch = typeof after.epoch === "number" ? after.epoch : 0;
+      const splitOk =
+        afterEpoch > beforeEpoch &&
+        afterShards.length > beforeShardCount &&
+        validateShardCoverage(afterShards);
+      assertAlways(
+        "shard_split_result_valid",
+        splitOk,
+        undefined,
+        oracleOpts(splitOk, () => ({
           details: {
             node: node.nodeId,
-            gid,
-            status: splitRes.status,
+            gid: groupId,
+            beforeEpoch,
+            afterEpoch,
+            beforeCount: beforeShardCount,
+            afterCount: afterShards.length,
+          },
+        }))
+      );
+      if (splitOk) {
+        markReachable("multi_raft_shard_split_committed");
+      }
+    } catch {
+      assertAlways(
+        "shard_split_result_valid",
+        false,
+        undefined,
+        oracleOpts(false, () => ({
+          details: {
+            node: node.nodeId,
+            body: splitResponse.body.toString("utf8").slice(0, 200),
           },
         }))
       );
     }
-    if (splitRes !== null && splitRes.status === 200) {
-      try {
-        const after = JSON.parse(splitRes.body.toString("utf8")) as ShardsResponseJson;
-        const afterShards = Array.isArray(after.shards) ? (after.shards as ShardEntryJson[]) : [];
-        const afterEpoch = typeof after.epoch === "number" ? after.epoch : 0;
-        const splitOk =
-          afterEpoch > epoch &&
-          afterShards.length > shards.length &&
-          validateShardCoverage(afterShards);
-        assertAlways("shard_split_result_valid", splitOk, undefined, oracleOpts(splitOk, () => ({ details: {
-          node: node.nodeId,
-          gid,
-          beforeEpoch: epoch,
-          afterEpoch,
-          beforeCount: shards.length,
-          afterCount: afterShards.length,
-        } })));
-        if (splitOk) {
-          markReachable("multi_raft_shard_split_committed");
-        }
-      } catch {
-        assertAlways("shard_split_result_valid", false, undefined, oracleOpts(false, () => ({ details: {
-          node: node.nodeId,
-          body: splitRes.body.toString("utf8").slice(0, 200),
-        } })));
-      }
-    }
+  }
+}
 
-    // Verify both SENTINEL_KEY and pre-split object remain linearizably readable on another node.
-    const reader = pickNode(node.index);
-    try {
-      const gotSentinel = await reader.client.send(
-        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
-        { abortSignal: abortSignal(2500) }
-      );
-      assertAlways("s3_post_split_sentinel_durable", true, undefined, oracleOpts(true, () => ({})));
-      const txt = (await gotSentinel.Body?.transformToString()) ?? "";
-      {
-        const ok = txt === SENTINEL_BODY;
-        assertAlways("s3_post_split_sentinel_intact", ok, undefined, oracleOpts(ok, () => ({ details: {
-        node: reader.nodeId,
-        got: txt,
-      } })));
-      }
-    } catch (err) {
-      const st = httpStatusOf(err);
-      assertAllowedHttpStatus("GetObject(post-split-sentinel)", reader, st, err);
-      if (st === 404) {
-        assertAlways("s3_post_split_sentinel_durable", false, undefined, oracleOpts(false, () => ({
+async function verifyPostSplitReadability(
+  reader: NodeTarget,
+  mutatedKey: string,
+  initialEtag: string,
+  wroteMutatedKey: boolean,
+  splitWrites: SplitWriteEvent[]
+): Promise<void> {
+  try {
+    const gotSentinel = await reader.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
+      { abortSignal: abortSignal(2500) }
+    );
+    assertAlways("s3_post_split_sentinel_durable", true, undefined, oracleOpts(true, () => ({})));
+    const sentinelText = (await gotSentinel.Body?.transformToString()) ?? "";
+    const sentinelIntact = sentinelText === SENTINEL_BODY;
+    assertAlways(
+      "s3_post_split_sentinel_intact",
+      sentinelIntact,
+      undefined,
+      oracleOpts(sentinelIntact, () => ({
+        details: {
+          node: reader.nodeId,
+          got: sentinelText,
+        },
+      }))
+    );
+  } catch (err) {
+    const status = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(post-split-sentinel)", reader, status, err);
+    if (status === HTTP_NOT_FOUND) {
+      assertAlways(
+        "s3_post_split_sentinel_durable",
+        false,
+        undefined,
+        oracleOpts(false, () => ({
           expected: "HTTP 200",
           actual: "HTTP 404",
           details: {
             node: reader.nodeId,
           },
-        })));
-      }
+        }))
+      );
     }
+  }
 
-    if (wrotePre) {
-      const validSeqs = new Set(splitWrites.map((w) => w.seq));
-      try {
-        const gotPre = await reader.client.send(
-          new GetObjectCommand({ Bucket: DATA_BUCKET, Key: preKey }),
-          { abortSignal: abortSignal(2500) }
-        );
-        assertAlways("s3_post_split_object_durable", true, undefined, oracleOpts(true, () => ({})));
-        const body = (await gotPre.Body?.transformToString()) ?? "";
-        const obsSeq = Number(body.split("|")[2] ?? "-1");
-        const intact = verifyPayloadFraming(body, preKey) && gotPre.ETag === md5Etag(body) && validSeqs.has(obsSeq);
-        assertAlways("s3_post_split_object_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
+  if (!wroteMutatedKey) return;
+
+  const validSequences = new Set(splitWrites.map((write) => write.seq));
+  try {
+    const gotMutated = await reader.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: mutatedKey }),
+      { abortSignal: abortSignal(2500) }
+    );
+    assertAlways("s3_post_split_object_durable", true, undefined, oracleOpts(true, () => ({})));
+    const body = (await gotMutated.Body?.transformToString()) ?? "";
+    const observedSequence = Number(body.split("|")[2] ?? "-1");
+    const intact =
+      verifyPayloadFraming(body, mutatedKey) &&
+      gotMutated.ETag === md5Etag(body) &&
+      validSequences.has(observedSequence);
+    assertAlways(
+      "s3_post_split_object_intact",
+      intact,
+      undefined,
+      oracleOpts(intact, () => ({
+        details: {
           node: reader.nodeId,
-          key: preKey,
-          obsSeq,
-          gotEtag: gotPre.ETag,
-          preEtag,
-        } })));
-        if (intact) {
-          markReachable("s3_post_split_linearizable_read");
-        }
-      } catch (err) {
-        const st = httpStatusOf(err);
-        assertAllowedHttpStatus("GetObject(post-split)", reader, st, err);
-        if (st === 404) {
-          assertAlways("s3_post_split_object_durable", false, undefined, oracleOpts(false, () => ({
-            expected: "HTTP 200",
-            actual: "HTTP 404",
+          key: mutatedKey,
+          obsSeq: observedSequence,
+          gotEtag: gotMutated.ETag,
+          preEtag: initialEtag,
+        },
+      }))
+    );
+    if (intact) {
+      markReachable("s3_post_split_linearizable_read");
+    }
+  } catch (err) {
+    const status = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(post-split)", reader, status, err);
+    if (status === HTTP_NOT_FOUND) {
+      assertAlways(
+        "s3_post_split_object_durable",
+        false,
+        undefined,
+        oracleOpts(false, () => ({
+          expected: "HTTP 200",
+          actual: "HTTP 404",
+          details: {
+            node: reader.nodeId,
+            key: mutatedKey,
+          },
+        }))
+      );
+    }
+  }
+}
+
+async function verifyPostSplitListWithElectionRetry(
+  reader: NodeTarget,
+  prefix: string,
+  mutatedKey: string,
+  wroteMutatedKey: boolean
+): Promise<void> {
+  for (let attempt = 0; attempt < POST_SPLIT_ELECTION_RETRY_ATTEMPTS; attempt++) {
+    try {
+      const listResponse = await reader.client.send(
+        new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: prefix }),
+        { abortSignal: abortSignal(2500) }
+      );
+      if (wroteMutatedKey) {
+        const found = (listResponse.Contents ?? []).some((entry) => entry.Key === mutatedKey);
+        assertAlways(
+          "s3_post_split_list_contains_key",
+          found,
+          undefined,
+          oracleOpts(found, () => ({
             details: {
               node: reader.nodeId,
-            key: preKey,
-          } })));
-        }
-      }
-    }
-
-    // Also check ListObjectsV2 across the split shards returns valid results without error.
-    // Retry briefly on 503 while the newly spawned right-hand shard finishes its initial election.
-    for (let attempt = 0; attempt < 4; attempt++) {
-      try {
-        const lr = await reader.client.send(
-          new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: prefix }),
-          { abortSignal: abortSignal(2500) }
+              key: mutatedKey,
+              keys: (listResponse.Contents ?? []).map((entry) => entry.Key),
+            },
+          }))
         );
-        if (wrotePre) {
-          const found = (lr.Contents ?? []).some((o) => o.Key === preKey);
-          assertAlways("s3_post_split_list_contains_key", found, undefined, oracleOpts(found, () => ({ details: {
-            node: reader.nodeId,
-            key: preKey,
-            keys: (lr.Contents ?? []).map((o) => o.Key),
-          } })));
-        }
-        break;
-      } catch (err) {
-        const st = httpStatusOf(err);
-        assertAllowedHttpStatus("ListObjectsV2(post-split)", reader, st, err);
-        if (st === 503 && attempt < 3) {
-          await Bun.sleep(180);
-          continue;
-        }
-        break;
       }
+      break;
+    } catch (err) {
+      const status = httpStatusOf(err);
+      assertAllowedHttpStatus("ListObjectsV2(post-split)", reader, status, err);
+      if (
+        status === HTTP_SERVICE_UNAVAILABLE &&
+        attempt + 1 < POST_SPLIT_ELECTION_RETRY_ATTEMPTS
+      ) {
+        await Bun.sleep(POST_SPLIT_ELECTION_RETRY_DELAY_MS);
+        continue;
+      }
+      break;
     }
-    return;
   }
+}
 
-  // 3. Alternate between shard voter rebalance (custom_voter_groups) and TimeoutNow leader transfer.
-  const childShards = shards.filter((s) => typeof s.group_id === "number" && s.group_id > 0);
-  if (childShards.length > 0 && nodes.length >= 4 && savescum.randomInt(2) === 0) {
-    const rPick = childShards[savescum.randomInt(childShards.length)]!;
-    const rGid = rPick.group_id as number;
-    const allIds = nodes.map((n) => n.index);
-    const dropIdx = savescum.randomInt(allIds.length);
-    const targetVoters = allIds.filter((_, i) => i !== dropIdx);
-    const rebPayload = Buffer.from(
-      JSON.stringify({ action: "rebalance", group_id: rGid, voters: targetVoters }),
-      "utf8"
-    );
-    const rebHdrs = {
-      ...buildSigV4Headers({
-        method: "POST",
-        path: "/_admin/cluster/shards",
-        hostHeader: node.hostHeader,
-        body: rebPayload,
-        date: new Date(),
-      }),
-      "Content-Type": "application/json",
-    };
-    const rebRes = await rawHttpRequest({
-      host: node.host,
-      port: node.port,
-      method: "POST",
-      target: "/_admin/cluster/shards",
-      headers: rebHdrs,
-      body: rebPayload,
-      timeoutMs: 3500,
-    });
-    if (rebRes !== null && rebRes.status === 200) {
-      markReachable("multi_raft_shard_rebalance_committed");
-    }
-    return;
-  }
+async function exerciseOnlineShardSplit(
+  node: NodeTarget,
+  shards: ShardEntryJson[],
+  epoch: number
+): Promise<void> {
+  const chosenShard = shards[savescum.randomInt(shards.length)]!;
+  const groupId = chosenShard.group_id as number;
+  const splitLeaderId = typeof chosenShard.leader_id === "number" ? chosenShard.leader_id : null;
+  const sequence = ++shardOpSeq;
+  const prefix = `split-probe/s${sequence}-`;
 
-  // Transfer leadership of a shard via TimeoutNow to another active voter.
-  const pick = shards[savescum.randomInt(shards.length)]!;
-  const gid = pick.group_id as number;
-  const curLeader = typeof pick.leader_id === "number" ? pick.leader_id : null;
-  const shardVoters: number[] = Array.isArray(pick.voters)
-    ? pick.voters.filter((x): x is number => typeof x === "number")
-    : [...activeVoterIds];
-  const candidates = shardVoters.filter((v: number) => v !== curLeader);
-  if (candidates.length === 0) return;
-  const targetId = candidates[savescum.randomInt(candidates.length)]!;
+  const seeded = await seedSplitProbeKeys(node, prefix, sequence);
+  const splitWrites: SplitWriteEvent[] = seeded.wroteMutatedKey
+    ? [
+        {
+          seq: seeded.initialWriteSequence,
+          invokeNs: seeded.seedStartNs,
+          completeNs: seeded.seedDoneNs,
+          confirmed: true,
+        },
+      ]
+    : [];
+  const splitReads: SplitReadEvent[] = [];
+  const pool = activeNodes();
+  const splitLeaderNode =
+    (splitLeaderId !== null ? nodes.find((candidate) => candidate.index === splitLeaderId) : undefined) ??
+    pickNode();
 
-  const xferPayload = Buffer.from(
-    JSON.stringify({ action: "transfer_leader", group_id: gid, target_raft_id: targetId }),
-    "utf8"
+  const splitTask = postAdminShardAction(node, { action: "split", group_id: groupId }, 4000);
+  const overlapSplitTask = runOverlappingPeerShardSplit(node, groupId, shards);
+  const policyRaceTask = raceExplicitDenyPolicyAgainstSplit(node, sequence);
+  const mutatingWriterTask = runSplitConcurrentWrites(
+    pool,
+    node,
+    seeded.mutatedKey,
+    sequence,
+    seeded.wroteMutatedKey,
+    splitWrites
   );
-  const xferHdrs = {
-    ...buildSigV4Headers({
-      method: "POST",
-      path: "/_admin/cluster/shards",
-      hostHeader: node.hostHeader,
-      body: xferPayload,
-      date: new Date(),
-    }),
-    "Content-Type": "application/json",
-  };
-  const xferRes = await rawHttpRequest({
-    host: node.host,
-    port: node.port,
-    method: "POST",
-    target: "/_admin/cluster/shards",
-    headers: xferHdrs,
-    body: xferPayload,
-    timeoutMs: 3500,
-  });
+  const concurrentReaderTasks = runSplitConcurrentReads(
+    [splitLeaderNode, pickNode(splitLeaderNode.index)],
+    seeded.mutatedKey,
+    seeded.wroteMutatedKey,
+    splitReads
+  );
+  const concurrentListTask = runSplitConcurrentListChecks(
+    node,
+    prefix,
+    seeded.untouchedCommittedKeys
+  );
+
+  const [splitResponse] = await Promise.all([
+    splitTask,
+    overlapSplitTask,
+    policyRaceTask,
+    mutatingWriterTask,
+    ...concurrentReaderTasks,
+    concurrentListTask,
+  ]);
+
+  if (seeded.wroteMutatedKey && splitReads.length > 0) {
+    assertSplitReadLinearizability(seeded.mutatedKey, seeded.seedDoneNs, splitWrites, splitReads);
+  }
+
+  verifySplitResponseResult(node, groupId, epoch, shards.length, splitResponse);
+
+  const reader = pickNode(node.index);
+  await verifyPostSplitReadability(
+    reader,
+    seeded.mutatedKey,
+    seeded.initialEtag,
+    seeded.wroteMutatedKey,
+    splitWrites
+  );
+  await verifyPostSplitListWithElectionRetry(
+    reader,
+    prefix,
+    seeded.mutatedKey,
+    seeded.wroteMutatedKey
+  );
+}
+
+async function exerciseShardVoterRebalance(
+  node: NodeTarget,
+  childShards: ShardEntryJson[]
+): Promise<void> {
+  const chosenShard = childShards[savescum.randomInt(childShards.length)]!;
+  const groupId = chosenShard.group_id as number;
+  const allNodeIds = nodes.map((entry) => entry.index);
+  const dropIndex = savescum.randomInt(allNodeIds.length);
+  const targetVoters = allNodeIds.filter((_, index) => index !== dropIndex);
+  const rebalanceResponse = await postAdminShardAction(
+    node,
+    { action: "rebalance", group_id: groupId, voters: targetVoters },
+    3500
+  );
+  if (rebalanceResponse !== null && rebalanceResponse.status === HTTP_OK) {
+    markReachable("multi_raft_shard_rebalance_committed");
+  }
+}
+
+async function exerciseShardLeaderTransfer(
+  node: NodeTarget,
+  shards: ShardEntryJson[]
+): Promise<void> {
+  const chosenShard = shards[savescum.randomInt(shards.length)]!;
+  const groupId = chosenShard.group_id as number;
+  const currentLeader = typeof chosenShard.leader_id === "number" ? chosenShard.leader_id : null;
+  const shardVoters: number[] = Array.isArray(chosenShard.voters)
+    ? chosenShard.voters.filter((voter): voter is number => typeof voter === "number")
+    : [...activeVoterIds];
+  const candidates = shardVoters.filter((voter) => voter !== currentLeader);
+  if (candidates.length === 0) return;
+
+  const targetId = candidates[savescum.randomInt(candidates.length)]!;
+  const transferResponse = await postAdminShardAction(
+    node,
+    { action: "transfer_leader", group_id: groupId, target_raft_id: targetId },
+    3500
+  );
   if (
-    xferRes !== null &&
-    xferRes.status !== 400 &&
-    xferRes.status !== 409 &&
-    xferRes.status !== 503 &&
-    xferRes.status !== 403
+    transferResponse !== null &&
+    transferResponse.status !== HTTP_BAD_REQUEST &&
+    transferResponse.status !== HTTP_CONFLICT &&
+    transferResponse.status !== HTTP_SERVICE_UNAVAILABLE &&
+    transferResponse.status !== HTTP_FORBIDDEN
   ) {
-    const no5xx = xferRes.status < 500;
+    const no5xx = transferResponse.status < HTTP_SERVER_ERROR;
     assertAlways(
       "admin_shards_transfer_no_5xx",
       no5xx,
       undefined,
       oracleOpts(no5xx, () => ({
         expected: "HTTP < 500",
-        actual: `HTTP ${xferRes.status}`,
+        actual: `HTTP ${transferResponse.status}`,
         details: {
           node: node.nodeId,
-          gid,
+          gid: groupId,
           targetId,
-          status: xferRes.status,
+          status: transferResponse.status,
         },
       }))
     );
   }
-  if (xferRes !== null && xferRes.status === 200) {
-    markReachable("raft_leader_transfer_ok");
-    const reader = nodes.find((n) => n.index === targetId) ?? pickNode();
-    try {
-      const got = await reader.client.send(
-        new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
-        { abortSignal: abortSignal(2000) }
-      );
-      assertAlways("s3_post_transfer_sentinel_durable", true, undefined, oracleOpts(true, () => ({})));
-      const txt = (await got.Body?.transformToString()) ?? "";
-      {
-        const ok = txt === SENTINEL_BODY;
-        assertAlways("s3_post_transfer_sentinel_intact", ok, undefined, oracleOpts(ok, () => ({ details: {
-        node: reader.nodeId,
-        gid,
-        targetId,
-        got: txt,
-      } })));
-      }
-    } catch (err) {
-      const st = httpStatusOf(err);
-      assertAllowedHttpStatus("GetObject(post-transfer)", reader, st, err);
-      if (st === 404) {
-        assertAlways("s3_post_transfer_sentinel_durable", false, undefined, oracleOpts(false, () => ({
+  if (transferResponse === null || transferResponse.status !== HTTP_OK) {
+    return;
+  }
+
+  markReachable("raft_leader_transfer_ok");
+  const reader = nodes.find((candidate) => candidate.index === targetId) ?? pickNode();
+  try {
+    const got = await reader.client.send(
+      new GetObjectCommand({ Bucket: DATA_BUCKET, Key: SENTINEL_KEY }),
+      { abortSignal: abortSignal(2000) }
+    );
+    assertAlways("s3_post_transfer_sentinel_durable", true, undefined, oracleOpts(true, () => ({})));
+    const sentinelText = (await got.Body?.transformToString()) ?? "";
+    const sentinelIntact = sentinelText === SENTINEL_BODY;
+    assertAlways(
+      "s3_post_transfer_sentinel_intact",
+      sentinelIntact,
+      undefined,
+      oracleOpts(sentinelIntact, () => ({
+        details: {
+          node: reader.nodeId,
+          gid: groupId,
+          targetId,
+          got: sentinelText,
+        },
+      }))
+    );
+  } catch (err) {
+    const status = httpStatusOf(err);
+    assertAllowedHttpStatus("GetObject(post-transfer)", reader, status, err);
+    if (status === HTTP_NOT_FOUND) {
+      assertAlways(
+        "s3_post_transfer_sentinel_durable",
+        false,
+        undefined,
+        oracleOpts(false, () => ({
           expected: "HTTP 200",
           actual: "HTTP 404",
           details: {
             node: reader.nodeId,
-            gid,
+            gid: groupId,
           },
-        })));
-      }
+        }))
+      );
     }
   }
 }
 
-/**
- * Cross-shard ListObjectsV2 causal snapshot oracle:
- * Writes a strictly sequential causal chain of 8 keys (`k0` confirmed -> `k1` confirmed -> ... -> `k7`)
- * across multiple Multi-Raft shards while concurrent readers execute `ListObjectsV2`.
- * Because `Put(k_i)` returns HTTP 200 strictly before `Put(k_j)` (`i < j`) is invoked and none of
- * these keys are ever deleted, any linearizable cross-shard `ListObjectsV2` snapshot that observes
- * `k_j` MUST also observe every earlier `k_i`.
- */
+export async function checkShardSplitAndTransfer(node: NodeTarget): Promise<void> {
+  const shardMap = await fetchAndValidateShardMap(node);
+  if (shardMap === null) {
+    return;
+  }
+
+  const { epoch, shards } = shardMap;
+  const shouldSplit = shards.length < MAX_SHARDS_FOR_ONLINE_SPLIT && savescum.randomInt(2) === 0;
+  if (shouldSplit) {
+    await exerciseOnlineShardSplit(node, shards, epoch);
+    return;
+  }
+
+  const childShards = shards.filter((entry) => typeof entry.group_id === "number" && entry.group_id > 0);
+  if (
+    childShards.length > 0 &&
+    nodes.length >= MIN_NODES_FOR_SHARD_REBALANCE &&
+    savescum.randomInt(2) === 0
+  ) {
+    await exerciseShardVoterRebalance(node, childShards);
+    return;
+  }
+
+  await exerciseShardLeaderTransfer(node, shards);
+}
+
+function findCausalSnapshotViolation(
+  keys: string[],
+  observedKeys: string[],
+  indicesCommittedBeforeInvocation: number[][]
+): { seenKey: string; missingEarlierKey: string } | null {
+  const presentSet = new Set(observedKeys);
+  for (let laterIndex = 0; laterIndex < keys.length; laterIndex++) {
+    if (!presentSet.has(keys[laterIndex]!)) continue;
+    for (const earlierIndex of indicesCommittedBeforeInvocation[laterIndex]!) {
+      if (!presentSet.has(keys[earlierIndex]!)) {
+        return {
+          seenKey: keys[laterIndex]!,
+          missingEarlierKey: keys[earlierIndex]!,
+        };
+      }
+    }
+  }
+  return null;
+}
+
 export async function doCrossShardListSnapshotCheck(): Promise<void> {
   crossShardListSeq += 1;
-  const seq = crossShardListSeq;
-  const prefix = `xlist-${seq}/`;
-  const totalKeys = 8;
-  const keys = Array.from({ length: totalKeys }, (_, i) => `${prefix}item-${i}.txt`);
+  const sequence = crossShardListSeq;
+  const prefix = `xlist-${sequence}/`;
+  const keys = Array.from({ length: CAUSAL_CHAIN_KEY_COUNT }, (_, i) => `${prefix}item-${i}.txt`);
 
-  // For each key index j, `committedBefore[j]` records all indices i < j whose PutObject returned
-  // HTTP 200 strictly BEFORE PutObject(keys[j]) was invoked.
-  const committedBefore: number[][] = Array.from({ length: totalKeys }, () => []);
-  const confirmedSoFar: number[] = [];
+  const indicesCommittedBeforeInvocation: number[][] = Array.from(
+    { length: CAUSAL_CHAIN_KEY_COUNT },
+    () => []
+  );
+  const confirmedKeyIndices: number[] = [];
 
-  const writerTask = (async () => {
+  const sequentialCausalWriterTask = (async () => {
     const pool = activeNodes();
-    for (let j = 0; j < totalKeys; j++) {
-      committedBefore[j] = [...confirmedSoFar];
-      const wNode = pool[(j + seq) % pool.length] ?? pickNode();
-      const key = keys[j]!;
+    for (let keyIndex = 0; keyIndex < CAUSAL_CHAIN_KEY_COUNT; keyIndex++) {
+      indicesCommittedBeforeInvocation[keyIndex] = [...confirmedKeyIndices];
+      const writerNode = pool[(keyIndex + sequence) % pool.length] ?? pickNode();
+      const key = keys[keyIndex]!;
       try {
-        await wNode.client.send(
+        await writerNode.client.send(
           new PutObjectCommand({
             Bucket: DATA_BUCKET,
             Key: key,
-            Body: `xlist-val-${seq}-${j}`,
+            Body: `xlist-val-${sequence}-${keyIndex}`,
             ContentType: "text/plain",
           }),
           { abortSignal: abortSignal(2000) }
         );
-        confirmedSoFar.push(j);
+        confirmedKeyIndices.push(keyIndex);
       } catch (err) {
-        assertAllowedHttpStatus("PutObject(xlist)", wNode, httpStatusOf(err), err);
+        assertAllowedHttpStatus("PutObject(xlist)", writerNode, httpStatusOf(err), err);
         break;
       }
     }
   })();
 
   const listerNodes = [pickNode(), pickNode()];
-  const listerTasks = listerNodes.map(async (lNode) => {
-    for (let iter = 0; iter < 6; iter++) {
+  const listerTasks = listerNodes.map(async (listerNode) => {
+    for (let iteration = 0; iteration < CROSS_SHARD_LIST_ITERATIONS; iteration++) {
       try {
-        const res = await lNode.client.send(
+        const listResponse = await listerNode.client.send(
           new ListObjectsV2Command({ Bucket: DATA_BUCKET, Prefix: prefix, MaxKeys: 100 }),
           { abortSignal: abortSignal(2500) }
         );
-        const gotKeys = (res.Contents ?? []).map((o) => o.Key ?? "");
-        let strictlySorted = true;
-        for (let i = 1; i < gotKeys.length; i++) {
-          if (gotKeys[i - 1]! >= gotKeys[i]!) {
-            strictlySorted = false;
-            break;
-          }
-        }
-        assertAlways("s3_cross_shard_list_no_duplicates", strictlySorted, undefined, oracleOpts(strictlySorted, () => ({ details: {
-          node: lNode.nodeId,
-          prefix,
-          gotKeys,
-        } })));
+        const gotKeys = (listResponse.Contents ?? []).map((entry) => entry.Key ?? "");
+        const strictlySorted = isStrictlySortedUnique(gotKeys);
+        assertAlways(
+          "s3_cross_shard_list_no_duplicates",
+          strictlySorted,
+          undefined,
+          oracleOpts(strictlySorted, () => ({
+            details: {
+              node: listerNode.nodeId,
+              prefix,
+              gotKeys,
+            },
+          }))
+        );
 
-        const presentSet = new Set(gotKeys);
-        let causalViolation: { seenKey: string; missingEarlierKey: string } | null = null;
-        for (let j = 0; j < totalKeys; j++) {
-          if (!presentSet.has(keys[j]!)) continue;
-          for (const i of committedBefore[j]!) {
-            if (!presentSet.has(keys[i]!)) {
-              causalViolation = { seenKey: keys[j]!, missingEarlierKey: keys[i]! };
-              break;
-            }
-          }
-          if (causalViolation) break;
-        }
-        {
-          const ok = causalViolation === null;
-          assertAlways("s3_cross_shard_list_causal_snapshot", ok, undefined, oracleOpts(ok, () => ({ details: {
-          node: lNode.nodeId,
-          prefix,
+        const causalViolation = findCausalSnapshotViolation(
+          keys,
           gotKeys,
-          causalViolation,
-        } })));
-        }
-        if (gotKeys.length >= 2 && gotKeys.length < totalKeys && causalViolation === null) {
+          indicesCommittedBeforeInvocation
+        );
+        const snapshotConsistent = causalViolation === null;
+        assertAlways(
+          "s3_cross_shard_list_causal_snapshot",
+          snapshotConsistent,
+          undefined,
+          oracleOpts(snapshotConsistent, () => ({
+            details: {
+              node: listerNode.nodeId,
+              prefix,
+              gotKeys,
+              causalViolation,
+            },
+          }))
+        );
+        if (
+          gotKeys.length >= 2 &&
+          gotKeys.length < CAUSAL_CHAIN_KEY_COUNT &&
+          snapshotConsistent
+        ) {
           markReachable("s3_cross_shard_list_mid_write_consistent");
         }
       } catch (err) {
-        assertAllowedHttpStatus("ListObjectsV2(xlist)", lNode, httpStatusOf(err), err);
+        assertAllowedHttpStatus("ListObjectsV2(xlist)", listerNode, httpStatusOf(err), err);
       }
     }
   });
 
-  await Promise.all([writerTask, ...listerTasks]);
+  await Promise.all([sequentialCausalWriterTask, ...listerTasks]);
 }
 
-/**
- * Multi-shard DeleteBucket rollback metadata preservation oracle:
- * Configures Versioning=Enabled + CORS on a fresh ephemeral bucket, then races `DeleteBucket`
- * against concurrent `PutObject` calls across multiple keys/shards. If `DeleteBucket` fails
- * partway across shards and triggers `restore_deleted_bucket_shards`, rolled-back shards MUST
- * retain bucket versioning and CORS metadata (not be recreated as bare unversioned buckets).
- */
-export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
-  rollbackBucketSeq += 1;
-  const bucket = `sanguine-rb-${rollbackBucketSeq}`;
-  const n1 = pickNode();
-  const n2 = pickNode(n1.index);
-
+async function createVersionedCorsBucket(node: NodeTarget, bucket: string): Promise<boolean> {
   try {
-    await n1.client.send(new CreateBucketCommand({ Bucket: bucket }), {
+    await node.client.send(new CreateBucketCommand({ Bucket: bucket }), {
       abortSignal: abortSignal(2000),
     });
-    await n1.client.send(
+    await node.client.send(
       new PutBucketVersioningCommand({
         Bucket: bucket,
         VersioningConfiguration: { Status: "Enabled" },
       }),
       { abortSignal: abortSignal(2000) }
     );
-    await n1.client.send(
+    await node.client.send(
       new PutBucketCorsCommand({
         Bucket: bucket,
         CORSConfiguration: {
@@ -991,413 +1343,502 @@ export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal(2000) }
     );
+    return true;
   } catch (err) {
-    assertAllowedHttpStatus("Setup(rb-bucket)", n1, httpStatusOf(err), err);
-    return;
-  }
-
-  // Race DeleteBucket on n2 against 6 concurrent PutObjects spanning multiple shards.
-  const raceKeys = Array.from({ length: 6 }, (_, i) => `race-${i}.txt`);
-  let deleteStatus: number | undefined = undefined;
-  let deleteSucceeded = false;
-
-  const delTask = (async () => {
-    try {
-      await n2.client.send(new DeleteBucketCommand({ Bucket: bucket }), {
-        abortSignal: abortSignal(2500),
-      });
-      deleteStatus = 204;
-      deleteSucceeded = true;
-    } catch (err) {
-      deleteStatus = httpStatusOf(err);
-      assertAllowedHttpStatus("DeleteBucket(rb-race)", n2, deleteStatus, err);
-    }
-  })();
-
-  const putTasks = raceKeys.map(async (k, i) => {
-    const target = i % 2 === 0 ? n1 : n2;
-    try {
-      const res = await target.client.send(
-        new PutObjectCommand({ Bucket: bucket, Key: k, Body: `rb-payload-${i}` }),
-        { abortSignal: abortSignal(2000) }
-      );
-      return { ok: true as const, key: k, versionId: res.VersionId ?? null };
-    } catch (err) {
-      assertAllowedHttpStatus("PutObject(rb-race)", target, httpStatusOf(err), err);
-      return { ok: false as const, key: k, versionId: null };
-    }
-  });
-
-  const [, ...putResults] = await Promise.all([delTask, ...putTasks]);
-  const succeededPuts = putResults.filter((r) => r.ok);
-
-  if (!deleteSucceeded && succeededPuts.length > 0) {
-    if (deleteStatus === 409) {
-      markReachable("s3_delete_bucket_rollback_race_409");
-    }
-
-    // 1. Bucket versioning config on Group 0 must still be Enabled.
-    try {
-      const ver = await n1.client.send(new GetBucketVersioningCommand({ Bucket: bucket }), {
-        abortSignal: abortSignal(2000),
-      });
-      {
-        const ok = ver.Status === "Enabled";
-        assertAlways("s3_delete_bucket_rollback_preserves_versioning", ok, undefined, oracleOpts(ok, () => ({ details: {
-        node: n1.nodeId,
-        bucket,
-        deleteStatus,
-        gotStatus: ver.Status ?? null,
-      } })));
-      }
-    } catch (err) {
-      assertAllowedHttpStatus("GetBucketVersioning(rb-verify)", n1, httpStatusOf(err), err);
-    }
-
-    // 2. Bucket CORS config must still be present (not stripped to 404).
-    try {
-      const cors = await n2.client.send(new GetBucketCorsCommand({ Bucket: bucket }), {
-        abortSignal: abortSignal(2000),
-      });
-      const hasRule = (cors.CORSRules ?? []).some((r) =>
-        (r.AllowedOrigins ?? []).includes("https://rollback-check.example")
-      );
-      assertAlways("s3_delete_bucket_rollback_preserves_cors", hasRule, undefined, oracleOpts(hasRule, () => ({ details: {
-        node: n2.nodeId,
-        bucket,
-        deleteStatus,
-        rules: cors.CORSRules ?? [],
-      } })));
-    } catch (err) {
-      const st = httpStatusOf(err);
-      assertAllowedHttpStatus("GetBucketCors(rb-verify)", n2, st, err);
-      if (st === 404 && !isClockSkewError(err)) {
-        assertAlways("s3_delete_bucket_rollback_preserves_cors", false, undefined, oracleOpts(false, () => ({ details: {
-          node: n2.nodeId,
-          bucket,
-          deleteStatus,
-          reason: "Bucket CORS lost (404) after failed DeleteBucket rollback",
-        } })));
-      }
-    }
-
-    // 3. Probe writes across 8 keys spanning ALL shards: EVERY committed PutObject on a
-    //    versioned bucket MUST receive a real VersionId (a rolled-back shard recreated with bare
-    //    CreateBucket drops versioning and omits VersionId!).
-    const probeKeys = Array.from({ length: 8 }, (_, i) => `probe-shard-${rollbackBucketSeq}-${i}.txt`);
-    const probeResults = await Promise.all(
-      probeKeys.map(async (pk, i) => {
-        const target = nodes[i % nodes.length] ?? n1;
-        try {
-          const r = await target.client.send(
-            new PutObjectCommand({ Bucket: bucket, Key: pk, Body: `probe-${i}` }),
-            { abortSignal: abortSignal(2000) }
-          );
-          const hasVer = typeof r.VersionId === "string" && r.VersionId.length > 0 && r.VersionId !== "null";
-          assertAlways("s3_delete_bucket_rollback_shard_versioning_intact", hasVer, undefined, oracleOpts(hasVer, () => ({ details: {
-            node: target.nodeId,
-            bucket,
-            key: pk,
-            deleteStatus,
-            versionId: r.VersionId ?? null,
-          } })));
-          return hasVer;
-        } catch (err) {
-          assertAllowedHttpStatus("PutObject(rb-probe)", target, httpStatusOf(err), err);
-          return null;
-        }
-      })
-    );
-    if (probeResults.some((x) => x === true)) {
-      markReachable("s3_delete_bucket_rollback_verified");
-    }
-  }
-
-  // Best-effort cleanup so ephemeral buckets don't accumulate.
-  try {
-    const lv = await n1.client.send(new ListObjectVersionsCommand({ Bucket: bucket }), {
-      abortSignal: abortSignal(2000),
-    });
-    for (const v of lv.Versions ?? []) {
-      if (v.Key) {
-        await n1.client.send(
-          new DeleteObjectCommand({ Bucket: bucket, Key: v.Key, VersionId: v.VersionId }),
-          { abortSignal: abortSignal(1500) }
-        );
-      }
-    }
-    for (const dm of lv.DeleteMarkers ?? []) {
-      if (dm.Key) {
-        await n1.client.send(
-          new DeleteObjectCommand({ Bucket: bucket, Key: dm.Key, VersionId: dm.VersionId }),
-          { abortSignal: abortSignal(1500) }
-        );
-      }
-    }
-    await n1.client.send(new DeleteBucketCommand({ Bucket: bucket }), {
-      abortSignal: abortSignal(2000),
-    });
-  } catch {
-    // Best-effort cleanup under faults.
+    assertAllowedHttpStatus("Setup(rb-bucket)", node, httpStatusOf(err), err);
+    return false;
   }
 }
 
-/**
- * Partial Bucket-Config Fan-Out Consistency Oracle:
- * `propose_bucket_config_and_sync` commits policy/versioning updates to Group 0 and then
- * fans out `RestoreBucketConfig` to data shards. If fan-out fails partway (e.g., returns 503)
- * and Group 0 already committed the stricter config, `GetBucketPolicy` / `GetBucketVersioning`
- * reports the new Group 0 config while a missed data shard can still enforce the stale config
- * (allowing explicitly denied anonymous reads or dropping VersionIds).
- *
- * Fault soundness:
- * - Only asserts cross-shard enforcement AFTER `PutBucketPolicy` / `PutBucketVersioning`
- *   returned an explicit HTTP status (`204`/`200` or `503`), proving the server handler has
- *   already finished (no race against an in-flight fan-out), AND Group 0 confirms the new config.
- * - Uses a fresh bucket per sequence and never re-sends `CreateBucket` (which would mask drift).
- */
-export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
-  const n1 = pickNode();
-  const n2 = pickNode(n1.index);
+async function raceDeleteBucketAgainstConcurrentPuts(
+  primaryNode: NodeTarget,
+  peerNode: NodeTarget,
+  bucket: string
+): Promise<{
+  deleteSucceeded: boolean;
+  deleteStatus: number | undefined;
+  succeededPutCount: number;
+}> {
+  const raceKeys = Array.from({ length: DELETE_BUCKET_RACE_KEY_COUNT }, (_, i) => `race-${i}.txt`);
+  let deleteStatus: number | undefined = undefined;
+  let deleteSucceeded = false;
 
-  // Only meaningful once >= 2 shards exist; skip cheaply on single-shard topology.
-  const shardRes = await signedRawRequest({
-    node: n1,
-    method: "GET",
-    path: "/_admin/cluster/shards",
-    timeoutMs: 2000,
-  });
-  if (shardRes === null || shardRes.status !== 200) return;
-  let shardCount = 1;
-  try {
-    const parsed = JSON.parse(shardRes.body.toString("utf8")) as ShardsResponseJson;
-    const arr = Array.isArray(parsed.shards) ? parsed.shards : [];
-    shardCount = arr.length;
-  } catch {
-    return;
-  }
-  if (shardCount < 2) return;
-
-  markReachable("bucket_config_multishard_fanout_probed");
-  configFanoutSeq += 1;
-  const seq = configFanoutSeq;
-  const bucket = `sanguine-fanout-${seq}`;
-  const keys = Array.from({ length: 8 }, (_, i) => `fanout-k-${seq}-${i}.txt`);
-
-  // Create fresh bucket ONCE (never retry CreateBucket on 409, which repairs shards).
-  const mk = await signedRawRequest({
-    node: n1,
-    method: "PUT",
-    path: `/${bucket}`,
-    timeoutMs: 2500,
-  });
-  if (mk === null || mk.status !== 200) return;
-
-  // Seed 8 objects spanning multiple shards so data shards hold real keys.
-  const seededKeys: string[] = [];
-  await Promise.all(
-    keys.map(async (k, idx) => {
-      const target = idx % 2 === 0 ? n1 : n2;
-      const put = await signedRawRequest({
-        node: target,
-        method: "PUT",
-        path: `/${bucket}/${k}`,
-        body: Buffer.from(`fanout-seed-${seq}-${idx}`, "utf8"),
-        timeoutMs: 2500,
+  const deleteTask = (async () => {
+    try {
+      await peerNode.client.send(new DeleteBucketCommand({ Bucket: bucket }), {
+        abortSignal: abortSignal(2500),
       });
-      if (put !== null && put.status === 200) {
-        seededKeys.push(k);
+      deleteStatus = HTTP_NO_CONTENT;
+      deleteSucceeded = true;
+    } catch (err) {
+      deleteStatus = httpStatusOf(err);
+      assertAllowedHttpStatus("DeleteBucket(rb-race)", peerNode, deleteStatus, err);
+    }
+  })();
+
+  const putTasks = raceKeys.map(async (key, index) => {
+    const target = index % 2 === 0 ? primaryNode : peerNode;
+    try {
+      const response = await target.client.send(
+        new PutObjectCommand({ Bucket: bucket, Key: key, Body: `rb-payload-${index}` }),
+        { abortSignal: abortSignal(2000) }
+      );
+      return { ok: true as const, key, versionId: response.VersionId ?? null };
+    } catch (err) {
+      assertAllowedHttpStatus("PutObject(rb-race)", target, httpStatusOf(err), err);
+      return { ok: false as const, key, versionId: null };
+    }
+  });
+
+  const [, ...putResults] = await Promise.all([deleteTask, ...putTasks]);
+  return {
+    deleteSucceeded,
+    deleteStatus,
+    succeededPutCount: putResults.filter((result) => result.ok).length,
+  };
+}
+
+async function verifyRolledBackBucketMetadataIntact(
+  primaryNode: NodeTarget,
+  peerNode: NodeTarget,
+  bucket: string,
+  rollbackSequence: number,
+  deleteStatus: number | undefined
+): Promise<void> {
+  if (deleteStatus === HTTP_CONFLICT) {
+    markReachable("s3_delete_bucket_rollback_race_409");
+  }
+
+  try {
+    const versioning = await primaryNode.client.send(
+      new GetBucketVersioningCommand({ Bucket: bucket }),
+      { abortSignal: abortSignal(2000) }
+    );
+    const versioningEnabled = versioning.Status === "Enabled";
+    assertAlways(
+      "s3_delete_bucket_rollback_preserves_versioning",
+      versioningEnabled,
+      undefined,
+      oracleOpts(versioningEnabled, () => ({
+        details: {
+          node: primaryNode.nodeId,
+          bucket,
+          deleteStatus,
+          gotStatus: versioning.Status ?? null,
+        },
+      }))
+    );
+  } catch (err) {
+    assertAllowedHttpStatus("GetBucketVersioning(rb-verify)", primaryNode, httpStatusOf(err), err);
+  }
+
+  try {
+    const cors = await peerNode.client.send(new GetBucketCorsCommand({ Bucket: bucket }), {
+      abortSignal: abortSignal(2000),
+    });
+    const hasRule = (cors.CORSRules ?? []).some((rule) =>
+      (rule.AllowedOrigins ?? []).includes("https://rollback-check.example")
+    );
+    assertAlways(
+      "s3_delete_bucket_rollback_preserves_cors",
+      hasRule,
+      undefined,
+      oracleOpts(hasRule, () => ({
+        details: {
+          node: peerNode.nodeId,
+          bucket,
+          deleteStatus,
+          rules: cors.CORSRules ?? [],
+        },
+      }))
+    );
+  } catch (err) {
+    const status = httpStatusOf(err);
+    assertAllowedHttpStatus("GetBucketCors(rb-verify)", peerNode, status, err);
+    if (status === HTTP_NOT_FOUND && !isClockSkewError(err)) {
+      assertAlways(
+        "s3_delete_bucket_rollback_preserves_cors",
+        false,
+        undefined,
+        oracleOpts(false, () => ({
+          details: {
+            node: peerNode.nodeId,
+            bucket,
+            deleteStatus,
+            reason: "Bucket CORS lost (404) after failed DeleteBucket rollback",
+          },
+        }))
+      );
+    }
+  }
+
+  const probeKeys = Array.from(
+    { length: ALL_SHARD_VERSIONING_PROBE_KEY_COUNT },
+    (_, i) => `probe-shard-${rollbackSequence}-${i}.txt`
+  );
+  const probeResults = await Promise.all(
+    probeKeys.map(async (probeKey, index) => {
+      const target = nodes[index % nodes.length] ?? primaryNode;
+      try {
+        const putResult = await target.client.send(
+          new PutObjectCommand({ Bucket: bucket, Key: probeKey, Body: `probe-${index}` }),
+          { abortSignal: abortSignal(2000) }
+        );
+        const hasVersionId = isValidVersionId(putResult.VersionId);
+        assertAlways(
+          "s3_delete_bucket_rollback_shard_versioning_intact",
+          hasVersionId,
+          undefined,
+          oracleOpts(hasVersionId, () => ({
+            details: {
+              node: target.nodeId,
+              bucket,
+              key: probeKey,
+              deleteStatus,
+              versionId: putResult.VersionId ?? null,
+            },
+          }))
+        );
+        return hasVersionId;
+      } catch (err) {
+        assertAllowedHttpStatus("PutObject(rb-probe)", target, httpStatusOf(err), err);
+        return null;
       }
     })
   );
-  if (seededKeys.length < 4) return;
+  if (probeResults.some((result) => result === true)) {
+    markReachable("s3_delete_bucket_rollback_verified");
+  }
+}
 
-  // Install an initial permissive anonymous-read policy across all shards.
-  const allowPolicy = Buffer.from(
-    JSON.stringify({
-      Version: "2012-10-17",
-      Statement: [
-        {
-          Sid: "AllowAnonInitial",
-          Effect: "Allow",
-          Principal: "*",
-          Action: "s3:GetObject",
-          Resource: `arn:aws:s3:::${bucket}/*`,
-        },
-      ],
-    }),
-    "utf8"
-  );
-  const initPol = await signedRawRequest({
-    node: n1,
-    method: "PUT",
-    path: `/${bucket}`,
-    query: "policy=",
-    body: allowPolicy,
-    timeoutMs: 2500,
-  });
-  if (initPol === null || initPol.status !== 204) return;
+export async function doDeleteBucketRollbackMetadataCheck(): Promise<void> {
+  rollbackBucketSeq += 1;
+  const rollbackSequence = rollbackBucketSeq;
+  const bucket = `sanguine-rb-${rollbackSequence}`;
+  const primaryNode = pickNode();
+  const peerNode = pickNode(primaryNode.index);
 
-  // 1. Tighten policy to explicit Deny. Check enforcement whether the server returns 204 OR 503
-  //    (503 after Group 0 commit is the exact partial fan-out window!).
-  const denyPolicy = Buffer.from(
-    JSON.stringify({
-      Version: "2012-10-17",
-      Statement: [
-        {
-          Sid: "AllowAnonInitial",
-          Effect: "Allow",
-          Principal: "*",
-          Action: "s3:GetObject",
-          Resource: `arn:aws:s3:::${bucket}/*`,
-        },
-        {
-          Sid: "DenyAllAfterTighten",
-          Effect: "Deny",
-          Principal: "*",
-          Action: "s3:GetObject",
-          Resource: `arn:aws:s3:::${bucket}/*`,
-        },
-      ],
-    }),
-    "utf8"
-  );
-  const tightenRes = await signedRawRequest({
-    node: n2,
-    method: "PUT",
-    path: `/${bucket}`,
-    query: "policy=",
-    body: denyPolicy,
-    timeoutMs: 2500,
-  });
-  if (tightenRes !== null) {
-    assertAllowedHttpStatus("PutBucketPolicy(fanout-deny)", n2, tightenRes.status, tightenRes.body.toString("utf8"));
-    if (tightenRes.status === 503) {
-      markReachable("bucket_config_policy_fanout_503_observed");
-    }
-    if (tightenRes.status === 204 || tightenRes.status === 503) {
-      const getPol = await signedRawRequest({
-        node: n1,
-        method: "GET",
-        path: `/${bucket}`,
-        query: "policy=",
-        timeoutMs: 2500,
-      });
-      if (getPol !== null && getPol.status === 200 && getPol.body.toString("utf8").includes("DenyAllAfterTighten")) {
-        const pool = activeNodes();
-        await Promise.all(
-          seededKeys.map(async (k, idx) => {
-            const checkNode = pool[idx % pool.length] ?? n1;
-            const anon = await rawHttpRequest({
-              host: checkNode.host,
-              port: checkNode.port,
-              method: "GET",
-              target: `/${bucket}/${k}`,
-              headers: { Host: checkNode.hostHeader },
-              timeoutMs: 2500,
-            });
-            if (anon !== null && anon.status !== 503) {
-              const denied = anon.status === 403;
-              assertAlways("s3_policy_fanout_deny_enforced", denied, undefined, oracleOpts(denied, () => ({ details: {
-                node: checkNode.nodeId,
-                bucket,
-                key: k,
-                putPolicyStatus: tightenRes.status,
-                anonStatus: anon.status,
-                shardCount,
-              } })));
-              if (denied) markReachable("s3_policy_fanout_deny_ok");
-            }
-          })
-        );
-      }
-    }
+  if (!(await createVersionedCorsBucket(primaryNode, bucket))) {
+    return;
   }
 
-  // 2. Enable versioning and verify every shard enforces VersionId generation once Group 0
-  //    reports Versioning=Enabled (even if PutBucketVersioning returned 503 mid-fan-out!).
-  const verXml = Buffer.from(
+  const raceResult = await raceDeleteBucketAgainstConcurrentPuts(primaryNode, peerNode, bucket);
+  if (!raceResult.deleteSucceeded && raceResult.succeededPutCount > 0) {
+    await verifyRolledBackBucketMetadataIntact(
+      primaryNode,
+      peerNode,
+      bucket,
+      rollbackSequence,
+      raceResult.deleteStatus
+    );
+  }
+
+  await bestEffortDeleteVersionedBucket(primaryNode, bucket);
+}
+
+async function fetchCurrentShardCount(node: NodeTarget): Promise<number | null> {
+  const shardResponse = await signedRawRequest({
+    node,
+    method: "GET",
+    path: ADMIN_SHARDS_PATH,
+    timeoutMs: 2000,
+  });
+  if (shardResponse === null || shardResponse.status !== HTTP_OK) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(shardResponse.body.toString("utf8")) as ShardsResponseJson;
+    const shardList = Array.isArray(parsed.shards) ? parsed.shards : [];
+    return shardList.length;
+  } catch {
+    return null;
+  }
+}
+
+async function createFreshBucketWithoutRepairRetry(
+  node: NodeTarget,
+  bucket: string
+): Promise<boolean> {
+  const createResponse = await signedRawRequest({
+    node,
+    method: "PUT",
+    path: `/${bucket}`,
+    timeoutMs: 2500,
+  });
+  return createResponse !== null && createResponse.status === HTTP_OK;
+}
+
+async function seedObjectsAcrossNodes(
+  primaryNode: NodeTarget,
+  peerNode: NodeTarget,
+  bucket: string,
+  keys: string[],
+  sequence: number
+): Promise<string[]> {
+  const seededKeys: string[] = [];
+  await Promise.all(
+    keys.map(async (key, index) => {
+      const target = index % 2 === 0 ? primaryNode : peerNode;
+      const putResponse = await signedRawRequest({
+        node: target,
+        method: "PUT",
+        path: `/${bucket}/${key}`,
+        body: Buffer.from(`fanout-seed-${sequence}-${index}`, "utf8"),
+        timeoutMs: 2500,
+      });
+      if (putResponse !== null && putResponse.status === HTTP_OK) {
+        seededKeys.push(key);
+      }
+    })
+  );
+  return seededKeys;
+}
+
+function buildAnonymousReadBucketPolicy(bucket: string, includeExplicitDeny: boolean): Buffer {
+  const statements: Record<string, unknown>[] = [
+    {
+      Sid: "AllowAnonInitial",
+      Effect: "Allow",
+      Principal: "*",
+      Action: "s3:GetObject",
+      Resource: `arn:aws:s3:::${bucket}/*`,
+    },
+  ];
+  if (includeExplicitDeny) {
+    statements.push({
+      Sid: "DenyAllAfterTighten",
+      Effect: "Deny",
+      Principal: "*",
+      Action: "s3:GetObject",
+      Resource: `arn:aws:s3:::${bucket}/*`,
+    });
+  }
+  return Buffer.from(
+    JSON.stringify({
+      Version: "2012-10-17",
+      Statement: statements,
+    }),
+    "utf8"
+  );
+}
+
+async function verifyPolicyTighteningFanout(
+  primaryNode: NodeTarget,
+  peerNode: NodeTarget,
+  bucket: string,
+  seededKeys: string[],
+  shardCount: number
+): Promise<void> {
+  const tightenResponse = await signedRawRequest({
+    node: peerNode,
+    method: "PUT",
+    path: `/${bucket}`,
+    query: "policy=",
+    body: buildAnonymousReadBucketPolicy(bucket, true),
+    timeoutMs: 2500,
+  });
+  if (tightenResponse === null) {
+    return;
+  }
+
+  assertAllowedHttpStatus(
+    "PutBucketPolicy(fanout-deny)",
+    peerNode,
+    tightenResponse.status,
+    tightenResponse.body.toString("utf8")
+  );
+  if (tightenResponse.status === HTTP_SERVICE_UNAVAILABLE) {
+    markReachable("bucket_config_policy_fanout_503_observed");
+  }
+
+  const policyHandlerCompleted =
+    tightenResponse.status === HTTP_NO_CONTENT ||
+    tightenResponse.status === HTTP_SERVICE_UNAVAILABLE;
+  if (!policyHandlerCompleted) {
+    return;
+  }
+
+  const getPolicyResponse = await signedRawRequest({
+    node: primaryNode,
+    method: "GET",
+    path: `/${bucket}`,
+    query: "policy=",
+    timeoutMs: 2500,
+  });
+  if (
+    getPolicyResponse === null ||
+    getPolicyResponse.status !== HTTP_OK ||
+    !getPolicyResponse.body.toString("utf8").includes("DenyAllAfterTighten")
+  ) {
+    return;
+  }
+
+  const pool = activeNodes();
+  await Promise.all(
+    seededKeys.map(async (key, index) => {
+      const checkNode = pool[index % pool.length] ?? primaryNode;
+      const anonymousRead = await rawHttpRequest({
+        host: checkNode.host,
+        port: checkNode.port,
+        method: "GET",
+        target: `/${bucket}/${key}`,
+        headers: { Host: checkNode.hostHeader },
+        timeoutMs: 2500,
+      });
+      if (anonymousRead !== null && anonymousRead.status !== HTTP_SERVICE_UNAVAILABLE) {
+        const denied = anonymousRead.status === HTTP_FORBIDDEN;
+        assertAlways(
+          "s3_policy_fanout_deny_enforced",
+          denied,
+          undefined,
+          oracleOpts(denied, () => ({
+            details: {
+              node: checkNode.nodeId,
+              bucket,
+              key,
+              putPolicyStatus: tightenResponse.status,
+              anonStatus: anonymousRead.status,
+              shardCount,
+            },
+          }))
+        );
+        if (denied) markReachable("s3_policy_fanout_deny_ok");
+      }
+    })
+  );
+}
+
+async function verifyVersioningEnableFanout(
+  primaryNode: NodeTarget,
+  peerNode: NodeTarget,
+  bucket: string,
+  sequence: number,
+  shardCount: number
+): Promise<void> {
+  const versioningXml = Buffer.from(
     `<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>`,
     "utf8"
   );
-  const putVer = await signedRawRequest({
-    node: n1,
+  const putVersioningResponse = await signedRawRequest({
+    node: primaryNode,
     method: "PUT",
     path: `/${bucket}`,
     query: "versioning=",
-    body: verXml,
+    body: versioningXml,
     timeoutMs: 2500,
   });
-  if (putVer !== null) {
-    assertAllowedHttpStatus("PutBucketVersioning(fanout)", n1, putVer.status, putVer.body.toString("utf8"));
-    if (putVer.status === 503) {
-      markReachable("bucket_config_versioning_fanout_503_observed");
-    }
-    if (putVer.status === 200 || putVer.status === 503) {
-      const getVer = await signedRawRequest({
-        node: n2,
-        method: "GET",
-        path: `/${bucket}`,
-        query: "versioning=",
-        timeoutMs: 2500,
-      });
-      if (getVer !== null && getVer.status === 200 && getVer.body.toString("utf8").includes("<Status>Enabled</Status>")) {
-        const pool = activeNodes();
-        const verKeys = Array.from({ length: 8 }, (_, i) => `fanout-ver-${seq}-${i}.txt`);
-        await Promise.all(
-          verKeys.map(async (vk, idx) => {
-            const target = pool[idx % pool.length] ?? n2;
-            const r = await signedRawRequest({
-              node: target,
-              method: "PUT",
-              path: `/${bucket}/${vk}`,
-              body: Buffer.from(`fanout-ver-body-${idx}`, "utf8"),
-              timeoutMs: 2500,
-            });
-            if (r !== null && r.status === 200) {
-              const vid = r.headers["x-amz-version-id"] ?? "";
-              const hasVer = vid.length > 0 && vid !== "null";
-              assertAlways("s3_versioning_fanout_enforced", hasVer, undefined, oracleOpts(hasVer, () => ({ details: {
-                node: target.nodeId,
-                bucket,
-                key: vk,
-                putVerStatus: putVer.status,
-                versionId: vid || null,
-                shardCount,
-              } })));
-              if (hasVer) markReachable("s3_versioning_fanout_ok");
-            }
-          })
-        );
-      }
-    }
+  if (putVersioningResponse === null) {
+    return;
   }
 
-  // Best-effort cleanup so ephemeral buckets do not accumulate across long runs.
-  try {
-    const lv = await n1.client.send(new ListObjectVersionsCommand({ Bucket: bucket }), {
-      abortSignal: abortSignal(2000),
-    });
-    for (const v of lv.Versions ?? []) {
-      if (v.Key) {
-        await n1.client.send(
-          new DeleteObjectCommand({ Bucket: bucket, Key: v.Key, VersionId: v.VersionId }),
-          { abortSignal: abortSignal(1500) }
-        );
-      }
-    }
-    for (const dm of lv.DeleteMarkers ?? []) {
-      if (dm.Key) {
-        await n1.client.send(
-          new DeleteObjectCommand({ Bucket: bucket, Key: dm.Key, VersionId: dm.VersionId }),
-          { abortSignal: abortSignal(1500) }
-        );
-      }
-    }
-    await n1.client.send(new DeleteBucketCommand({ Bucket: bucket }), {
-      abortSignal: abortSignal(2000),
-    });
-  } catch {
-    // Best-effort cleanup under faults.
+  assertAllowedHttpStatus(
+    "PutBucketVersioning(fanout)",
+    primaryNode,
+    putVersioningResponse.status,
+    putVersioningResponse.body.toString("utf8")
+  );
+  if (putVersioningResponse.status === HTTP_SERVICE_UNAVAILABLE) {
+    markReachable("bucket_config_versioning_fanout_503_observed");
   }
+
+  const versioningHandlerCompleted =
+    putVersioningResponse.status === HTTP_OK ||
+    putVersioningResponse.status === HTTP_SERVICE_UNAVAILABLE;
+  if (!versioningHandlerCompleted) {
+    return;
+  }
+
+  const getVersioningResponse = await signedRawRequest({
+    node: peerNode,
+    method: "GET",
+    path: `/${bucket}`,
+    query: "versioning=",
+    timeoutMs: 2500,
+  });
+  if (
+    getVersioningResponse === null ||
+    getVersioningResponse.status !== HTTP_OK ||
+    !getVersioningResponse.body.toString("utf8").includes("<Status>Enabled</Status>")
+  ) {
+    return;
+  }
+
+  const pool = activeNodes();
+  const versioningProbeKeys = Array.from(
+    { length: FANOUT_VERSIONING_PROBE_KEY_COUNT },
+    (_, i) => `fanout-ver-${sequence}-${i}.txt`
+  );
+  await Promise.all(
+    versioningProbeKeys.map(async (probeKey, index) => {
+      const target = pool[index % pool.length] ?? peerNode;
+      const putResponse = await signedRawRequest({
+        node: target,
+        method: "PUT",
+        path: `/${bucket}/${probeKey}`,
+        body: Buffer.from(`fanout-ver-body-${index}`, "utf8"),
+        timeoutMs: 2500,
+      });
+      if (putResponse !== null && putResponse.status === HTTP_OK) {
+        const versionId = putResponse.headers["x-amz-version-id"] ?? "";
+        const hasVersionId = isValidVersionId(versionId);
+        assertAlways(
+          "s3_versioning_fanout_enforced",
+          hasVersionId,
+          undefined,
+          oracleOpts(hasVersionId, () => ({
+            details: {
+              node: target.nodeId,
+              bucket,
+              key: probeKey,
+              putVerStatus: putVersioningResponse.status,
+              versionId: versionId || null,
+              shardCount,
+            },
+          }))
+        );
+        if (hasVersionId) markReachable("s3_versioning_fanout_ok");
+      }
+    })
+  );
+}
+
+export async function doBucketConfigFanoutConsistencyCheck(): Promise<void> {
+  const primaryNode = pickNode();
+  const peerNode = pickNode(primaryNode.index);
+
+  const shardCount = await fetchCurrentShardCount(primaryNode);
+  if (shardCount === null || shardCount < MIN_SHARDS_FOR_FANOUT_CHECK) {
+    return;
+  }
+
+  markReachable("bucket_config_multishard_fanout_probed");
+  configFanoutSeq += 1;
+  const sequence = configFanoutSeq;
+  const bucket = `sanguine-fanout-${sequence}`;
+  const keys = Array.from({ length: FANOUT_SEED_KEY_COUNT }, (_, i) => `fanout-k-${sequence}-${i}.txt`);
+
+  if (!(await createFreshBucketWithoutRepairRetry(primaryNode, bucket))) {
+    return;
+  }
+
+  const seededKeys = await seedObjectsAcrossNodes(primaryNode, peerNode, bucket, keys, sequence);
+  if (seededKeys.length < MIN_SEEDED_KEYS_FOR_FANOUT) {
+    return;
+  }
+
+  const installAllowPolicyResponse = await signedRawRequest({
+    node: primaryNode,
+    method: "PUT",
+    path: `/${bucket}`,
+    query: "policy=",
+    body: buildAnonymousReadBucketPolicy(bucket, false),
+    timeoutMs: 2500,
+  });
+  if (installAllowPolicyResponse === null || installAllowPolicyResponse.status !== HTTP_NO_CONTENT) {
+    return;
+  }
+
+  await verifyPolicyTighteningFanout(primaryNode, peerNode, bucket, seededKeys, shardCount);
+  await verifyVersioningEnableFanout(primaryNode, peerNode, bucket, sequence, shardCount);
+  await bestEffortDeleteVersionedBucket(primaryNode, bucket);
 }

@@ -1,19 +1,5 @@
 namespace sanguine.sim
 
-// Tier-1 DST for leader WAL pipelining: `AppendEntries` leave before the leader's own WAL write.
-//
-// Each node is one actor with a modelled disk whose log writes take virtual time and may stall past
-// the election timeout, fail after the entries were already sent, or be cut short by a crash. The
-// clients check four oracles at every acknowledgement and read:
-//   durability - an acked write is durable on a quorum that includes the acking leader;
-//   log        - an applied index never changes its (term, value) on any node;
-//   lease      - a lease read observes every write acked before it, even while the actor is blocked;
-//   ReadIndex  - a confirmed read index covers every write acked before the read began.
-//
-// A log write whose sync fails leaves its bytes complete, checksum-valid and readable, but only in
-// the page cache (`cache_log`). They vanish when that node next loses power. What counts as durable
-// is `disk_log` alone. Some messages arrive seconds late, after elections and recoveries.
-
 priv const LP_NODES: u64 = 3u64
 priv const LP_STEP_NS: u64 = 1_000_000u64
 priv const LP_TICK_NS: u64 = 50_000_000u64
@@ -26,11 +12,29 @@ priv enum LpOutcome {
     Crashes,
 }
 
+@derive(Copy, Eq, Show)
+priv struct LpPendingRead {
+    read_id: u64,
+    min_acked_index: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct LpWaitingProposal {
+    index: u64,
+    term: u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct LpAppliedEntry {
+    term: u64,
+    value: u64,
+}
+
 priv linear struct LpWrite {
     step: sanguine.raft.PendingStep,
     point: sanguine.raft.PersistPoint,
     hs: Option<sanguine.raft.HardState>,
-    from: Option<u64>, // first log index this write replaces
+    replace_from_index: Option<u64>,
     suffix: Vec<sanguine.raft.LogEntry>,
     done_ns: u64,
     outcome: LpOutcome,
@@ -41,24 +45,23 @@ priv linear struct LpNode {
     lease: sanguine.raft.LeaderLease,
     disk_hs: sanguine.raft.HardState,
     disk_log: Vec<sanguine.raft.LogEntry>,
-    // What reading the files returns: the disk plus writes that never became durable.
-    cache_hs: sanguine.raft.HardState,
-    cache_log: Vec<sanguine.raft.LogEntry>,
-    fenced: bool,            // the runtime reopen has not produced durable state yet
-    power_loss_ns: u64,      // 0: none planned
-    reads: Vec<(u64, u64)>,  // (read id, highest index acked when the read began)
+    page_cache_hs: sanguine.raft.HardState,
+    page_cache_log: Vec<sanguine.raft.LogEntry>,
+    reopen_fenced: bool,
+    scheduled_power_loss_ns: Option<u64>,
+    reads: Vec<LpPendingRead>,
     writes: Vec<LpWrite>,
     inbox: Vec<sanguine.raft.Envelope>,
-    waiting: Vec<(u64, u64)>, // (index, term) of proposals whose client is not answered yet
+    waiting: Vec<LpWaitingProposal>,
     next_tick_ns: u64,
     down_until_ns: u64,
-    lease_validity: sanguine.raft.LeaseValidity, // what the request threads see
+    published_lease_validity: sanguine.raft.LeaseValidity,
 }
 
 priv fn lp_abandon_writes(mut writes: Vec<LpWrite>) {
     let old = std.mem.replace(mut writes, Vec.new_linear())
     old.drain_with { move job =>
-        let LpWrite { step, point: _, hs: _, from: _, suffix: _, done_ns: _, outcome: _ } = move job
+        let LpWrite { step, point: _, hs: _, replace_from_index: _, suffix: _, done_ns: _, outcome: _ } = move job
         step.abandon()
     }
 }
@@ -73,7 +76,7 @@ priv fn lp_pop_first_write(mut writes: Vec<LpWrite>) -> Option<LpWrite> {
         if first.is_none() {
             let prev = std.mem.replace(mut first, .Some(move item))
             if move prev is .Some(job) {
-                let LpWrite { step, point: _, hs: _, from: _, suffix: _, done_ns: _, outcome: _ } = move job
+                let LpWrite { step, point: _, hs: _, replace_from_index: _, suffix: _, done_ns: _, outcome: _ } = move job
                 step.abandon()
             }
         } else {
@@ -85,12 +88,12 @@ priv fn lp_pop_first_write(mut writes: Vec<LpWrite>) -> Option<LpWrite> {
 
 priv fn LpNode.close(move n: LpNode) {
     let LpNode {
-        raft: _, lease: _, disk_hs: _, disk_log: _, cache_hs: _, cache_log: _,
-        fenced: _, power_loss_ns: _, reads: _, writes, inbox: _, waiting: _,
-        next_tick_ns: _, down_until_ns: _, lease_validity: _,
+        raft: _, lease: _, disk_hs: _, disk_log: _, page_cache_hs: _, page_cache_log: _,
+        reopen_fenced: _, scheduled_power_loss_ns: _, reads: _, writes, inbox: _, waiting: _,
+        next_tick_ns: _, down_until_ns: _, published_lease_validity: _,
     } = move n
     writes.drain_with { move job =>
-        let LpWrite { step, point: _, hs: _, from: _, suffix: _, done_ns: _, outcome: _ } = move job
+        let LpWrite { step, point: _, hs: _, replace_from_index: _, suffix: _, done_ns: _, outcome: _ } = move job
         step.abandon()
     }
 }
@@ -123,12 +126,8 @@ priv struct LpFlight {
 
 @derive(Copy, Eq, Show)
 priv struct LpProfile {
-    // The actor keeps handling messages while a log write is in flight (stricter than the server,
-    // whose actor blocks). Commit safety must then rest on `on_persisted` alone.
     concurrent_wal: bool = false,
-    // Broken driver: stamps the lease round when the WAL write ends instead of before the send.
     stamp_lease_late: bool = false,
-    // Broken driver: a runtime reopen believes whatever it can read, synced or not.
     trust_unsynced_reopen: bool = false,
     bugs: sanguine.raft.NodeBugs = sanguine.raft.NodeBugs {},
     stall_pct: u64 = 6u64,
@@ -147,9 +146,9 @@ priv struct LpStats {
     crashes_after_send: u64 = 0u64,
     long_stalls: u64 = 0u64,
     leader_terms: u64 = 0u64,
-    unsynced_reopens: u64 = 0u64,  // the files held entries the disk did not
-    fenced_reopens: u64 = 0u64,    // making them durable failed too
-    unsynced_lost: u64 = 0u64,     // power losses that dropped readable bytes
+    unsynced_reopens: u64 = 0u64,
+    fenced_reopens: u64 = 0u64,
+    unsynced_lost: u64 = 0u64,
     index_reads: u64 = 0u64,
     late_messages: u64 = 0u64,
 }
@@ -157,23 +156,23 @@ priv struct LpStats {
 priv linear struct LpWorld {
     nodes: Vec<LpNode>,
     flights: Vec<(LpFlight, sanguine.raft.Envelope)>,
-    cut: Option<u64>, // isolated node
+    isolated_node: Option<u64>,
     now_ns: u64,
     rng: u64,
     prof: LpProfile,
-    chosen: Map<u64, (u64, u64)>, // applied index -> (term, value)
+    applied_entries: Map<u64, LpAppliedEntry>,
     acked_index: u64,
     next_read_id: u64,
     leaders: Map<u64, u64>,
     stats: LpStats,
     violation: Option<str>,
-    stall_next_leader_log_ns: u64, // one-shot stall for a directed schedule
+    stall_next_leader_log_ns: u64,
 }
 
 priv fn LpWorld.close(move w: LpWorld) {
     let LpWorld {
-        nodes, flights: _, cut: _, now_ns: _, rng: _, prof: _,
-        chosen: _, acked_index: _, next_read_id: _, leaders: _,
+        nodes, flights: _, isolated_node: _, now_ns: _, rng: _, prof: _,
+        applied_entries: _, acked_index: _, next_read_id: _, leaders: _,
         stats: _, violation: _, stall_next_leader_log_ns: _,
     } = move w
     nodes.drain_with { move n => n.close() }
@@ -218,27 +217,27 @@ priv fn lp_new_world(seed: u64, prof: LpProfile) -> LpWorld {
             lease: sanguine.raft.LeaderLease.new(),
             disk_hs: sanguine.raft.HardState { current_term: 0u64, voted_for: .None },
             disk_log: [],
-            cache_hs: sanguine.raft.HardState { current_term: 0u64, voted_for: .None },
-            cache_log: [],
-            fenced: false,
-            power_loss_ns: 0u64,
+            page_cache_hs: sanguine.raft.HardState { current_term: 0u64, voted_for: .None },
+            page_cache_log: [],
+            reopen_fenced: false,
+            scheduled_power_loss_ns: .None,
             reads: [],
             writes: Vec.new_linear(),
             inbox: [],
             waiting: [],
             next_tick_ns: (i + 1u64) * 11_000_000u64,
             down_until_ns: 0u64,
-            lease_validity: .None,
+            published_lease_validity: .None,
         })
     }
     LpWorld {
         nodes: move nodes,
         flights: [],
-        cut: .None,
+        isolated_node: .None,
         now_ns: 1_000_000_000u64,
         rng: seed * 2u64 + 1u64,
         prof,
-        chosen: Map.new(),
+        applied_entries: Map.new(),
         acked_index: 0u64,
         next_read_id: 1u64,
         leaders: Map.new(),
@@ -256,7 +255,7 @@ priv fn LpWorld.send(mut w: LpWorld, msgs: Vec<sanguine.raft.Envelope>) {
     for env in msgs {
         let .Some(from_slot) = node_index_of(env.from) else { continue }
         let .Some(to_slot) = node_index_of(env.to) else { continue }
-        if w.cut == .Some(from_slot) || w.cut == .Some(to_slot) || w.roll(100u64) < w.prof.drop_pct {
+        if w.isolated_node == .Some(from_slot) || w.isolated_node == .Some(to_slot) || w.roll(100u64) < w.prof.drop_pct {
             continue
         }
         let late = w.roll(100u64) < w.prof.late_pct
@@ -266,7 +265,6 @@ priv fn LpWorld.send(mut w: LpWorld, msgs: Vec<sanguine.raft.Envelope>) {
     }
 }
 
-// Runs one `PendingStep` through the server's order: early appends, disk write, `confirm`.
 priv fn LpWorld.submit(mut w: LpWorld, id: u64, move step: sanguine.raft.PendingStep) {
     if w.nodes[id].raft.is_leader() {
         let term = w.nodes[id].raft.current_term
@@ -320,16 +318,16 @@ priv fn LpWorld.submit(mut w: LpWorld, id: u64, move step: sanguine.raft.Pending
     } else {
         .Durable
     }
-    let from = step.persist_log_from
+    let replace_from_index = step.persist_log_from
     let hs = step.persist_hard_state
-    let suffix = match from {
+    let suffix = match replace_from_index {
         .Some(f) => w.nodes[id].raft.log.slice(f - 1u64, w.nodes[id].raft.log.len()),
         .None => [],
     }
     let job = LpWrite {
         point: w.nodes[id].raft.persist_point(),
         hs,
-        from,
+        replace_from_index,
         suffix: move suffix,
         step: move step,
         done_ns,
@@ -338,7 +336,6 @@ priv fn LpWorld.submit(mut w: LpWorld, id: u64, move step: sanguine.raft.Pending
     w.nodes[id].writes.push_linear(move job)
 }
 
-// Recovers the node from its files as they read now.
 priv fn LpWorld.recover_from_files(mut w: LpWorld, id: u64) {
     let seed = w.roll(1_000_000u64)
     w.nodes[id].raft = try {
@@ -346,8 +343,8 @@ priv fn LpWorld.recover_from_files(mut w: LpWorld, id: u64) {
             leader_pipeline_config(id, w.prof.bugs),
             new_peers(id, LP_NODES),
             sanguine.raft.RecoveryInput {
-                hard_state: w.nodes[id].cache_hs,
-                log: w.nodes[id].cache_log.clone(),
+                hard_state: w.nodes[id].page_cache_hs,
+                log: w.nodes[id].page_cache_log.clone(),
                 rand_seed: seed,
             },
         )?
@@ -358,48 +355,43 @@ priv fn LpWorld.recover_from_files(mut w: LpWorld, id: u64) {
             sanguine.raft.Node.new(leader_pipeline_config(id, w.prof.bugs), new_peers(id, LP_NODES), seed)
         },
     }
-    w.nodes[id].fenced = false
+    w.nodes[id].reopen_fenced = false
 }
 
-// Drops everything the node held in memory: role, lease, waiting clients and queued writes.
-priv fn LpWorld.forget(mut w: LpWorld, id: u64) {
+priv fn LpWorld.clear_volatile_state(mut w: LpWorld, id: u64) {
     w.nodes[id].lease.invalidate()
-    w.nodes[id].lease_validity = .None
+    w.nodes[id].published_lease_validity = .None
     lp_abandon_writes(mut w.nodes[id].writes)
     w.nodes[id].waiting = []
     w.nodes[id].reads = []
 }
 
-// Runtime reopen after a failed log write, with the process and its page cache still alive. The
-// server rewrites what it read into new files and syncs them before the node may act on it
-// (`Local.open_group`); a failure leaves the node fenced until the next attempt.
 priv fn LpWorld.try_runtime_reopen(mut w: LpWorld, id: u64) {
-    if w.nodes[id].cache_log != w.nodes[id].disk_log {
+    if w.nodes[id].page_cache_log != w.nodes[id].disk_log {
         w.stats.unsynced_reopens += 1u64
     }
     if !w.prof.trust_unsynced_reopen {
         if w.prof.fail_pct > 0u64 && w.roll(100u64) < 40u64 {
             w.stats.fenced_reopens += 1u64
-            w.nodes[id].fenced = true
+            w.nodes[id].reopen_fenced = true
             return
         }
-        w.nodes[id].disk_hs = w.nodes[id].cache_hs
-        w.nodes[id].disk_log = w.nodes[id].cache_log.clone()
+        w.nodes[id].disk_hs = w.nodes[id].page_cache_hs
+        w.nodes[id].disk_log = w.nodes[id].page_cache_log.clone()
     }
     w.recover_from_files(id)
 }
 
-// Power loss: only what reached the disk is still there afterwards.
 priv fn LpWorld.lose_power(mut w: LpWorld, id: u64) {
-    if w.nodes[id].cache_log != w.nodes[id].disk_log {
+    if w.nodes[id].page_cache_log != w.nodes[id].disk_log {
         w.stats.unsynced_lost += 1u64
     }
-    w.nodes[id].cache_hs = w.nodes[id].disk_hs
-    w.nodes[id].cache_log = w.nodes[id].disk_log.clone()
-    w.nodes[id].power_loss_ns = 0u64
+    w.nodes[id].page_cache_hs = w.nodes[id].disk_hs
+    w.nodes[id].page_cache_log = w.nodes[id].disk_log.clone()
+    w.nodes[id].scheduled_power_loss_ns = .None
     w.nodes[id].inbox = []
     w.nodes[id].down_until_ns = w.now_ns + 100_000_000u64 + w.roll(900_000_000u64)
-    w.forget(id)
+    w.clear_volatile_state(id)
     w.recover_from_files(id)
 }
 
@@ -422,7 +414,6 @@ priv fn LpWorld.check_ack(mut w: LpWorld, id: u64, index: u64, term: u64) {
     w.stats.acked += 1u64
 }
 
-// Applies every entry that is both committed and durable here, answering waiting clients.
 priv fn LpWorld.apply(mut w: LpWorld, id: u64) {
     loop {
         let next = w.nodes[id].raft.applied_index + 1u64
@@ -431,34 +422,32 @@ priv fn LpWorld.apply(mut w: LpWorld, id: u64) {
         }
         let .Some(e) = w.nodes[id].raft.entry_at(next) else { break }
         let v = lp_value(e)
-        if w.chosen.lookup(next) is .Some((term, value)) {
-            if term != e.term || value != v {
-                w.violation = .Some("index $next applied as ($term, $value) and as (${e.term}, $v)")
+        if w.applied_entries.lookup(next) is .Some(prev) {
+            if prev.term != e.term || prev.value != v {
+                w.violation = .Some("index $next applied as (${prev.term}, ${prev.value}) and as (${e.term}, $v)")
             }
         } else {
-            w.chosen.insert(next, (e.term, v))
+            w.applied_entries.insert(next, LpAppliedEntry { term: e.term, value: v })
         }
         let ready = w.nodes[id].raft.mark_applied(next)
         w.check_reads(id, ready)
-        if w.nodes[id].waiting.contains((next, e.term)) {
+        if w.nodes[id].waiting.contains(LpWaitingProposal { index: next, term: e.term }) {
             w.check_ack(id, next, e.term)
-            let still: Vec<(u64, u64)> = []
-            for (idx, term) in w.nodes[id].waiting {
-                if idx != next { still.push((idx, term)) }
+            let still: Vec<LpWaitingProposal> = []
+            for wp in w.nodes[id].waiting {
+                if wp.index != next { still.push(wp) }
             }
             w.nodes[id].waiting = move still
         }
     }
 }
 
-// Publishes the deadline request threads read, only once the leader has applied in its own term.
 priv fn LpNode.publish_lease(mut n: LpNode) {
     let applied = n.raft.applied_index
     let ready = n.raft.is_leader() && applied > 0u64 && n.raft.term_at(applied) == .At(n.raft.current_term)
-    n.lease_validity = if ready { n.lease.validity() } else { .None }
+    n.published_lease_validity = if ready { n.lease.validity() } else { .None }
 }
 
-// Completes the oldest finished disk write of node `id`. Returns `false` when none is due.
 priv fn LpWorld.finish_write(mut w: LpWorld, id: u64) -> bool {
     if w.nodes[id].writes.is_empty() || w.nodes[id].writes[0].done_ns > w.now_ns {
         return false
@@ -467,13 +456,13 @@ priv fn LpWorld.finish_write(mut w: LpWorld, id: u64) -> bool {
     match move job_opt {
         .None => false,
         .Some(first) => {
-            let LpWrite { step, point, hs, from, suffix, done_ns: _, outcome } = move first
+            let LpWrite { step, point, hs, replace_from_index, suffix, done_ns: _, outcome } = move first
             if hs is .Some(h) {
-                w.nodes[id].cache_hs = h
+                w.nodes[id].page_cache_hs = h
                 w.nodes[id].disk_hs = h
             }
-            let appends_to_disk = from is .Some(f) && f <= w.nodes[id].disk_log.len() + 1u64
-            if outcome != .Durable && from == .Some(w.nodes[id].disk_log.len() + 1u64) {
+            let appends_to_disk = replace_from_index is .Some(f) && f <= w.nodes[id].disk_log.len() + 1u64
+            if outcome != .Durable && replace_from_index == .Some(w.nodes[id].disk_log.len() + 1u64) {
                 let kept = w.roll(suffix.len() + 1u64)
                 for i in 0u64..kept {
                     w.nodes[id].disk_log.push(suffix[i].clone())
@@ -484,22 +473,22 @@ priv fn LpWorld.finish_write(mut w: LpWorld, id: u64) -> bool {
                 w.lose_power(id)
                 return true
             }
-            if from is .Some(f) {
-                w.nodes[id].cache_log.truncate(f - 1u64)
+            if replace_from_index is .Some(f) {
+                w.nodes[id].page_cache_log.truncate(f - 1u64)
                 for e in suffix {
-                    w.nodes[id].cache_log.push(e.clone())
+                    w.nodes[id].page_cache_log.push(e.clone())
                 }
             }
             if outcome == .Fails {
                 step.abandon()
                 if w.roll(100u64) < 50u64 {
-                    w.nodes[id].power_loss_ns = w.now_ns + w.roll(400_000_000u64) + 1u64
+                    w.nodes[id].scheduled_power_loss_ns = .Some(w.now_ns + w.roll(400_000_000u64) + 1u64)
                 }
-                w.forget(id)
+                w.clear_volatile_state(id)
                 w.try_runtime_reopen(id)
                 return true
             }
-            if from is .Some(f) {
+            if replace_from_index is .Some(f) {
                 if appends_to_disk {
                     w.nodes[id].disk_log.truncate(f - 1u64)
                     for e in suffix {
@@ -543,25 +532,23 @@ priv fn LpWorld.handle_message(mut w: LpWorld, id: u64, env: sanguine.raft.Envel
 }
 
 priv fn LpWorld.run_node(mut w: LpWorld, id: u64) {
-    if w.nodes[id].power_loss_ns > 0u64 && w.now_ns >= w.nodes[id].power_loss_ns {
+    if w.nodes[id].scheduled_power_loss_ns is .Some(at_ns) && w.now_ns >= at_ns {
         w.lose_power(id)
     }
     if w.nodes[id].down_until_ns > w.now_ns {
         return
     }
-    if w.nodes[id].fenced {
-        // The server drops peer messages and retries on its tick.
+    if w.nodes[id].reopen_fenced {
         w.nodes[id].inbox = []
         if w.now_ns >= w.nodes[id].next_tick_ns {
             w.nodes[id].next_tick_ns = w.now_ns + LP_TICK_NS
             w.try_runtime_reopen(id)
         }
-        if w.nodes[id].fenced { return }
+        if w.nodes[id].reopen_fenced { return }
     }
     while w.finish_write(id) {}
-    // The server's actor blocks on its WAL write; the concurrent profile keeps going.
     loop {
-        if w.nodes[id].fenced || w.nodes[id].down_until_ns > w.now_ns || (!w.prof.concurrent_wal && !w.nodes[id].writes.is_empty()) {
+        if w.nodes[id].reopen_fenced || w.nodes[id].down_until_ns > w.now_ns || (!w.prof.concurrent_wal && !w.nodes[id].writes.is_empty()) {
             return
         }
         if !w.nodes[id].inbox.is_empty() {
@@ -583,25 +570,24 @@ priv fn LpWorld.run_node(mut w: LpWorld, id: u64) {
 
 priv fn LpWorld.client_write(mut w: LpWorld, id: u64, value: u64) {
     let busy = !w.prof.concurrent_wal && !w.nodes[id].writes.is_empty()
-    if busy || w.nodes[id].fenced || w.nodes[id].down_until_ns > w.now_ns || !w.nodes[id].raft.is_leader() {
+    if busy || w.nodes[id].reopen_fenced || w.nodes[id].down_until_ns > w.now_ns || !w.nodes[id].raft.is_leader() {
         return
     }
     if w.nodes[id].raft.propose(lp_payload(value)) is .Ok((idx, step)) {
-        w.nodes[id].waiting.push((idx, w.nodes[id].raft.current_term))
+        w.nodes[id].waiting.push(LpWaitingProposal { index: idx, term: w.nodes[id].raft.current_term })
         w.submit(id, move step)
     }
 }
 
-// Starts a linearizable read that needs a quorum round.
 priv fn LpWorld.index_read(mut w: LpWorld, id: u64) {
     let busy = !w.prof.concurrent_wal && !w.nodes[id].writes.is_empty()
-    if busy || w.nodes[id].fenced || w.nodes[id].down_until_ns > w.now_ns {
+    if busy || w.nodes[id].reopen_fenced || w.nodes[id].down_until_ns > w.now_ns {
         return
     }
     let rid = w.next_read_id
     w.next_read_id += 1u64
     if w.nodes[id].raft.request_read_batch([rid]) is .Ok(step) {
-        w.nodes[id].reads.push((rid, w.acked_index))
+        w.nodes[id].reads.push(LpPendingRead { read_id: rid, min_acked_index: w.acked_index })
         w.submit(id, move step)
     }
 }
@@ -610,24 +596,23 @@ priv fn LpWorld.check_reads(mut w: LpWorld, id: u64, ready: Vec<sanguine.raft.Re
     for rs in ready {
         let .Some(rs_id) = rs.read_id() else { continue }
         let rs_idx = rs.read_index() ?? 0u64
-        let still: Vec<(u64, u64)> = []
-        for (rid, needed) in w.nodes[id].reads {
-            if rid != rs_id {
-                still.push((rid, needed))
+        let still: Vec<LpPendingRead> = []
+        for pr in w.nodes[id].reads {
+            if pr.read_id != rs_id {
+                still.push(pr)
                 continue
             }
             w.stats.index_reads += 1u64
-            if rs_idx < needed {
-                w.violation = .Some("stale ReadIndex on node $id: index $rs_idx after index $needed was acked")
+            if rs_idx < pr.min_acked_index {
+                w.violation = .Some("stale ReadIndex on node $id: index $rs_idx after index ${pr.min_acked_index} was acked")
             }
         }
         w.nodes[id].reads = move still
     }
 }
 
-// A request thread's lock-free lease read: it needs only the published deadline, not the actor.
 priv fn LpWorld.lease_read(mut w: LpWorld, id: u64) {
-    if w.nodes[id].down_until_ns > w.now_ns || !w.nodes[id].lease_validity.is_valid_at(w.now_ns) {
+    if w.nodes[id].down_until_ns > w.now_ns || !w.nodes[id].published_lease_validity.is_valid_at(w.now_ns) {
         return
     }
     w.stats.lease_reads += 1u64
@@ -647,7 +632,7 @@ priv fn LpWorld.step(mut w: LpWorld) {
     for (f, env) in move all {
         if f.due_ns > w.now_ns {
             later.push((f, move env))
-        } else if w.nodes[f.slot].down_until_ns <= w.now_ns && w.cut != .Some(f.slot) && w.cut != .Some(env.from) {
+        } else if w.nodes[f.slot].down_until_ns <= w.now_ns && w.isolated_node != .Some(f.slot) && w.isolated_node != .Some(env.from) {
             w.nodes[f.slot].inbox.push(move env)
         }
     }
@@ -667,7 +652,6 @@ priv fn LpWorld.run_until_leader(mut w: LpWorld, id: u64) {
     assert w.nodes[id].raft.is_leader()
 }
 
-// Waits until `from` has applied its no-op, then hands leadership to `target`.
 priv fn LpWorld.transfer(mut w: LpWorld, from: u64, target: u64) {
     for _ in 0u64..400u64 { w.step() }
     assert w.nodes[from].writes.is_empty()
@@ -684,15 +668,15 @@ priv fn lp_run_trial(seed: u64, prof: LpProfile, steps: u64) -> LpWorld {
     for s in 0u64..steps {
         w.step()
         if s == heal_at {
-            w.cut = .None
+            w.isolated_node = .None
             w.prof = LpProfile { concurrent_wal: prof.concurrent_wal, stamp_lease_late: prof.stamp_lease_late, trust_unsynced_reopen: prof.trust_unsynced_reopen, bugs: prof.bugs, stall_pct: 0u64, fail_pct: 0u64, crash_pct: 0u64, drop_pct: 0u64, late_pct: 0u64 }
         }
         if s < heal_at && s % 40u64 == 0u64 {
             let r = w.roll(100u64)
             if r < 8u64 {
-                w.cut = .Some(w.roll(LP_NODES))
+                w.isolated_node = .Some(w.roll(LP_NODES))
             } else if r < 30u64 {
-                w.cut = .None
+                w.isolated_node = .None
             }
         }
         if s % 7u64 == 0u64 {
@@ -713,7 +697,6 @@ priv fn lp_run_trial(seed: u64, prof: LpProfile, steps: u64) -> LpWorld {
             return w
         }
     }
-    // After healing, every node converges on every acked write once its queued disk writes drain.
     for _ in 0u64..10_000u64 {
         let behind = for id in 0u64..LP_NODES {
             if w.nodes[id].raft.applied_index < w.acked_index { break true }
@@ -845,11 +828,6 @@ test "verify.breaks mutation gates detect unpersisted leader ack, late lease sta
     ])
 }
 
-// Directed schedule for the lease rule. A former leader (its read sequence is already nonzero, so
-// its no-op append starts a lease round) is re-elected by transfer, sends the no-op, and its WAL
-// write then stalls for 1.6 s. Both followers ack at once, the node is cut off, and they elect a
-// new leader that acks writes. The stalled node finally finishes its write and handles the queued
-// acks. Returns the stale read its lease let through, if any.
 priv fn lp_stalled_reelected_leader(stamp_late: bool) -> Option<str> {
     let quiet = LpProfile { stamp_lease_late: stamp_late, stall_pct: 0u64, fail_pct: 0u64, crash_pct: 0u64, drop_pct: 0u64, late_pct: 0u64 }
     let w = lp_new_world(5u64, quiet)
@@ -863,7 +841,7 @@ priv fn lp_stalled_reelected_leader(stamp_late: bool) -> Option<str> {
     assert w.stall_next_leader_log_ns == 0u64
     assert !w.nodes[0u64].writes.is_empty()
     for _ in 0u64..20u64 { w.step() }
-    w.cut = .Some(0u64)
+    w.isolated_node = .Some(0u64)
     let value = 1u64
     for _ in 0u64..1_900u64 {
         w.step()
@@ -915,11 +893,10 @@ test "a WAL stall longer than the election timeout never extends the leader leas
     verify.breaks("lp_stamp_lease_late", mut_late, verify.BreakOptions { op: .Some("lp_lease_not_stamped_late") }).assert_caught()
 }
 
-// What a leader concludes from refusals that a former leadership of its own provoked.
 @derive(Copy, Eq, Show)
 priv struct LpStaleRefusal {
-    acked_index: u64,          // written through the replacement leader before the read
-    read_index: Option<u64>,   // what ReadIndex returned, if it returned
+    replacement_leader_acked_index: u64,
+    read_index: Option<u64>,
     lease_until_ns: u64,
 }
 
@@ -938,7 +915,6 @@ priv fn lp_deliver(mut nodes: Vec<sanguine.raft.Node>, cut: Option<u64>, move fi
     }
 }
 
-// Ticks and delivers until `want` leads (any node when `.None`). `cut` neither sends nor receives.
 priv fn lp_elect(mut nodes: Vec<sanguine.raft.Node>, cut: Option<u64>, want: Option<u64>) -> u64 {
     for round in 1u64..200u64 {
         for id in 0u64..LP_NODES {
@@ -962,11 +938,6 @@ priv fn lp_elect(mut nodes: Vec<sanguine.raft.Node>, cut: Option<u64>, want: Opt
     LP_NODES
 }
 
-// Directed schedule. Node 0 leads and one of its requests to node 1 is delayed. Node 0 restarts, so
-// its read sequences start over, and it leads a later term. Only now does the old request
-// reach node 1, which refuses it; that answer is delayed too. Nodes 1 and 2 replace node 0 and ack a
-// write it never sees. Node 0, still sure it leads, starts a read and a lease round, and the only
-// answer it gets is the refusal.
 priv fn lp_stale_refusal(bugs: sanguine.raft.NodeBugs, as_snapshot: bool) -> LpStaleRefusal fails { sanguine.raft.NotLeaderError, sanguine.raft.ReadRequestError } {
     let nodes: Vec<sanguine.raft.Node> = []
     for i in 0u64..LP_NODES {
@@ -1074,7 +1045,7 @@ priv fn lp_stale_refusal(bugs: sanguine.raft.NodeBugs, as_snapshot: bool) -> LpS
         .SingleVoter => std.u64.MAX,
         .Until(u) => u,
     }
-    LpStaleRefusal { acked_index, read_index, lease_until_ns }
+    LpStaleRefusal { replacement_leader_acked_index: acked_index, read_index, lease_until_ns }
 }
 
 priv fn check_stale_refusal(bugs: sanguine.raft.NodeBugs, as_snapshot: bool) -> verify.Check {
@@ -1090,7 +1061,7 @@ priv fn check_stale_refusal(bugs: sanguine.raft.NodeBugs, as_snapshot: bool) -> 
         return verify.Check.Pass
     }
     let stale_read = match got.read_index {
-        .Some(seen) => seen < got.acked_index,
+        .Some(seen) => seen < got.replacement_leader_acked_index,
         .None => false,
     }
     let lease_ok_for_mutant = as_snapshot || got.lease_until_ns > 0u64
@@ -1098,13 +1069,13 @@ priv fn check_stale_refusal(bugs: sanguine.raft.NodeBugs, as_snapshot: bool) -> 
         return verify.Check.fail(
             "lp_stale_refusal_read_and_lease",
             move verify.FailureKind.Custom("stale_read_and_lease"),
-            "stale read_index=${got.read_index} < acked=${got.acked_index} lease_until_ns=${got.lease_until_ns}",
+            "stale read_index=${got.read_index} < acked=${got.replacement_leader_acked_index} lease_until_ns=${got.lease_until_ns}",
         )
     }
     verify.Check.fail(
         "lp_stale_refusal_unexpected",
         move verify.FailureKind.Custom("unexpected_refusal_outcome"),
-        "unexpected read_index=${got.read_index} acked=${got.acked_index} lease_until_ns=${got.lease_until_ns}",
+        "unexpected read_index=${got.read_index} acked=${got.replacement_leader_acked_index} lease_until_ns=${got.lease_until_ns}",
     )
 }
 

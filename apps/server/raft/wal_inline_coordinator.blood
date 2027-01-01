@@ -1,11 +1,11 @@
 namespace sanguine.server
 
-// WAL-inlined small-object (`<= 16 KiB`) byte budgets (single-node Replicated only).
-priv const WAL_INLINE_GROUP_MAX_BYTES: u64 = 16_777_216u64    // 16 MiB hard cap per Raft group
-priv const WAL_INLINE_NODE_MAX_BYTES: u64 = 67_108_864u64     // 64 MiB hard aggregate cap across all groups
-priv const WAL_INLINE_NODE_FALLBACK_BYTES: u64 = 58_720_256u64 // 56 MiB graceful fallback to 2-sync PutObjectRef
-priv const WAL_INLINE_STRIP_BYTES: u64 = 4_194_304u64         // 4 MiB per-group log-strip trigger (scaled by group count)
-priv const WAL_INLINE_CAS_MAX_RETRIES_COUNT: u64 = 64u64      // bounded CAS retry cap for inline byte reservation
+priv const WAL_INLINE_GROUP_MAX_BYTES: u64 = 16_777_216u64
+priv const WAL_INLINE_NODE_MAX_BYTES: u64 = 67_108_864u64
+priv const WAL_INLINE_NODE_FALLBACK_BYTES: u64 = 58_720_256u64
+priv const WAL_INLINE_STRIP_BYTES: u64 = 4_194_304u64
+priv const WAL_INLINE_MIN_GROUP_STRIP_BYTES: u64 = 262_144u64
+priv const WAL_INLINE_CAS_MAX_RETRIES_COUNT: u64 = 64u64
 
 priv fn set_wal_inline_ready(
     slot: Option<Shared<Atomic<bool>>>,
@@ -18,7 +18,6 @@ priv fn set_wal_inline_ready(
     }
 }
 
-// Linear reservation token guaranteeing reserved inline bytes are ALWAYS returned on drop/refusal.
 pub linear struct InlineReservation {
     priv bytes: u64,
     priv atom: Option<Shared<Atomic<u64>>>,
@@ -66,7 +65,6 @@ pub fn InlineReservation.try_reserve(
     }
 }
 
-// Transfers ownership of the reserved byte count into the group's durable backlog accounting.
 pub fn InlineReservation.commit_to_log(move r: InlineReservation) -> u64 {
     let InlineReservation { bytes, atom } = move r
     if move atom is .Some(a) {
@@ -171,7 +169,45 @@ priv fn sum_log_wal_inline_bytes(log: Vec<sanguine.raft.LogEntry>) -> u64 {
     total
 }
 
-// Independent, idempotent recovery pass for WAL-inlined blobs (`PutObjectWalInline`).
+priv fn collect_live_digests_below_watermark(
+    group_id: u64,
+    recovered_log: Vec<sanguine.raft.LogEntry>,
+    kv_applied_index: u64,
+    pack_durable_index: u64,
+    meta_kv: Shared<Mutex<sanguine.store.meta.DiskMetaStore>>,
+    mut meta_engine: sanguine.meta.Engine,
+) -> Option<sanguine.store.recovery.WalInlineLiveCheck> needs { std.sys.Fs, std.sys.Stdio } {
+    let inline_candidates = sanguine.store.recovery.collect_wal_inline_live_check_digests(
+        recovered_log,
+        kv_applied_index,
+        pack_durable_index,
+    )
+    if inline_candidates.is_empty() {
+        return .Some(sanguine.store.recovery.WalInlineLiveCheck {
+            pack_durable_index,
+            live_digests: Set.new(),
+        })
+    }
+    provide { sanguine.store.meta.MetaKvRead(meta_kv) } {
+        try {
+            let live_check = meta_engine.check_live_digests(inline_candidates)?
+            let live_digests: Set<str> = Set.new()
+            for digest in live_check.live_digests {
+                let _ = live_digests.insert(digest.clone())
+            }
+            .Some(sanguine.store.recovery.WalInlineLiveCheck {
+                pack_durable_index,
+                live_digests: move live_digests,
+            })
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline live-digest check error (group=$group_id): $err")
+                .None
+            },
+        }
+    }
+}
+
 priv fn recover_wal_inline_blobs_for_group(
     group_id: u64,
     pack_opt: Option<PackHandle>,
@@ -236,48 +272,18 @@ priv fn recover_wal_inline_blobs_for_group(
             }
         }
     }
-    // Pre-check which retained WAL-inline digests <= kv_applied_index are still live in
-    // `DiskMetaStore` so a digest at `entry_idx <= pack_dur_idx` that was superseded/deleted
-    // and legally swept by `BlobGcTracker` before WAL stripping does not crash-loop boot.
-    let inline_candidates = sanguine.store.recovery.collect_wal_inline_live_check_digests(
+    let live_check_opt = collect_live_digests_below_watermark(
+        group_id,
         recovered_log,
         kv_applied_index,
         pack_dur_idx,
+        meta_kv,
+        mut meta_eng,
     )
-    let live_check_opt: Option<sanguine.store.recovery.WalInlineLiveCheck> = if inline_candidates.is_empty() {
-        .Some(sanguine.store.recovery.WalInlineLiveCheck {
-            pack_durable_index: pack_dur_idx,
-            live_digests: Set.new(),
-        })
-    } else {
-        provide { sanguine.store.meta.MetaKvRead(meta_kv) } {
-            try {
-                let chk = meta_eng.check_live_digests(inline_candidates)?
-                let s: Set<str> = Set.new()
-                for d in chk.live_digests {
-                    let _ = s.insert(d.clone())
-                }
-                .Some(sanguine.store.recovery.WalInlineLiveCheck {
-                    pack_durable_index: pack_dur_idx,
-                    live_digests: move s,
-                })
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("sanguine: fail-closed WAL-inline live-digest check error (group=$group_id): $err")
-                    .None
-                },
-            }
-        }
-    }
-    // Fail closed immediately on metadata scan failure: never proceed to `.Serving` after
-    // `check_live_digests` returns an I/O, corruption, or poison error, even if retained blobs
-    // happen to verify on disk.
     let .Some(live_check) = move live_check_opt else {
         return .None
     }
 
-    // Shared pair check: verify every live retained WAL-inline entry <= kv_applied_index is
-    // materialized and readable with full SHA-256 verification before advancing watermark or serving.
     let complete_ok = try {
         sanguine.store.recovery.verify_wal_inline_entries_materialized(
             recovered_log,
@@ -491,7 +497,7 @@ pub fn RaftGroupRuntime.maybe_strip_inline_wal(
     let group_count = Shared.with_mutex(rt.dynamic_shards, { mut reg =>
         std.num.max(1u64, reg.shard_map.shard_count())
     })
-    let per_group_share = std.num.max(262_144u64, WAL_INLINE_NODE_MAX_BYTES / (2u64 * group_count))
+    let per_group_share = std.num.max(WAL_INLINE_MIN_GROUP_STRIP_BYTES, WAL_INLINE_NODE_MAX_BYTES / (2u64 * group_count))
     let group_trigger = std.num.min(WAL_INLINE_STRIP_BYTES, per_group_share)
     let node_used = match rt.wal_inline_bytes {
         .Some(b) => Shared.with(b, { a => a.load(std.sync.Ordering.Acquire) }),

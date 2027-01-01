@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Shared local 3-node Sanguine cluster lifecycle helpers for CI and compat harnesses.
 
 SANGUINE_CLUSTER_PIDS=()
 
@@ -35,8 +34,6 @@ sanguine_cluster_stop() {
   SANGUINE_CLUSTER_PIDS=()
 }
 
-# Strict graceful SIGTERM shutdown: every tracked node must be alive before
-# signaling, exit within timeout_s (default 10s), and return exit status 0.
 sanguine_cluster_stop_strict() {
   local timeout_s="${1:-10}"
   local workdir="${2:-}"
@@ -143,7 +140,6 @@ sanguine_cluster_save_logs() {
   done
 }
 
-# Usage: sanguine_cluster_start_node <idx:1|2|3> <bin> <workdir> <ak> <sk> <port1> <port2> <port3>
 sanguine_cluster_start_node() {
   local idx="$1"
   local bin="$2"
@@ -199,7 +195,6 @@ sanguine_cluster_start_node() {
   SANGUINE_CLUSTER_PIDS[idx - 1]=$!
 }
 
-# Usage: sanguine_cluster_start <bin> <workdir> <ak> <sk> <port1> <port2> <port3>
 sanguine_cluster_start() {
   local bin="$1"
   local workdir="$2"
@@ -215,7 +210,6 @@ sanguine_cluster_start() {
   sanguine_cluster_start_node 3 "$bin" "$workdir" "$ak" "$sk" "$port1" "$port2" "$port3"
 }
 
-# Usage: sanguine_cluster_wait_ready <port1> [attempts]
 sanguine_cluster_wait_ready() {
   local port1="$1"
   local attempts="${2:-80}"
@@ -229,8 +223,6 @@ sanguine_cluster_wait_ready() {
   return 1
 }
 
-# Verify all 3 nodes are alive, respond 200 on /healthz, and agree on one leader.
-# Usage: sanguine_cluster_wait_all_ready <port1> <port2> <port3> [attempts]
 sanguine_cluster_wait_all_ready() {
   local port1="$1"
   local port2="$2"

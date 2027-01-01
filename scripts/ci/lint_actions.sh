@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Lint GitHub Actions workflows with pinned, SHA-256-verified actionlint,
-# validate all repo shell scripts with shellcheck, and check Python syntax.
-
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 ACTIONLINT_VERSION="1.7.12"
 ACTIONLINT_CACHE_DIR="${ACTIONLINT_CACHE_DIR:-$HOME/.cache/sanguine-ci/actionlint-${ACTIONLINT_VERSION}}"

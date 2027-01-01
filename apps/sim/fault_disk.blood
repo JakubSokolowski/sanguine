@@ -1,20 +1,5 @@
 namespace sanguine.sim
 
-// Multi-node deterministic storage fault layer.
-//
-// Each simulated node gets an isolated `ChaosNodeDisk` slot inside `ChaosDiskCluster`.
-// Providing `{ MultiNodeChaosDisk(cluster), std.sys.SimFs }` runs 100% unmodified production
-// storage engines (`LocalStore`, `DiskMetaStore`, `PackStore`, `Drives`, `wal_inline` recovery)
-// against the active node's virtual disk while injecting:
-//   - Per-file `SyncMode.Stable` vs `SyncMode.Ordered` volatility with 512 B / 4 KiB torn sectors
-//   - Un-fsynced directory and file volatility via `sim_fs_crash`
-//   - Per-drive path-prefix EIO / ENOSPC / read-EIO fault isolation
-//   - Silent bit-rot (corrupt reads / on-disk bitflips without returning EIO)
-//   - Misdirected reads/writes (returning or swapping valid bytes across files without EIO)
-//   - Crash-during-recovery edge arming (firing a power-loss crash mid-recovery)
-//   - Full storage-directory wipe / disk reformat on reboot
-//   - Gray-failure I/O stall accounting
-
 pub const CHAOS_SECTOR_BYTES: u64 = 512u64
 pub const CHAOS_PAGE_BYTES: u64 = 4096u64
 
@@ -211,36 +196,41 @@ priv fn chaos_check_drive_fault(
     .None
 }
 
-// Tears a dirty live buffer over its last `Stable` snapshot at a 512 B sector, 4 KiB page,
-// or sub-sector boundary (modeling non-durable power-loss corruption and torn writes).
+@derive(Copy, Eq)
+priv enum CrashTearOutcome {
+    DropUnfsyncedWrites,
+    PersistLiveBuffer,
+    TearAtSectorBoundary,
+    TearAtSubsectorOrPage,
+}
+
+priv fn choose_crash_tear_outcome(mut rng: u64) -> CrashTearOutcome {
+    match random_mod(mut rng, 4u64) {
+        0u64 => .DropUnfsyncedWrites,
+        1u64 => .PersistLiveBuffer,
+        2u64 => .TearAtSectorBoundary,
+        _ => .TearAtSubsectorOrPage,
+    }
+}
+
 priv fn chaos_tear_file_bytes(
     base: Vec<u8>,
     live: Vec<u8>,
     subsector_tear: bool,
     mut rng: u64,
 ) -> Vec<u8> {
-    let mode = random_mod(mut rng, 4u64)
-    if mode == 0u64 {
-        // Pure drop of un-fsynced writes.
-        return base.clone()
-    }
-    if mode == 1u64 {
-        // Un-fsynced write happened to reach platter before power loss.
-        return live.clone()
+    let granularity = match choose_crash_tear_outcome(mut rng) {
+        .DropUnfsyncedWrites => return base.clone(),
+        .PersistLiveBuffer => return live.clone(),
+        .TearAtSectorBoundary => CHAOS_SECTOR_BYTES,
+        .TearAtSubsectorOrPage => if subsector_tear { 1u64 } else { CHAOS_PAGE_BYTES },
     }
     let max_len = std.num.max(base.len(), live.len())
     if max_len == 0u64 {
         return []
     }
-    let gran = if mode == 2u64 {
-        CHAOS_SECTOR_BYTES
-    } else if subsector_tear {
-        1u64
-    } else {
-        CHAOS_PAGE_BYTES
-    }
     let raw_cut = random_mod(mut rng, max_len + 1u64)
-    let cut = (raw_cut / gran) * gran
+    let cut = (raw_cut / granularity) * granularity
     let out = std.bytes.Bytes.with_capacity(max_len)
     let prefix_live = std.num.min(cut, live.len())
     if prefix_live > 0u64 {
@@ -295,9 +285,6 @@ priv fn chaos_maybe_corrupt_read(
     move bytes
 }
 
-// Mutates an existing SimFs inode IN PLACE (via `.Open(.ReadWrite)` + `.WriteAt` + `.Truncate`)
-// rather than `.Write` (which replaces the inode), so already-open FDs such as `PackIndex`
-// read handles immediately observe injected bit-rot, misdirected swaps, or post-crash tears.
 priv fn chaos_overwrite_inode_in_place(
     mut fs: std.sim.SimFs,
     path: str,
@@ -337,16 +324,13 @@ priv fn chaos_overwrite_inode_in_place(
     ok
 }
 
-priv fn chaos_crash_node_in_place(mut node: ChaosNodeDisk, crash_seed: u64) {
-    node.crash_count += 1u64
+priv fn plan_ordered_file_tears(mut node: ChaosNodeDisk) -> Vec<(str, Vec<u8>)> {
     let dirty_paths: Vec<str> = []
     for p in node.dirty_ordered.items_view() {
         dirty_paths.push(p.clone())
     }
     dirty_paths.sort()
     let subsector = node.profile.subsector_tear
-    // Snapshot pre-crash `(path, torn_bytes)` BEFORE running `sim_fs_crash` so we never call
-    // `SimOp.Write` beforehand (which would drain ordered barriers and sync parent directories).
     let planned_tears: Vec<(str, Vec<u8>)> = []
     for p in dirty_paths {
         let base = node.stable_bytes.lookup(p) ?? []
@@ -354,17 +338,10 @@ priv fn chaos_crash_node_in_place(mut node: ChaosNodeDisk, crash_seed: u64) {
         let torn = chaos_tear_file_bytes(base, live, subsector, mut node.rng)
         planned_tears.push((p.clone(), move torn))
     }
-    node.dirty_ordered = Set.new()
-    node.fd_paths = Map.new()
-    // Run native SimFs power-loss FIRST while un-fsynced directory ops and ordered writes
-    // remain authentically volatile.
-    std.sim.sim_fs_crash(mut node.fs, crash_seed)
-    // Apply per-file ordered-volatility tears in place only to files that survived the crash.
-    for (p, torn) in move planned_tears {
-        let _ = chaos_overwrite_inode_in_place(mut node.fs, p, torn)
-    }
-    // Re-sync `stable_bytes` from durable disk state after crash so subsequent tears start
-    // from the true post-crash durable baseline.
+    move planned_tears
+}
+
+priv fn resync_stable_bytes_from_disk(mut node: ChaosNodeDisk) {
     let dumped: Vec<(str, Vec<u8>)> = try {
         match std.sim.sim_fs_run(mut node.fs, .Dump)? {
             .Files { files } => move files,
@@ -378,6 +355,18 @@ priv fn chaos_crash_node_in_place(mut node: ChaosNodeDisk, crash_seed: u64) {
         next_stable.insert(k.clone(), v.clone())
     }
     node.stable_bytes = move next_stable
+}
+
+priv fn chaos_crash_node_in_place(mut node: ChaosNodeDisk, crash_seed: u64) {
+    node.crash_count += 1u64
+    let planned_tears = plan_ordered_file_tears(mut node)
+    node.dirty_ordered = Set.new()
+    node.fd_paths = Map.new()
+    std.sim.sim_fs_crash(mut node.fs, crash_seed)
+    for (p, torn) in move planned_tears {
+        let _ = chaos_overwrite_inode_in_place(mut node.fs, p, torn)
+    }
+    resync_stable_bytes_from_disk(mut node)
 }
 
 pub fn ChaosDiskCluster.set_active(mut c: ChaosDiskCluster, node_index: u64) {
@@ -474,8 +463,6 @@ pub fn ChaosDiskCluster.crash_node(mut c: ChaosDiskCluster, node_index: u64, cra
     }
 }
 
-// Wipes a node's blob/pack directory and DiskMetaStore directory while preserving its Raft
-// HardState/WAL identity (legal non-amnesiac storage-drive loss forcing full rebuild + repair).
 pub fn ChaosDiskCluster.wipe_node_storage_dirs(
     mut c: ChaosDiskCluster,
     node_index: u64,
@@ -519,8 +506,6 @@ pub fn ChaosDiskCluster.wipe_node_storage_dirs(
     c.nodes[node_index].crash_count += 1u64
 }
 
-// Injects persistent silent bit-rot into a file on `node_index` IN PLACE without returning EIO
-// so already-open FDs (e.g. `PackIndex` read handles) immediately observe the corrupted bytes.
 pub fn ChaosDiskCluster.inject_silent_bitrot_file(
     mut c: ChaosDiskCluster,
     node_index: u64,
@@ -549,8 +534,6 @@ pub fn ChaosDiskCluster.inject_silent_bitrot_file(
     wrote
 }
 
-// Simulates a misdirected write by swapping durable contents of two existing files
-// IN PLACE so already-open FDs immediately observe the swapped data.
 pub fn ChaosDiskCluster.inject_misdirected_swap(
     mut c: ChaosDiskCluster,
     node_index: u64,
@@ -703,8 +686,6 @@ priv fn chaos_node_run_op(
     move res
 }
 
-// Exposes the active node's `ChaosNodeDisk` as `std.sim.Disk`, allowing `std.sys.SimFs` to drive
-// unmodified `LocalStore`, `DiskMetaStore`, `PackStore`, `Drives`, and `wal_inline` per node.
 pub layer MultiNodeChaosDisk(
     cluster: Shared<Mutex<ChaosDiskCluster>>,
 ): std.sim.Disk {

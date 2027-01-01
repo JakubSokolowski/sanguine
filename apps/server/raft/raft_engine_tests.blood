@@ -2900,8 +2900,8 @@ test "multi-shard authoritative config sync and delete rollback sync, prevent re
 
             // 6e-4. Multi-shard `attempt_bucket_delete_once` two-phase protocol on real RuntimeRef:
             //       (a) Empty bucket across G0 + G1 -> 204 No Content, deleted on both shards.
-            //       (b) Non-empty on G1 (empty on G0) -> rolls back `.Deleting` to `.Active` on G0,
-            //           returns 409 BucketNotEmpty, preserves object on G1!
+            //       (b) Non-empty on G1 (empty on G0) -> fast read-only pre-check returns 409
+            //           with zero Group 0 Raft writes (never interrupts live traffic).
             //       (c) Concurrent delete while already `.Deleting` -> 503 without clobbering `.Deleting`!
             let del_router_opt: Option<http.Router> = match try compile_sanguine_router() {
                 .Ok(r) => .Some(move r),
@@ -3081,6 +3081,481 @@ test "multi-shard authoritative config sync and delete rollback sync, prevent re
         Shared.release_mutex(move eng1)
         Shared.release_atomic(move fr0)
         Shared.release_atomic(move fr1)
+        Shared.release_mutex_with(move dynamic_shards, { move reg => reg.release() })
+        Shared.release_mutex(move shared_meta)
+        Shared.release(move shared_static)
+        Shared.release_atomic(move shared_has_peers)
+        Shared.release_mutex(move shared_sigv4)
+        Shared.release_mutex(move shared_bg)
+        pins.release()
+        metrics.release()
+        Shared.release_atomic(move shared_seq)
+        Shared.release_atomic(move shutdown)
+        Shared.release_atomic(move shard_ep)
+        Shared.release_atomic(move shared_d)
+        Shared.release_atomic(move shared_t)
+        Shared.release_atomic(move shared_f)
+        Shared.release_mutex_with(move pack_idx, { move idx => idx.close() })
+        std.sync.Channel.close_drain(move pack_ch, { move m => release_pack_writer_message(move m) })
+        std.sync.Sink.release(move pack_tx)
+        Shared.release_mutex_with(move peer_pool, { move cp => cp.close() })
+        std.sync.Channel.release(move dyn_ch)
+    }
+}
+
+test "three-shard catalog reconciler preserves uploads on rollback and PartialBucketDelete.rollback restores shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-3shard-lifecycle-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let node_cfg = sanguine.config.NodeConfig {
+            node_id: "sanguine-1",
+            port: 9001,
+            peers: [],
+            data_dir: tmp.path(),
+            data_dirs: [tmp.path()],
+        }
+        let sm = sanguine.raft.ShardMap.uniform(3u64)
+        let initial_config = sanguine.raft.Membership.single([1u64])
+        let (s0, r0): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) =
+            sanguine.store.raft.LocalStore.open_group_strict(tmp.path(), 0u64)?
+        let s1_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
+            .Ok(sanguine.store.raft.LocalStore.open_group_strict(tmp.path(), 1u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (s1, r1): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) = match move s1_res {
+            .Ok((s, r)) => (move s, move r),
+            .Err(e) => {
+                s0.close_quiet()
+                fail e
+            },
+        }
+        let s2_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
+            .Ok(sanguine.store.raft.LocalStore.open_group_strict(tmp.path(), 2u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (s2, r2): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) = match move s2_res {
+            .Ok((s, r)) => (move s, move r),
+            .Err(e) => {
+                s0.close_quiet()
+                s1.close_quiet()
+                fail e
+            },
+        }
+        let pack_res: Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), sanguine.store.Error> = try {
+            .Ok(sanguine.store.blob.open_pack_store(std.path.join(tmp.path(), "blobs"), 1_048_576u64, .Never)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (raw_pack_idx, raw_pack_ws): (sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState) = match move pack_res {
+            .Ok((pi, pw)) => (move pi, move pw),
+            .Err(e) => {
+                s0.close_quiet()
+                s1.close_quiet()
+                s2.close_quiet()
+                fail e
+            },
+        }
+        raw_pack_ws.close()
+        let obs_res: Result<Metrics, metrics.Error> = try {
+            .Ok(Metrics.new(1u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let metrics = match move obs_res {
+            .Ok(o) => move o,
+            .Err(e) => {
+                s0.close_quiet()
+                s1.close_quiet()
+                s2.close_quiet()
+                raw_pack_idx.close()
+                fail e
+            },
+        }
+        let pins = sanguine.server.pins.PinStripes.new()
+        let shutdown = Shared.new_atomic(false)
+        let shard_ep = Shared.new_atomic(1u64)
+        let dyn_ch = std.sync.Channel.new<DynamicEnvelope>(16u64)
+        let pack_ch = std.sync.Channel.new<PackWriterMessage>(8u64)
+        let pack_tx = pack_ch.sink()
+        let pack_idx = Shared.new_mutex(move raw_pack_idx)
+        let peer_pool = Shared.new_mutex(PeerConnPool.new())
+        let shared_meta = Shared.new_mutex(NodeInfo {
+            config: node_cfg,
+            blobs_dir: std.path.join(tmp.path(), "blobs"),
+            raft_id: 1u64,
+            peers: [],
+        })
+        let smeta_val = StaticNodeInfo {
+            raft_id: 1u64,
+            node_id: "sanguine-1",
+            blobs_dir: std.path.join(tmp.path(), "blobs"),
+            shard_map: sm.clone(),
+        }
+        let shared_static = Shared.new(smeta_val.clone())
+        let shared_has_peers = Shared.new_atomic(false)
+        let shared_sigv4: Shared<Mutex<Option<sanguine.protocol.SigV4CachedKey>>> = Shared.new_mutex(.None)
+        let shared_bg = Shared.new_mutex(MaintenanceStats {})
+        let shared_seq = Shared.new_atomic(0u64)
+        let shared_d = Shared.new_atomic(0u64)
+        let shared_t = Shared.new_atomic(0u64)
+        let shared_f = Shared.new_atomic(0u64)
+        let dynamic_shards = Shared.new_mutex(DynamicShardRegistry.new(
+            sm,
+            64u64,
+            .None,
+            Vec.new_linear<PeerOutbound>(),
+            .Some(dyn_ch.sink()),
+        ))
+
+        let ch0 = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx0 = ch0.sink()
+        let st0 = Shared.new_mutex(init_raft_status_from_recovered(1u64, r0, initial_config))
+        let av0: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let eng0 = Shared.new_mutex(sanguine.meta.Engine.new())
+        let fr0 = Shared.new_atomic(0u64)
+
+        let ch1 = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx1 = ch1.sink()
+        let st1 = Shared.new_mutex(init_raft_status_from_recovered(1u64, r1, initial_config))
+        let av1: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let eng1 = Shared.new_mutex(sanguine.meta.Engine.new())
+        let fr1 = Shared.new_atomic(0u64)
+
+        let ch2 = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx2 = ch2.sink()
+        let st2 = Shared.new_mutex(init_raft_status_from_recovered(1u64, r2, initial_config))
+        let av2: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let eng2 = Shared.new_mutex(sanguine.meta.Engine.new())
+        let fr2 = Shared.new_atomic(0u64)
+
+        Shared.with_mutex(dynamic_shards, { mut reg =>
+            reg.groups.push_linear(GroupHandle {
+                group_id: 0u64,
+                tx: tx0.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                meta_engine: eng0.share(),
+                lease_read_until_ns: fr0.share(),
+            })
+            reg.groups.push_linear(GroupHandle {
+                group_id: 1u64,
+                tx: tx1.share(),
+                status: st1.share(),
+                active_voters_box: av1.share(),
+                meta_engine: eng1.share(),
+                lease_read_until_ns: fr1.share(),
+            })
+            reg.groups.push_linear(GroupHandle {
+                group_id: 2u64,
+                tx: tx2.share(),
+                status: st2.share(),
+                active_voters_box: av2.share(),
+                meta_engine: eng2.share(),
+                lease_read_until_ns: fr2.share(),
+            })
+        })
+
+        let sb0: Shared<Mutex<Option<RaftEngineStart>>> = Shared.new_mutex(.Some(RaftEngineStart {
+            group_id: 0u64,
+            raft_id: 1u64,
+            initial_config: initial_config.clone(),
+            snapshot_threshold: 64u64,
+            store: move s0,
+            recovered: move r0,
+            inbox: move ch0,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            dynamic_out: dyn_ch.sink(),
+            meta: shared_meta.share(),
+            status: st0.share(),
+            active_voters_box: av0.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            meta_engine: eng0.share(),
+            lease_read_until_ns: fr0.share(),
+            shard_epoch: shard_ep.share(),
+            dynamic_shards: dynamic_shards.share(),
+            shutdown: shutdown.share(),
+        }))
+        let sb1: Shared<Mutex<Option<RaftEngineStart>>> = Shared.new_mutex(.Some(RaftEngineStart {
+            group_id: 1u64,
+            raft_id: 1u64,
+            initial_config: initial_config.clone(),
+            snapshot_threshold: 64u64,
+            store: move s1,
+            recovered: move r1,
+            inbox: move ch1,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            dynamic_out: dyn_ch.sink(),
+            meta: shared_meta.share(),
+            status: st1.share(),
+            active_voters_box: av1.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            meta_engine: eng1.share(),
+            lease_read_until_ns: fr1.share(),
+            shard_epoch: shard_ep.share(),
+            dynamic_shards: dynamic_shards.share(),
+            shutdown: shutdown.share(),
+        }))
+        let sb2: Shared<Mutex<Option<RaftEngineStart>>> = Shared.new_mutex(.Some(RaftEngineStart {
+            group_id: 2u64,
+            raft_id: 1u64,
+            initial_config: initial_config,
+            snapshot_threshold: 64u64,
+            store: move s2,
+            recovered: move r2,
+            inbox: move ch2,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            dynamic_out: dyn_ch.sink(),
+            meta: shared_meta.share(),
+            status: st2.share(),
+            active_voters_box: av2.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            meta_engine: eng2.share(),
+            lease_read_until_ns: fr2.share(),
+            shard_epoch: shard_ep.share(),
+            dynamic_shards: dynamic_shards.share(),
+            shutdown: shutdown.share(),
+        }))
+
+        let handle = RaftHandle {
+            meta: shared_meta.share(),
+            static_meta: shared_static.share(),
+            has_peers: shared_has_peers.share(),
+            sigv4_key_cache: shared_sigv4.share(),
+            group0: GroupHandle {
+                group_id: 0u64,
+                tx: tx0.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                meta_engine: eng0.share(),
+                lease_read_until_ns: fr0.share(),
+            },
+            maintenance_stats_shared: shared_bg.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            request_seq: shared_seq.share(),
+            shutdown: shutdown.share(),
+            shard_epoch: shard_ep.share(),
+            dynamic_shards: dynamic_shards.share(),
+            direct_s3_inflight: shared_d.share(),
+            max_direct_s3: 4u64,
+            total_s3_inflight: shared_t.share(),
+            max_total_s3: 4u64,
+            forward_inflight: shared_f.share(),
+            max_forwards: 2u64,
+            pack: PackHandle { topology: .Standalone { index: pack_idx.share(), tx: pack_tx.share() } },
+            peer_pool: peer_pool.share(),
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+        }
+
+        scope {
+            let t0 = fork {
+                let b = sb0.share()
+                defer { Shared.release_mutex_with(move b, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } }) }
+                let sopt = Shared.with_mutex(b, { mut sl => std.mem.replace(mut sl, .None) })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+            let t1 = fork {
+                let b = sb1.share()
+                defer { Shared.release_mutex_with(move b, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } }) }
+                let sopt = Shared.with_mutex(b, { mut sl => std.mem.replace(mut sl, .None) })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+            let t2 = fork {
+                let b = sb2.share()
+                defer { Shared.release_mutex_with(move b, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } }) }
+                let sopt = Shared.with_mutex(b, { mut sl => std.mem.replace(mut sl, .None) })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+
+            let wf = std.sync.WaitFlag.new()
+            defer { wf.close() }
+            for _ in 0u64..80u64 {
+                let s0_ok = handle.status_for(0u64).role == .Leader
+                let s1_ok = handle.status_for(1u64).role == .Leader
+                let s2_ok = handle.status_for(2u64).role == .Leader
+                if s0_ok && s1_ok && s2_ok {
+                    break
+                }
+                let _ = wf.wait_timeout(25_000_000u64)
+            }
+            assert handle.status_for(0u64).role == .Leader
+            assert handle.status_for(1u64).role == .Leader
+            assert handle.status_for(2u64).role == .Leader
+
+            let server = RuntimeRef { handle, static_info: smeta_val.clone() }
+
+            // 1. Production `reconcile_catalog_buckets_to_data_shards` pre-delete emptiness check:
+            //    G1 (first data shard) has NO objects and an active multipart upload `uid-g1-keep`.
+            //    G2 (second data shard) has a live object.
+            //    After marking `.Deleting` on G0, the reconciler MUST check emptiness across ALL
+            //    shards BEFORE deleting any shard, roll back to `.Active`, and preserve `uid-g1-keep`!
+            assert handle.propose(.CreateBucket { bucket: "reconcile-mpu-rb", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "reconcile-mpu-rb", true).is_ok()
+            let k_g1_up = find_test_key_for_group(handle, 1u64, "reconcile-mpu-rb", "mpu")
+            let k_g2_obj = find_test_key_for_group(handle, 2u64, "reconcile-mpu-rb", "obj")
+            assert !k_g1_up.is_empty() && !k_g2_obj.is_empty()
+            assert handle.propose_for(1u64, .CreateMultipartUpload {
+                bucket: "reconcile-mpu-rb",
+                key: k_g1_up,
+                upload_id: "uid-g1-keep",
+                attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                initiated_s: 1_000u64,
+            }) is .Applied(.Ok(_))
+            assert handle.propose_for(2u64, .PutObjectRef {
+                bucket: "reconcile-mpu-rb",
+                key: k_g2_obj.clone(),
+                digest: sanguine.checksum.sha256_hex(b"g2-live"),
+                size: 7u64,
+                etag: sanguine.checksum.etag_from_bytes(b"g2-live"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            assert handle.propose(.SetBucketDeleting {
+                bucket: "reconcile-mpu-rb",
+                deleting: true,
+                expected_range: .Unpinned,
+            }) is .Applied(.Ok(_))
+
+            let g0_cur = 0u64
+            let pending_del: Map<str, u64> = Map.new()
+            let c1 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_cur, mut pending_del)
+            assert c1.all_converged && c1.rolled_back_deletes == 0u64
+            let c2 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_cur, mut pending_del)
+            assert c2.all_converged && c2.rolled_back_deletes == 1u64
+            assert match handle.read_linearizable(.GetBucketConfig { bucket: "reconcile-mpu-rb" }) {
+                .BucketConfig(c) => c.lifecycle_state == .Active,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            let up_out = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                bucket: "reconcile-mpu-rb",
+                options: sanguine.protocol.ListMultipartUploadsOptions {},
+                expected_range: .Unpinned,
+            })
+            let upload_survived = match move up_out {
+                .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-g1-keep",
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            assert upload_survived
+
+            // 2. Production `partial_bucket_delete_rollback` & `rollback_partial_delete`:
+            //    (a) After `.Deleting` commits on G0 and G1 is deleted (with fence `del_rev`),
+            //        `rollback_partial_delete` MUST restore G0 to `.Active` (rev > del_rev),
+            //        restore G1 cleanly past its delete fence, and return the fallback response (409)!
+            let pq_opt: Option<sanguine.server.authz.ParsedQuery> = match sanguine.server.authz.ParsedQuery.parse("") {
+                .Ok(q) => .Some(move q),
+                .Err(_) => .None,
+            }
+            assert pq_opt.is_some()
+            if move pq_opt is .Some(empty_pq) {
+                let rb_ctx = S3RequestContext {
+                    query_str: "",
+                    parsed_query: empty_pq,
+                    original_host: "localhost",
+                    bucket: "rb-partial",
+                    key: "",
+                    resource: "/rb-partial",
+                    request_id: "req-rb-partial",
+                    group_id: 0u64,
+                    principal: .Root { access_key: "root" },
+                }
+                assert handle.propose(.CreateBucket { bucket: "rb-partial", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "rb-partial", true).is_ok()
+                assert handle.propose(.SetBucketDeleting { bucket: "rb-partial", deleting: true, expected_range: .Unpinned }) is .Applied(.Ok(_))
+                let del_rev = match read_catalog_bucket_config(server, "rb-partial") {
+                    .Present(cfg) => cfg.config_revision,
+                    _ => 0u64,
+                }
+                assert del_rev > 0u64
+                assert handle.propose_for(1u64, .DeleteBucket {
+                    bucket: "rb-partial",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(del_rev),
+                }) is .Applied(.Ok(_))
+                assert handle.local_bucket_config_revision(1u64, "rb-partial") == .None
+
+                let partial = partial_bucket_delete_begin("rb-partial", handle.shard_map_epoch(), del_rev)
+                partial_bucket_delete_record_deleted(mut partial, 1u64)
+                match rollback_partial_delete(move partial, server, .Done(rb_ctx.error_response(.BucketNotEmpty)), rb_ctx) {
+                    .Done(resp) => assert resp.status == 409u16,
+                    _ => assert false,
+                }
+                let restored_rev = match read_catalog_bucket_config(server, "rb-partial") {
+                    .Present(cfg) if cfg.lifecycle_state == .Active => cfg.config_revision,
+                    _ => 0u64,
+                }
+                assert restored_rev > del_rev
+                assert handle.local_bucket_config_revision(1u64, "rb-partial") == .Some(restored_rev)
+
+                // (b) Rollback with `deleted_shards` empty (Step 2 failure) clears `.Deleting` -> `.Active`.
+                assert handle.propose(.SetBucketDeleting { bucket: "rb-partial", deleting: true, expected_range: .Unpinned }) is .Applied(.Ok(_))
+                let del_rev2 = match read_catalog_bucket_config(server, "rb-partial") {
+                    .Present(cfg) => cfg.config_revision,
+                    _ => 0u64,
+                }
+                assert del_rev2 > restored_rev
+                let partial_empty = partial_bucket_delete_begin("rb-partial", handle.shard_map_epoch(), del_rev2)
+                assert partial_bucket_delete_rollback(move partial_empty, server) == .Restored
+                assert match read_catalog_bucket_config(server, "rb-partial") {
+                    .Present(cfg) => cfg.lifecycle_state == .Active,
+                    _ => false,
+                }
+
+                // (c) Rollback when Group 0 was already deleted -> `.Superseded`, MUST NOT resurrect G1!
+                assert handle.propose(.CreateBucket { bucket: "rb-superseded", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "rb-superseded", true).is_ok()
+                assert handle.propose(.SetBucketDeleting { bucket: "rb-superseded", deleting: true, expected_range: .Unpinned }) is .Applied(.Ok(_))
+                let del_rev3 = match read_catalog_bucket_config(server, "rb-superseded") {
+                    .Present(cfg) => cfg.config_revision,
+                    _ => 0u64,
+                }
+                assert del_rev3 > 0u64
+                assert handle.propose_for(1u64, .DeleteBucket { bucket: "rb-superseded", expected_range: .Unpinned, max_config_revision: .Some(del_rev3) }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .DeleteBucket { bucket: "rb-superseded", expected_range: .Unpinned, max_config_revision: .Some(del_rev3) }) is .Applied(.Ok(_))
+                assert handle.propose(.DeleteBucket { bucket: "rb-superseded", expected_range: .Unpinned, max_config_revision: .Some(del_rev3) }) is .Applied(.Ok(_))
+                let partial_sup = partial_bucket_delete_begin("rb-superseded", handle.shard_map_epoch(), del_rev3)
+                partial_bucket_delete_record_deleted(mut partial_sup, 1u64)
+                assert partial_bucket_delete_rollback(move partial_sup, server) == .Superseded
+                assert handle.local_bucket_config_revision(1u64, "rb-superseded") == .None
+                // Concurrent delete during CreateBucket repair returns Ok without resurrecting G1/G2.
+                assert sync_authoritative_bucket_config_to_data_shards(server, "rb-superseded", true).is_ok()
+                assert handle.local_bucket_config_revision(1u64, "rb-superseded") == .None
+            }
+
+            let _ = try_send_raft_event(tx0, .Shutdown)
+            let _ = try_send_raft_event(tx1, .Shutdown)
+            let _ = try_send_raft_event(tx2, .Shutdown)
+            std.tasks.Task.join_ok(move t0)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+        }
+
+        handle.release()
+        Shared.release_mutex_with(move sb0, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        Shared.release_mutex_with(move sb1, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        Shared.release_mutex_with(move sb2, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        std.sync.Sink.release(move tx0)
+        std.sync.Sink.release(move tx1)
+        std.sync.Sink.release(move tx2)
+        Shared.release_mutex(move st0)
+        Shared.release_mutex(move st1)
+        Shared.release_mutex(move st2)
+        Shared.release_mutex(move av0)
+        Shared.release_mutex(move av1)
+        Shared.release_mutex(move av2)
+        Shared.release_mutex(move eng0)
+        Shared.release_mutex(move eng1)
+        Shared.release_mutex(move eng2)
+        Shared.release_atomic(move fr0)
+        Shared.release_atomic(move fr1)
+        Shared.release_atomic(move fr2)
         Shared.release_mutex_with(move dynamic_shards, { move reg => reg.release() })
         Shared.release_mutex(move shared_meta)
         Shared.release(move shared_static)

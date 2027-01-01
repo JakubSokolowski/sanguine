@@ -153,7 +153,7 @@ export async function doAdminClusterAndJointReconfig(node: NodeTarget): Promise<
     return;
   }
 
-  // 2. Jepsen-style live membership chaos via POST /_admin/cluster/members:
+  // 2. Live membership reconfiguration stress via POST /_admin/cluster/members:
   //    - When at 3 voters: ADD the 4th standby node (3 -> 4), then immediately serve linearizable
   //    - When at 4 voters: REMOVE either the current Raft leader (50%: tests live leader self-removal
   if (curVoters.length === 3) {

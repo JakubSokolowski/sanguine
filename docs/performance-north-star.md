@@ -243,6 +243,6 @@ Kernels (`blood bench`) — power: AC
 
 ## Open Performance Items
 
-- **P1.3**: Balanced 3-node EC shard rotation (versioned manifest codec + rolling-upgrade gate + healer).
-- **P4**: Eliminate worker → reactor → worker bounce on `stat-4k`/`get-4k` without holding workers; `Date` header caching; `PackIndex` sharding.
+- **Balanced 3-node EC shard rotation**: Versioned manifest codec, rolling-upgrade gate, and background repair.
+- **Small-object read hot path**: Eliminate worker → reactor → worker bounce on `stat-4k`/`get-4k` without holding workers; `Date` header caching; `PackIndex` sharding.
 - **3N EC `get-64m` RSS**: Bounded but elevated during sustained reads; root cause still open.

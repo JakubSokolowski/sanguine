@@ -25,10 +25,10 @@ let attrSeq = 0;
 
 export async function doFlexibleChecksumCheck(): Promise<void> {
   ckSeq += 1;
-  const singleKey = `m8ck/single-${ckSeq}.dat`;
-  const trailerKey = `m8ck/trailer-${ckSeq}.dat`;
-  const mpuKey = `m8ck/mpu-${ckSeq}.bin`;
-  const payload = Buffer.from(`m8-checksum-payload-${ckSeq}-123456789`, "utf8");
+  const singleKey = `checksum/single-${ckSeq}.dat`;
+  const trailerKey = `checksum/trailer-${ckSeq}.dat`;
+  const mpuKey = `checksum/mpu-${ckSeq}.bin`;
+  const payload = Buffer.from(`checksum-payload-${ckSeq}-123456789`, "utf8");
   const wantCrc32c = crc32cBase64(payload);
 
   const [n1, n2, n3] = pickThreeNodes();
@@ -55,7 +55,7 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       savescum.reachable("s3_checksum_put_checksum_ok");
     }
   } catch (err) {
-    assertAllowedHttpStatus("PutObject(m8-crc32c)", n1, httpStatusOf(err), err);
+    assertAllowedHttpStatus("PutObject(checksum-crc32c)", n1, httpStatusOf(err), err);
     return;
   }
 
@@ -77,7 +77,7 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
     });
     if (ok) savescum.reachable("s3_checksum_head_checksum_enabled_ok");
   } catch (err) {
-    assertAllowedHttpStatus("HeadObject(m8-crc32c)", n2, httpStatusOf(err), err);
+    assertAllowedHttpStatus("HeadObject(checksum-crc32c)", n2, httpStatusOf(err), err);
   }
 
   try {
@@ -99,14 +99,14 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
       gotLen: gotBytes.length,
     });
   } catch (err) {
-    assertAllowedHttpStatus("GetObject(m8-crc32c)", n3, httpStatusOf(err), err);
+    assertAllowedHttpStatus("GetObject(checksum-crc32c)", n3, httpStatusOf(err), err);
   }
 
   try {
     await n2.client.send(
       new PutObjectCommand({
         Bucket: DATA_BUCKET,
-        Key: `m8ck/bad-${ckSeq}.dat`,
+        Key: `checksum/bad-${ckSeq}.dat`,
         Body: payload,
         ChecksumAlgorithm: "CRC32C",
         ChecksumCRC32C: "AAAAAA==",
@@ -119,7 +119,7 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
     });
   } catch (err) {
     const st = httpStatusOf(err);
-    assertAllowedHttpStatus("PutObject(m8-baddigest)", n2, st, err);
+    assertAllowedHttpStatus("PutObject(checksum-baddigest)", n2, st, err);
     if (st === 400) {
       savescum.reachable("s3_checksum_bad_digest_400_ok");
     }
@@ -238,7 +238,7 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
     );
     et2 = u2.ETag;
   } catch (err) {
-    assertAllowedHttpStatus("UploadPart(m8-sha256)", n2, httpStatusOf(err), err);
+    assertAllowedHttpStatus("UploadPart(checksum-sha256)", n2, httpStatusOf(err), err);
     return;
   }
   if (!et1 || !et2) return;
@@ -268,15 +268,15 @@ export async function doFlexibleChecksumCheck(): Promise<void> {
     });
     if (compOk) savescum.reachable("s3_checksum_multipart_composite_checksum_ok");
   } catch (err) {
-    assertAllowedHttpStatus("CompleteMultipartUpload(m8-sha256)", n1, httpStatusOf(err), err);
+    assertAllowedHttpStatus("CompleteMultipartUpload(checksum-sha256)", n1, httpStatusOf(err), err);
   }
 }
 
 export async function doGetObjectAttributesCheck(): Promise<void> {
   attrSeq += 1;
-  const mpuKey = `m8attr/mpu-${attrSeq}.bin`;
-  const p1 = Buffer.from(`M8-ATTR-P1-${attrSeq}-`.repeat(128), "utf8");
-  const p2 = Buffer.from(`M8-ATTR-P2-${attrSeq}-`.repeat(192), "utf8");
+  const mpuKey = `attributes/mpu-${attrSeq}.bin`;
+  const p1 = Buffer.from(`ATTR-P1-${attrSeq}-`.repeat(128), "utf8");
+  const p2 = Buffer.from(`ATTR-P2-${attrSeq}-`.repeat(192), "utf8");
   const p1Sha = sha256Base64(p1);
   const p2Sha = sha256Base64(p2);
   const wantCompSha = compositeSha256Base64([p1, p2]);
@@ -342,7 +342,7 @@ export async function doGetObjectAttributesCheck(): Promise<void> {
     );
     compEtag = comp.ETag;
   } catch (err) {
-    assertAllowedHttpStatus("Setup(m8-attributes)", n1, httpStatusOf(err), err);
+    assertAllowedHttpStatus("Setup(object-attributes)", n1, httpStatusOf(err), err);
     return;
   }
   if (!compEtag) return;

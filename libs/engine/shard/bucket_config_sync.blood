@@ -1,0 +1,183 @@
+namespace sanguine.shard
+
+// Authoritative Group 0 lookup result for a bucket's versioned configuration.
+@derive(Eq, Show)
+pub enum CatalogBucketLookup {
+    Present(sanguine.s3.BucketConfig),
+    Missing,
+    Unavailable,
+    S3Error(sanguine.protocol.Error),
+}
+
+pub fn CatalogBucketLookup.from_read_reply(reply: ReadReply) -> CatalogBucketLookup {
+    match reply {
+        .BucketConfig(config) => .Present(config.clone()),
+        .S3Error(.NoSuchBucket) => .Missing,
+        .S3Error(err) => .S3Error(err),
+        .ListV2(_)
+        | .ListVersions(_)
+        | .ListMultipartUploads(_)
+        | .ObjectVersionEntry { .. }
+        | .DeleteMarkerCurrent { .. }
+        | .DeleteMarkerVersion { .. }
+        | .BucketEmpty(_)
+        | .Credential(_)
+        | .BucketAccess(_)
+        | .Cors(_)
+        | .ShardAppliedIndex(_)
+        | .UploadChecksumAlgorithm(_)
+        | .MaintenanceDigest(_)
+        | .NotLeader { .. }
+        | .ShardOwnershipMismatch { .. }
+        | .Unavailable => .Unavailable,
+    }
+}
+
+// Fail-closed decision for whether a shard executing a bucket/object operation has applied
+// at least Group 0's authoritative `BucketConfig.config_revision`.
+@derive(Eq, Show)
+pub enum BucketConfigSyncDecision {
+    AlreadyAuthoritative,
+    Synced,
+    SyncRequired(sanguine.s3.BucketConfig),
+    FailClosed(sanguine.protocol.Error),
+}
+
+pub fn decide_shard_config_sync(
+    group_id: u64,
+    catalog: CatalogBucketLookup,
+    shard_revision: Option<u64>,
+) -> BucketConfigSyncDecision {
+    if group_id == 0u64 {
+        return .AlreadyAuthoritative
+    }
+    match catalog {
+        .Present(config) => {
+            if config.config_revision > 0u64 {
+                if shard_revision is .Some(srev) && srev >= config.config_revision {
+                    return .Synced
+                }
+            }
+            .SyncRequired(config.clone())
+        },
+        .Missing => .FailClosed(.NoSuchBucket),
+        .S3Error(err) => .FailClosed(err),
+        .Unavailable => .FailClosed(.ServiceUnavailable),
+    }
+}
+
+// Classification of a data shard's reply when applying `RestoreBucketConfig(.UpdateExisting)`.
+@derive(Copy, Eq, Show)
+pub enum ConfigApplyOutcome {
+    Synced,
+    RetryEpoch,
+    VerifyCatalogDeleted,
+    FailClosed(sanguine.protocol.Error),
+}
+
+pub fn classify_shard_config_apply(reply: CommandReply) -> ConfigApplyOutcome {
+    match reply {
+        .AppliedOk => .Synced,
+        .ShardOwnershipMismatch { .. } => .RetryEpoch,
+        .S3Error(.NoSuchBucket) => .VerifyCatalogDeleted,
+        .S3Error(err) => .FailClosed(err),
+        .AppliedPut { .. }
+        | .AppliedUploadPart { .. }
+        | .DeleteBatch(_)
+        | .GcFence(_)
+        | .NotLeader { .. }
+        | .Unavailable => .FailClosed(.ServiceUnavailable),
+    }
+}
+
+// Resolves a data-shard `NoSuchBucket` from `.UpdateExisting` against a fresh Group 0 lookup
+// without resurrecting a bucket undergoing `DeleteBucket`:
+// - Group 0 missing -> `.NoSuchBucket`.
+// - Group 0 still present (mid-delete or incomplete CreateBucket fan-out) or unavailable ->
+//   fail closed with `.ServiceUnavailable`.
+pub fn resolve_missing_shard_bucket(recheck: CatalogBucketLookup) -> sanguine.protocol.Error {
+    match recheck {
+        .Missing => .NoSuchBucket,
+        .S3Error(err) => err,
+        .Present(_) | .Unavailable => .ServiceUnavailable,
+    }
+}
+
+// Combines Group 0's authoritative bucket-level access control (`owner`, `policy`, `acl`)
+// with an optional object-level ACL fetched from the owning data shard.
+pub fn merge_authoritative_bucket_access(
+    catalog_config: sanguine.s3.BucketConfig,
+    object_acl: Option<sanguine.protocol.CannedAcl>,
+) -> sanguine.auth.BucketAccess {
+    .Present(sanguine.auth.ExistingBucketAccess {
+        owner: catalog_config.owner.clone(),
+        policy: catalog_config.policy.clone(),
+        bucket_acl: catalog_config.acl,
+        object_acl,
+    })
+}
+
+// Extracts only the per-object ACL from a data shard's `BucketAccess` reply, discarding
+// any potentially stale shard-local bucket policy or bucket ACL.
+pub fn extract_data_shard_object_acl(
+    shard_access: sanguine.auth.BucketAccess,
+) -> Option<sanguine.protocol.CannedAcl> {
+    match shard_access {
+        .Present(info) => info.object_acl,
+        .Missing => .None,
+    }
+}
+
+// Returns true iff at least one lifecycle rule in `rules` is currently `.Enabled`.
+pub fn has_enabled_lifecycle_rule(rules: [sanguine.protocol.LifecycleRule]) -> bool {
+    for rule in rules {
+        if rule.status == .Enabled {
+            return true
+        }
+    }
+    false
+}
+
+// Per-bucket fail-closed decision for background `ApplyLifecycleExpiration` on a data shard
+// (`group_id > 0`). Sweeping each lifecycle-bearing bucket individually right after confirming
+// or syncing its revision against Group 0 ensures:
+// - An orphaned shard bucket absent from Group 0 (`.Missing`) is skipped without expiring or
+//   auto-deleting it (avoiding races with CreateBucket) and NEVER blocks other healthy buckets.
+// - An unreachable Group 0 (`.Unavailable`) aborts the shard's sweep immediately instead of
+//   stalling the maintenance loop on serial failing RPCs across every remaining bucket.
+// - A deleted/disabled lifecycle rule on Group 0 triggers `.SyncWithoutSweep`, syncing the
+//   cleared config to the shard without running expiration.
+@derive(Eq, Show)
+pub enum LifecycleBucketSyncDecision {
+    SweepNow { min_config_revision: u64 },
+    SyncThenSweep(sanguine.s3.BucketConfig),
+    SyncWithoutSweep(sanguine.s3.BucketConfig),
+    SkipBucket,
+    AbortSweepUnavailable,
+}
+
+pub fn decide_lifecycle_bucket_sync(
+    catalog: CatalogBucketLookup,
+    shard_revision: Option<u64>,
+) -> LifecycleBucketSyncDecision {
+    match catalog {
+        .Present(config) => {
+            let still_has_lifecycle = has_enabled_lifecycle_rule(config.lifecycle.view_of())
+            let synced = config.config_revision > 0u64
+                && (shard_revision is .Some(srev) && srev >= config.config_revision)
+            if synced {
+                if still_has_lifecycle {
+                    .SweepNow { min_config_revision: config.config_revision }
+                } else {
+                    .SkipBucket
+                }
+            } else if still_has_lifecycle {
+                .SyncThenSweep(config.clone())
+            } else {
+                .SyncWithoutSweep(config.clone())
+            }
+        },
+        .Missing | .S3Error(_) => .SkipBucket,
+        .Unavailable => .AbortSweepUnavailable,
+    }
+}

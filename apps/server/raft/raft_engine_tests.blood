@@ -1879,6 +1879,16 @@ test "fail-closed split flush/save_shard_map, open_primary_meta reset_dir EIO, a
     }
 }
 
+priv fn find_test_key_for_group(handle: RaftHandle, group_id: u64, bucket: str, prefix: str) -> str {
+    for i in 0u64..128u64 {
+        let cand = "$prefix-$i"
+        if handle.route_key(bucket, cand) == group_id {
+            return cand
+        }
+    }
+    ""
+}
+
 test "multi-shard authoritative config sync and delete rollback sync, prevent resurrection, and restore cleanly" {
     provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-multishard-sync-")?
@@ -2292,9 +2302,502 @@ test "multi-shard authoritative config sync and delete rollback sync, prevent re
                 other => { S3ReadOutcome.release(move other); false },
             }
 
+            // 6. Real multi-group `RuntimeRef` production orchestration tests (sanguine#104,
+            //    sanguine#103, stale read fencing, background reconciliation, and per-bucket
+            //    lifecycle sweep with orphan isolation and min_config_revision guard).
+
+            // 6a. Policy tightening partial fan-out (sanguine#104):
+            //     Install anonymous Allow policy on BOTH G0 and G1, then tighten to explicit Deny
+            //     on G0 ONLY (leaving G1 permanently stale with Allow). `read_bucket_access_info`
+            //     for an anonymous GetObject routed to G1 MUST enforce G0's Deny!
+            assert handle.propose(.CreateBucket { bucket: "fence-b", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "fence-b", true).is_ok()
+            let .Ok(allow_pol) = sanguine.auth.StoredBucketPolicy.parse(
+                "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"AllowAnon\",\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::fence-b/*\"}]}",
+                "fence-b",
+            ) else { assert false; return }
+            let .Ok(deny_pol) = sanguine.auth.StoredBucketPolicy.parse(
+                "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"AllowAnon\",\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::fence-b/*\"},{\"Sid\":\"DenyAll\",\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::fence-b/*\"}]}",
+                "fence-b",
+            ) else { assert false; return }
+            assert handle.propose(.PutBucketPolicy { bucket: "fence-b", policy: move allow_pol, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "fence-b", false).is_ok()
+            // Tighten on G0 ONLY — do NOT sync to G1!
+            assert handle.propose(.PutBucketPolicy { bucket: "fence-b", policy: move deny_pol, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let k_pol = find_test_key_for_group(handle, 1u64, "fence-b", "pol")
+            assert !k_pol.is_empty()
+            let auth_ctx = sanguine.auth.RequestContext { action: .GetObject, bucket: "fence-b", key: k_pol.clone() }
+            let .Ok((merged_access, auth_cfg_opt)) = read_bucket_access_info(
+                server,
+                .Anonymous,
+                auth_ctx,
+                sanguine.protocol.ObjectVersionRef { bucket: "fence-b", key: k_pol.clone() },
+                1u64,
+            ) else { assert false; return }
+            assert auth_cfg_opt.is_some()
+            assert sanguine.auth.authorize_request(.Anonymous, auth_ctx, merged_access) == .Err(.AccessDenied)
+
+            // 6b. Versioning enablement partial fan-out (sanguine#103):
+            //     Enable versioning on G0 ONLY (G1 is still Unversioned at an older revision).
+            //     BOTH `propose_for_key_synced` and `propose_leased` routed to G1 MUST catch G1 up
+            //     to G0's revision before applying and return a non-null VersionId!
+            assert handle.propose(.PutBucketVersioning { bucket: "fence-b", status: .Enabled, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let k_ver1 = find_test_key_for_group(handle, 1u64, "fence-b", "ver-synced")
+            assert !k_ver1.is_empty()
+            let put_cmd1: sanguine.s3.Command = .PutObjectRef {
+                bucket: "fence-b",
+                key: k_ver1.clone(),
+                digest: sanguine.checksum.sha256_hex(b"hello-v1"),
+                size: 8u64,
+                etag: sanguine.checksum.etag_from_bytes(b"hello-v1"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }
+            let (gid_p1, out_p1) = propose_for_key_synced(
+                server,
+                sanguine.protocol.ObjectRef { bucket: "fence-b", key: k_ver1 },
+                1u64,
+                .None,
+                move put_cmd1,
+            )
+            assert gid_p1 == 1u64
+            assert match move out_p1 {
+                .Applied(.Ok(.Put { version_id: .Some(vid), .. })) => !vid.is_empty() && vid != "null",
+                _ => false,
+            }
+
+            // Suspend versioning on G0 ONLY, then verify `propose_leased` (with `.None` catalog hint)
+            // catches G1 up before committing!
+            assert handle.propose(.PutBucketVersioning { bucket: "fence-b", status: .Suspended, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let k_ver2 = find_test_key_for_group(handle, 1u64, "fence-b", "ver-leased")
+            assert !k_ver2.is_empty()
+            let leases = sanguine.server.lease.WriteLeases.new(1u64)
+            defer { leases.release(server.handle.pins, std.sys.Clock.now()) }
+            let d2 = sanguine.checksum.sha256_hex(b"hello-v2")
+            assert leases.pin_local(server.handle.pins, [d2.clone()], std.sys.Clock.now())
+            let put_cmd2: sanguine.s3.Command = .PutObjectRef {
+                bucket: "fence-b",
+                key: k_ver2.clone(),
+                digest: d2,
+                size: 8u64,
+                etag: sanguine.checksum.etag_from_bytes(b"hello-v2"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_001u64,
+                },
+            }
+            let (gid_p2, out_p2) = sanguine.server.lease.propose_leased(
+                server,
+                sanguine.protocol.ObjectRef { bucket: "fence-b", key: k_ver2.clone() },
+                mut leases,
+                move put_cmd2,
+                .None,
+            )
+            assert gid_p2 == 1u64
+            assert match move out_p2 {
+                .Applied(.Ok(.Put { version_id: .Some(vid), .. })) => vid == "null",
+                _ => false,
+            }
+
+            // Re-enable versioning on G0 ONLY (G1 is still Suspended) and verify
+            // `commit_leased_to_shard` (used by streaming PUT) catches G1 up before committing!
+            assert handle.propose(.PutBucketVersioning { bucket: "fence-b", status: .Enabled, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let k_ver3 = find_test_key_for_group(handle, 1u64, "fence-b", "ver-commit-leased")
+            assert !k_ver3.is_empty()
+            let leases3 = sanguine.server.lease.WriteLeases.new(1u64)
+            defer { leases3.release(server.handle.pins, std.sys.Clock.now()) }
+            let d3 = sanguine.checksum.sha256_hex(b"hello-v3")
+            assert leases3.pin_local(server.handle.pins, [d3.clone()], std.sys.Clock.now())
+            let put_cmd3: sanguine.s3.Command = .PutObjectRef {
+                bucket: "fence-b",
+                key: k_ver3.clone(),
+                digest: d3,
+                size: 8u64,
+                etag: sanguine.checksum.etag_from_bytes(b"hello-v3"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_002u64,
+                },
+            }
+            let out_p3 = sanguine.server.lease.commit_leased_to_shard(
+                server,
+                sanguine.protocol.ObjectRef { bucket: "fence-b", key: k_ver3 },
+                mut leases3,
+                move put_cmd3,
+                .None,
+            )
+            assert match move out_p3 {
+                .AppliedPut { version_id: .Some(vid), .. } => !vid.is_empty() && vid != "null",
+                _ => false,
+            }
+
+            // 6c. `read_linearizable_for_key_synced` catches up a stale G1 before reading.
+            assert handle.propose(.PutBucketVersioning { bucket: "fence-b", status: .Suspended, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let (gid_r, out_r) = read_linearizable_for_key_synced(
+                server,
+                sanguine.protocol.ObjectRef { bucket: "fence-b", key: k_ver2 },
+                1u64,
+                .None,
+                .GetObjectVersionEntry { bucket: "fence-b", key: k_ver2.clone(), version_id: .None },
+            )
+            assert gid_r == 1u64
+            let ver_flag = match move out_r {
+                .ObjectVersionEntry { read, bucket_versioned } => {
+                    read.release()
+                    bucket_versioned
+                },
+                other => {
+                    S3ReadOutcome.release(move other)
+                    false
+                },
+            }
+            assert ver_flag
+            // Verify G1 was synced to Suspended by the read above.
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "fence-b" }) {
+                .BucketConfig(c) => c.protection == .Suspended,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+
+            // 6d. Lifecycle sweep on G1 (`sweep_lifecycle_on_shard`) + `due_lifecycle_buckets`:
+            //     - `a-lc-orphan`: orphaned bucket on G1 ONLY (sorted FIRST alphabetically,
+            //       absent on G0) -> MUST NOT block `lc-ok` and MUST NOT be deleted or expired!
+            //     - `lc-del`: 1-day rule deleted on G0 ONLY (G1 stale) -> MUST sync & preserve object!
+            //     - `lc-ok`: 1-day rule active on G0 + G1 -> MUST expire object!
+            //     - `z-lc-second`: 1-day rule active on G0 + G1, intentionally omitted from the
+            //       first `due_buckets` call -> MUST NOT be expired (pins `target_bucket` scoping!).
+            let exp_rule = sanguine.protocol.LifecycleRule {
+                id: "exp-1d",
+                status: .Enabled,
+                filter: sanguine.protocol.LifecycleFilter { prefix: "" },
+                expiration: .Some(.AfterDays(1u64)),
+            }
+            assert handle.propose(.CreateBucket { bucket: "lc-del", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert handle.propose(.CreateBucket { bucket: "lc-ok", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert handle.propose(.CreateBucket { bucket: "z-lc-second", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-del", true).is_ok()
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-ok", true).is_ok()
+            assert sync_authoritative_bucket_config_to_data_shards(server, "z-lc-second", true).is_ok()
+            assert handle.propose(.PutBucketLifecycle { bucket: "lc-del", rules: [exp_rule.clone()], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert handle.propose(.PutBucketLifecycle { bucket: "lc-ok", rules: [exp_rule.clone()], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert handle.propose(.PutBucketLifecycle { bucket: "z-lc-second", rules: [exp_rule.clone()], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-del", false).is_ok()
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-ok", false).is_ok()
+            assert sync_authoritative_bucket_config_to_data_shards(server, "z-lc-second", false).is_ok()
+
+            let k_lc_del = find_test_key_for_group(handle, 1u64, "lc-del", "keep")
+            let k_lc_ok = find_test_key_for_group(handle, 1u64, "lc-ok", "expire")
+            let k_lc_second = find_test_key_for_group(handle, 1u64, "z-lc-second", "untouched")
+            let k_lc_orphan = find_test_key_for_group(handle, 1u64, "a-lc-orphan", "orphan-obj")
+            assert !k_lc_del.is_empty() && !k_lc_ok.is_empty() && !k_lc_second.is_empty() && !k_lc_orphan.is_empty()
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "lc-del",
+                key: k_lc_del.clone(),
+                digest: sanguine.checksum.sha256_hex(b"keep-me"),
+                size: 7u64,
+                etag: sanguine.checksum.etag_from_bytes(b"keep-me"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "lc-ok",
+                key: k_lc_ok.clone(),
+                digest: sanguine.checksum.sha256_hex(b"expire-me"),
+                size: 9u64,
+                etag: sanguine.checksum.etag_from_bytes(b"expire-me"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "z-lc-second",
+                key: k_lc_second.clone(),
+                digest: sanguine.checksum.sha256_hex(b"second-due"),
+                size: 10u64,
+                etag: sanguine.checksum.etag_from_bytes(b"second-due"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            // Seed orphaned bucket directly on G1 ONLY (absent from G0).
+            assert handle.propose_for(1u64, .RestoreBucketConfig {
+                bucket: "a-lc-orphan",
+                config: sanguine.s3.BucketConfig {
+                    owner: "sanguine",
+                    lifecycle: [exp_rule],
+                    config_revision: 1u64,
+                },
+                expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
+                restore_mode: .CreateIfMissing,
+            }) is .Applied(.Ok(_))
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "a-lc-orphan",
+                key: k_lc_orphan.clone(),
+                digest: sanguine.checksum.sha256_hex(b"orphan-data"),
+                size: 11u64,
+                etag: sanguine.checksum.etag_from_bytes(b"orphan-data"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+
+            // Delete lifecycle rule on `lc-del` on G0 ONLY (simulating failed 503 fan-out).
+            assert handle.propose(.DeleteBucketLifecycle { bucket: "lc-del", expected_range: .Unpinned }) is .Applied(.Ok(_))
+
+            let two_days_later_ms = (1_000u64 + 2u64 * 86_400u64) * 1_000u64
+            // Verify `get_maintenance_summary_for` reports the exact sorted `due_lifecycle_buckets`.
+            let .Some(ms_before) = handle.get_maintenance_summary_for(1u64, sanguine.meta.MaintenanceScanRequest {
+                now_ms: two_days_later_ms,
+                lifecycle_day_ms: 86_400_000u64,
+            }) else { assert false; return }
+            assert ms_before.has_due_lifecycle
+            assert ms_before.due_lifecycle_buckets == ["a-lc-orphan", "lc-del", "lc-ok", "z-lc-second"]
+
+            // Verify `min_config_revision` guard refuses to expire under a lower revision!
+            assert match handle.propose_for(1u64, .ApplyLifecycleExpiration {
+                now_ms: two_days_later_ms,
+                day_ms: 86_400_000u64,
+                target_bucket: .Some("lc-ok"),
+                min_config_revision: 999_999u64,
+            }) {
+                .Applied(.Ok(.LifecycleApplied(lr))) => lr.expired_current == 0u64,
+                _ => false,
+            }
+            // Sweep ONLY `["a-lc-orphan", "lc-del", "lc-ok"]` (omitting `z-lc-second`):
+            // - `a-lc-orphan` is visited FIRST -> pins H1 (`SkipBucket => continue`).
+            // - `lc-del` syncs deleted rule and preserves `k_lc_del`.
+            // - `lc-ok` expires `k_lc_ok`.
+            // - `z-lc-second` MUST remain untouched -> pins M4 (`target_bucket: .Some(...)`).
+            let swept = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["a-lc-orphan", "lc-del", "lc-ok"],
+            )
+            assert swept.expired == 1u64
+            assert swept.catalog_lookups == 3u64
+            let del_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "lc-del", key: k_lc_del, version_id: .None })
+            let del_present = del_check is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move del_check)
+            assert del_present
+            let ok_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "lc-ok", key: k_lc_ok, version_id: .None })
+            let ok_missing = ok_check is .S3Error(.NoSuchKey)
+            S3ReadOutcome.release(move ok_check)
+            assert ok_missing
+            let second_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "z-lc-second", key: k_lc_second.clone(), version_id: .None })
+            let second_present = second_check is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move second_check)
+            assert second_present
+            let orph_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "a-lc-orphan", key: k_lc_orphan, version_id: .None })
+            let orph_present = orph_check is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move orph_check)
+            assert orph_present
+
+            // Subsequent maintenance scan MUST exclude `lc-ok` and `lc-del` even while
+            // `a-lc-orphan` remains due (zero no-op Raft entries on healthy buckets!).
+            let .Some(ms_after) = handle.get_maintenance_summary_for(1u64, sanguine.meta.MaintenanceScanRequest {
+                now_ms: two_days_later_ms,
+                lifecycle_day_ms: 86_400_000u64,
+            }) else { assert false; return }
+            assert ms_after.due_lifecycle_buckets == ["a-lc-orphan", "z-lc-second"]
+            let idx_before_noop = handle.status_for(1u64).applied_index
+            let noop_sweep = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["a-lc-orphan"],
+            )
+            assert noop_sweep.expired == 0u64
+            assert handle.status_for(1u64).applied_index == idx_before_noop
+
+            // 6d-2. Pin `SyncThenSweep` + its `target_bucket` M4 guard AND multipart-upload-only
+            //       `due_lifecycle_buckets` discovery:
+            //       - `lc-stale`: enabled lifecycle on G0 + G1 + due object on G1, then ACL changed
+            //         on G0 ONLY -> sweep takes `SyncThenSweep`!
+            //       - Bump `z-lc-second`'s revision on BOTH G0 + G1 HIGHER than `lc-stale`'s G0
+            //         revision so `min_config_revision` cannot mask a missing `target_bucket`.
+            //       - `lc-mpu`: only a due incomplete multipart upload (no objects) -> MUST appear
+            //         in `due_lifecycle_buckets` and be aborted by `sweep_lifecycle_on_shard`.
+            assert handle.propose(.CreateBucket { bucket: "lc-stale", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-stale", true).is_ok()
+            let stale_rule = sanguine.protocol.LifecycleRule {
+                id: "exp-stale-1d",
+                status: .Enabled,
+                filter: sanguine.protocol.LifecycleFilter { prefix: "" },
+                expiration: .Some(.AfterDays(1u64)),
+            }
+            assert handle.propose(.PutBucketLifecycle { bucket: "lc-stale", rules: [stale_rule], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-stale", false).is_ok()
+            let k_lc_stale = find_test_key_for_group(handle, 1u64, "lc-stale", "stale-exp")
+            assert !k_lc_stale.is_empty()
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "lc-stale",
+                key: k_lc_stale.clone(),
+                digest: sanguine.checksum.sha256_hex(b"stale-body"),
+                size: 10u64,
+                etag: sanguine.checksum.etag_from_bytes(b"stale-body"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            // Make `lc-stale` stale on G1 (ACL updated on G0 ONLY while lifecycle stays enabled).
+            assert handle.propose(.PutBucketAcl { bucket: "lc-stale", acl: .PublicRead, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            // Bump `z-lc-second`'s revision on BOTH G0 + G1 ABOVE `lc-stale`'s G0 revision!
+            assert handle.propose(.PutBucketAcl { bucket: "z-lc-second", acl: .Private, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "z-lc-second", false).is_ok()
+
+            let stale_swept = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["lc-stale"],
+            )
+            assert stale_swept.expired == 1u64
+            let stale_obj_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "lc-stale", key: k_lc_stale, version_id: .None })
+            let stale_obj_gone = stale_obj_check is .S3Error(.NoSuchKey)
+            S3ReadOutcome.release(move stale_obj_check)
+            assert stale_obj_gone
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "lc-stale" }) {
+                .BucketConfig(c) => c.acl == .PublicRead,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            // `z-lc-second` (higher rev, omitted from due_buckets) MUST survive `SyncThenSweep`!
+            let second_after_stale = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "z-lc-second", key: k_lc_second.clone(), version_id: .None })
+            let second_survived_stale = second_after_stale is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move second_after_stale)
+            assert second_survived_stale
+
+            // Multipart-upload-only due lifecycle bucket (`lc-mpu`).
+            assert handle.propose(.CreateBucket { bucket: "lc-mpu", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-mpu", true).is_ok()
+            let mpu_rule = sanguine.protocol.LifecycleRule {
+                id: "abort-mpu-1d",
+                status: .Enabled,
+                filter: sanguine.protocol.LifecycleFilter { prefix: "" },
+                abort_incomplete_multipart_days: .Some(1u64),
+            }
+            assert handle.propose(.PutBucketLifecycle { bucket: "lc-mpu", rules: [mpu_rule], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-mpu", false).is_ok()
+            let k_lc_mpu = find_test_key_for_group(handle, 1u64, "lc-mpu", "upload-key")
+            assert !k_lc_mpu.is_empty()
+            assert handle.propose_for(1u64, .CreateMultipartUpload {
+                bucket: "lc-mpu",
+                key: k_lc_mpu,
+                upload_id: "uid-stale-1",
+                attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                initiated_s: 1_000u64,
+            }) is .Applied(.Ok(_))
+            let .Some(ms_mpu) = handle.get_maintenance_summary_for(1u64, sanguine.meta.MaintenanceScanRequest {
+                now_ms: two_days_later_ms,
+                lifecycle_day_ms: 86_400_000u64,
+            }) else { assert false; return }
+            assert ms_mpu.due_lifecycle_buckets == ["a-lc-orphan", "lc-mpu", "z-lc-second"]
+            let mpu_swept = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["lc-mpu"],
+            )
+            assert mpu_swept.expired == 1u64
+
+            // 6e. Background `reconcile_data_shard_bucket_configs` skips orphaned `a-lc-orphan`
+            //     and syncs a stale bucket (`lc-ok` updated on G0 ONLY) without returning false!
+            assert handle.propose(.PutBucketAcl { bucket: "lc-ok", acl: .PublicRead, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let bg_cur = 0u64
+            let rec_ok = reconcile_data_shard_bucket_configs(server, 1u64, 0u64, mut bg_cur)
+            assert rec_ok.all_synced
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "lc-ok" }) {
+                .BucketConfig(c) => c.acl == .PublicRead,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+
+            // 6f. Local data-shard proposal failure mid-sweep while Group 0 is alive MUST break
+            //     immediately after the first failing bucket (1 catalog lookup, not 2!) for BOTH
+            //     `SweepNow` and `SyncThenSweep` restore failures.
+            //     Temporarily point Group 1's proposal sink at a closed channel while keeping
+            //     both Raft engines alive and `eng1` readable, then restore `tx1`.
+            let closed_ch = std.sync.Channel.new<RaftEvent>(1u64)
+            let closed_tx = closed_ch.sink()
+            std.sync.Channel.close_drain(move closed_ch, { move ev => release_raft_event(move ev) })
+            Shared.with_mutex(dynamic_shards, { mut reg =>
+                for i in 0u64..reg.groups.len() {
+                    if reg.groups[i].group_id == 1u64 {
+                        let old_tx = std.mem.replace(mut reg.groups[i].tx, closed_tx.share())
+                        std.sync.Sink.release(move old_tx)
+                    }
+                }
+            })
+            let sweep_shard_down = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["lc-ok", "z-lc-second"],
+            )
+            assert sweep_shard_down.expired == 0u64
+            assert sweep_shard_down.catalog_lookups == 1u64
+
+            // Also cover `SyncThenSweep` restore-proposal failure break (make `lc-ok` stale on G0).
+            assert handle.propose(.PutBucketAcl { bucket: "lc-ok", acl: .Private, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let sweep_restore_down = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["lc-ok", "z-lc-second"],
+            )
+            assert sweep_restore_down.expired == 0u64
+            assert sweep_restore_down.catalog_lookups == 1u64
+
+            Shared.with_mutex(dynamic_shards, { mut reg =>
+                for i in 0u64..reg.groups.len() {
+                    if reg.groups[i].group_id == 1u64 {
+                        let old_tx = std.mem.replace(mut reg.groups[i].tx, tx1.share())
+                        std.sync.Sink.release(move old_tx)
+                    }
+                }
+            })
+            std.sync.Sink.release(move closed_tx)
+
+            // 6g. Group 0 unavailable while Group 1 is STILL ALIVE (pins fail-closed expiration
+            //     AND M2 early-abort in BOTH `sweep_lifecycle_on_shard` and
+            //     `reconcile_data_shard_bucket_configs`):
             let _ = try_send_raft_event(tx0, .Shutdown)
-            let _ = try_send_raft_event(tx1, .Shutdown)
             std.tasks.Task.join_ok(move t0)
+            let g1_idx_before_outage = handle.status_for(1u64).applied_index
+            let sweep_unavail = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["lc-ok", "z-lc-second"],
+            )
+            assert sweep_unavail.expired == 0u64
+            assert sweep_unavail.catalog_lookups == 1u64
+            assert handle.status_for(1u64).applied_index == g1_idx_before_outage
+            let second_after_unavail = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "z-lc-second", key: k_lc_second, version_id: .None })
+            let second_still_present = second_after_unavail is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move second_after_unavail)
+            assert second_still_present
+
+            let bg_cur_unavail = 0u64
+            let rec_unavail = reconcile_data_shard_bucket_configs(server, 1u64, 0u64, mut bg_cur_unavail)
+            assert !rec_unavail.all_synced
+            assert rec_unavail.catalog_lookups == 1u64
+            assert handle.status_for(1u64).applied_index == g1_idx_before_outage
+
+            let _ = try_send_raft_event(tx1, .Shutdown)
             std.tasks.Task.join_ok(move t1)
         }
 

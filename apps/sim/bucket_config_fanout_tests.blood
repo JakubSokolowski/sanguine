@@ -1,0 +1,963 @@
+namespace sanguine.sim
+
+// Deterministic simulation tests for multi-shard bucket-config partial fan-out consistency
+// (covering policy tightening, ACL tightening, versioning enablement/suspension, object lock,
+// lifecycle deletion/addition, notifications, concurrent shard splits, Group 0 / data-shard
+// partitions, crash/reopen durability, and DeleteBucket non-resurrection).
+//
+// Exercises the EXACT production decision helpers in `sanguine.shard` (`decide_shard_config_sync`,
+// `classify_shard_config_apply`, `resolve_missing_shard_bucket`, `merge_authoritative_bucket_access`,
+// `extract_data_shard_object_acl`, `decide_lifecycle_bucket_sync`, `has_enabled_lifecycle_rule`)
+// and `sanguine.auth` (`needs_object_acl_lookup`, `authorize_request`) over real
+// `sanguine.meta.Engine` + `DiskMetaStore` instances on `SimDisk`, with fail-first
+// `verify.breaks` mutation gates.
+
+@derive(Copy, Eq, Show)
+priv struct FanoutSimBugs {
+    bypass_authoritative_auth_policy: bool = false,
+    skip_data_shard_config_sync: bool = false,
+    fallback_on_group0_unavailable: bool = false,
+    skip_lifecycle_config_sync: bool = false,
+    resurrect_deleting_bucket: bool = false,
+    orphan_blocks_lifecycle: bool = false,
+}
+
+priv fn fanout_allow_policy(bucket: str) -> Option<sanguine.auth.StoredBucketPolicy> {
+    let raw = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"AllowAnon\",\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::$bucket/*\"}]}"
+    match sanguine.auth.StoredBucketPolicy.parse(raw, bucket) {
+        .Ok(pol) => .Some(move pol),
+        .Err(_) => .None,
+    }
+}
+
+priv fn fanout_deny_policy(bucket: str) -> Option<sanguine.auth.StoredBucketPolicy> {
+    let raw = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"AllowAnon\",\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::$bucket/*\"},{\"Sid\":\"DenyAllAfterTighten\",\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::$bucket/*\"}]}"
+    match sanguine.auth.StoredBucketPolicy.parse(raw, bucket) {
+        .Ok(pol) => .Some(move pol),
+        .Err(_) => .None,
+    }
+}
+
+priv struct MultiShardConfigSim {
+    shard_map: sanguine.raft.ShardMap,
+    shards: Map<u64, sanguine.meta.MemEngine>,
+    log_indices: Map<u64, u64>,
+    partitioned_groups: Set<u64>,
+    bugs: FanoutSimBugs,
+}
+
+priv fn MultiShardConfigSim.new(num_shards: u64, bugs: FanoutSimBugs) -> MultiShardConfigSim {
+    let sm = sanguine.raft.ShardMap.uniform(num_shards)
+    let shards: Map<u64, sanguine.meta.MemEngine> = Map.new()
+    let log_indices: Map<u64, u64> = Map.new()
+    for sr in sm.shards_view() {
+        let eng = sanguine.meta.MemEngine.new()
+        let _ = eng.eng.set_authority(sanguine.s3.ShardAuthority.from_range(sr.start_hash, sr.end_hash))
+        shards.insert(sr.group_id, move eng)
+        log_indices.insert(sr.group_id, 0u64)
+    }
+    MultiShardConfigSim {
+        shard_map: move sm,
+        shards: move shards,
+        log_indices: move log_indices,
+        partitioned_groups: Set.new(),
+        bugs,
+    }
+}
+
+priv fn MultiShardConfigSim.apply_on_group(
+    mut sim: MultiShardConfigSim,
+    group_id: u64,
+    move command: sanguine.s3.Command,
+) -> Result<sanguine.s3.ApplyResult, sanguine.protocol.Error> {
+    if sim.partitioned_groups.contains(group_id) {
+        return .Err(.ServiceUnavailable)
+    }
+    let next_idx = (sim.log_indices.lookup(group_id) ?? 0u64) + 1u64
+    let .Some(eng) = sim.shards.remove(group_id) else {
+        return .Err(.ServiceUnavailable)
+    }
+    let res = eng.apply(move command, next_idx)
+    sim.shards.insert(group_id, move eng)
+    if res.is_ok() {
+        sim.log_indices.insert(group_id, next_idx)
+    }
+    res
+}
+
+priv fn sim_fail(op: str, detail: str) -> verify.Check {
+    verify.Check.fail(op, .Custom(op.clone()), detail)
+}
+
+priv fn MultiShardConfigSim.catalog_lookup(
+    mut sim: MultiShardConfigSim,
+    bucket: str,
+) -> sanguine.shard.CatalogBucketLookup {
+    if sim.partitioned_groups.contains(0u64) {
+        return .Unavailable
+    }
+    let .Some(g0) = sim.shards.remove(0u64) else {
+        return .Unavailable
+    }
+    let rep: sanguine.shard.ReadReply = match g0.with_state({ st => st.get_bucket_config(bucket) }) {
+        .Ok(cfg) => .BucketConfig(move cfg),
+        .Err(err) => .S3Error(err),
+    }
+    sim.shards.insert(0u64, move g0)
+    sanguine.shard.CatalogBucketLookup.from_read_reply(rep)
+}
+
+priv fn MultiShardConfigSim.shard_config_rev(
+    mut sim: MultiShardConfigSim,
+    group_id: u64,
+    bucket: str,
+) -> Option<u64> {
+    let .Some(sh) = sim.shards.remove(group_id) else {
+        return .None
+    }
+    let rev = match sh.with_state({ st => st.get_bucket_config(bucket) }) {
+        .Ok(cfg) => Option.Some(cfg.config_revision),
+        .Err(_) => Option.None,
+    }
+    sim.shards.insert(group_id, move sh)
+    rev
+}
+
+priv fn MultiShardConfigSim.sync_shard_for_op(
+    mut sim: MultiShardConfigSim,
+    group_id: u64,
+    bucket: str,
+) -> Result<(), sanguine.protocol.Error> {
+    if group_id == 0u64 {
+        return .Ok(())
+    }
+    if sim.bugs.skip_data_shard_config_sync {
+        return .Ok(())
+    }
+    let catalog = sim.catalog_lookup(bucket)
+    if sim.bugs.fallback_on_group0_unavailable && catalog == .Unavailable {
+        return .Ok(())
+    }
+    let shard_rev = sim.shard_config_rev(group_id, bucket)
+    match sanguine.shard.decide_shard_config_sync(group_id, catalog, shard_rev) {
+        .AlreadyAuthoritative | .Synced => .Ok(()),
+        .FailClosed(err) => .Err(err),
+        .SyncRequired(g0_cfg) => {
+            let mode: sanguine.s3.RestoreMode = if sim.bugs.resurrect_deleting_bucket {
+                .CreateIfMissing
+            } else {
+                .UpdateExisting
+            }
+            let er: sanguine.s3.ExpectedRange = match sim.shard_map.find_range(group_id) {
+                .Some(sr) => .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash },
+                .None => .Unpinned,
+            }
+            let apply_res = sim.apply_on_group(group_id, .RestoreBucketConfig {
+                bucket: bucket.clone(),
+                config: move g0_cfg,
+                expected_range: er,
+                restore_mode: mode,
+            })
+            let rep: sanguine.shard.CommandReply = match apply_res {
+                .Ok(_) => .AppliedOk,
+                .Err(.ServiceUnavailable) => .Unavailable,
+                .Err(err) => .S3Error(err),
+            }
+            match sanguine.shard.classify_shard_config_apply(rep) {
+                .Synced => .Ok(()),
+                .RetryEpoch => .Err(.ServiceUnavailable),
+                .VerifyCatalogDeleted => {
+                    let recheck = sim.catalog_lookup(bucket)
+                    .Err(sanguine.shard.resolve_missing_shard_bucket(recheck))
+                },
+                .FailClosed(err) => .Err(err),
+            }
+        },
+    }
+}
+
+priv fn MultiShardConfigSim.shard_access_info(
+    mut sim: MultiShardConfigSim,
+    group_id: u64,
+    bucket: str,
+    key: str,
+) -> Option<sanguine.auth.BucketAccess> {
+    let .Some(sh) = sim.shards.remove(group_id) else {
+        return .None
+    }
+    let access = sh.with_state({ st =>
+        st.get_bucket_access_info(sanguine.protocol.ObjectVersionRef { bucket, key })
+    })
+    sim.shards.insert(group_id, move sh)
+    .Some(move access)
+}
+
+priv fn MultiShardConfigSim.authorize_object_op(
+    mut sim: MultiShardConfigSim,
+    principal: sanguine.auth.Principal,
+    req_ctx: sanguine.auth.RequestContext,
+    group_id: u64,
+) -> Result<(), sanguine.protocol.Error> {
+    if group_id == 0u64 {
+        if sim.partitioned_groups.contains(0u64) {
+            return .Err(.ServiceUnavailable)
+        }
+        let .Some(access) = sim.shard_access_info(0u64, req_ctx.bucket, req_ctx.key) else {
+            return .Err(.ServiceUnavailable)
+        }
+        return sanguine.auth.authorize_request(principal, req_ctx, access)
+    }
+
+    // Broken mutation path reproducing sanguine#104: read BucketAccess directly from the
+    // potentially stale data shard instead of Group 0.
+    if sim.bugs.bypass_authoritative_auth_policy {
+        if sim.partitioned_groups.contains(group_id) {
+            return .Err(.ServiceUnavailable)
+        }
+        let .Some(stale_access) = sim.shard_access_info(group_id, req_ctx.bucket, req_ctx.key) else {
+            return .Err(.ServiceUnavailable)
+        }
+        return sanguine.auth.authorize_request(principal, req_ctx, stale_access)
+    }
+
+    let catalog = sim.catalog_lookup(req_ctx.bucket)
+    if sim.bugs.fallback_on_group0_unavailable && catalog == .Unavailable {
+        if sim.shard_access_info(group_id, req_ctx.bucket, req_ctx.key) is .Some(stale_access) {
+            return sanguine.auth.authorize_request(principal, req_ctx, stale_access)
+        }
+    }
+    let access: sanguine.auth.BucketAccess = match catalog {
+        .Missing => .Missing,
+        .S3Error(err) => return .Err(err),
+        .Unavailable => return .Err(.ServiceUnavailable),
+        .Present(g0_cfg) => {
+            let obj_acl: Option<sanguine.protocol.CannedAcl> =
+                if sanguine.auth.needs_object_acl_lookup(principal, req_ctx, g0_cfg.policy) {
+                    if sim.partitioned_groups.contains(group_id) {
+                        return .Err(.ServiceUnavailable)
+                    }
+                    let .Some(sh_access) = sim.shard_access_info(group_id, req_ctx.bucket, req_ctx.key) else {
+                        return .Err(.ServiceUnavailable)
+                    }
+                    sanguine.shard.extract_data_shard_object_acl(sh_access)
+                } else {
+                    .None
+                }
+            sanguine.shard.merge_authoritative_bucket_access(g0_cfg, obj_acl)
+        },
+    }
+    sanguine.auth.authorize_request(principal, req_ctx, access)
+}
+
+priv fn MultiShardConfigSim.propose_config_with_partial_fanout(
+    mut sim: MultiShardConfigSim,
+    bucket: str,
+    move command: sanguine.s3.Command,
+    drop_target_group: Option<u64>,
+) -> Result<(), sanguine.protocol.Error> {
+    if sim.apply_on_group(0u64, move command) is .Err(err) {
+        return .Err(err)
+    }
+    let .Present(g0_cfg) = sim.catalog_lookup(bucket) else {
+        return .Err(.ServiceUnavailable)
+    }
+    let failed = false
+    for sr in sim.shard_map.shards_view() {
+        if sr.group_id == 0u64 {
+            continue
+        }
+        if drop_target_group == .Some(sr.group_id) {
+            failed = true
+            continue
+        }
+        let r = sim.apply_on_group(sr.group_id, .RestoreBucketConfig {
+            bucket: bucket.clone(),
+            config: g0_cfg.clone(),
+            expected_range: .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash },
+            restore_mode: .UpdateExisting,
+        })
+        if r.is_err() {
+            failed = true
+        }
+    }
+    if failed { .Err(.ServiceUnavailable) } else { .Ok(()) }
+}
+
+priv fn MultiShardConfigSim.create_bucket_all_shards(
+    mut sim: MultiShardConfigSim,
+    bucket: str,
+    acl: sanguine.protocol.CannedAcl = .Private,
+    object_lock_enabled: bool = false,
+) -> Result<(), sanguine.protocol.Error> {
+    sim.apply_on_group(0u64, .CreateBucket { bucket: bucket.clone(), owner: "sanguine", acl, object_lock_enabled })?
+    let .Present(g0_cfg) = sim.catalog_lookup(bucket) else {
+        return .Err(.ServiceUnavailable)
+    }
+    for sr in sim.shard_map.shards_view() {
+        if sr.group_id == 0u64 {
+            continue
+        }
+        sim.apply_on_group(sr.group_id, .RestoreBucketConfig {
+            bucket: bucket.clone(),
+            config: g0_cfg.clone(),
+            expected_range: .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash },
+            restore_mode: .CreateIfMissing,
+        })?
+    }
+    .Ok(())
+}
+
+priv fn MultiShardConfigSim.put_object_synced(
+    mut sim: MultiShardConfigSim,
+    bucket: str,
+    key: str,
+    body: [u8],
+    last_modified_s: u64,
+) -> Result<Option<str>, sanguine.protocol.Error> {
+    let gid = sim.shard_map.route_key(bucket, key)
+    sim.sync_shard_for_op(gid, bucket)?
+    match sim.apply_on_group(gid, put_ref_command(bucket, key, body, last_modified_s: last_modified_s)) {
+        .Ok(.Put { version_id, .. }) => .Ok(version_id),
+        .Ok(_) => .Ok(.None),
+        .Err(err) => .Err(err),
+    }
+}
+
+priv fn MultiShardConfigSim.run_lifecycle_on_shard(
+    mut sim: MultiShardConfigSim,
+    group_id: u64,
+    now_ms: u64,
+    day_ms: u64,
+) -> (u64, u64) {
+    if group_id == 0u64 || sim.bugs.skip_lifecycle_config_sync {
+        let tot = match sim.apply_on_group(group_id, .ApplyLifecycleExpiration { now_ms, day_ms }) {
+            .Ok(.LifecycleApplied(res)) =>
+                res.expired_current + res.expired_noncurrent + res.expired_delete_markers + res.aborted_uploads,
+            _ => 0u64,
+        }
+        return (tot, 0u64)
+    }
+    let .Some(sh) = sim.shards.remove(group_id) else {
+        return (0u64, 0u64)
+    }
+    let headers: Vec<(str, u64, bool)> = sh.with_state({ st =>
+        let out: Vec<(str, u64, bool)> = []
+        for bn in st.list_buckets() {
+            if st.buckets.get_view(bn) is .Some(b) {
+                out.push((bn.clone(), b.config_revision, sanguine.shard.has_enabled_lifecycle_rule(b.lifecycle.view_of())))
+            }
+        }
+        out
+    })
+    sim.shards.insert(group_id, move sh)
+
+    let total_expired = 0u64
+    let g0_lookups = 0u64
+    for (bn, local_rev, has_lc) in headers {
+        if !has_lc {
+            continue
+        }
+        g0_lookups += 1u64
+        let catalog = sim.catalog_lookup(bn)
+        if sim.bugs.orphan_blocks_lifecycle && catalog == .Missing {
+            return (0u64, g0_lookups)
+        }
+        match sanguine.shard.decide_lifecycle_bucket_sync(catalog, .Some(local_rev)) {
+            .AbortSweepUnavailable => break,
+            .SkipBucket => continue,
+            .SyncWithoutSweep(g0_cfg) => {
+                let er: sanguine.s3.ExpectedRange = match sim.shard_map.find_range(group_id) {
+                    .Some(sr) => .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash },
+                    .None => .Unpinned,
+                }
+                let _ = sim.apply_on_group(group_id, .RestoreBucketConfig {
+                    bucket: bn.clone(),
+                    config: move g0_cfg,
+                    expected_range: er,
+                    restore_mode: .UpdateExisting,
+                })
+            },
+            .SyncThenSweep(g0_cfg) => {
+                let min_rev = g0_cfg.config_revision
+                let er: sanguine.s3.ExpectedRange = match sim.shard_map.find_range(group_id) {
+                    .Some(sr) => .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash },
+                    .None => .Unpinned,
+                }
+                if sim.apply_on_group(group_id, .RestoreBucketConfig {
+                    bucket: bn.clone(),
+                    config: move g0_cfg,
+                    expected_range: er,
+                    restore_mode: .UpdateExisting,
+                }).is_ok() {
+                    if sim.apply_on_group(group_id, .ApplyLifecycleExpiration {
+                        now_ms,
+                        day_ms,
+                        target_bucket: .Some(bn.clone()),
+                        min_config_revision: min_rev,
+                    }) is .Ok(.LifecycleApplied(res)) {
+                        total_expired += res.expired_current + res.expired_noncurrent + res.expired_delete_markers + res.aborted_uploads
+                    }
+                }
+            },
+            .SweepNow { min_config_revision } => {
+                if sim.apply_on_group(group_id, .ApplyLifecycleExpiration {
+                    now_ms,
+                    day_ms,
+                    target_bucket: .Some(bn.clone()),
+                    min_config_revision,
+                }) is .Ok(.LifecycleApplied(res)) {
+                    total_expired += res.expired_current + res.expired_noncurrent + res.expired_delete_markers + res.aborted_uploads
+                }
+            },
+        }
+    }
+    (total_expired, g0_lookups)
+}
+
+priv fn MultiShardConfigSim.shard_outbox_len(mut sim: MultiShardConfigSim, group_id: u64) -> u64 {
+    let .Some(sh) = sim.shards.remove(group_id) else { return 0u64 }
+    let n = sh.with_state({ st => st.event_outbox.len() })
+    sim.shards.insert(group_id, move sh)
+    n
+}
+
+priv fn MultiShardConfigSim.shard_has_object(mut sim: MultiShardConfigSim, group_id: u64, bucket: str, key: str) -> bool {
+    let .Some(sh) = sim.shards.remove(group_id) else { return false }
+    let ok = sh.with_state({ st => st.head_object(bucket, key).is_ok() })
+    sim.shards.insert(group_id, move sh)
+    ok
+}
+
+priv fn MultiShardConfigSim.shard_has_bucket(mut sim: MultiShardConfigSim, group_id: u64, bucket: str) -> bool {
+    let .Some(sh) = sim.shards.remove(group_id) else { return false }
+    let ok = sh.with_state({ st => st.head_bucket(bucket).is_ok() })
+    sim.shards.insert(group_id, move sh)
+    ok
+}
+
+priv fn MultiShardConfigSim.shard_has_compliance_retention(mut sim: MultiShardConfigSim, group_id: u64, bucket: str, key: str) -> bool {
+    let .Some(sh) = sim.shards.remove(group_id) else { return false }
+    let ok = match sh.with_state({ st => st.head_object(bucket, key) }) {
+        .Ok(head) => head.retention is .Some(r) && r.mode == .Compliance,
+        .Err(_) => false,
+    }
+    sim.shards.insert(group_id, move sh)
+    ok
+}
+
+priv fn find_key_for_shard(sm: sanguine.raft.ShardMap, bucket: str, target_gid: u64, prefix: str) -> str {
+    for i in 0u64..1000u64 {
+        let k = "$prefix-$i.txt"
+        if sm.route_key(bucket, k) == target_gid {
+            return k
+        }
+    }
+    "$prefix-fallback.txt"
+}
+
+priv fn run_bucket_config_fanout_sim(
+    seed: u64,
+    bugs: FanoutSimBugs,
+    mut rt: verify.ReachTracker,
+) -> verify.Check {
+    let sim = MultiShardConfigSim.new(3u64, bugs)
+    let bkt = "fanout-bkt-$seed"
+    if sim.create_bucket_all_shards(bkt).is_err() {
+        return sim_fail("create_bucket_failed", "initial CreateBucket failed")
+    }
+
+    // Pick a deterministic data shard (1 or 2) to suffer partial fan-out failures and seed a key on it.
+    let target_gid = 1u64 + (std.rand.splitmix_mix(seed) % 2u64)
+    let other_gid = if target_gid == 1u64 { 2u64 } else { 1u64 }
+    let key_t = find_key_for_shard(sim.shard_map, bkt, target_gid, "obj-t")
+    let key_o = find_key_for_shard(sim.shard_map, bkt, other_gid, "obj-o")
+    if sim.put_object_synced(bkt, key_t, b"seed-t", 1_000u64).is_err() {
+        return sim_fail("seed_put_failed", "failed seeding target shard key")
+    }
+    if sim.put_object_synced(bkt, key_o, b"seed-o", 1_000u64).is_err() {
+        return sim_fail("seed_put_failed", "failed seeding other shard key")
+    }
+
+    // 1. Install permissive Allow policy across all shards, verify anonymous GetObject is allowed.
+    let .Some(allow_pol) = fanout_allow_policy(bkt) else {
+        return sim_fail("parse_allow_failed", "failed parsing Allow policy")
+    }
+    if sim.propose_config_with_partial_fanout(
+        bkt,
+        .PutBucketPolicy { bucket: bkt.clone(), policy: allow_pol, expected_range: .Unpinned },
+        .None,
+    ).is_err() {
+        return sim_fail("init_allow_failed", "initial Allow policy fanout failed")
+    }
+    let anon_get_ctx = sanguine.auth.RequestContext { action: .GetObject, bucket: bkt.clone(), key: key_t.clone() }
+    if sim.authorize_object_op(.Anonymous, anon_get_ctx, target_gid).is_err() {
+        return sim_fail("init_allow_not_effective", "initial Allow policy should permit anonymous GET")
+    }
+
+    // 2. Tighten policy to explicit Deny with PARTIAL fan-out failure (503 on `target_gid`).
+    //    Group 0 has committed DenyAllAfterTighten while `target_gid` still holds stale AllowAnon.
+    let .Some(deny_pol) = fanout_deny_policy(bkt) else {
+        return sim_fail("parse_deny_failed", "failed parsing Deny policy")
+    }
+    let pol_res = sim.propose_config_with_partial_fanout(
+        bkt,
+        .PutBucketPolicy { bucket: bkt.clone(), policy: deny_pol, expected_range: .Unpinned },
+        .Some(target_gid),
+    )
+    if pol_res != .Err(.ServiceUnavailable) {
+        return sim_fail("expected_partial_503", "policy partial fan-out did not return 503")
+    }
+    // Anonymous GET on `target_gid` MUST be denied (403 AccessDenied), NEVER allowed by stale shard policy!
+    match sim.authorize_object_op(.Anonymous, anon_get_ctx, target_gid) {
+        .Err(.AccessDenied) => rt.reachable("policy_fanout_deny_enforced"),
+        .Ok(_) => return sim_fail(
+            "policy_fanout_deny_enforced",
+            "stale data shard allowed anonymous GET after Group 0 committed explicit Deny (sanguine#104)",
+        ),
+        .Err(other) => return sim_fail("policy_fanout_unexpected_err", "got $other"),
+    }
+
+    // 3. Partition Group 0 while `target_gid` is still stale: auth and writes MUST fail closed (503),
+    //    NEVER falling back to the stale data shard config!
+    let _ = sim.partitioned_groups.insert(0u64)
+    match sim.authorize_object_op(.Anonymous, anon_get_ctx, target_gid) {
+        .Err(.ServiceUnavailable) => rt.reachable("group0_partition_auth_fail_closed"),
+        other => return sim_fail(
+            "group0_partition_fail_closed",
+            "data shard auth did not fail closed with 503 while Group 0 was partitioned: $other",
+        ),
+    }
+    let _ = sim.partitioned_groups.remove(0u64)
+
+    // 4. Enable versioning on Group 0 with PARTIAL fan-out failure (503 on `target_gid`).
+    //    Group 0 reports Versioning=Enabled while `target_gid` still has Unversioned.
+    let ver_res = sim.propose_config_with_partial_fanout(
+        bkt,
+        .PutBucketVersioning { bucket: bkt.clone(), status: .Enabled, expected_range: .Unpinned },
+        .Some(target_gid),
+    )
+    if ver_res != .Err(.ServiceUnavailable) {
+        return sim_fail("expected_ver_partial_503", "versioning partial fan-out did not return 503")
+    }
+
+    // PutObject on `target_gid` MUST sync to Group 0's rev and return a real VersionId!
+    let k_ver = find_key_for_shard(sim.shard_map, bkt, target_gid, "after-ver-503")
+    match sim.put_object_synced(bkt, k_ver, b"versioned-body", 1_200u64) {
+        .Ok(.Some(vid)) if !vid.is_empty() && vid != "null" => rt.reachable("versioning_fanout_enforced"),
+        other => return sim_fail(
+            "versioning_fanout_enforced",
+            "PutObject on missed data shard after 503 fan-out lacked VersionId (sanguine#103): $other",
+        ),
+    }
+
+    // Partition Group 0 while `other_gid` has stale config -> PutObject on `other_gid` MUST fail closed (503)!
+    let _ = sim.partitioned_groups.insert(0u64)
+    let k_part = find_key_for_shard(sim.shard_map, bkt, other_gid, "part-ver")
+    match sim.put_object_synced(bkt, k_part, b"body-part", 1_100u64) {
+        .Err(.ServiceUnavailable) => rt.reachable("group0_partition_put_fail_closed"),
+        other => return sim_fail(
+            "group0_partition_fail_closed",
+            "PutObject on data shard did not fail closed while Group 0 was partitioned: $other",
+        ),
+    }
+    let _ = sim.partitioned_groups.remove(0u64)
+
+    // 5. Configure bucket Notification rules with partial fan-out failure (503 on `other_gid`)
+    //    and verify the next PutObject on `other_gid` catches up and emits the notification event!
+    let notif_rule = sanguine.protocol.NotificationRule {
+        id: "n-fanout",
+        events: ["s3:ObjectCreated:*"],
+        endpoint_url: "http://webhook.local/hook",
+    }
+    let n_res = sim.propose_config_with_partial_fanout(
+        bkt,
+        .PutBucketNotification { bucket: bkt.clone(), rules: [notif_rule], expected_range: .Unpinned },
+        .Some(other_gid),
+    )
+    if n_res != .Err(.ServiceUnavailable) {
+        return sim_fail("expected_notif_partial_503", "notification partial fan-out did not return 503")
+    }
+    let k_notif = find_key_for_shard(sim.shard_map, bkt, other_gid, "notif-obj")
+    if sim.put_object_synced(bkt, k_notif, b"notif-body", 1_300u64).is_err() {
+        return sim_fail("notif_put_failed", "PutObject on other_gid failed after heal")
+    }
+    let outbox_len = sim.shard_outbox_len(other_gid)
+    if outbox_len == 0u64 {
+        return sim_fail(
+            "notification_fanout_enforced",
+            "PutObject on missed data shard failed to sync notification rules before enqueueing event",
+        )
+    }
+
+    // 6. Lifecycle rule deletion partial fan-out + Group 0 partition fail-closed + orphan isolation:
+    //    - `lc_bkt`: install 1-day expiration on all shards, then DELETE on Group 0 while dropping
+    //      fan-out to `other_gid` (503).
+    //    - `lc_ok`: active 1-day expiration on all shards (healthy bucket that MUST still expire).
+    //    - `lc_orphan`: exists ONLY on `other_gid` (absent from Group 0, simulating a racing
+    //      CreateBucket repair vs DeleteBucket) — MUST NOT block `lc_ok` and MUST NOT be deleted.
+    let lc_bkt = "lc-fanout-$seed"
+    let lc_ok = "lc-healthy-$seed"
+    let lc_orphan = "a-lc-orphan-$seed"
+    if sim.create_bucket_all_shards(lc_bkt).is_err() || sim.create_bucket_all_shards(lc_ok).is_err() {
+        return sim_fail("lc_bucket_create_failed", "failed creating lifecycle buckets")
+    }
+    let k_lc = find_key_for_shard(sim.shard_map, lc_bkt, other_gid, "keep-me")
+    let k_lc_ok = find_key_for_shard(sim.shard_map, lc_ok, other_gid, "expire-me")
+    if sim.put_object_synced(lc_bkt, k_lc, b"precious-data", 1_000u64).is_err()
+        || sim.put_object_synced(lc_ok, k_lc_ok, b"ephemeral-data", 1_000u64).is_err()
+    {
+        return sim_fail("lc_seed_failed", "failed seeding lifecycle objects")
+    }
+    let expire_rule = sanguine.protocol.LifecycleRule {
+        id: "exp-1d",
+        status: .Enabled,
+        filter: sanguine.protocol.LifecycleFilter { prefix: "" },
+        expiration: .Some(.AfterDays(1u64)),
+    }
+    if sim.propose_config_with_partial_fanout(
+        lc_bkt,
+        .PutBucketLifecycle { bucket: lc_bkt.clone(), rules: [expire_rule.clone()], expected_range: .Unpinned },
+        .None,
+    ).is_err() || sim.propose_config_with_partial_fanout(
+        lc_ok,
+        .PutBucketLifecycle { bucket: lc_ok.clone(), rules: [expire_rule.clone()], expected_range: .Unpinned },
+        .None,
+    ).is_err() {
+        return sim_fail("lc_put_failed", "failed installing lifecycle rules")
+    }
+    // Create orphaned bucket on `other_gid` ONLY (absent from Group 0) with enabled lifecycle.
+    let orphan_cfg = sanguine.s3.BucketConfig {
+        owner: "sanguine",
+        lifecycle: [expire_rule],
+        config_revision: 1u64,
+    }
+    if sim.apply_on_group(other_gid, .RestoreBucketConfig {
+        bucket: lc_orphan.clone(),
+        config: move orphan_cfg,
+        expected_range: .Unpinned,
+        restore_mode: .CreateIfMissing,
+    }).is_err() {
+        return sim_fail("lc_orphan_create_failed", "failed seeding orphaned shard bucket")
+    }
+    // Delete lifecycle rule on `lc_bkt` on Group 0, dropping fan-out to `other_gid`.
+    let del_lc_res = sim.propose_config_with_partial_fanout(
+        lc_bkt,
+        .DeleteBucketLifecycle { bucket: lc_bkt.clone(), expected_range: .Unpinned },
+        .Some(other_gid),
+    )
+    if del_lc_res != .Err(.ServiceUnavailable) {
+        return sim_fail("expected_lc_del_503", "lifecycle delete partial fan-out did not return 503")
+    }
+    let two_days_later_ms = (1_000u64 + 2u64 * 86_400u64) * 1_000u64
+    // 6a. Partition Group 0 during lifecycle sweep -> MUST fail closed, abort on the FIRST
+    //     unavailable lookup (no O(N) stall across buckets), and expire 0 objects!
+    let _ = sim.partitioned_groups.insert(0u64)
+    let (part_expired, part_lookups) = sim.run_lifecycle_on_shard(other_gid, two_days_later_ms, 86_400_000u64)
+    let _ = sim.partitioned_groups.remove(0u64)
+    if part_expired != 0u64 || !sim.shard_has_object(other_gid, lc_bkt, k_lc) {
+        return sim_fail(
+            "lifecycle_stale_config_prevented",
+            "data shard expired objects while Group 0 was partitioned: expired=$part_expired",
+        )
+    }
+    if !sim.bugs.skip_lifecycle_config_sync && part_lookups != 1u64 {
+        return sim_fail(
+            "lifecycle_unavailable_aborts_immediately",
+            "lifecycle sweep did not abort on first Group 0 Unavailable: lookups=$part_lookups",
+        )
+    }
+    rt.reachable("lifecycle_group0_partition_fail_closed")
+
+    // 6b. Heal Group 0 and run lifecycle sweep on `other_gid`:
+    //     - `lc_bkt` MUST sync deleted rule and preserve `k_lc`.
+    //     - `lc_orphan` (absent on Group 0) MUST NOT block `lc_ok` and MUST NOT be auto-deleted.
+    //     - `lc_ok` MUST expire `k_lc_ok`!
+    let (healed_expired, _) = sim.run_lifecycle_on_shard(other_gid, two_days_later_ms, 86_400_000u64)
+    if !sim.shard_has_object(other_gid, lc_bkt, k_lc) {
+        return sim_fail(
+            "lifecycle_stale_config_prevented",
+            "data shard expired object under a lifecycle rule already deleted on Group 0",
+        )
+    }
+    if sim.shard_has_object(other_gid, lc_ok, k_lc_ok) || healed_expired == 0u64 {
+        return sim_fail(
+            "lifecycle_orphan_does_not_block_healthy",
+            "orphaned shard bucket blocked lifecycle expiration of healthy bucket (expired=$healed_expired)",
+        )
+    }
+    if !sim.shard_has_bucket(other_gid, lc_orphan) {
+        return sim_fail(
+            "lifecycle_orphan_not_deleted",
+            "lifecycle sweep unexpectedly auto-deleted orphaned shard bucket",
+        )
+    }
+    rt.reachable("lifecycle_stale_config_prevented")
+    rt.reachable("lifecycle_orphan_isolated")
+
+    // 7. Concurrent DeleteBucket non-resurrection check:
+    //    `del_bkt` is deleted on `target_gid` (step 3 of DeleteBucket) while Group 0 still has it
+    //    (before step 4 commits on Group 0). A concurrent PutObject on `target_gid` MUST NOT
+    //    resurrect `del_bkt` on `target_gid` (must fail closed with 503 instead!).
+    let del_bkt = "del-race-$seed"
+    if sim.create_bucket_all_shards(del_bkt).is_err() {
+        return sim_fail("del_bkt_create_failed", "failed creating del_bkt")
+    }
+    // Bump rev on Group 0 without syncing `target_gid` and delete `del_bkt` on `target_gid`.
+    let _ = sim.propose_config_with_partial_fanout(
+        del_bkt,
+        .PutBucketVersioning { bucket: del_bkt.clone(), status: .Enabled, expected_range: .Unpinned },
+        .Some(target_gid),
+    )
+    if sim.apply_on_group(target_gid, .DeleteBucket { bucket: del_bkt.clone(), expected_range: .Unpinned }).is_err() {
+        return sim_fail("del_bkt_shard_del_failed", "failed deleting del_bkt on target_gid")
+    }
+    let k_del = find_key_for_shard(sim.shard_map, del_bkt, target_gid, "race-put")
+    let race_put = sim.put_object_synced(del_bkt, k_del, b"should-not-resurrect", 1_500u64)
+    let resurrected = sim.shard_has_bucket(target_gid, del_bkt)
+    if resurrected || race_put.is_ok() {
+        return sim_fail(
+            "no_bucket_resurrection_during_delete",
+            "data-shard config sync resurrected a bucket deleted during DeleteBucket: put=$race_put",
+        )
+    }
+    if race_put != .Err(.ServiceUnavailable) {
+        return sim_fail(
+            "delete_race_expected_503",
+            "expected fail-closed 503 when shard lacks bucket still on Group 0, got $race_put",
+        )
+    }
+    rt.reachable("delete_race_no_resurrection")
+
+    // 8. Concurrent SplitShard after partial fan-out:
+    //    Enable Object Lock on a versioned bucket while dropping fan-out to `target_gid`,
+    //    then split `target_gid` into a new child shard `child_gid` (which inherits the stale rev!).
+    //    Writing a locked object routed to `child_gid` MUST catch `child_gid` up to Group 0's
+    //    ObjectLocked config before applying!
+    let split_bkt = "split-ol-$seed"
+    if sim.create_bucket_all_shards(split_bkt).is_err() {
+        return sim_fail("split_bkt_create_failed", "failed creating split_bkt")
+    }
+    if sim.propose_config_with_partial_fanout(
+        split_bkt,
+        .PutBucketVersioning { bucket: split_bkt.clone(), status: .Enabled, expected_range: .Unpinned },
+        .None,
+    ).is_err() {
+        return sim_fail("split_bkt_ver_failed", "failed enabling versioning on split_bkt")
+    }
+    let ol_cfg = sanguine.protocol.ObjectLockConfig {
+        default_retention: .Some(sanguine.protocol.DefaultRetention { mode: .Compliance, period: .Days(7u64) }),
+    }
+    let ol_res = sim.propose_config_with_partial_fanout(
+        split_bkt,
+        .PutBucketObjectLock { bucket: split_bkt.clone(), config: ol_cfg, expected_range: .Unpinned },
+        .Some(target_gid),
+    )
+    if ol_res != .Err(.ServiceUnavailable) {
+        return sim_fail("expected_ol_partial_503", "object lock partial fan-out did not return 503")
+    }
+    let .Ok(sp) = sim.shard_map.plan_split(target_gid, .None) else {
+        return sim_fail("plan_split_failed", "plan_split failed")
+    }
+    let .Ok(next_sm) = sim.shard_map.apply_split(sp) else {
+        return sim_fail("apply_split_failed", "apply_split failed")
+    }
+    let .Some(parent_eng) = sim.shards.remove(target_gid) else {
+        return sim_fail("parent_missing", "parent shard missing")
+    }
+    let .Some(child_snap) = parent_eng.split_by_hash_range_bytes(sanguine.meta.HashSplitBounds {
+        start_hash: sp.start_hash,
+        split_hash: sp.split_hash,
+        end_hash: sp.end_hash,
+    }) else {
+        sim.shards.insert(target_gid, move parent_eng)
+        return sim_fail("split_snap_failed", "split snapshot failed")
+    }
+    let .Some(child_eng) = sanguine.meta.MemEngine.from_snapshot(child_snap.view_of()) else {
+        sim.shards.insert(target_gid, move parent_eng)
+        return sim_fail("child_restore_failed", "child snapshot restore failed")
+    }
+    sim.shards.insert(target_gid, move parent_eng)
+    sim.shards.insert(sp.new_group_id, move child_eng)
+    sim.log_indices.insert(sp.new_group_id, 1u64)
+    sim.shard_map = move next_sm
+
+    let k_child = find_key_for_shard(sim.shard_map, split_bkt, sp.new_group_id, "child-ol")
+    if sim.put_object_synced(split_bkt, k_child, b"worm-data", 2_000u64).is_err() {
+        return sim_fail("child_put_failed", "PutObject on split child shard failed")
+    }
+    let has_default_retention = sim.shard_has_compliance_retention(sp.new_group_id, split_bkt, k_child)
+    if !has_default_retention {
+        return sim_fail(
+            "split_child_object_lock_enforced",
+            "PutObject on split child shard missed Group 0 ObjectLock default Compliance retention",
+        )
+    }
+    rt.reachable("split_child_object_lock_enforced")
+
+    verify.Check.Pass
+}
+
+test "DST: Multi-shard partial bucket-config fan-out (policy, versioning, notifications, lifecycle, object lock, split, delete race) + verify.breaks" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Reachable, "policy_fanout_deny_enforced")
+    reach.expect(.Reachable, "group0_partition_auth_fail_closed")
+    reach.expect(.Reachable, "group0_partition_put_fail_closed")
+    reach.expect(.Reachable, "versioning_fanout_enforced")
+    reach.expect(.Reachable, "lifecycle_group0_partition_fail_closed")
+    reach.expect(.Reachable, "lifecycle_stale_config_prevented")
+    reach.expect(.Reachable, "lifecycle_orphan_isolated")
+    reach.expect(.Reachable, "delete_race_no_resurrection")
+    reach.expect(.Reachable, "split_child_object_lock_enforced")
+
+    let clean = verify.simulate_with(
+        "bucket_config_fanout_campaign",
+        verify.CampaignOptions { seed: 710_000u64, trials: 16u64, max_steps: 20u64 },
+        mut reach,
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs {}, mut rt) },
+    )
+    clean.assert_ok()
+    reach.assert_all()
+
+    // Fail-first mutation gates proving each production safeguard is load-bearing.
+    let mut_policy = verify.simulate(
+        "mut_bypass_authoritative_auth_policy",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { bypass_authoritative_auth_policy: true }, mut rt) },
+    )
+    let mut_ver = verify.simulate(
+        "mut_skip_data_shard_config_sync",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { skip_data_shard_config_sync: true }, mut rt) },
+    )
+    let mut_g0_part = verify.simulate(
+        "mut_fallback_on_group0_unavailable",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { fallback_on_group0_unavailable: true }, mut rt) },
+    )
+    let mut_lc = verify.simulate(
+        "mut_skip_lifecycle_config_sync",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { skip_lifecycle_config_sync: true }, mut rt) },
+    )
+    let mut_del = verify.simulate(
+        "mut_resurrect_deleting_bucket",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { resurrect_deleting_bucket: true }, mut rt) },
+    )
+    let mut_orphan = verify.simulate(
+        "mut_orphan_blocks_lifecycle",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { orphan_blocks_lifecycle: true }, mut rt) },
+    )
+    verify.assert_all_break([
+        verify.breaks("bypass_authoritative_auth_policy", mut_policy, verify.BreakOptions { op: .Some("policy_fanout_deny_enforced") }),
+        verify.breaks("skip_data_shard_config_sync", mut_ver, verify.BreakOptions { op: .Some("versioning_fanout_enforced") }),
+        verify.breaks("fallback_on_group0_unavailable", mut_g0_part, verify.BreakOptions { op: .Some("group0_partition_fail_closed") }),
+        verify.breaks("skip_lifecycle_config_sync", mut_lc, verify.BreakOptions { op: .Some("lifecycle_stale_config_prevented") }),
+        verify.breaks("resurrect_deleting_bucket", mut_del, verify.BreakOptions { op: .Some("no_bucket_resurrection_during_delete") }),
+        verify.breaks("orphan_blocks_lifecycle", mut_orphan, verify.BreakOptions { op: .Some("lifecycle_orphan_does_not_block_healthy") }),
+    ])
+}
+
+test "DST: Bucket ACL tightening + Object ACL preservation across partial fan-out and cold DiskMetaStore reopen" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let mid = std.u64.MAX / 2u64
+        let dir_g0 = "/sim-acl-fanout-g0"
+        let dir_s1 = "/sim-acl-fanout-s1"
+
+        let ds0 = sanguine.store.meta.DiskMetaStore.open(dir_g0)?
+        let kv0 = Shared.new_mutex(move ds0)
+        defer Shared.release_mutex_with(move kv0, { move s => s.close_quiet() })
+        let eng0 = sanguine.meta.Engine.new(16u64, 8u64)
+        let _ = eng0.set_authority(.Catalog(sanguine.s3.OwnedRange { start_hash: 0u64, end_hash: mid }))
+
+        // Create bucket with PublicRead ACL on Group 0 and sync to Data Shard 1.
+        let cfg_pub = provide { sanguine.store.meta.MetaKv(kv0), sanguine.meta.KvAsRead } {
+            assert eng0.apply(.CreateBucket { bucket: "acl-bkt", owner: "sanguine", acl: .PublicRead }, 1u64)?.is_ok()
+            let .Some(.Ok(c)) = eng0.with_ready({ re => re.state.get_bucket_config("acl-bkt") }) else { assert false; return }
+            c
+        }
+        {
+            let ds1 = sanguine.store.meta.DiskMetaStore.open(dir_s1)?
+            let kv1 = Shared.new_mutex(move ds1)
+            defer Shared.release_mutex_with(move kv1, { move s => s.close_quiet() })
+            let eng1 = sanguine.meta.Engine.new(16u64, 8u64)
+            let _ = eng1.set_authority(.Data(sanguine.s3.OwnedRange { start_hash: mid + 1u64, end_hash: std.u64.MAX }))
+            provide { sanguine.store.meta.MetaKv(kv1), sanguine.meta.KvAsRead } {
+                assert eng1.apply(.RestoreBucketConfig {
+                    bucket: "acl-bkt",
+                    config: cfg_pub,
+                    expected_range: .Unpinned,
+                    restore_mode: .CreateIfMissing,
+                }, 1u64)?.is_ok()
+                assert eng1.apply(put_ref_command("acl-bkt", "k-priv", b"secret", acl: .Private), 2u64)?.is_ok()
+                assert eng1.apply(put_ref_command("acl-bkt", "k-pub", b"public", acl: .PublicRead), 3u64)?.is_ok()
+            }
+        }
+
+        // Tighten bucket ACL from PublicRead -> Private on Group 0 WITHOUT syncing Data Shard 1 (partial fan-out 503).
+        let cfg_priv = provide { sanguine.store.meta.MetaKv(kv0), sanguine.meta.KvAsRead } {
+            assert eng0.apply(.PutBucketAcl { bucket: "acl-bkt", acl: .Private, expected_range: .Unpinned }, 5u64)?.is_ok()
+            let .Some(.Ok(c)) = eng0.with_ready({ re => re.state.get_bucket_config("acl-bkt") }) else { assert false; return }
+            c
+        }
+        assert cfg_priv.config_revision == 5u64
+
+        // Crash & cold reopen Data Shard 1: local shard STILL has stale PublicRead at rev 1!
+        let ds1_re = sanguine.store.meta.DiskMetaStore.open(dir_s1)?
+        let kv1_re = Shared.new_mutex(move ds1_re)
+        defer Shared.release_mutex_with(move kv1_re, { move s => s.close_quiet() })
+        let eng1_re = provide { sanguine.store.meta.MetaKv(kv1_re), sanguine.meta.KvAsRead } {
+            sanguine.meta.Engine.load_catalog_from_kv(16u64, 8u64)?
+        }
+
+        // Merging Group 0's authoritative Private bucket ACL with Data Shard 1's per-object ACL:
+        // - `k-priv` (object ACL Private) MUST be denied (403) even though Shard 1 still has stale PublicRead bucket ACL!
+        // - `k-pub` (object ACL PublicRead) remains readable via its authoritative per-object ACL!
+        let (acc_priv, acc_pub) = provide { sanguine.store.meta.MetaKv(kv1_re), sanguine.meta.KvAsRead } {
+            let s_priv = eng1_re.get_bucket_access_info(sanguine.protocol.ObjectVersionRef { bucket: "acl-bkt", key: "k-priv" })?
+            let s_pub = eng1_re.get_bucket_access_info(sanguine.protocol.ObjectVersionRef { bucket: "acl-bkt", key: "k-pub" })?
+            (
+                sanguine.shard.merge_authoritative_bucket_access(cfg_priv, sanguine.shard.extract_data_shard_object_acl(s_priv)),
+                sanguine.shard.merge_authoritative_bucket_access(cfg_priv, sanguine.shard.extract_data_shard_object_acl(s_pub)),
+            )
+        }
+        assert sanguine.auth.authorize_request(
+            .Anonymous,
+            sanguine.auth.RequestContext { action: .GetObject, bucket: "acl-bkt", key: "k-priv" },
+            acc_priv,
+        ) == .Err(.AccessDenied)
+        assert sanguine.auth.authorize_request(
+            .Anonymous,
+            sanguine.auth.RequestContext { action: .GetObject, bucket: "acl-bkt", key: "k-pub" },
+            acc_pub,
+        ).is_ok()
+
+        // And `decide_shard_config_sync` on reopened Shard 1 (rev 1 < 5) MUST demand sync,
+        // and after applying `RestoreBucketConfig(.UpdateExisting)`, Shard 1 reaches rev 5!
+        let rev_before = eng1_re.with_ready({ re =>
+            match re.state.buckets.get_view("acl-bkt") {
+                .Some(b) => Option.Some(b.config_revision),
+                .None => Option.None,
+            }
+        }) ?? .None
+        assert rev_before == .Some(1u64)
+        let decision = sanguine.shard.decide_shard_config_sync(1u64, .Present(cfg_priv.clone()), rev_before)
+        assert decision == .SyncRequired(cfg_priv.clone())
+        provide { sanguine.store.meta.MetaKv(kv1_re), sanguine.meta.KvAsRead } {
+            assert eng1_re.apply(.RestoreBucketConfig {
+                bucket: "acl-bkt",
+                config: cfg_priv.clone(),
+                expected_range: .Unpinned,
+                restore_mode: .UpdateExisting,
+            }, 4u64)?.is_ok()
+            let .Some(.Ok(synced)) = eng1_re.with_ready({ re => re.state.get_bucket_config("acl-bkt") }) else { assert false; return }
+            assert synced.config_revision == 5u64
+            assert synced.acl == .Private
+        }
+    }
+}

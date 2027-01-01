@@ -1,5 +1,6 @@
 import { CreateBucketCommand, ListBucketsCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
+import { assertAlways, assertAlwaysLte, markReachable, oracleOpts } from "./assertions";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "./config";
 import { nodes, type NodeTarget } from "./cluster";
 import { abortSignal, httpStatusOf, rawHttpRequest } from "./http-raw";
@@ -60,23 +61,28 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
     if (res === null) {
       return { ok: false };
     }
-    if (res.status !== 200) {
-      if (recordPostSetupAssertions) {
-        savescum.always("healthz_no_5xx", res.status < 500, {
-          title: "/healthz never returns 5xx",
-          description: "The local liveness probe endpoint must not fail with a 5xx server error.",
-          tags: ["healthz", "http"],
+    if (recordPostSetupAssertions) {
+      const no5xx = res.status < 500;
+      assertAlways(
+        "healthz_no_5xx",
+        no5xx,
+        undefined,
+        oracleOpts(no5xx, () => ({
+          message: `/healthz returned HTTP ${res.status} on ${node.nodeId}`,
           expected: "HTTP < 500",
           actual: `HTTP ${res.status}`,
           details: {
             node: node.nodeId,
             status: res.status,
           },
-        });
-      }
+        }))
+      );
+    }
+    if (res.status !== 200) {
       return { ok: false };
     }
-    const body = JSON.parse(res.body.toString("utf8")) as {
+    const rawBody = res.body.toString("utf8");
+    let body: {
       status?: unknown;
       node_id?: unknown;
       role?: unknown;
@@ -102,24 +108,54 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
       drives_offline?: unknown;
       drive_faults?: unknown;
     };
+    try {
+      body = JSON.parse(rawBody) as typeof body;
+    } catch {
+      if (recordPostSetupAssertions) {
+        assertAlways(
+          "healthz_response_valid",
+          false,
+          undefined,
+          oracleOpts(false, () => ({
+            message: `/healthz returned invalid JSON on ${node.nodeId}`,
+            expected: "valid JSON with status='ok' and non-empty node_id",
+            actual: "malformed JSON",
+            details: {
+              node: node.nodeId,
+              bodyPreview: rawBody.slice(0, 200),
+            },
+          }))
+        );
+      }
+      return { ok: false };
+    }
     const valid =
+      typeof body === "object" &&
+      body !== null &&
       body.status === "ok" &&
       typeof body.node_id === "string" &&
       body.node_id.length > 0;
     if (recordPostSetupAssertions) {
-      savescum.always("healthz_response_valid", valid, {
-        title: "/healthz returns valid JSON status and node_id",
-        description: "A 200 OK /healthz response must report status='ok' with a non-empty node_id.",
-        tags: ["healthz", "http"],
-        expected: "status='ok' and non-empty node_id",
-        actual: `status=${String(body.status)} node_id=${String(body.node_id)}`,
-        details: {
-          node: node.nodeId,
-          body,
-        },
-      });
+      assertAlways(
+        "healthz_response_valid",
+        valid,
+        undefined,
+        oracleOpts(valid, () => ({
+          message: `/healthz payload invalid on ${node.nodeId}`,
+          expected: "status='ok' and non-empty node_id",
+          actual: `status=${String(body?.status)} node_id=${String(body?.node_id)}`,
+          details: {
+            node: node.nodeId,
+            body,
+          },
+        }))
+      );
     }
     const clusterHealth = parseClusterHealthHeader(res.headers["x-sanguine-health"]);
+    const rawLogLen = typeof body.log_len === "number" ? body.log_len : undefined;
+    const rawBlobCount = typeof body.blob_count === "number" ? body.blob_count : undefined;
+    const rawLiveBlobCount = typeof body.live_blob_count === "number" ? body.live_blob_count : undefined;
+    const rawVoterCount = typeof body.voter_count === "number" ? body.voter_count : undefined;
     const info: HealthzInfo = {
       ok: valid,
       clusterHealth,
@@ -129,15 +165,15 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
       snapshotIndex: typeof body.snapshot_index === "number" ? body.snapshot_index : 0,
       snapshotsTaken: typeof body.snapshots_taken === "number" ? body.snapshots_taken : 0,
       snapshotsInstalled: typeof body.snapshots_installed === "number" ? body.snapshots_installed : 0,
-      logLen: typeof body.log_len === "number" ? body.log_len : 0,
-      blobCount: typeof body.blob_count === "number" ? body.blob_count : 0,
-      liveBlobCount: typeof body.live_blob_count === "number" ? body.live_blob_count : 0,
+      logLen: rawLogLen ?? 0,
+      blobCount: rawBlobCount ?? 0,
+      liveBlobCount: rawLiveBlobCount ?? 0,
       gcReclaimed: typeof body.gc_reclaimed === "number" ? body.gc_reclaimed : 0,
       repairedBlobs: typeof body.repaired_blobs === "number" ? body.repaired_blobs : 0,
       ecEncoded: typeof body.ec_encoded === "number" ? body.ec_encoded : 0,
       ecReconstructed: typeof body.ec_reconstructed === "number" ? body.ec_reconstructed : 0,
       ecShardsRepaired: typeof body.ec_shards_repaired === "number" ? body.ec_shards_repaired : 0,
-      voterCount: typeof body.voter_count === "number" ? body.voter_count : 0,
+      voterCount: rawVoterCount ?? 0,
       isJoint: typeof body.is_joint === "boolean" ? body.is_joint : false,
       jointConfigsCommitted:
         typeof body.joint_configs_committed === "number" ? body.joint_configs_committed : 0,
@@ -164,68 +200,83 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
       savescum.explore("snap_inst_bucket", milestoneBucket(info.snapshotsInstalled ?? 0, 2, 4));
 
       if ((info.lifecycleExpired ?? 0) > 0) {
-        savescum.reachable("s3_lifecycle_sweeper_expired");
+        markReachable("s3_lifecycle_sweeper_expired");
       }
       if ((info.ecEncoded ?? 0) > 0) {
-        savescum.reachable("ec_object_committed");
+        markReachable("ec_object_committed");
       }
       if ((info.ecReconstructed ?? 0) > 0) {
-        savescum.reachable("ec_shard_reconstructed");
+        markReachable("ec_shard_reconstructed");
       }
       if ((info.ecShardsRepaired ?? 0) > 0) {
-        savescum.reachable("ec_shard_repaired");
+        markReachable("ec_shard_repaired");
       }
       if ((info.jointConfigsCommitted ?? 0) > 0) {
-        savescum.reachable("raft_joint_config_committed");
+        markReachable("raft_joint_config_committed");
       }
-      if ((info.voterCount ?? 0) > 0) {
-        savescum.always(
+      if (rawVoterCount !== undefined) {
+        const voterOk = rawVoterCount >= 1 && rawVoterCount <= 5;
+        assertAlways(
           "raft_voter_count_valid",
-          (info.voterCount ?? 0) >= 1 && (info.voterCount ?? 0) <= 5,
-          {
-            title: "Raft voter count stays within cluster bounds",
-            description: "Reported Raft voting configuration must stay between 1 and 5 nodes.",
-            tags: ["raft", "membership"],
+          voterOk,
+          undefined,
+          oracleOpts(voterOk, () => ({
+            message: `voter_count=${rawVoterCount} out of [1, 5] on ${node.nodeId}`,
             expected: "1 <= voterCount <= 5",
-            actual: `voterCount=${info.voterCount}`,
-            details: { node: node.nodeId, voterCount: info.voterCount },
-          }
+            actual: `voterCount=${rawVoterCount}`,
+            details: { node: node.nodeId, voterCount: rawVoterCount },
+          }))
         );
       }
       if ((info.snapshotIndex ?? 0) > 0 || (info.snapshotsTaken ?? 0) > 0) {
-        savescum.reachable("raft_snapshot_compacted");
-        savescum.alwaysLte("raft_log_bounded_after_compaction", info.logLen ?? 0, 512, {
-          title: "Raft in-memory log stays bounded after compaction",
-          description: "After snapshot compaction runs, the trailing in-memory Raft log must stay <= 512 entries.",
-          tags: ["raft", "snapshot"],
-          details: {
-            node: node.nodeId,
-            snapshotIndex: info.snapshotIndex,
-            logLen: info.logLen,
-          },
-        });
+        markReachable("raft_snapshot_compacted");
+        if (rawLogLen !== undefined) {
+          assertAlwaysLte(
+            "raft_log_bounded_after_compaction",
+            rawLogLen,
+            512,
+            undefined,
+            oracleOpts(rawLogLen <= 512, () => ({
+              message: `log_len=${rawLogLen} exceeded 512 after compaction on ${node.nodeId}`,
+              expected: "logLen <= 512",
+              actual: `logLen=${rawLogLen}`,
+              details: {
+                node: node.nodeId,
+                snapshotIndex: info.snapshotIndex,
+                logLen: rawLogLen,
+              },
+            }))
+          );
+        }
       }
       if ((info.snapshotsInstalled ?? 0) > 0) {
-        savescum.reachable("raft_install_snapshot_applied");
+        markReachable("raft_install_snapshot_applied");
       }
       if ((info.repairedBlobs ?? 0) > 0) {
-        savescum.reachable("blob_anti_entropy_repaired");
+        markReachable("blob_anti_entropy_repaired");
       }
       if ((info.gcReclaimed ?? 0) > 0) {
-        savescum.reachable("blob_gc_reclaimed");
+        markReachable("blob_gc_reclaimed");
       }
-      if (info.blobCount !== undefined && info.liveBlobCount !== undefined) {
-        savescum.alwaysLte("blob_count_bounded", info.blobCount, info.liveBlobCount + 256, {
-          title: "Total stored blobs stay bounded relative to live blobs",
-          description: "Uncollected garbage blobs must not exceed liveBlobCount + 256.",
-          tags: ["storage", "gc"],
-          details: {
-            node: node.nodeId,
-            blobCount: info.blobCount,
-            liveBlobCount: info.liveBlobCount,
-            gcReclaimed: info.gcReclaimed,
-          },
-        });
+      if (rawBlobCount !== undefined && rawLiveBlobCount !== undefined) {
+        const maxBlobs = rawLiveBlobCount + 256;
+        assertAlwaysLte(
+          "blob_count_bounded",
+          rawBlobCount,
+          maxBlobs,
+          undefined,
+          oracleOpts(rawBlobCount <= maxBlobs, () => ({
+            message: `blob_count=${rawBlobCount} exceeded live_blob_count+256 (${maxBlobs}) on ${node.nodeId}`,
+            expected: `blobCount <= ${maxBlobs}`,
+            actual: `blobCount=${rawBlobCount}`,
+            details: {
+              node: node.nodeId,
+              blobCount: rawBlobCount,
+              liveBlobCount: rawLiveBlobCount,
+              gcReclaimed: info.gcReclaimed,
+            },
+          }))
+        );
       }
     }
     return info;

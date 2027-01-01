@@ -1,8 +1,25 @@
 import { describe, expect, test } from "bun:test";
 import net from "node:net";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
+import { createSdk } from "@savescum/sdk";
 import ts from "typescript";
+import {
+  AFTER_HEAL_ASSERTION_CATALOG,
+  BOOLEAN_ASSERTION_CATALOG,
+  BOUND_LTE_ASSERTION_CATALOG,
+  STATIC_REACHABLE_CATALOG,
+  buildDriverAssertionDefinitions,
+  nodeHealthzReachableId,
+  nodeServedReachableId,
+  oracleOpts,
+  registerDriverAssertions,
+  runWithActionOp,
+  setActiveSwarmFeatureNames,
+  type assertAlways,
+  type assertAlwaysLte,
+} from "./assertions";
 import {
   compositeEtag,
   crc32cBase64,
@@ -10,9 +27,15 @@ import {
   md5Etag,
   sha256Hex,
 } from "./crypto";
+import { GOLDEN_ENTRY_IDS } from "./golden-ids";
 import { milestoneBucket, parseClusterHealthHeader } from "./health";
 import { rawKeepAliveSequence, tryConsumeHttpResponseFrame } from "./http-raw";
 import { checkRegisterLinearizability, type RegisterHistoryOp } from "./linearizability";
+import {
+  evaluateDurableGet,
+  evaluateNoDeleteResurrection,
+  type KeyTracker,
+} from "./oracles/object-operations";
 import {
   BOUNDARY_PAYLOAD_SIZES,
   buildExactBytes,
@@ -447,6 +470,472 @@ describe("HTTP/1.1 keep-alive frame parser", () => {
       }
     } finally {
       clean.server.close();
+    }
+  });
+});
+
+const BANNED_DIRECT_SDK_ASSERTION_METHODS = new Set([
+  "always",
+  "alwaysLte",
+  "alwaysGte",
+  "alwaysOrUnreachable",
+  "alwaysSome",
+  "sometimes",
+  "sometimesAll",
+  "sometimesGte",
+  "sometimesLte",
+  "reachable",
+  "unreachable",
+  "afterHealInvariant",
+  "eventuallyWithin",
+  "defineAssertion",
+  "defineAssertions",
+  "declareAssertions",
+]);
+
+describe("Savescum assertion catalog and AST guardrails", () => {
+  const srcRoot = import.meta.dir;
+  const files = collectSourceFiles(srcRoot);
+
+  test("bans direct @savescum/sdk assertion calls or named imports outside assertions.ts", () => {
+    const violations: string[] = [];
+    for (const file of files) {
+      const rel = relative(srcRoot, file);
+      if (rel === "assertions.ts") continue;
+      const content = readFileSync(file, "utf8");
+      const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+      const sdkNamespaces = new Set<string>();
+
+      const visit = (node: ts.Node) => {
+        if (
+          ts.isImportDeclaration(node) &&
+          ts.isStringLiteral(node.moduleSpecifier) &&
+          node.moduleSpecifier.text === "@savescum/sdk"
+        ) {
+          const clause = node.importClause;
+          if (clause?.namedBindings) {
+            if (ts.isNamespaceImport(clause.namedBindings)) {
+              sdkNamespaces.add(clause.namedBindings.name.text);
+            } else if (ts.isNamedImports(clause.namedBindings)) {
+              for (const spec of clause.namedBindings.elements) {
+                const imported = spec.propertyName?.text ?? spec.name.text;
+                if (BANNED_DIRECT_SDK_ASSERTION_METHODS.has(imported)) {
+                  const line = sf.getLineAndCharacterOfPosition(spec.getStart(sf)).line + 1;
+                  violations.push(`${rel}:${line} direct named import '${imported}' from @savescum/sdk`);
+                }
+              }
+            }
+          }
+        }
+        if (
+          ts.isCallExpression(node) &&
+          ts.isPropertyAccessExpression(node.expression) &&
+          ts.isIdentifier(node.expression.expression) &&
+          sdkNamespaces.has(node.expression.expression.text) &&
+          BANNED_DIRECT_SDK_ASSERTION_METHODS.has(node.expression.name.text)
+        ) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          violations.push(
+            `${rel}:${line} direct ${node.expression.expression.text}.${node.expression.name.text}()`
+          );
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+    }
+    expect(violations).toEqual([]);
+  });
+
+  test("validates every catalog definition has unique ID, trimmed title/description, valid tags, and topology filtering", () => {
+    const clusterDefs = buildDriverAssertionDefinitions({
+      nodeIndices: [1, 2, 3, 4],
+      singleNodeMode: false,
+      storageMode: "ec-2+1",
+    });
+    const threeNodeDefs = buildDriverAssertionDefinitions({
+      nodeIndices: [1, 2, 3],
+      singleNodeMode: false,
+      storageMode: "ec-2+1",
+    });
+    const fiveNodeDefs = buildDriverAssertionDefinitions({
+      nodeIndices: [1, 2, 3, 4, 5],
+      singleNodeMode: false,
+      storageMode: "ec-2+1",
+    });
+    const singleDefs = buildDriverAssertionDefinitions({
+      nodeIndices: [1],
+      singleNodeMode: true,
+      storageMode: "replicated",
+    });
+
+    for (const defs of [clusterDefs, threeNodeDefs, fiveNodeDefs, singleDefs]) {
+      const seenIds = new Set<string>();
+      for (const def of defs) {
+        expect(def.id).toMatch(/^[a-z0-9_]{1,120}$/);
+        expect(seenIds.has(def.id)).toBe(false);
+        seenIds.add(def.id);
+        expect(typeof def.title).toBe("string");
+        expect(def.title!.trim().length).toBeGreaterThan(0);
+        expect(typeof def.description).toBe("string");
+        expect(def.description!.trim().length).toBeGreaterThan(0);
+        expect(Array.isArray(def.tags)).toBe(true);
+        expect(def.tags!.length).toBeGreaterThan(0);
+        const tagSet = new Set<string>();
+        for (const t of def.tags!) {
+          expect(t).toMatch(/^[a-z0-9_.:/-]{1,48}$/);
+          expect(tagSet.has(t)).toBe(false);
+          tagSet.add(t);
+        }
+        expect(def.origin === "oracle" || def.origin === "workload").toBe(true);
+        expect(def.provenance).toBe("explicitly_declared");
+      }
+    }
+
+    const clusterIds = new Set(clusterDefs.map((d) => d.id));
+    const threeNodeIds = new Set(threeNodeDefs.map((d) => d.id));
+    const fiveNodeIds = new Set(fiveNodeDefs.map((d) => d.id));
+    const singleIds = new Set(singleDefs.map((d) => d.id));
+
+    // Single-node vs multi-node vs quorum vs 4-node vs 5-node topology filtering.
+    expect(singleIds.has("s3_wal_inline_put_etag_exact")).toBe(true);
+    expect(clusterIds.has("s3_wal_inline_put_etag_exact")).toBe(false);
+    expect(singleIds.has("s3_cas_c16_healthy_no_503_storm")).toBe(false);
+    expect(singleIds.has("s3_cas_c16_if_match_healthy_no_503_storm")).toBe(false);
+    expect(singleIds.has("s3_cas_c16_inm_clean_ok")).toBe(true);
+    expect(singleIds.has("s3_cas_c16_if_match_clean_ok")).toBe(true);
+    expect(singleIds.has("s3_adv_cas_mpu_unique_winner")).toBe(false);
+    expect(threeNodeIds.has("s3_adv_cas_mpu_unique_winner")).toBe(true);
+    expect(threeNodeIds.has("s3_cas_c16_healthy_no_503_storm")).toBe(true);
+    expect(threeNodeIds.has("s3_cross_node_linearizable_get")).toBe(true);
+    expect(threeNodeIds.has("admin_shards_transfer_no_5xx")).toBe(true);
+    expect(threeNodeIds.has("raft_member_add_valid")).toBe(false);
+    expect(clusterIds.has("raft_member_add_valid")).toBe(true);
+    expect(singleIds.has("raft_member_add_valid")).toBe(false);
+    expect(clusterIds.has("ec_object_committed")).toBe(true);
+    expect(singleIds.has("ec_object_committed")).toBe(false);
+    expect(clusterIds.has("healthz_node_4_ok")).toBe(true);
+    expect(singleIds.has("healthz_node_4_ok")).toBe(false);
+    expect(singleIds.has("healthz_node_1_ok")).toBe(true);
+    expect(fiveNodeIds.has("healthz_node_5_ok")).toBe(true);
+    expect(fiveNodeIds.has("s3_node_5_served")).toBe(true);
+    expect(nodeHealthzReachableId(5)).toBe("healthz_node_5_ok");
+    expect(nodeServedReachableId(5)).toBe("s3_node_5_served");
+    // Golden entry family expansion covers all 9 concrete entries (including versioned_v1/v2).
+    for (const entryId of GOLDEN_ENTRY_IDS) {
+      expect(clusterIds.has(`s3_golden_scrub_${entryId}_ok`)).toBe(true);
+      expect(singleIds.has(`s3_golden_scrub_${entryId}_ok`)).toBe(true);
+    }
+  });
+
+  test("verifies 100% bidirectional source-to-catalog alignment and zero failure-only always(id, false) IDs", () => {
+    const usedBoolean = new Set<string>();
+    const usedBoundLte = new Set<string>();
+    const usedAfterHeal = new Set<string>();
+    const usedReachable = new Set<string>();
+    const alwaysConds = new Map<string, Set<string>>();
+
+    for (const file of files) {
+      const rel = relative(srcRoot, file);
+      if (rel === "assertions.ts") continue;
+      const content = readFileSync(file, "utf8");
+      const sf = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+
+      const visit = (node: ts.Node) => {
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+          const fn = node.expression.text;
+          const arg0 = node.arguments[0];
+          if (fn === "assertAlways" && arg0 && ts.isStringLiteral(arg0)) {
+            usedBoolean.add(arg0.text);
+            const arg1 = node.arguments[1];
+            const condKind =
+              arg1?.kind === ts.SyntaxKind.FalseKeyword
+                ? "false"
+                : arg1?.kind === ts.SyntaxKind.TrueKeyword
+                  ? "true"
+                  : "expr";
+            let set = alwaysConds.get(arg0.text);
+            if (!set) {
+              set = new Set();
+              alwaysConds.set(arg0.text, set);
+            }
+            set.add(condKind);
+          } else if (fn === "assertAlwaysLte" && arg0 && ts.isStringLiteral(arg0)) {
+            usedBoundLte.add(arg0.text);
+          } else if (fn === "assertAfterHealInvariant" && arg0 && ts.isStringLiteral(arg0)) {
+            usedAfterHeal.add(arg0.text);
+          } else if (fn === "markReachable" && arg0) {
+            if (ts.isStringLiteral(arg0)) {
+              usedReachable.add(arg0.text);
+            } else if (ts.isCallExpression(arg0) && ts.isIdentifier(arg0.expression)) {
+              const helper = arg0.expression.text;
+              if (helper === "nodeHealthzReachableId") {
+                for (const i of [1, 2, 3, 4]) usedReachable.add(`healthz_node_${i}_ok`);
+              } else if (helper === "nodeServedReachableId") {
+                for (const i of [1, 2, 3, 4]) usedReachable.add(`s3_node_${i}_served`);
+              } else if (helper === "goldenScrubReachableId") {
+                for (const id of GOLDEN_ENTRY_IDS) usedReachable.add(`s3_golden_scrub_${id}_ok`);
+              }
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+    }
+
+    const catBoolean = new Set(Object.keys(BOOLEAN_ASSERTION_CATALOG));
+    const catBoundLte = new Set(Object.keys(BOUND_LTE_ASSERTION_CATALOG));
+    const catAfterHeal = new Set(Object.keys(AFTER_HEAL_ASSERTION_CATALOG));
+    const catStaticReachable = new Set(Object.keys(STATIC_REACHABLE_CATALOG));
+    const catAllReachable = new Set<string>([
+      ...catStaticReachable,
+      ...[1, 2, 3, 4].map((i) => `healthz_node_${i}_ok`),
+      ...[1, 2, 3, 4].map((i) => `s3_node_${i}_served`),
+      ...GOLDEN_ENTRY_IDS.map((id) => `s3_golden_scrub_${id}_ok`),
+    ]);
+
+    expect([...usedBoolean].sort()).toEqual([...catBoolean].sort());
+    expect([...usedBoundLte].sort()).toEqual([...catBoundLte].sort());
+    expect([...usedAfterHeal].sort()).toEqual([...catAfterHeal].sort());
+    expect([...usedReachable].sort()).toEqual([...catAllReachable].sort());
+
+    const falseOnly = [...alwaysConds.entries()]
+      .filter(([, kinds]) => kinds.size === 1 && kinds.has("false"))
+      .map(([id]) => id);
+    expect(falseOnly).toEqual([]);
+  });
+});
+
+describe("core KV durability and resurrection verdict helpers", () => {
+  const presentState = {
+    kind: "present" as const,
+    seq: 1,
+    payload: "SANGUINE|obj/k1|1|1234",
+    etag: '"abc"',
+    size: 22,
+  };
+  const absentState = { kind: "absent" as const };
+
+  test("evaluateNoDeleteResurrection is conclusive only on confirmed absence with zero indeterminate writes", () => {
+    const cleanAbsent: KeyTracker = {
+      confirmed: absentState,
+      indeterminate: new Map(),
+      everConfirmedPut: true,
+    };
+    expect(evaluateNoDeleteResurrection(cleanAbsent, absentState)).toBe("pass");
+    expect(evaluateNoDeleteResurrection(cleanAbsent, presentState)).toBe("fail");
+
+    // In-flight indeterminate PUT makes both 200 and 404 inconclusive.
+    const inflightPut: KeyTracker = {
+      confirmed: absentState,
+      indeterminate: new Map([["present:1", presentState]]),
+      everConfirmedPut: true,
+    };
+    expect(evaluateNoDeleteResurrection(inflightPut, absentState)).toBe("inconclusive");
+    expect(evaluateNoDeleteResurrection(inflightPut, presentState)).toBe("inconclusive");
+
+    // Unrelated confirmed-present GET must NOT satisfy delete-resurrection.
+    const cleanPresent: KeyTracker = {
+      confirmed: presentState,
+      indeterminate: new Map(),
+      everConfirmedPut: true,
+    };
+    expect(evaluateNoDeleteResurrection(cleanPresent, presentState)).toBe("inconclusive");
+    expect(evaluateNoDeleteResurrection(cleanPresent, absentState)).toBe("inconclusive");
+  });
+
+  test("evaluateDurableGet is conclusive only when confirmed present without indeterminate delete", () => {
+    const cleanPresent: KeyTracker = {
+      confirmed: presentState,
+      indeterminate: new Map(),
+      everConfirmedPut: true,
+    };
+    expect(evaluateDurableGet(cleanPresent, presentState)).toBe("pass");
+    expect(evaluateDurableGet(cleanPresent, absentState)).toBe("fail");
+
+    // In-flight indeterminate DELETE makes both 200 and 404 inconclusive.
+    const inflightDel: KeyTracker = {
+      confirmed: presentState,
+      indeterminate: new Map([["absent", absentState]]),
+      everConfirmedPut: true,
+    };
+    expect(evaluateDurableGet(inflightDel, presentState)).toBe("inconclusive");
+    expect(evaluateDurableGet(inflightDel, absentState)).toBe("inconclusive");
+
+    // Confirmed absent is inconclusive for durable-get.
+    const cleanAbsent: KeyTracker = {
+      confirmed: absentState,
+      indeterminate: new Map(),
+      everConfirmedPut: true,
+    };
+    expect(evaluateDurableGet(cleanAbsent, absentState)).toBe("inconclusive");
+  });
+});
+
+describe("Savescum SDK wire-level assertions, stack frames, and concurrent attribution", () => {
+  test("emits define metadata, preserves caller stack location, strips pass details, and isolates concurrent ops", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "sanguine-sdk-wire-"));
+    const channelPath = join(dir, "sdk.channel");
+    try {
+      const sdk = createSdk({
+        sdkSockPath: null,
+        channelPath,
+        createChannel: true,
+        captureCallStack: true,
+      });
+
+      const defs = registerDriverAssertions(sdk, {
+        nodeIndices: [1, 2, 3, 4],
+        singleNodeMode: false,
+        storageMode: "ec-2+1",
+      });
+      sdk.setupComplete();
+      await sdk.flush();
+
+      setActiveSwarmFeatureNames(["core_kv_and_cas", "sharding_and_membership"]);
+
+      const localAlways: typeof assertAlways = sdk.always;
+      const localAlwaysLte: typeof assertAlwaysLte = sdk.alwaysLte;
+
+      // 1. Passing evaluation omits details/message/expected/actual and carries lean origin + context.
+      await runWithActionOp("pass_op", async () => {
+        localAlways(
+          "s3_policy_fanout_deny_enforced",
+          true,
+          undefined,
+          oracleOpts(true, () => ({
+            message: "should never be evaluated on pass",
+            details: { huge: "payload" },
+          }))
+        );
+      });
+
+      // 2. Failing evaluation preserves exact caller file (guardrails.test.ts, NOT assertions.ts)
+      //    and emits expected/actual/message/details/context.
+      await runWithActionOp("fail_op", async () => {
+        localAlways(
+          "s3_policy_fanout_deny_enforced",
+          false,
+          undefined,
+          oracleOpts(false, () => ({
+            message: "anon GET returned 200 after Deny",
+            expected: "HTTP 403",
+            actual: "HTTP 200",
+            details: { bucket: "sanguine-fanout-1", anonStatus: 200 },
+          }))
+        );
+      });
+
+      // 3. Bound-LTE failing evaluation emits bound_lte guidance with left/right + diagnostics.
+      await runWithActionOp("cas_op", async () => {
+        localAlwaysLte(
+          "s3_cas_c16_unique_winner",
+          2,
+          1,
+          undefined,
+          oracleOpts(false, () => ({
+            expected: "winners <= 1",
+            actual: "winners=2",
+            details: { winners: 2 },
+          }))
+        );
+      });
+
+      // 4. Concurrent AsyncLocalStorage action attribution across interleaved awaits.
+      await Promise.all([
+        runWithActionOp("concurrent_alpha", async () => {
+          await Bun.sleep(15);
+          localAlways(
+            "s3_put_etag_valid",
+            false,
+            undefined,
+            oracleOpts(false, () => ({ details: { task: "alpha" } }))
+          );
+        }),
+        runWithActionOp("concurrent_beta", async () => {
+          await Bun.sleep(5);
+          localAlways(
+            "s3_copy_object_etag",
+            false,
+            undefined,
+            oracleOpts(false, () => ({ details: { task: "beta" } }))
+          );
+        }),
+      ]);
+
+      await sdk.flush();
+
+      const lines = readFileSync(channelPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter((l) => l.length > 0);
+
+      const defineRecords = lines
+        .filter((l) => l.startsWith("sdk define "))
+        .map((l) => JSON.parse(l.slice("sdk define ".length)) as Record<string, unknown>);
+      const assertRecords = lines
+        .filter((l) => l.startsWith("sdk assert "))
+        .map((l) => JSON.parse(l.slice("sdk assert ".length)) as Record<string, unknown>);
+
+      // Every registered definition appeared with description and tags.
+      expect(defineRecords.length).toBeGreaterThanOrEqual(defs.length);
+      const policyFanoutDef = defineRecords.find((d) => d.id === "s3_policy_fanout_deny_enforced");
+      expect(policyFanoutDef).toBeDefined();
+      expect(policyFanoutDef!.title).toBe(
+        BOOLEAN_ASSERTION_CATALOG.s3_policy_fanout_deny_enforced.title
+      );
+      expect(policyFanoutDef!.description).toBe(
+        BOOLEAN_ASSERTION_CATALOG.s3_policy_fanout_deny_enforced.description
+      );
+      expect(policyFanoutDef!.origin).toBe("oracle");
+
+      // Passing evaluation omitted details/message/expected/actual.
+      const passRec = assertRecords.find(
+        (a) => a.id === "s3_policy_fanout_deny_enforced" && a.ok === true
+      );
+      expect(passRec).toBeDefined();
+      expect(passRec!.details).toBeUndefined();
+      expect(passRec!.message).toBeUndefined();
+      expect(passRec!.origin).toBe("oracle");
+
+      // Failing evaluation points to guardrails.test.ts (zero wrapper frame!) and has full context.
+      const failRec = assertRecords.find(
+        (a) => a.id === "s3_policy_fanout_deny_enforced" && a.ok === false
+      );
+      expect(failRec).toBeDefined();
+      expect(failRec!.message).toBe("anon GET returned 200 after Deny");
+      expect(failRec!.expected).toBe("HTTP 403");
+      expect(failRec!.actual).toBe("HTTP 200");
+      expect(failRec!.origin).toBe("oracle");
+      expect((failRec!.location as { file?: string })?.file).toContain("guardrails.test.ts");
+      expect((failRec!.location as { file?: string })?.file).not.toContain("assertions.ts");
+      expect(failRec!.context).toEqual({
+        op: "fail_op",
+        features: ["core_kv_and_cas", "sharding_and_membership"],
+      });
+
+      // Bound-LTE failure carries bound_lte guidance + left/right.
+      const lteFail = assertRecords.find((a) => a.id === "s3_cas_c16_unique_winner");
+      expect(lteFail).toBeDefined();
+      expect(lteFail!.guidance).toBe("bound_lte");
+      expect(lteFail!.left).toBe(2);
+      expect(lteFail!.right).toBe(1);
+      expect((lteFail!.context as { op?: string })?.op).toBe("cas_op");
+
+      // Concurrent Promise.all tasks preserved distinct AsyncLocalStorage ops + swarm features.
+      const alphaRec = assertRecords.find((a) => a.id === "s3_put_etag_valid");
+      const betaRec = assertRecords.find((a) => a.id === "s3_copy_object_etag");
+      expect(alphaRec?.context).toEqual({
+        op: "concurrent_alpha",
+        features: ["core_kv_and_cas", "sharding_and_membership"],
+      });
+      expect(betaRec?.context).toEqual({
+        op: "concurrent_beta",
+        features: ["core_kv_and_cas", "sharding_and_membership"],
+      });
+    } finally {
+      setActiveSwarmFeatureNames([]);
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

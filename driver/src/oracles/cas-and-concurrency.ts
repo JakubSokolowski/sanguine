@@ -8,7 +8,7 @@ import {
   PutObjectCommand,
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, assertAlwaysLte, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET } from "../config";
 import { activeNodes, nodes, pickNode } from "../cluster";
 import { md5Etag } from "../crypto";
@@ -52,21 +52,21 @@ export async function doConditionalCasRace(): Promise<void> {
   );
 
   const winners = attempts.filter((a) => a.kind === "won");
-  savescum.always("s3_cas_if_none_match_unique_winner", winners.length <= 1, {
+  assertAlwaysLte("s3_cas_if_none_match_unique_winner", winners.length, 1, undefined, oracleOpts(winners.length <= 1, () => ({ expected: "winners <= 1", actual: `winners=${winners.length}`, details: {
     key,
     winnerCount: winners.length,
     winners: winners.map((w) => w.node.nodeId),
-  });
+  } })));
 
   for (const a of attempts) {
     if (a.kind === "lost" && a.status === 412) {
-      savescum.reachable("s3_cas_if_none_match_412");
+      markReachable("s3_cas_if_none_match_412");
     }
   }
 
   if (winners.length === 1) {
     const win = winners[0]!;
-    savescum.reachable("s3_cas_if_none_match_won");
+    markReachable("s3_cas_if_none_match_won");
     const reader = pickNode(win.node.index);
 
     // 1. Verify cross-node GET returns the exact winner payload (never a loser).
@@ -76,12 +76,15 @@ export async function doConditionalCasRace(): Promise<void> {
         { abortSignal: abortSignal() }
       );
       const body = (await got.Body?.transformToString()) ?? "";
-      savescum.always("s3_cas_winner_read_exact", body === win.payload && got.ETag === win.etag, {
+      {
+        const ok = body === win.payload && got.ETag === win.etag;
+        assertAlways("s3_cas_winner_read_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
         key,
         reader: reader.nodeId,
         expected: win.payload,
         got: body,
-      });
+      } })));
+      }
     } catch (err) {
       assertAllowedHttpStatus("GetObject(cas)", reader, httpStatusOf(err), err);
     }
@@ -91,22 +94,27 @@ export async function doConditionalCasRace(): Promise<void> {
         new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key, IfNoneMatch: win.etag }),
         { abortSignal: abortSignal() }
       );
-      savescum.always("s3_conditional_get_304", false, {
+      assertAlways("s3_conditional_get_304", false, undefined, oracleOpts(false, () => ({ details: {
         key,
         reader: reader.nodeId,
         reason: "GET with matching If-None-Match returned 200 instead of 304",
-      });
+      } })));
     } catch (err) {
       const status = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(IfNoneMatch)", reader, status, err);
       if (status === 304) {
-        savescum.reachable("s3_conditional_get_304_ok");
+        assertAlways("s3_conditional_get_304", true, undefined, oracleOpts(true, () => ({})));
+        markReachable("s3_conditional_get_304_ok");
       } else if (status !== undefined && status !== 503 && !isClockSkewError(err)) {
-        savescum.always("s3_conditional_get_304", false, {
-          key,
-          reader: reader.nodeId,
-          status,
-        });
+        assertAlways("s3_conditional_get_304", false, undefined, oracleOpts(false, () => ({
+          expected: "HTTP 304",
+          actual: `HTTP ${status}`,
+          details: {
+            key,
+            reader: reader.nodeId,
+            status,
+          },
+        })));
       }
     }
 
@@ -121,15 +129,20 @@ export async function doConditionalCasRace(): Promise<void> {
         }),
         { abortSignal: abortSignal() }
       );
-      savescum.always("s3_cas_if_match_rejects_mismatch", false, {
-        key,
-        node: writer2.nodeId,
-      });
+      assertAlways("s3_cas_if_match_rejects_mismatch", false, undefined, oracleOpts(false, () => ({
+        expected: "HTTP 412 PreconditionFailed",
+        actual: "HTTP 200",
+        details: {
+          key,
+          node: writer2.nodeId,
+        },
+      })));
     } catch (err) {
       const status = httpStatusOf(err);
       assertAllowedHttpStatus("PutObject(IfMatch-bad)", writer2, status, err);
       if (status === 412) {
-        savescum.reachable("s3_cas_if_match_412");
+        assertAlways("s3_cas_if_match_rejects_mismatch", true, undefined, oracleOpts(true, () => ({})));
+        markReachable("s3_cas_if_match_412");
       }
     }
 
@@ -144,12 +157,15 @@ export async function doConditionalCasRace(): Promise<void> {
         }),
         { abortSignal: abortSignal() }
       );
-      savescum.always("s3_cas_if_match_update_etag", res2.ETag === md5Etag(v2Body), {
+      {
+        const ok = res2.ETag === md5Etag(v2Body);
+        assertAlways("s3_cas_if_match_update_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
         key,
         got: res2.ETag,
         expected: md5Etag(v2Body),
-      });
-      savescum.reachable("s3_cas_if_match_ok");
+      } })));
+      }
+      markReachable("s3_cas_if_match_ok");
     } catch (err) {
       assertAllowedHttpStatus("PutObject(IfMatch-good)", writer2, httpStatusOf(err), err);
     }
@@ -191,12 +207,15 @@ export async function checkConcurrentLinearizability(): Promise<void> {
       new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, Body: v1Body }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_adv_conc_put_etag", r.ETag === v1Etag, {
+    {
+      const ok = r.ETag === v1Etag;
+      assertAlways("s3_adv_conc_put_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: seedNode.nodeId,
       key,
       got: r.ETag,
       expected: v1Etag,
-    });
+    } })));
+    }
   } catch (err) {
     assertAllowedHttpStatus("PutObject(adv-lin-seed)", seedNode, httpStatusOf(err), err);
     return;
@@ -225,12 +244,15 @@ export async function checkConcurrentLinearizability(): Promise<void> {
             { abortSignal: abortSignal() }
           );
           const done = Bun.nanoseconds();
-          savescum.always("s3_adv_conc_put_etag", res.ETag === etag, {
+          {
+            const ok = res.ETag === etag;
+            assertAlways("s3_adv_conc_put_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
             node: wNode.nodeId,
             key,
             got: res.ETag,
             expected: etag,
-          });
+          } })));
+          }
           writes.push({ seq, etag, invokeNs: inv, completeNs: done, confirmed: true });
         } catch (err) {
           const st = httpStatusOf(err);
@@ -255,11 +277,11 @@ export async function checkConcurrentLinearizability(): Promise<void> {
           const body = (await got.Body?.transformToString()) ?? "";
           const done = Bun.nanoseconds();
           const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
-          savescum.always("s3_adv_conc_no_torn_read", framed, {
+          assertAlways("s3_adv_conc_no_torn_read", framed, undefined, oracleOpts(framed, () => ({ details: {
             node: rNode.nodeId,
             key,
             gotEtag: got.ETag,
-          });
+          } })));
           const seqNum = Number(body.split("|")[2] ?? "-1");
           reads.push({
             nodeId: rNode.nodeId,
@@ -299,12 +321,15 @@ export async function checkConcurrentLinearizability(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const doneFinal = Bun.nanoseconds();
-    savescum.always("s3_adv_conc_put_etag", r.ETag === finalEtag, {
+    {
+      const ok = r.ETag === finalEtag;
+      assertAlways("s3_adv_conc_put_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: finalWriter.nodeId,
       key,
       got: r.ETag,
       expected: finalEtag,
-    });
+    } })));
+    }
     writes.push({
       seq: finalSeq,
       etag: finalEtag,
@@ -339,11 +364,11 @@ export async function checkConcurrentLinearizability(): Promise<void> {
           const body = (await got.Body?.transformToString()) ?? "";
           const done = Bun.nanoseconds();
           const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
-          savescum.always("s3_adv_conc_no_torn_read", framed, {
+          assertAlways("s3_adv_conc_no_torn_read", framed, undefined, oracleOpts(framed, () => ({ details: {
             node: rNode.nodeId,
             key,
             gotEtag: got.ETag,
-          });
+          } })));
           const seqNum = Number(body.split("|")[2] ?? "-1");
           reads.push({
             nodeId: rNode.nodeId,
@@ -379,23 +404,23 @@ export async function checkConcurrentLinearizability(): Promise<void> {
     if (r.observedSeq === null) {
       if (tSeedDone < r.invokeNs) {
         allLinOk = false;
-        savescum.always("s3_adv_conc_lin_realtime", false, {
+        assertAlways("s3_adv_conc_lin_realtime", false, undefined, oracleOpts(false, () => ({ details: {
           key,
           node: r.nodeId,
           reason: "Read returned 404 after confirmed PutObject completed!",
-        });
+        } })));
       }
       continue;
     }
     const obsW = writeBySeq.get(r.observedSeq);
     if (!obsW) {
       allLinOk = false;
-      savescum.always("s3_adv_conc_lin_realtime", false, {
+      assertAlways("s3_adv_conc_lin_realtime", false, undefined, oracleOpts(false, () => ({ details: {
         key,
         node: r.nodeId,
         reason: "Read returned unknown seq never written!",
         observedSeq: r.observedSeq,
-      });
+      } })));
       continue;
     }
     // Only confirmed writes have a known server-side completion upper bound; an unconfirmed
@@ -412,23 +437,23 @@ export async function checkConcurrentLinearizability(): Promise<void> {
       );
     if (superseded) {
       allLinOk = false;
-      savescum.always("s3_adv_conc_lin_realtime", false, {
+      assertAlways("s3_adv_conc_lin_realtime", false, undefined, oracleOpts(false, () => ({ details: {
         key,
         node: r.nodeId,
         observedSeq: r.observedSeq,
         obsW,
         readInvokeMs: r.invokeNs,
         reason: "Stale read: observed write was strictly overwritten before read started!",
-      });
+      } })));
     } else {
-      savescum.always("s3_adv_conc_lin_realtime", true, { key, node: r.nodeId });
+      assertAlways("s3_adv_conc_lin_realtime", true, undefined, oracleOpts(true, () => ({ details: { key, node: r.nodeId } })));
     }
   }
 
   if (allLinOk && reads.length >= 2) {
-    savescum.reachable("s3_adv_conc_storm_ok");
+    markReachable("s3_adv_conc_storm_ok");
     if (finalCommitted && new Set(reads.map((r) => r.nodeId)).size >= 2) {
-      savescum.reachable("s3_adv_conc_multinode_overlap_ok");
+      markReachable("s3_adv_conc_multinode_overlap_ok");
     }
   }
 }
@@ -481,14 +506,14 @@ export async function doSelfCopyAndCasMultipart(): Promise<void> {
         got.CacheControl === "no-store" &&
         got.Metadata?.phase === "after" &&
         tags.TagSet?.[0]?.Value === "after";
-      savescum.always("s3_adv_self_copy_replace_exact", ok, {
+      assertAlways("s3_adv_self_copy_replace_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
         selfKey,
         contentType: got.ContentType,
         cacheControl: got.CacheControl,
         metadata: got.Metadata,
         tags: tags.TagSet,
-      });
-      if (ok) savescum.reachable("s3_adv_self_copy_ok");
+      } })));
+      if (ok) markReachable("s3_adv_self_copy_ok");
     }
   } catch (err) {
     assertAllowedHttpStatus("SelfCopy(adv)", n2, httpStatusOf(err), err);
@@ -548,18 +573,18 @@ export async function doSelfCopyAndCasMultipart(): Promise<void> {
   );
 
   const winners = outcomes.filter((o) => o.kind === "won");
-  savescum.always("s3_adv_cas_mpu_unique_winner", winners.length <= 1, {
+  assertAlwaysLte("s3_adv_cas_mpu_unique_winner", winners.length, 1, undefined, oracleOpts(winners.length <= 1, () => ({ expected: "winners <= 1", actual: `winners=${winners.length}`, details: {
     casMpuKey,
     winnerCount: winners.length,
     winners: winners.map((w) => w.item.node.nodeId),
-  });
+  } })));
   for (const o of outcomes) {
     if (o.kind === "lost" && o.status === 412) {
-      savescum.reachable("s3_adv_cas_mpu_412");
+      markReachable("s3_adv_cas_mpu_412");
     }
   }
   if (winners.length === 1) {
-    savescum.reachable("s3_adv_cas_mpu_won");
+    markReachable("s3_adv_cas_mpu_won");
     const win = winners[0]!;
     const reader = pickNode(win.item.node.index);
     try {
@@ -568,10 +593,13 @@ export async function doSelfCopyAndCasMultipart(): Promise<void> {
         { abortSignal: abortSignal() }
       );
       const bytes = Buffer.from(await got.Body!.transformToByteArray());
-      savescum.always("s3_adv_cas_mpu_winner_exact", bytes.equals(win.item.partBody), {
+      {
+        const ok = bytes.equals(win.item.partBody);
+        assertAlways("s3_adv_cas_mpu_winner_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: reader.nodeId,
         casMpuKey,
-      });
+      } })));
+      }
     } catch (err) {
       assertAllowedHttpStatus("GetObject(adv-cas-mpu)", reader, httpStatusOf(err), err);
     }
@@ -662,11 +690,11 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
     postHealth.every((h, idx) => (h.term ?? -2) === preTerms[idx]);
 
   const winners = attempts.filter((a) => a.kind === "won");
-  savescum.always("s3_cas_c16_unique_winner", winners.length <= 1, {
+  assertAlwaysLte("s3_cas_c16_unique_winner", winners.length, 1, undefined, oracleOpts(winners.length <= 1, () => ({ expected: "winners <= 1", actual: `winners=${winners.length}`, details: {
     key,
     winnerCount: winners.length,
     winners: winners.map((w) => w.node.nodeId),
-  });
+  } })));
 
   const okOr412 = attempts.filter((a) => a.status === 200 || a.status === 412);
   const transportOrOtherErr = attempts.filter(
@@ -680,10 +708,9 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
   const total503 = attempts.filter((a) => a.status === 503);
 
   if (sameTerms && transportOrOtherErr.length === 0 && okOr412.length >= 4) {
-    savescum.always(
-      "s3_cas_c16_healthy_no_503_storm",
-      slowDown503.length === 0,
-      {
+    {
+      const ok = slowDown503.length === 0;
+      assertAlways("s3_cas_c16_healthy_no_503_storm", ok, undefined, oracleOpts(ok, () => ({ details: {
         key,
         concurrency,
         okOr412Count: okOr412.length,
@@ -691,13 +718,13 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
         fast503Count: fast503.length,
         total503Count: total503.length,
         fast503LatenciesMs: fast503.map((a) => Math.round(a.latencyMs * 10) / 10),
-      }
-    );
+      } })));
+    }
   }
 
   if (winners.length !== 1) return;
   if (total503.length === 0) {
-    savescum.reachable("s3_cas_c16_inm_clean_ok");
+    markReachable("s3_cas_c16_inm_clean_ok");
   }
 
   let currentEtag = winners[0]!.etag;
@@ -773,11 +800,11 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
       );
 
     const roundWinners = roundRes.filter((r) => r.kind === "won");
-    savescum.always("s3_cas_c16_if_match_unique_winner", roundWinners.length <= 1, {
+    assertAlwaysLte("s3_cas_c16_if_match_unique_winner", roundWinners.length, 1, undefined, oracleOpts(roundWinners.length <= 1, () => ({ expected: "winners <= 1", actual: `winners=${roundWinners.length}`, details: {
       key,
       step,
       winnerCount: roundWinners.length,
-    });
+    } })));
 
     const okOr412_2 = roundRes.filter((r) => r.status === 200 || r.status === 412);
     const otherErr2 = roundRes.filter(
@@ -789,18 +816,17 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
     const fast503_2 = roundRes.filter((r) => r.status === 503 && r.latencyMs < 150);
     const slowDown503_2 = roundRes.filter((r) => r.status === 503 && r.errCode === "SlowDown");
     if (sameTerms2 && otherErr2.length === 0 && okOr412_2.length >= 4) {
-      savescum.always(
-        "s3_cas_c16_if_match_healthy_no_503_storm",
-        slowDown503_2.length === 0,
-        {
+      {
+        const ok = slowDown503_2.length === 0;
+        assertAlways("s3_cas_c16_if_match_healthy_no_503_storm", ok, undefined, oracleOpts(ok, () => ({ details: {
           key,
           step,
           concurrency,
           okOr412Count: okOr412_2.length,
           slowDown503Count: slowDown503_2.length,
           fast503Count: fast503_2.length,
-        }
-      );
+        } })));
+      }
     }
 
     if (roundWinners.length !== 1) break;
@@ -815,13 +841,12 @@ export async function doHighConcurrencyCasContention(): Promise<void> {
         { abortSignal: abortSignal() }
       );
       const body = (await got.Body?.transformToString()) ?? "";
-      savescum.always(
-        "s3_cas_c16_if_match_linearizable",
-        body === rw.payload && got.ETag === rw.etag,
-        { key, step, reader: reader.nodeId, gotEtag: got.ETag, expectedEtag: rw.etag }
-      );
+      {
+        const ok = body === rw.payload && got.ETag === rw.etag;
+        assertAlways("s3_cas_c16_if_match_linearizable", ok, undefined, oracleOpts(ok, () => ({ details: { key, step, reader: reader.nodeId, gotEtag: got.ETag, expectedEtag: rw.etag } })));
+      }
       if (step === 2 && body === rw.payload && fast503_2.length === 0) {
-        savescum.reachable("s3_cas_c16_if_match_clean_ok");
+        markReachable("s3_cas_c16_if_match_clean_ok");
       }
     } catch (err) {
       assertAllowedHttpStatus("GetObject(cas-c16-verify)", reader, httpStatusOf(err), err);
@@ -873,12 +898,15 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
         { abortSignal: abortSignal() }
       );
       const done = Bun.nanoseconds();
-      savescum.always("s3_wg_put_etag_exact", (res.ETag ?? "") === v.etag, {
+      {
+        const ok = (res.ETag ?? "") === v.etag;
+        assertAlways("s3_wg_put_etag_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: node.nodeId,
         key,
         got: res.ETag ?? null,
         want: v.etag,
-      });
+      } })));
+      }
       lastKnownWrite = { token: v.token, etag: v.etag };
       ops.push({
         id,
@@ -922,12 +950,15 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
         { abortSignal: abortSignal() }
       );
       const done = Bun.nanoseconds();
-      savescum.always("s3_wg_put_etag_exact", (res.ETag ?? "") === v.etag, {
+      {
+        const ok = (res.ETag ?? "") === v.etag;
+        assertAlways("s3_wg_put_etag_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: node.nodeId,
         key,
         got: res.ETag ?? null,
         want: v.etag,
-      });
+      } })));
+      }
       lastKnownWrite = { token: v.token, etag: v.etag };
       ops.push({
         id,
@@ -975,12 +1006,15 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
         { abortSignal: abortSignal() }
       );
       const done = Bun.nanoseconds();
-      savescum.always("s3_wg_put_etag_exact", (res.ETag ?? "") === v.etag, {
+      {
+        const ok = (res.ETag ?? "") === v.etag;
+        assertAlways("s3_wg_put_etag_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: node.nodeId,
         key,
         got: res.ETag ?? null,
         want: v.etag,
-      });
+      } })));
+      }
       lastKnownWrite = { token: v.token, etag: v.etag };
       ops.push({
         id,
@@ -1057,11 +1091,11 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
       const body = (await got.Body?.transformToString()) ?? "";
       const done = Bun.nanoseconds();
       const framed = verifyPayloadFraming(body, key) && got.ETag === md5Etag(body);
-      savescum.always("s3_wg_no_torn_read", framed, {
+      assertAlways("s3_wg_no_torn_read", framed, undefined, oracleOpts(framed, () => ({ details: {
         node: node.nodeId,
         key,
         gotEtag: got.ETag ?? null,
-      });
+      } })));
       const tok = framed ? tokenFromBody(body) : null;
       if (tok !== null) {
         ops.push({
@@ -1109,19 +1143,19 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
 
   const result = checkRegisterLinearizability(ops, { initialValue: null, maxSteps: 50_000 });
   if (result.kind === "budget_exceeded") {
-    savescum.reachable("s3_wg_register_budget_exceeded");
+    markReachable("s3_wg_register_budget_exceeded");
     return;
   }
 
   const ok = result.kind === "ok";
-  savescum.always("s3_wg_register_linearizable", ok, {
+  assertAlways("s3_wg_register_linearizable", ok, undefined, oracleOpts(ok, () => ({ details: {
     key,
     checkedOps: result.checkedOps,
     steps: result.steps,
     reason: ok ? "ok" : result.reason,
     ops: ok ? undefined : ops,
-  });
+  } })));
   if (ok && result.checkedOps >= 6) {
-    savescum.reachable("s3_wg_register_lin_verified");
+    markReachable("s3_wg_register_lin_verified");
   }
 }

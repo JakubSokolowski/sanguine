@@ -5,7 +5,7 @@ import {
   PutBucketCorsCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { ACCESS_KEY, CORS_BUCKET, DATA_BUCKET, REGION, SECRET_KEY } from "../config";
 import { ensureBucketCreated, pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
 import { hmacSha256Hex, md5Etag } from "../crypto";
@@ -63,11 +63,11 @@ export async function doBucketCorsCheck(): Promise<void> {
       r0?.ID === "browser-swarm-rule" &&
       r0?.MaxAgeSeconds === 1800 &&
       (r0?.AllowedOrigins ?? []).includes("https://*.sanguine.test");
-    savescum.always("s3_cors_get_exact", ok, {
+    assertAlways("s3_cors_get_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       rules: gotCors.CORSRules ?? null,
-    });
-    if (ok) savescum.reachable("s3_cors_put_get_ok");
+    } })));
+    if (ok) markReachable("s3_cors_put_get_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetBucketCors", n2, httpStatusOf(err), err);
     return;
@@ -93,11 +93,11 @@ export async function doBucketCorsCheck(): Promise<void> {
       optOk.headers["access-control-expose-headers"] === "ETag, x-amz-request-id" &&
       optOk.headers["access-control-max-age"] === "1800" &&
       optOk.headers["vary"] === "Origin, Access-Control-Request-Headers, Access-Control-Request-Method";
-    savescum.always("s3_cors_preflight_headers_exact", hdrsOk, {
+    assertAlways("s3_cors_preflight_headers_exact", hdrsOk, undefined, oracleOpts(hdrsOk, () => ({ details: {
       node: n3.nodeId,
       headers: optOk.headers,
-    });
-    if (hdrsOk) savescum.reachable("s3_cors_preflight_200_ok");
+    } })));
+    if (hdrsOk) markReachable("s3_cors_preflight_200_ok");
   }
 
   const optDeny = await rawHttpRequest({
@@ -112,11 +112,14 @@ export async function doBucketCorsCheck(): Promise<void> {
     },
   });
   if (optDeny !== null && optDeny.status !== 503) {
-    savescum.always("s3_cors_disallowed_origin_rejected", optDeny.status === 403, {
+    {
+      const ok = optDeny.status === 403;
+      assertAlways("s3_cors_disallowed_origin_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       status: optDeny.status,
-    });
-    if (optDeny.status === 403) savescum.reachable("s3_cors_preflight_403_ok");
+    } })));
+    }
+    if (optDeny.status === 403) markReachable("s3_cors_preflight_403_ok");
   }
 
   try {
@@ -152,11 +155,11 @@ export async function doBucketCorsCheck(): Promise<void> {
       liveRes.headers["access-control-allow-origin"] === "https://web.sanguine.test" &&
       liveRes.headers["access-control-expose-headers"] === "ETag, x-amz-request-id" &&
       liveRes.headers["vary"] === "Origin";
-    savescum.always("s3_cors_live_headers_exact", liveOk, {
+    assertAlways("s3_cors_live_headers_exact", liveOk, undefined, oracleOpts(liveOk, () => ({ details: {
       node: n2.nodeId,
       headers: liveRes.headers,
-    });
-    if (liveOk) savescum.reachable("s3_cors_live_headers_ok");
+    } })));
+    if (liveOk) markReachable("s3_cors_live_headers_ok");
   }
 
   if (browserSeq % 3 === 0) {
@@ -272,15 +275,15 @@ export async function doPresignedPostCheck(): Promise<void> {
       xml.includes(`<Bucket>${DATA_BUCKET}</Bucket>`) &&
       xml.includes(`<Key>${resolvedKey}</Key>`) &&
       res201.headers["etag"] === wantEtag;
-    savescum.always("s3_post_201_exact", ok201, {
+    assertAlways("s3_post_201_exact", ok201, undefined, oracleOpts(ok201, () => ({ details: {
       node: n1.nodeId,
       resolvedKey,
       etag: res201.headers["etag"] ?? null,
       wantEtag,
       xmlPreview: xml.slice(0, 200),
-    });
+    } })));
     if (ok201) {
-      savescum.reachable("s3_post_201_ok");
+      markReachable("s3_post_201_ok");
       try {
         const got = await n2.client.send(
           new GetObjectCommand({ Bucket: DATA_BUCKET, Key: resolvedKey }),
@@ -291,11 +294,11 @@ export async function doPresignedPostCheck(): Promise<void> {
           bytes.equals(payload) &&
           got.ETag === wantEtag &&
           got.Metadata?.["src"] === "browser-driver";
-        savescum.always("s3_post_get_exact", getOk, {
+        assertAlways("s3_post_get_exact", getOk, undefined, oracleOpts(getOk, () => ({ details: {
           node: n2.nodeId,
           resolvedKey,
           gotMeta: got.Metadata ?? null,
-        });
+        } })));
       } catch (err) {
         assertAllowedHttpStatus("GetObject(post)", n2, httpStatusOf(err), err);
       }
@@ -324,11 +327,11 @@ export async function doPresignedPostCheck(): Promise<void> {
     const ok303 =
       loc.startsWith("https://cb.sanguine.test/ok?bucket=") &&
       loc.includes(`key=post%2Fredir-${seq}.txt`);
-    savescum.always("s3_post_303_redirect_exact", ok303, {
+    assertAlways("s3_post_303_redirect_exact", ok303, undefined, oracleOpts(ok303, () => ({ details: {
       node: n2.nodeId,
       location: loc,
-    });
-    if (ok303) savescum.reachable("s3_post_303_ok");
+    } })));
+    if (ok303) markReachable("s3_post_303_ok");
   }
 
   const expForm = buildPresignedPostMultipart({
@@ -347,11 +350,14 @@ export async function doPresignedPostCheck(): Promise<void> {
     body: expForm.body,
   });
   if (resExp !== null && resExp.status !== 503) {
-    savescum.always("s3_post_expired_rejected", resExp.status === 403, {
+    {
+      const ok = resExp.status === 403;
+      assertAlways("s3_post_expired_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       status: resExp.status,
-    });
-    if (resExp.status === 403) savescum.reachable("s3_post_expired_403_ok");
+    } })));
+    }
+    if (resExp.status === 403) markReachable("s3_post_expired_403_ok");
   }
 
   const tmpForm = buildPresignedPostMultipart({
@@ -371,11 +377,14 @@ export async function doPresignedPostCheck(): Promise<void> {
     body: tmpForm.body,
   });
   if (resTmp !== null && resTmp.status !== 503) {
-    savescum.always("s3_post_tampered_rejected", resTmp.status === 403, {
+    {
+      const ok = resTmp.status === 403;
+      assertAlways("s3_post_tampered_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       status: resTmp.status,
-    });
-    if (resTmp.status === 403) savescum.reachable("s3_post_tampered_403_ok");
+    } })));
+    }
+    if (resTmp.status === 403) markReachable("s3_post_tampered_403_ok");
   }
 
   const unsForm = buildPresignedPostMultipart({
@@ -395,11 +404,14 @@ export async function doPresignedPostCheck(): Promise<void> {
     body: unsForm.body,
   });
   if (resUns !== null && resUns.status !== 503) {
-    savescum.always("s3_post_unsigned_field_rejected", resUns.status === 403, {
+    {
+      const ok = resUns.status === 403;
+      assertAlways("s3_post_unsigned_field_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       status: resUns.status,
-    });
-    if (resUns.status === 403) savescum.reachable("s3_post_unsigned_403_ok");
+    } })));
+    }
+    if (resUns.status === 403) markReachable("s3_post_unsigned_403_ok");
   }
 
   const bigForm = buildPresignedPostMultipart({
@@ -419,11 +431,14 @@ export async function doPresignedPostCheck(): Promise<void> {
     body: bigForm.body,
   });
   if (resBig !== null && resBig.status !== 503) {
-    savescum.always("s3_post_oversize_rejected", resBig.status === 400, {
+    {
+      const ok = resBig.status === 400;
+      assertAlways("s3_post_oversize_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       status: resBig.status,
-    });
-    if (resBig.status === 400) savescum.reachable("s3_post_oversize_400_ok");
+    } })));
+    }
+    if (resBig.status === 400) markReachable("s3_post_oversize_400_ok");
   }
 }
 
@@ -477,13 +492,13 @@ export async function doMultiRangeAndCondDeleteCheck(): Promise<void> {
       txt.includes(
         `Content-Range: bytes ${payload.length - 5}-${payload.length - 1}/${payload.length}\r\n\r\n${payload.subarray(payload.length - 5).toString("utf8")}\r\n`
       );
-    savescum.always("s3_multirange_206_exact", okMr, {
+    assertAlways("s3_multirange_206_exact", okMr, undefined, oracleOpts(okMr, () => ({ details: {
       node: n2.nodeId,
       key,
       ct,
       preview: txt.slice(0, 320),
-    });
-    if (okMr) savescum.reachable("s3_multirange_206_ok");
+    } })));
+    if (okMr) markReachable("s3_multirange_206_ok");
   }
 
   const hdHdrs = buildSigV4Headers({
@@ -520,12 +535,15 @@ export async function doMultiRangeAndCondDeleteCheck(): Promise<void> {
     headers: badDelHdrs,
   });
   if (badDelRes !== null && badDelRes.status !== 503 && badDelRes.status !== 403) {
-    savescum.always("s3_cond_delete_mismatch_rejected", badDelRes.status === 412, {
+    {
+      const ok = badDelRes.status === 412;
+      assertAlways("s3_cond_delete_mismatch_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       key,
       status: badDelRes.status,
-    });
-    if (badDelRes.status === 412) savescum.reachable("s3_cond_delete_412_ok");
+    } })));
+    }
+    if (badDelRes.status === 412) markReachable("s3_cond_delete_412_ok");
   }
 
   const okDelHdrs = {
@@ -547,21 +565,21 @@ export async function doMultiRangeAndCondDeleteCheck(): Promise<void> {
     headers: okDelHdrs,
   });
   if (okDelRes !== null && okDelRes.status === 204) {
-    savescum.reachable("s3_cond_delete_204_ok");
+    markReachable("s3_cond_delete_204_ok");
     try {
       await n1.client.send(new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }), {
         abortSignal: abortSignal(),
       });
-      savescum.always("s3_cond_delete_match_deleted", false, {
+      assertAlways("s3_cond_delete_match_deleted", false, undefined, oracleOpts(false, () => ({ details: {
         node: n1.nodeId,
         key,
         reason: "GET succeeded after conditional DeleteObject returned 204",
-      });
+      } })));
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(after-cond-del)", n1, st, err);
       if (st === 404) {
-        savescum.always("s3_cond_delete_match_deleted", true, { node: n1.nodeId, key });
+        assertAlways("s3_cond_delete_match_deleted", true, undefined, oracleOpts(true, () => ({ details: { node: n1.nodeId, key } })));
       }
     }
   }

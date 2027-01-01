@@ -12,7 +12,7 @@ import {
   PutObjectCommand,
   UploadPartCommand,
 } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET } from "../config";
 import { ensureBucketCreated, pickNode, pickThreeNodes, type NodeTarget } from "../cluster";
 import { compositeSha256Base64, md5Etag, sha256Base64, sha256Hex } from "../crypto";
@@ -87,12 +87,12 @@ export async function doStreamingPutAndRangeOracle(): Promise<void> {
       { abortSignal: abortSignal(8000) }
     );
     const etagOk = (putRes.ETag ?? "") === wantEtag;
-    savescum.always("stream_put_etag_exact", etagOk, {
+    assertAlways("stream_put_etag_exact", etagOk, undefined, oracleOpts(etagOk, () => ({ details: {
       node: n1.nodeId,
       key,
       got: putRes.ETag ?? null,
       want: wantEtag,
-    });
+    } })));
   } catch (err) {
     assertAllowedHttpStatus("PutObject(stream-io)", n1, httpStatusOf(err), err);
     return;
@@ -105,12 +105,12 @@ export async function doStreamingPutAndRangeOracle(): Promise<void> {
       { abortSignal: abortSignal(5000) }
     );
     const headOk = headRes.ContentLength === payloadSize && headRes.ETag === wantEtag;
-    savescum.always("stream_head_exact", headOk, {
+    assertAlways("stream_head_exact", headOk, undefined, oracleOpts(headOk, () => ({ details: {
       node: n2.nodeId,
       key,
       len: headRes.ContentLength ?? null,
       etag: headRes.ETag ?? null,
-    });
+    } })));
   } catch (err) {
     assertAllowedHttpStatus("HeadObject(stream-io)", n2, httpStatusOf(err), err);
   }
@@ -123,13 +123,13 @@ export async function doStreamingPutAndRangeOracle(): Promise<void> {
     );
     const gotBytes = Buffer.from(await getRes.Body!.transformToByteArray());
     const fullOk = gotBytes.length === payloadSize && sha256Hex(gotBytes) === wantSha;
-    savescum.always("stream_get_exact", fullOk, {
+    assertAlways("stream_get_exact", fullOk, undefined, oracleOpts(fullOk, () => ({ details: {
       node: n2.nodeId,
       key,
       gotLen: gotBytes.length,
       wantLen: payloadSize,
-    });
-    if (fullOk) savescum.reachable("streaming_chunked_put_get_ok");
+    } })));
+    if (fullOk) markReachable("streaming_chunked_put_get_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObject(stream-io)", n2, httpStatusOf(err), err);
   }
@@ -150,13 +150,13 @@ export async function doStreamingPutAndRangeOracle(): Promise<void> {
     const wantSlice = payload.subarray(rStart, rEnd + 1);
     const rangeOk =
       gotSlice.length === wantSlice.length && sha256Hex(gotSlice) === sha256Hex(wantSlice);
-    savescum.always("stream_cross_chunk_range_exact", rangeOk, {
+    assertAlways("stream_cross_chunk_range_exact", rangeOk, undefined, oracleOpts(rangeOk, () => ({ details: {
       node: n3.nodeId,
       key,
       gotLen: gotSlice.length,
       wantLen: wantSlice.length,
-    });
-    if (rangeOk) savescum.reachable("streaming_cross_chunk_range_ok");
+    } })));
+    if (rangeOk) markReachable("streaming_cross_chunk_range_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObject(stream-range)", n3, httpStatusOf(err), err);
   }
@@ -187,13 +187,16 @@ export async function doStreamingPutAndRangeOracle(): Promise<void> {
       mrRes.body.includes(payload.subarray(100, 4096)) &&
       mrRes.body.includes(payload.subarray(260_000, 270_001)) &&
       mrRes.body.includes(payload.subarray(800_000, 804_096));
-    savescum.always("stream_multirange_exact", isMultipart && hasAllRanges, {
+    {
+      const ok = isMultipart && hasAllRanges;
+      assertAlways("stream_multirange_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       key,
       ct,
       bodyLen: mrRes.body.length,
-    });
-    if (isMultipart && hasAllRanges) savescum.reachable("streaming_multirange_ok");
+    } })));
+    }
+    if (isMultipart && hasAllRanges) markReachable("streaming_multirange_ok");
   }
 
   // Clean up large test object so crash volumes stay lean across long runs.
@@ -272,14 +275,19 @@ export async function doStreamingMultipartOracle(): Promise<void> {
         { abortSignal: abortSignal(8000) }
       );
       if (useStreamChecksum && wantCompSha) {
+        assertAlways("stream_chunked_mpu_checksum_no_400", true, undefined, oracleOpts(true, () => ({})));
         const ckOk = compRes.ChecksumSHA256 === wantCompSha;
-        savescum.always("stream_chunked_mpu_checksum_exact", ckOk, {
-          node: n2.nodeId,
-          mpKey,
-          got: compRes.ChecksumSHA256 ?? null,
-          want: wantCompSha,
-        });
-        if (ckOk) savescum.reachable("streaming_chunked_mpu_checksum_ok");
+        assertAlways("stream_chunked_mpu_checksum_exact", ckOk, undefined, oracleOpts(ckOk, () => ({
+          expected: wantCompSha,
+          actual: compRes.ChecksumSHA256 ?? "missing",
+          details: {
+            node: n2.nodeId,
+            mpKey,
+            got: compRes.ChecksumSHA256 ?? null,
+            want: wantCompSha,
+          },
+        })));
+        if (ckOk) markReachable("streaming_chunked_mpu_checksum_ok");
       }
       const mpGet = await n3.client.send(
         new GetObjectCommand({ Bucket: DATA_BUCKET, Key: mpKey }),
@@ -287,23 +295,23 @@ export async function doStreamingMultipartOracle(): Promise<void> {
       );
       const mpBytes = Buffer.from(await mpGet.Body!.transformToByteArray());
       const mpOk = mpBytes.length === combined.length && sha256Hex(mpBytes) === wantMpSha;
-      savescum.always("stream_chunked_mpu_exact", mpOk, {
+      assertAlways("stream_chunked_mpu_exact", mpOk, undefined, oracleOpts(mpOk, () => ({ details: {
         node: n3.nodeId,
         mpKey,
         gotLen: mpBytes.length,
         wantLen: combined.length,
-      });
-      if (mpOk) savescum.reachable("streaming_chunked_multipart_ok");
+      } })));
+      if (mpOk) markReachable("streaming_chunked_multipart_ok");
     }
   } catch (err) {
     const st = httpStatusOf(err);
     if (useStreamChecksum && st === 400) {
-      savescum.always("stream_chunked_mpu_checksum_no_400", false, {
+      assertAlways("stream_chunked_mpu_checksum_no_400", false, undefined, oracleOpts(false, () => ({ details: {
         node: n2.nodeId,
         mpKey,
         status: st,
         err: String(err),
-      });
+      } })));
     }
     assertAllowedHttpStatus("Multipart(stream-io)", n2, st, err);
   }
@@ -445,11 +453,11 @@ export async function checkDriveFaultIsolation(): Promise<void> {
       }
     }
   }
-  savescum.always("jbod_admin_drives_valid", shapeOk, {
+  assertAlways("jbod_admin_drives_valid", shapeOk, undefined, oracleOpts(shapeOk, () => ({ details: {
     node: target.nodeId,
     initial: current,
-  });
-  if (shapeOk) savescum.reachable("jbod_drives_admin_ok");
+  } })));
+  if (shapeOk) markReachable("jbod_drives_admin_ok");
 
   // Verify JBOD metrics are exposed on /metrics.
   const mRes = await rawHttpRequest({
@@ -466,7 +474,7 @@ export async function checkDriveFaultIsolation(): Promise<void> {
       mText.includes("sanguine_jbod_drives_total") &&
       mText.includes("sanguine_jbod_drives_healthy") &&
       mText.includes("sanguine_jbod_drives_offline");
-    savescum.always("jbod_metrics_exposed", mOk, { node: target.nodeId });
+    assertAlways("jbod_metrics_exposed", mOk, undefined, oracleOpts(mOk, () => ({ details: { node: target.nodeId } })));
   }
 
   // If multi-drive pool has >=2 healthy drives, isolate drive 1 offline, verify
@@ -486,10 +494,10 @@ export async function checkDriveFaultIsolation(): Promise<void> {
             isValidAdminDrivesPayload(degraded) &&
             degraded.drives_offline >= 1 &&
             drive1?.status === "offline";
-          savescum.always("jbod_drive_marked_offline", degOk, {
+          assertAlways("jbod_drive_marked_offline", degOk, undefined, oracleOpts(degOk, () => ({ details: {
             node: target.nodeId,
             degraded,
-          });
+          } })));
         }
 
         const key = `jbod-test/degraded-${driveFaultSeq}.bin`;
@@ -506,12 +514,12 @@ export async function checkDriveFaultIsolation(): Promise<void> {
           );
           const gotBuf = Buffer.from(await got.Body!.transformToByteArray());
           const rwOk = gotBuf.length === body.length && sha256Hex(gotBuf) === wantSha;
-          savescum.always("jbod_degraded_rw_ok", rwOk, {
+          assertAlways("jbod_degraded_rw_ok", rwOk, undefined, oracleOpts(rwOk, () => ({ details: {
             node: target.nodeId,
             peer: peer.nodeId,
             key,
-          });
-          if (rwOk) savescum.reachable("jbod_fault_isolation_and_recovery_ok");
+          } })));
+          if (rwOk) markReachable("jbod_fault_isolation_and_recovery_ok");
           await target.client.send(new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: key }), {
             abortSignal: abortSignal(4000),
           });
@@ -570,7 +578,7 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
     }
   }
   if (written < keysToWrite.length) return;
-  savescum.reachable("streaming_snapshot_burst_ok");
+  markReachable("streaming_snapshot_burst_ok");
 
   // Add a second version on root-00 and a delete marker on root-01 to exercise version listing!
   const k0 = `${runPrefix}root-00.txt`;
@@ -626,14 +634,14 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
   const v2Ok =
     JSON.stringify(gotPrefixes) === JSON.stringify(wantPrefixes) &&
     JSON.stringify(gotKeys) === JSON.stringify(wantLiveRoot);
-  savescum.always("kv_paginated_list_v2_exact", v2Ok, {
+  assertAlways("kv_paginated_list_v2_exact", v2Ok, undefined, oracleOpts(v2Ok, () => ({ details: {
     node: n3.nodeId,
     gotPrefixes,
     wantPrefixes,
     gotKeys,
     wantLiveRoot,
-  });
-  if (v2Ok) savescum.reachable("kv_paginated_listing_ok");
+  } })));
+  if (v2Ok) markReachable("kv_paginated_listing_ok");
 
   // Paginated ListObjectVersions (MaxKeys=3) on node 2 verifying versions + delete marker!
   let vCount = 0;
@@ -668,11 +676,11 @@ export async function doStreamingSnapshotAndKvListingOracle(): Promise<void> {
 
   // 4 root objects + 1 extra version on root-00 = 5 versions; 1 delete marker on root-01.
   const verOk = vCount === 5 && dmCount === 1;
-  savescum.always("kv_paginated_list_versions_exact", verOk, {
+  assertAlways("kv_paginated_list_versions_exact", verOk, undefined, oracleOpts(verOk, () => ({ details: {
     node: n2.nodeId,
     runPrefix,
     vCount,
     dmCount,
-  });
-  if (verOk) savescum.reachable("kv_version_listing_ok");
+  } })));
+  if (verOk) markReachable("kv_version_listing_ok");
 }

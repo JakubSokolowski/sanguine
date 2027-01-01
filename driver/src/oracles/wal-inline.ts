@@ -5,6 +5,7 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET } from "../config";
 import { pickNode } from "../cluster";
 import { md5Etag, sha256Hex } from "../crypto";
@@ -69,16 +70,16 @@ export async function doWalInlineAndReplicatedCheck(): Promise<void> {
         { abortSignal: abortSignal(3000) }
       );
       const etagOk = (res.ETag ?? "") === wantEtag;
-      savescum.always("s3_wal_inline_put_etag_exact", etagOk, {
+      assertAlways("s3_wal_inline_put_etag_exact", etagOk, undefined, oracleOpts(etagOk, () => ({ details: {
         node: node.nodeId,
         key,
         size,
         got: res.ETag ?? null,
         want: wantEtag,
-      });
+      } })));
       if (etagOk) {
         persistedInline.set(key, { key, size, seed, etag: wantEtag, sha256: wantSha });
-        savescum.reachable("s3_wal_inline_put_ok");
+        markReachable("s3_wal_inline_put_ok");
       }
     } catch (err) {
       const st = httpStatusOf(err);
@@ -109,13 +110,13 @@ export async function doWalInlineAndReplicatedCheck(): Promise<void> {
       { abortSignal: abortSignal(5000) }
     );
     const putEtagOk = (putBig.ETag ?? "") === bigEtag;
-    savescum.always("s3_replicated_non_inline_put_etag_exact", putEtagOk, {
+    assertAlways("s3_replicated_non_inline_put_etag_exact", putEtagOk, undefined, oracleOpts(putEtagOk, () => ({ details: {
       node: node.nodeId,
       key: bigKey,
       size: bigSize,
       got: putBig.ETag ?? null,
       want: bigEtag,
-    });
+    } })));
     putBigCommitted = true;
     const gotBig = await node.client.send(
       new GetObjectCommand({ Bucket: DATA_BUCKET, Key: bigKey }),
@@ -123,13 +124,13 @@ export async function doWalInlineAndReplicatedCheck(): Promise<void> {
     );
     const gotBytes = Buffer.from(await gotBig.Body!.transformToByteArray());
     const ok = gotBytes.length === bigSize && sha256Hex(gotBytes) === bigSha && gotBig.ETag === bigEtag;
-    savescum.always("s3_replicated_non_inline_exact", ok, {
+    assertAlways("s3_replicated_non_inline_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       key: bigKey,
       size: bigSize,
       gotLen: gotBytes.length,
-    });
-    if (ok) savescum.reachable("s3_replicated_non_inline_ok");
+    } })));
+    if (ok) markReachable("s3_replicated_non_inline_ok");
     await node.client.send(new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: bigKey }), {
       abortSignal: abortSignal(3000),
     });
@@ -137,12 +138,12 @@ export async function doWalInlineAndReplicatedCheck(): Promise<void> {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("Put/Get(replicated-non-inline)", node, st, err);
     if (putBigCommitted && st === 404 && !isClockSkewError(err)) {
-      savescum.always("s3_replicated_non_inline_exact", false, {
+      assertAlways("s3_replicated_non_inline_exact", false, undefined, oracleOpts(false, () => ({ details: {
         node: node.nodeId,
         key: bigKey,
         size: bigSize,
         reason: "Acknowledged non-inline Replicated object returned 404!",
-      });
+      } })));
     }
   }
 
@@ -168,25 +169,25 @@ export async function doWalInlineAndReplicatedCheck(): Promise<void> {
         got.ETag === entry.etag &&
         hd.ContentLength === entry.size &&
         hd.ETag === entry.etag;
-      savescum.always("s3_wal_inline_persisted_intact", intact, {
+      assertAlways("s3_wal_inline_persisted_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
         node: node.nodeId,
         key: entry.key,
         size: entry.size,
         gotLen: bytes.length,
         gotEtag: got.ETag ?? null,
         wantEtag: entry.etag,
-      });
-      if (intact) savescum.reachable("s3_wal_inline_materialized_verified");
+      } })));
+      if (intact) markReachable("s3_wal_inline_materialized_verified");
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(wal-inline-verify)", node, st, err);
       if (st === 404 && !isClockSkewError(err)) {
-        savescum.always("s3_wal_inline_persisted_intact", false, {
+        assertAlways("s3_wal_inline_persisted_intact", false, undefined, oracleOpts(false, () => ({ details: {
           node: node.nodeId,
           key: entry.key,
           size: entry.size,
           reason: "Acknowledged WAL-inline object returned 404 after crash/strip!",
-        });
+        } })));
       }
     }
   }

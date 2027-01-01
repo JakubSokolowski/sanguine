@@ -1,4 +1,11 @@
 import * as savescum from "@savescum/sdk";
+import {
+  markReachable,
+  nodeHealthzReachableId,
+  registerDriverAssertions,
+  runWithActionOp,
+  setActiveSwarmFeatureNames,
+} from "./assertions";
 import { DRIVER_MAX_ROUNDS, SINGLE_NODE_MODE } from "./config";
 import { activeVoterIds, nodes, pickNode } from "./cluster";
 import { probeHealthz, waitForClusterReady } from "./health";
@@ -82,9 +89,11 @@ import {
 } from "./oracles/streaming-drives-kv";
 
 await waitForClusterReady();
+registerDriverAssertions();
+await savescum.flush();
 savescum.setupComplete();
 await savescum.flush();
-savescum.reachable("all_three_nodes_ready");
+markReachable("all_three_nodes_ready");
 await savescum.flush();
 
 // 8 coarse orthogonal subsystem groups, redrawn periodically so branches forked at depth > 0
@@ -106,12 +115,14 @@ type SwarmMask = Record<SwarmGroup, boolean>;
 const SWARM_REDRAW_INTERVAL = 8;
 
 function drawSwarmGroups(): SwarmMask {
-  return savescum.swarmFeatures(SWARM_GROUPS, {
+  const mask = savescum.swarmFeatures(SWARM_GROUPS, {
     minActive: 3,
     defaultProbability: 0.45,
     allOnProbability: 0.15,
     probabilities: { core_kv_and_cas: 1.0 },
   });
+  setActiveSwarmFeatureNames(SWARM_GROUPS.filter((g) => mask[g]));
+  return mask;
 }
 
 let features: SwarmMask = drawSwarmGroups();
@@ -428,12 +439,12 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
 
   const probeTargets = round % 3 === 0 ? nodes : [nodes[(round - 1) % nodes.length]!];
   for (const probeNode of probeTargets) {
-    const hz = await probeHealthz(probeNode);
+    const hz = await runWithActionOp("healthz_probe", () => probeHealthz(probeNode));
     if (hz.ok) {
-      savescum.reachable(`healthz_node_${probeNode.index}_ok`);
+      markReachable(nodeHealthzReachableId(probeNode.index));
       if (hz.leaderId !== null && hz.leaderId !== undefined) {
         if (lastLeaderSeen !== null && lastLeaderSeen !== hz.leaderId) {
-          savescum.reachable("raft_leader_failover_observed");
+          markReachable("raft_leader_failover_observed");
         }
         lastLeaderSeen = hz.leaderId;
       }
@@ -453,7 +464,8 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
   if (pool.length > 0) {
     const primary = pool[savescum.randomInt(pool.length)]!;
     if (primary.exclusive || savescum.randomInt(5) >= 3) {
-      await primary.run();
+      savescum.op(primary.id);
+      await runWithActionOp(primary.id, () => primary.run());
     } else {
       // Mixed concurrent round: overlap 1-2 distinct isolated actions alongside primary so
       // splits, cross-shard listings, churn, and S3 ops genuinely interleave in flight.
@@ -471,7 +483,8 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
         if (pick.sharedCoreKv) hasCoreKv = true;
         batch.push(pick);
       }
-      await Promise.all(batch.map((a) => a.run()));
+      savescum.op("mixed_round", { actions: batch.map((a) => a.id) });
+      await Promise.all(batch.map((a) => runWithActionOp(a.id, () => a.run())));
     }
   }
 

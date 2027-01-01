@@ -10,11 +10,11 @@ import {
   UploadPartCommand,
   UploadPartCopyCommand,
 } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET, LARGE_TIMEOUT_MS } from "../config";
 import { pickNode, pickThreeNodes } from "../cluster";
 import { compositeEtag, md5Base64, md5Etag, sha256Hex } from "../crypto";
-import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
+import { abortSignal, assertAllowedHttpStatus, errorNameOf, httpStatusOf, rawHttpRequest } from "../http-raw";
 import { buildSigV4Headers } from "../sigv4";
 
 let mpuSeq = 0;
@@ -68,11 +68,14 @@ export async function doMultipartUploadFlow(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     etag1 = r1.ETag;
-    savescum.always("s3_multipart_part1_etag", etag1 === md5Etag(part1Buf), {
+    {
+      const ok = etag1 === md5Etag(part1Buf);
+      assertAlways("s3_multipart_part1_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       etag1,
       expected: md5Etag(part1Buf),
-    });
+    } })));
+    }
   } catch (err) {
     assertAllowedHttpStatus("UploadPart(1)", n2, httpStatusOf(err), err);
     return;
@@ -90,11 +93,14 @@ export async function doMultipartUploadFlow(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     etag2 = r2.ETag;
-    savescum.always("s3_multipart_part2_etag", etag2 === md5Etag(part2Buf), {
+    {
+      const ok = etag2 === md5Etag(part2Buf);
+      assertAlways("s3_multipart_part2_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n3.nodeId,
       etag2,
       expected: md5Etag(part2Buf),
-    });
+    } })));
+    }
   } catch (err) {
     assertAllowedHttpStatus("UploadPart(2)", n3, httpStatusOf(err), err);
     return;
@@ -107,14 +113,21 @@ export async function doMultipartUploadFlow(): Promise<void> {
       new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_multipart_uncommitted_invisible", false, {
-      node: n1.nodeId,
-      key,
-      reason: "Uncommitted multipart object was visible before CompleteMultipartUpload",
-    });
+    assertAlways("s3_multipart_uncommitted_invisible", false, undefined, oracleOpts(false, () => ({
+      expected: "HTTP 404",
+      actual: "HTTP 200",
+      details: {
+        node: n1.nodeId,
+        key,
+        reason: "Uncommitted multipart object was visible before CompleteMultipartUpload",
+      },
+    })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(mpu-before)", n1, st, err);
+    if (st === 404) {
+      assertAlways("s3_multipart_uncommitted_invisible", true, undefined, oracleOpts(true, () => ({})));
+    }
   }
 
   // ListParts + ListMultipartUploads checks.
@@ -124,11 +137,14 @@ export async function doMultipartUploadFlow(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const pnums = (lp.Parts ?? []).map((p) => p.PartNumber);
-    savescum.always("s3_multipart_list_parts_ok", pnums.length === 2 && pnums[0] === 1 && pnums[1] === 2, {
+    {
+      const ok = pnums.length === 2 && pnums[0] === 1 && pnums[1] === 2;
+      assertAlways("s3_multipart_list_parts_ok", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       pnums,
-    });
-    savescum.reachable("s3_multipart_list_parts");
+    } })));
+    }
+    markReachable("s3_multipart_list_parts");
   } catch (err) {
     assertAllowedHttpStatus("ListParts", n1, httpStatusOf(err), err);
   }
@@ -139,11 +155,11 @@ export async function doMultipartUploadFlow(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const found = (lu.Uploads ?? []).some((u) => u.UploadId === uploadId && u.Key === key);
-    savescum.always("s3_multipart_list_uploads_contains_active", found, {
+    assertAlways("s3_multipart_list_uploads_contains_active", found, undefined, oracleOpts(found, () => ({ details: {
       node: n2.nodeId,
       uploadId,
-    });
-    if (found) savescum.reachable("s3_multipart_list_uploads");
+    } })));
+    if (found) markReachable("s3_multipart_list_uploads");
   } catch (err) {
     assertAllowedHttpStatus("ListMultipartUploads", n2, httpStatusOf(err), err);
   }
@@ -165,12 +181,15 @@ export async function doMultipartUploadFlow(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_multipart_composite_etag_valid", comp.ETag === expectedComposite, {
+    {
+      const ok = comp.ETag === expectedComposite;
+      assertAlways("s3_multipart_composite_etag_valid", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n3.nodeId,
       got: comp.ETag,
       expected: expectedComposite,
-    });
-    savescum.reachable("s3_multipart_completed");
+    } })));
+    }
+    markReachable("s3_multipart_completed");
   } catch (err) {
     assertAllowedHttpStatus("CompleteMultipartUpload", n3, httpStatusOf(err), err);
     return;
@@ -182,17 +201,17 @@ export async function doMultipartUploadFlow(): Promise<void> {
       new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
       { abortSignal: abortSignal() }
     );
+    assertAlways("s3_multipart_durable_after_complete", true, undefined, oracleOpts(true, () => ({})));
     const gotBytes = Buffer.from(await got.Body!.transformToByteArray());
-    savescum.always(
-      "s3_multipart_get_exact",
-      gotBytes.equals(fullExpected) && got.ETag === expectedComposite,
-      { node: n1.nodeId, key, gotLen: gotBytes.length, expectedLen: fullExpected.length }
-    );
+    {
+      const ok = gotBytes.equals(fullExpected) && got.ETag === expectedComposite;
+      assertAlways("s3_multipart_get_exact", ok, undefined, oracleOpts(ok, () => ({ details: { node: n1.nodeId, key, gotLen: gotBytes.length, expectedLen: fullExpected.length } })));
+    }
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(mpu-after)", n1, st, err);
     if (st === 404) {
-      savescum.always("s3_multipart_durable_after_complete", false, { node: n1.nodeId, key });
+      assertAlways("s3_multipart_durable_after_complete", false, undefined, oracleOpts(false, () => ({ details: { node: n1.nodeId, key } })));
     }
   }
 
@@ -209,13 +228,16 @@ export async function doMultipartUploadFlow(): Promise<void> {
     );
     const slice = Buffer.from(await rngRes.Body!.transformToByteArray());
     const wantSlice = fullExpected.subarray(boundaryStart, boundaryEnd + 1);
-    savescum.always("s3_multipart_range_cross_part", slice.equals(wantSlice), {
+    {
+      const ok = slice.equals(wantSlice);
+      assertAlways("s3_multipart_range_cross_part", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       key,
       gotLen: slice.length,
       wantLen: wantSlice.length,
-    });
-    if (slice.equals(wantSlice)) savescum.reachable("s3_multipart_range_ok");
+    } })));
+    }
+    if (slice.equals(wantSlice)) markReachable("s3_multipart_range_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObject(mpu-range)", n2, httpStatusOf(err), err);
   }
@@ -245,7 +267,7 @@ export async function doMultipartUploadFlow(): Promise<void> {
         }),
         { abortSignal: abortSignal() }
       );
-      savescum.reachable("s3_multipart_aborted");
+      markReachable("s3_multipart_aborted");
     }
   } catch (err) {
     assertAllowedHttpStatus("AbortMultipartUpload", n3, httpStatusOf(err), err);
@@ -275,11 +297,14 @@ export async function doLargeObjectRoundtrip(): Promise<void> {
       }),
       { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
     );
-    savescum.always("s3_large_put_etag", put.ETag === expectedEtag, {
+    {
+      const ok = put.ETag === expectedEtag;
+      assertAlways("s3_large_put_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: writer.nodeId,
       got: put.ETag,
       expected: expectedEtag,
-    });
+    } })));
+    }
   } catch (err) {
     assertAllowedHttpStatus("PutObject(large)", writer, httpStatusOf(err), err);
     return;
@@ -290,6 +315,7 @@ export async function doLargeObjectRoundtrip(): Promise<void> {
       new GetObjectCommand({ Bucket: DATA_BUCKET, Key: key }),
       { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
     );
+    assertAlways("s3_large_object_durable", true, undefined, oracleOpts(true, () => ({})));
     const bytes = Buffer.from(await got.Body!.transformToByteArray());
     // Under mid-stream tcp_rst faults, Bun's fetch stream can resolve short instead of throwing.
     // Only treat a short read as transport truncation when the server declared the exact Content-Length.
@@ -297,21 +323,21 @@ export async function doLargeObjectRoundtrip(): Promise<void> {
       return;
     }
     const ok = bytes.length === payload.length && sha256Hex(bytes) === expectedSha;
-    savescum.always("s3_large_object_roundtrip", ok, {
+    assertAlways("s3_large_object_roundtrip", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: reader.nodeId,
       gotLen: bytes.length,
       expectedLen: payload.length,
       contentLength: got.ContentLength ?? null,
-    });
+    } })));
     if (ok) {
       largeDone = true;
-      savescum.reachable("s3_large_object_ok");
+      markReachable("s3_large_object_ok");
     }
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(large)", reader, st, err);
     if (st === 404) {
-      savescum.always("s3_large_object_durable", false, { node: reader.nodeId, key });
+      assertAlways("s3_large_object_durable", false, undefined, oracleOpts(false, () => ({ details: { node: reader.nodeId, key } })));
     }
   }
 }
@@ -419,13 +445,16 @@ export async function doUploadPartCopyCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_upload_part_copy_complete_etag", comp.ETag === expectedComposite, {
+    {
+      const ok = comp.ETag === expectedComposite;
+      assertAlways("s3_upload_part_copy_complete_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       got: comp.ETag,
       expected: expectedComposite,
-    });
+    } })));
+    }
     if (comp.ETag === expectedComposite) {
-      savescum.reachable("s3_upload_part_copy_ok");
+      markReachable("s3_upload_part_copy_ok");
     }
   } catch (err) {
     assertAllowedHttpStatus("CompleteMultipartUpload(upload-part-copy)", n2, httpStatusOf(err), err);
@@ -442,13 +471,13 @@ export async function doUploadPartCopyCheck(): Promise<void> {
       bytes.equals(srcBuf) &&
       got.ETag === expectedComposite &&
       got.Metadata?.origin === "upload-part-copy";
-    savescum.always("s3_upload_part_copy_get_exact", ok, {
+    assertAlways("s3_upload_part_copy_get_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n3.nodeId,
       dstKey,
       gotLen: bytes.length,
       expectedLen: srcBuf.length,
       metadata: got.Metadata ?? {},
-    });
+    } })));
   } catch (err) {
     assertAllowedHttpStatus("GetObject(upload-part-copy)", n3, httpStatusOf(err), err);
   }
@@ -460,14 +489,14 @@ export async function doUploadPartCopyCheck(): Promise<void> {
     );
     const p1Bytes = Buffer.from(await gp1.Body!.transformToByteArray());
     const ok = p1Bytes.equals(p1Expected) && gp1.PartsCount === 2;
-    savescum.always("s3_part_number_get_exact", ok, {
+    assertAlways("s3_part_number_get_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       dstKey,
       gotLen: p1Bytes.length,
       wantLen: p1Expected.length,
       partsCount: gp1.PartsCount ?? null,
-    });
-    if (ok) savescum.reachable("s3_part_number_read_ok");
+    } })));
+    if (ok) markReachable("s3_part_number_read_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObject(partNumber=1)", n1, httpStatusOf(err), err);
   }
@@ -478,12 +507,12 @@ export async function doUploadPartCopyCheck(): Promise<void> {
       { abortSignal: abortSignal() }
     );
     const ok = hp2.ContentLength === p2Expected.length && hp2.PartsCount === 2;
-    savescum.always("s3_part_number_head_exact", ok, {
+    assertAlways("s3_part_number_head_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       dstKey,
       contentLength: hp2.ContentLength ?? null,
       partsCount: hp2.PartsCount ?? null,
-    });
+    } })));
   } catch (err) {
     assertAllowedHttpStatus("HeadObject(partNumber=2)", n2, httpStatusOf(err), err);
   }
@@ -516,12 +545,12 @@ export async function checkLargeEcUploadPartCopy(): Promise<void> {
   if (md5Res !== null && md5Res.status !== 503 && md5Res.status !== 403) {
     const txt = md5Res.body.toString("utf8");
     const ok = md5Res.status === 400 && txt.includes("BadDigest");
-    savescum.always("s3_adv_bad_md5_rejected", ok, {
+    assertAlways("s3_adv_bad_md5_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n1.nodeId,
       status: md5Res.status,
       body: txt.slice(0, 120),
-    });
-    if (ok) savescum.reachable("s3_adv_bad_md5_400_ok");
+    } })));
+    if (ok) markReachable("s3_adv_bad_md5_400_ok");
   }
 
   if (largeUploadPartCopyDone) return;
@@ -664,11 +693,11 @@ export async function checkLargeEcUploadPartCopy(): Promise<void> {
       return;
     }
     const shaOk = fullBytes.length === totalSize && sha256Hex(fullBytes) === wantSha;
-    savescum.always("s3_adv_large_upc_sha256_exact", shaOk, {
+    assertAlways("s3_adv_large_upc_sha256_exact", shaOk, undefined, oracleOpts(shaOk, () => ({ details: {
       node: n3.nodeId,
       gotLen: fullBytes.length,
       wantLen: totalSize,
-    });
+    } })));
 
     const gotP2 = await n2.client.send(
       new GetObjectCommand({ Bucket: DATA_BUCKET, Key: dstKey, PartNumber: 2 }),
@@ -680,11 +709,11 @@ export async function checkLargeEcUploadPartCopy(): Promise<void> {
       return;
     }
     const p2Ok = p2Bytes.equals(fullBuf.subarray(700_000, 1_600_000)) && gotP2.PartsCount === 3;
-    savescum.always("s3_adv_large_upc_part2_exact", p2Ok, {
+    assertAlways("s3_adv_large_upc_part2_exact", p2Ok, undefined, oracleOpts(p2Ok, () => ({ details: {
       node: n2.nodeId,
       gotLen: p2Bytes.length,
       partsCount: gotP2.PartsCount ?? null,
-    });
+    } })));
 
     const gotRng = await n1.client.send(
       new GetObjectCommand({ Bucket: DATA_BUCKET, Key: dstKey, Range: "bytes=699900-700099" }),
@@ -692,14 +721,14 @@ export async function checkLargeEcUploadPartCopy(): Promise<void> {
     );
     const rngBytes = Buffer.from(await gotRng.Body!.transformToByteArray());
     const rngOk = rngBytes.equals(fullBuf.subarray(699_900, 700_100));
-    savescum.always("s3_adv_large_upc_cross_range_exact", rngOk, {
+    assertAlways("s3_adv_large_upc_cross_range_exact", rngOk, undefined, oracleOpts(rngOk, () => ({ details: {
       node: n1.nodeId,
       gotLen: rngBytes.length,
-    });
+    } })));
 
     if (shaOk && p2Ok && rngOk) {
       largeUploadPartCopyDone = true;
-      savescum.reachable("s3_adv_large_upc_ok");
+      markReachable("s3_adv_large_upc_ok");
     }
   } catch (err) {
     assertAllowedHttpStatus("LargeEcUpc(adv)", n1, httpStatusOf(err), err);
@@ -766,11 +795,24 @@ export async function checkMultipartPartOverwrite(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_adv_mpu_stale_etag_rejected", false, { node: n1.nodeId, key });
+    assertAlways("s3_adv_mpu_stale_etag_rejected", false, undefined, oracleOpts(false, () => ({
+      expected: "HTTP 400 InvalidPart",
+      actual: "HTTP 200",
+      details: { node: n1.nodeId, key },
+    })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("CompleteMultipart(stale-etag)", n1, st, err);
-    if (st === 400) savescum.reachable("s3_adv_mpu_stale_etag_400_ok");
+    if (st === 400) {
+      const code = errorNameOf(err);
+      const ok = code === "InvalidPart";
+      assertAlways("s3_adv_mpu_stale_etag_rejected", ok, undefined, oracleOpts(ok, () => ({
+        expected: "HTTP 400 InvalidPart",
+        actual: `HTTP 400 ${code}`,
+        details: { node: n1.nodeId, key, error: code },
+      })));
+      if (ok) markReachable("s3_adv_mpu_stale_etag_400_ok");
+    }
   }
 
   try {
@@ -788,11 +830,24 @@ export async function checkMultipartPartOverwrite(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_adv_mpu_bad_order_rejected", false, { node: n2.nodeId, key });
+    assertAlways("s3_adv_mpu_bad_order_rejected", false, undefined, oracleOpts(false, () => ({
+      expected: "HTTP 400 InvalidPartOrder",
+      actual: "HTTP 200",
+      details: { node: n2.nodeId, key },
+    })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("CompleteMultipart(bad-order)", n2, st, err);
-    if (st === 400) savescum.reachable("s3_adv_mpu_bad_order_400_ok");
+    if (st === 400) {
+      const code = errorNameOf(err);
+      const ok = code === "InvalidPartOrder";
+      assertAlways("s3_adv_mpu_bad_order_rejected", ok, undefined, oracleOpts(ok, () => ({
+        expected: "HTTP 400 InvalidPartOrder",
+        actual: `HTTP 400 ${code}`,
+        details: { node: n2.nodeId, key, error: code },
+      })));
+      if (ok) markReachable("s3_adv_mpu_bad_order_400_ok");
+    }
   }
 
   try {
@@ -817,13 +872,13 @@ export async function checkMultipartPartOverwrite(): Promise<void> {
     const bytes = Buffer.from(await got.Body!.transformToByteArray());
     const want = Buffer.concat([p1New, p2]);
     const ok = bytes.equals(want);
-    savescum.always("s3_adv_mpu_overwrite_assembled_exact", ok, {
+    assertAlways("s3_adv_mpu_overwrite_assembled_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       key,
       gotLen: bytes.length,
       wantLen: want.length,
-    });
-    if (ok) savescum.reachable("s3_adv_mpu_overwrite_ok");
+    } })));
+    if (ok) markReachable("s3_adv_mpu_overwrite_ok");
   } catch (err) {
     assertAllowedHttpStatus("Complete/Get(adv-ov)", n1, httpStatusOf(err), err);
   }

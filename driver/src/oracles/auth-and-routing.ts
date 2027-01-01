@@ -1,5 +1,5 @@
 import { PutObjectCommand } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
 import { pickNode, type NodeTarget } from "../cluster";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, rawHttpRequest } from "../http-raw";
@@ -25,11 +25,14 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
     headers: badHdrs,
   });
   if (badRes !== null && badRes.status !== 503) {
-    savescum.always("s3_sigv4_rejects_bad_signature", badRes.status === 403, {
+    {
+      const ok = badRes.status === 403;
+      assertAlways("s3_sigv4_rejects_bad_signature", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       status: badRes.status,
-    });
-    if (badRes.status === 403) savescum.reachable("s3_sigv4_bad_sig_403");
+    } })));
+    }
+    if (badRes.status === 403) markReachable("s3_sigv4_bad_sig_403");
   }
 
   const oldDate = new Date("2020-01-01T00:00:00Z");
@@ -48,12 +51,11 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
   });
   if (skewRes !== null && skewRes.status !== 503) {
     const txt = skewRes.body.toString("utf8");
-    savescum.always(
-      "s3_sigv4_rejects_skewed_time",
-      skewRes.status === 403 && txt.includes("RequestTimeTooSkewed"),
-      { node: node.nodeId, status: skewRes.status, body: txt.slice(0, 120) }
-    );
-    if (skewRes.status === 403) savescum.reachable("s3_sigv4_clock_skew_403");
+    {
+      const ok = skewRes.status === 403 && txt.includes("RequestTimeTooSkewed");
+      assertAlways("s3_sigv4_rejects_skewed_time", ok, undefined, oracleOpts(ok, () => ({ details: { node: node.nodeId, status: skewRes.status, body: txt.slice(0, 120) } })));
+    }
+    if (skewRes.status === 403) markReachable("s3_sigv4_clock_skew_403");
   }
 
   const pq = buildPresignedQuery({
@@ -72,11 +74,14 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
   });
   if (preRes !== null && preRes.status === 200) {
     const body = preRes.body.toString("utf8");
-    savescum.always("s3_presigned_get_exact", body === SENTINEL_BODY, {
+    {
+      const ok = body === SENTINEL_BODY;
+      assertAlways("s3_presigned_get_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       got: body,
-    });
-    if (body === SENTINEL_BODY) savescum.reachable("s3_presigned_get_ok");
+    } })));
+    }
+    if (body === SENTINEL_BODY) markReachable("s3_presigned_get_ok");
   }
 
   const expQ = buildPresignedQuery({
@@ -94,11 +99,14 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
     headers: { Host: node.hostHeader },
   });
   if (expRes !== null && expRes.status !== 503) {
-    savescum.always("s3_presigned_expired_rejected", expRes.status === 403, {
+    {
+      const ok = expRes.status === 403;
+      assertAlways("s3_presigned_expired_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       status: expRes.status,
-    });
-    if (expRes.status === 403) savescum.reachable("s3_presigned_expired_403");
+    } })));
+    }
+    if (expRes.status === 403) markReachable("s3_presigned_expired_403");
   }
 
   // 5. Virtual-hosted-style GET (`Host: sanguine-data.s3.localhost:9000`, path `/sentinel/keep.txt`).
@@ -119,11 +127,14 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
   });
   if (vhRes !== null && vhRes.status === 200) {
     const body = vhRes.body.toString("utf8");
-    savescum.always("s3_vhost_routing_ok", body === SENTINEL_BODY, {
+    {
+      const ok = body === SENTINEL_BODY;
+      assertAlways("s3_vhost_routing_ok", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       got: body,
-    });
-    if (body === SENTINEL_BODY) savescum.reachable("s3_vhost_get_ok");
+    } })));
+    }
+    if (body === SENTINEL_BODY) markReachable("s3_vhost_get_ok");
   }
 
   // 6. Adversarial SigV4 completeness: valid HMAC signature omitting `host` from SignedHeaders
@@ -145,12 +156,15 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
   if (noHostRes !== null && noHostRes.status !== 503) {
     const txt = noHostRes.body.toString("utf8");
     if (!txt.includes("RequestTimeTooSkewed")) {
-      savescum.always("s3_sigv4_requires_host_signed", noHostRes.status === 403, {
+      {
+        const ok = noHostRes.status === 403;
+        assertAlways("s3_sigv4_requires_host_signed", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: node.nodeId,
         status: noHostRes.status,
         body: txt.slice(0, 120),
-      });
-      if (noHostRes.status === 403) savescum.reachable("s3_sigv4_unsigned_host_403");
+      } })));
+      }
+      if (noHostRes.status === 403) markReachable("s3_sigv4_unsigned_host_403");
     }
   }
 
@@ -174,12 +188,15 @@ export async function doSigV4PresignedAndVhostChecks(node: NodeTarget): Promise<
   if (unsignedAmzRes !== null && unsignedAmzRes.status !== 503) {
     const txt = unsignedAmzRes.body.toString("utf8");
     if (!txt.includes("RequestTimeTooSkewed")) {
-      savescum.always("s3_sigv4_requires_amz_headers_signed", unsignedAmzRes.status === 403, {
+      {
+        const ok = unsignedAmzRes.status === 403;
+        assertAlways("s3_sigv4_requires_amz_headers_signed", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: node.nodeId,
         status: unsignedAmzRes.status,
         body: txt.slice(0, 120),
-      });
-      if (unsignedAmzRes.status === 403) savescum.reachable("s3_sigv4_unsigned_amz_403");
+      } })));
+      }
+      if (unsignedAmzRes.status === 403) markReachable("s3_sigv4_unsigned_amz_403");
     }
   }
 }
@@ -234,11 +251,11 @@ export async function checkPresignedRequestTampering(): Promise<void> {
       okRes.headers["content-disposition"] === 'attachment; filename="safe.bin"' &&
       okRes.headers["cache-control"] === "no-cache" &&
       okRes.headers["content-type"] === "application/octet-stream";
-    savescum.always("s3_adv_presign_override_exact", ok, {
+    assertAlways("s3_adv_presign_override_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       headers: okRes.headers,
-    });
-    if (ok) savescum.reachable("s3_adv_presign_override_ok");
+    } })));
+    if (ok) markReachable("s3_adv_presign_override_ok");
   }
 
   const tamperedQuery = validQuery.replace("safe.bin", "evil.bin");
@@ -251,10 +268,10 @@ export async function checkPresignedRequestTampering(): Promise<void> {
   });
   if (badRes !== null && badRes.status !== 503) {
     const ok = badRes.status === 403;
-    savescum.always("s3_adv_presign_tamper_rejected", ok, {
+    assertAlways("s3_adv_presign_tamper_rejected", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       status: badRes.status,
-    });
-    if (ok) savescum.reachable("s3_adv_presign_tamper_403_ok");
+    } })));
+    if (ok) markReachable("s3_adv_presign_tamper_403_ok");
   }
 }

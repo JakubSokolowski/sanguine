@@ -4,7 +4,7 @@ import {
   GetObjectCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
 import { pickNode, type NodeTarget } from "../cluster";
 import { md5Etag } from "../crypto";
@@ -30,12 +30,11 @@ export async function doRangeReadChecks(node: NodeTarget): Promise<void> {
     const got = Buffer.from(await res.Body!.transformToByteArray());
     const expected = buf.subarray(0, endPos + 1);
     const expectedCr = `bytes 0-${endPos}/${buf.length}`;
-    savescum.always(
-      "s3_range_206_exact",
-      got.equals(expected) && res.ContentRange === expectedCr,
-      { node: node.nodeId, key: targetKey, gotCr: res.ContentRange, expectedCr }
-    );
-    savescum.reachable("s3_range_206_ok");
+    {
+      const ok = got.equals(expected) && res.ContentRange === expectedCr;
+      assertAlways("s3_range_206_exact", ok, undefined, oracleOpts(ok, () => ({ details: { node: node.nodeId, key: targetKey, gotCr: res.ContentRange, expectedCr } })));
+    }
+    markReachable("s3_range_206_ok");
   } catch (err) {
     assertAllowedHttpStatus("GetObject(Range-206)", node, httpStatusOf(err), err);
   }
@@ -49,16 +48,21 @@ export async function doRangeReadChecks(node: NodeTarget): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_range_416_enforced", false, {
-      node: node.nodeId,
-      key: targetKey,
-      reason: "Out-of-bounds Range returned 200/206 instead of 416",
-    });
+    assertAlways("s3_range_416_enforced", false, undefined, oracleOpts(false, () => ({
+      expected: "HTTP 416 InvalidRange",
+      actual: "HTTP 200/206",
+      details: {
+        node: node.nodeId,
+        key: targetKey,
+        reason: "Out-of-bounds Range returned 200/206 instead of 416",
+      },
+    })));
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(Range-416)", node, st, err);
     if (st === 416) {
-      savescum.reachable("s3_range_416_ok");
+      assertAlways("s3_range_416_enforced", true, undefined, oracleOpts(true, () => ({})));
+      markReachable("s3_range_416_ok");
     }
   }
 }
@@ -82,13 +86,16 @@ export async function doCopyObjectCheck(): Promise<void> {
       }),
       { abortSignal: abortSignal() }
     );
-    savescum.always("s3_copy_object_etag", cp.CopyObjectResult?.ETag === srcEtag, {
+    {
+      const ok = cp.CopyObjectResult?.ETag === srcEtag;
+      assertAlways("s3_copy_object_etag", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: writer.nodeId,
       dstKey,
       got: cp.CopyObjectResult?.ETag,
       expected: srcEtag,
-    });
-    savescum.reachable("s3_copy_object_ok");
+    } })));
+    }
+    markReachable("s3_copy_object_ok");
   } catch (err) {
     assertAllowedHttpStatus("CopyObject", writer, httpStatusOf(err), err);
     return;
@@ -99,18 +106,22 @@ export async function doCopyObjectCheck(): Promise<void> {
       new GetObjectCommand({ Bucket: DATA_BUCKET, Key: dstKey }),
       { abortSignal: abortSignal() }
     );
+    assertAlways("s3_copy_object_durable", true, undefined, oracleOpts(true, () => ({})));
     const body = (await got.Body?.transformToString()) ?? "";
-    savescum.always("s3_copy_object_exact", body === srcBody && got.ETag === srcEtag, {
+    {
+      const ok = body === srcBody && got.ETag === srcEtag;
+      assertAlways("s3_copy_object_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: reader.nodeId,
       dstKey,
       gotEtag: got.ETag,
       expectedEtag: srcEtag,
-    });
+    } })));
+    }
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(copy)", reader, st, err);
     if (st === 404) {
-      savescum.always("s3_copy_object_durable", false, { node: reader.nodeId, dstKey });
+      assertAlways("s3_copy_object_durable", false, undefined, oracleOpts(false, () => ({ details: { node: reader.nodeId, dstKey } })));
     }
   }
 }
@@ -146,12 +157,12 @@ export async function doDeleteObjectsBatchCheck(): Promise<void> {
     );
     const delKeys = new Set((del.Deleted ?? []).map((d) => d.Key));
     const ok = delKeys.has(k1) && delKeys.has(k2) && (del.Errors ?? []).length === 0;
-    savescum.always("s3_delete_objects_response_ok", ok, {
+    assertAlways("s3_delete_objects_response_ok", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: n2.nodeId,
       deleted: Array.from(delKeys),
       errors: del.Errors ?? [],
-    });
-    if (ok) savescum.reachable("s3_delete_objects_ok");
+    } })));
+    if (ok) markReachable("s3_delete_objects_ok");
   } catch (err) {
     assertAllowedHttpStatus("DeleteObjects", n2, httpStatusOf(err), err);
     return;
@@ -165,13 +176,20 @@ export async function doDeleteObjectsBatchCheck(): Promise<void> {
         new GetObjectCommand({ Bucket: DATA_BUCKET, Key: k }),
         { abortSignal: abortSignal() }
       );
-      savescum.always("s3_delete_objects_no_resurrection", false, {
-        node: n3.nodeId,
-        key: k,
-      });
+      assertAlways("s3_delete_objects_no_resurrection", false, undefined, oracleOpts(false, () => ({
+        expected: "HTTP 404",
+        actual: "HTTP 200",
+        details: {
+          node: n3.nodeId,
+          key: k,
+        },
+      })));
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(after-batch-del)", n3, st, err);
+      if (st === 404) {
+        assertAlways("s3_delete_objects_no_resurrection", true, undefined, oracleOpts(true, () => ({})));
+      }
     }
   }
 }

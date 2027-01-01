@@ -5,6 +5,7 @@ import {
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
 import * as savescum from "@savescum/sdk";
+import { assertAfterHealInvariant, assertAlways, markReachable, oracleOpts } from "../assertions";
 import { DATA_BUCKET, SENTINEL_BODY, SENTINEL_KEY } from "../config";
 import { activeNodes, activeVoterIds, nodes, pickNode, setActiveVoterIds, type NodeTarget } from "../cluster";
 import { md5Etag, sha256Hex } from "../crypto";
@@ -88,13 +89,13 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
   const preState = await savescum.faultState();
   if (!preState.available) return;
 
-  await savescum.afterHealInvariant(
+  await assertAfterHealInvariant(
     "s3_post_heal_convergence_sweep",
     async () => {
       const postState = await savescum.faultState();
       const voters = activeNodes();
       if (!postState.available || voters.length === 0) {
-        savescum.reachable("post_heal_sweep_inconclusive");
+        markReachable("post_heal_sweep_inconclusive");
         return true;
       }
 
@@ -102,7 +103,7 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
         postState.globalActive.length > 0 ||
         voters.some((n) => (postState.active[n.nodeId]?.length ?? 0) > 0);
       if (anyActiveFault) {
-        savescum.reachable("post_heal_sweep_inconclusive");
+        markReachable("post_heal_sweep_inconclusive");
         return true;
       }
 
@@ -126,7 +127,7 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
       }
 
       if (!settled) {
-        savescum.reachable("post_heal_sweep_inconclusive");
+        markReachable("post_heal_sweep_inconclusive");
         return true;
       }
 
@@ -137,23 +138,24 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
       for (let attempt = 0; attempt < 6; attempt++) {
         shardSnaps = await Promise.all(voters.map((n) => fetchShardSnapshot(n)));
         if (shardSnaps.every((s): s is ShardSnapshot => s !== null)) {
-          const allValid = shardSnaps.every((s) => s.valid);
+          const validSnaps: ShardSnapshot[] = shardSnaps;
+          const allValid = validSnaps.every((s) => s.valid);
           if (!allValid) {
             // Malformed hash tiling is immediately a hard safety violation.
-            savescum.always("s3_post_heal_shard_map_converged", false, {
+            assertAlways("s3_post_heal_shard_map_converged", false, undefined, oracleOpts(false, () => ({ details: {
               voters: voters.map((n) => n.nodeId),
-              signatures: shardSnaps.map((s) => s.signature),
+              signatures: validSnaps.map((s) => s.signature),
               reason: "Invalid shard hash coverage after heal",
-            });
+            } })));
             return false;
           }
-          const first = shardSnaps[0]!;
-          if (shardSnaps.every((s) => s.signature === first.signature)) {
-            savescum.always("s3_post_heal_shard_map_converged", true, {
+          const first = validSnaps[0]!;
+          if (validSnaps.every((s) => s.signature === first.signature)) {
+            assertAlways("s3_post_heal_shard_map_converged", true, undefined, oracleOpts(true, () => ({ details: {
               voters: voters.map((n) => n.nodeId),
               signature: first.signature,
-            });
-            savescum.reachable("post_heal_shard_map_converged_ok");
+            } })));
+            markReachable("post_heal_shard_map_converged_ok");
             verifiedChecks += 1;
             break;
           }
@@ -161,12 +163,13 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
         if (attempt < 5) {
           await Bun.sleep(150);
         } else if (shardSnaps.every((s): s is ShardSnapshot => s !== null)) {
-          const first = shardSnaps[0]!;
-          const converged = shardSnaps.every((s) => s.signature === first.signature);
-          savescum.always("s3_post_heal_shard_map_converged", converged, {
+          const validSnaps: ShardSnapshot[] = shardSnaps;
+          const first = validSnaps[0]!;
+          const converged = validSnaps.every((s) => s.signature === first.signature);
+          assertAlways("s3_post_heal_shard_map_converged", converged, undefined, oracleOpts(converged, () => ({ details: {
             voters: voters.map((n) => n.nodeId),
-            signatures: shardSnaps.map((s) => s.signature),
-          });
+            signatures: validSnaps.map((s) => s.signature),
+          } })));
           if (!converged) return false;
           verifiedChecks += 1;
         }
@@ -192,18 +195,18 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
           const baseline = JSON.stringify(listSnaps[0]);
           const allMatch = listSnaps.every((l) => JSON.stringify(l) === baseline);
           if (allMatch) {
-            savescum.always("s3_post_heal_golden_list_consistent", true, {
+            assertAlways("s3_post_heal_golden_list_consistent", true, undefined, oracleOpts(true, () => ({ details: {
               voters: voters.map((n) => n.nodeId),
-            });
-            savescum.reachable("post_heal_golden_list_ok");
+            } })));
+            markReachable("post_heal_golden_list_ok");
             verifiedChecks += 1;
             break;
           }
           if (attempt === 2) {
-            savescum.always("s3_post_heal_golden_list_consistent", false, {
+            assertAlways("s3_post_heal_golden_list_consistent", false, undefined, oracleOpts(false, () => ({ details: {
               voters: voters.map((n) => n.nodeId),
               lists: listSnaps,
-            });
+            } })));
             return false;
           }
         }
@@ -231,25 +234,25 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
               bytes.length === entry.size &&
               sha256Hex(bytes) === entry.sha256 &&
               (got.ETag ?? "") === entry.etag;
-            savescum.always("s3_post_heal_golden_all_nodes_intact", intact, {
+            assertAlways("s3_post_heal_golden_all_nodes_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
               node: voter.nodeId,
               id: entry.id,
               gotLen: bytes.length,
               wantLen: entry.size,
               gotEtag: got.ETag ?? null,
               wantEtag: entry.etag,
-            });
+            } })));
             if (!intact) return false;
             entryVerifiedNodes += 1;
           } catch (err) {
             const st = httpStatusOf(err);
             assertAllowedHttpStatus(`GetObject(post-heal-${entry.id})`, voter, st, err);
             if (st === 404 && !isClockSkewError(err)) {
-              savescum.always("s3_post_heal_golden_all_nodes_intact", false, {
+              assertAlways("s3_post_heal_golden_all_nodes_intact", false, undefined, oracleOpts(false, () => ({ details: {
                 node: voter.nodeId,
                 id: entry.id,
                 reason: "Committed golden object returned 404 after heal!",
-              });
+              } })));
               return false;
             }
             // Under prior disk_corrupt, 503/500 fail-closed on a multi-shard corrupt stripe is inconclusive.
@@ -264,9 +267,9 @@ export async function doPostHealConvergenceSweep(): Promise<void> {
       }
 
       if (verifiedChecks >= 2) {
-        savescum.reachable("post_heal_convergence_sweep_ok");
+        markReachable("post_heal_convergence_sweep_ok");
       } else {
-        savescum.reachable("post_heal_sweep_inconclusive");
+        markReachable("post_heal_sweep_inconclusive");
       }
       return true;
     },
@@ -381,7 +384,7 @@ export async function doSafeNodeWipeAndReplace(): Promise<void> {
   // Step 3: Safe volume wipe + restart of the removed node.
   const wiped = await savescum.wipeRestart(victim.nodeId);
   if (!wiped) return;
-  savescum.reachable("raft_removed_node_wiped");
+  markReachable("raft_removed_node_wiped");
 
   // Wait for wiped node to boot cleanly.
   let booted = false;
@@ -423,15 +426,15 @@ export async function doSafeNodeWipeAndReplace(): Promise<void> {
       joinedVoters.length === 4 &&
       joinedVoters.includes(victim.index) &&
       parsed.is_joint === false;
-    savescum.always("raft_wiped_node_rejoin_valid", rejoinOk, {
+    assertAlways("raft_wiped_node_rejoin_valid", rejoinOk, undefined, oracleOpts(rejoinOk, () => ({ details: {
       node: coordinator.nodeId,
       wiped: victim.nodeId,
       parsed,
-    });
+    } })));
     if (!rejoinOk) return;
     setActiveVoterIds(joinedVoters);
     wipeCompletedCount += 1;
-    savescum.reachable("raft_wiped_node_rejoined");
+    markReachable("raft_wiped_node_rejoined");
   } catch {
     return;
   }
@@ -444,19 +447,22 @@ export async function doSafeNodeWipeAndReplace(): Promise<void> {
       { abortSignal: abortSignal(3000) }
     );
     const txt = (await got.Body?.transformToString()) ?? "";
-    savescum.always("s3_wiped_node_sentinel_intact", txt === SENTINEL_BODY, {
+    {
+      const ok = txt === SENTINEL_BODY;
+      assertAlways("s3_wiped_node_sentinel_intact", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: victim.nodeId,
       got: txt,
-    });
-    if (txt === SENTINEL_BODY) savescum.reachable("s3_wiped_node_sentinel_ok");
+    } })));
+    }
+    if (txt === SENTINEL_BODY) markReachable("s3_wiped_node_sentinel_ok");
   } catch (err) {
     const st = httpStatusOf(err);
     assertAllowedHttpStatus("GetObject(wiped-sentinel)", victim, st, err);
     if (st === 404 && !isClockSkewError(err)) {
-      savescum.always("s3_wiped_node_sentinel_intact", false, {
+      assertAlways("s3_wiped_node_sentinel_intact", false, undefined, oracleOpts(false, () => ({ details: {
         node: victim.nodeId,
         reason: "Wiped & rejoined node returned 404 for SENTINEL_KEY!",
-      });
+      } })));
     }
   }
 
@@ -478,23 +484,23 @@ export async function doSafeNodeWipeAndReplace(): Promise<void> {
         bytes.length === golden.size &&
         sha256Hex(bytes) === golden.sha256 &&
         (got.ETag ?? "") === golden.etag;
-      savescum.always("s3_wiped_node_golden_intact", intact, {
+      assertAlways("s3_wiped_node_golden_intact", intact, undefined, oracleOpts(intact, () => ({ details: {
         node: victim.nodeId,
         partitionedPeer: otherPeer.nodeId,
         id: golden.id,
         gotLen: bytes.length,
         wantLen: golden.size,
-      });
-      if (intact) savescum.reachable("s3_wiped_node_golden_served");
+      } })));
+      if (intact) markReachable("s3_wiped_node_golden_served");
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(wiped-golden)", victim, st, err);
       if (st === 404 && !isClockSkewError(err)) {
-        savescum.always("s3_wiped_node_golden_intact", false, {
+        assertAlways("s3_wiped_node_golden_intact", false, undefined, oracleOpts(false, () => ({ details: {
           node: victim.nodeId,
           id: golden.id,
           reason: "Wiped & rejoined node returned 404 for committed golden object!",
-        });
+        } })));
       }
     } finally {
       if (partitioned) {
@@ -546,7 +552,7 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
   });
   const abortResults = await Promise.all(abortTasks);
   if (abortResults.some(Boolean)) {
-    savescum.reachable("http_midstream_abort_sent");
+    markReachable("http_midstream_abort_sent");
     // Allow queued pack frames to drain and release ByteReservation cleanly before probing.
     await Bun.sleep(150);
 
@@ -570,14 +576,14 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
         gotBytes.length === probeSize &&
         sha256Hex(gotBytes) === probeSha &&
         got.ETag === probeEtag;
-      savescum.always("s3_midstream_abort_recovered_exact", ok, {
+      assertAlways("s3_midstream_abort_recovered_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: targetNode.nodeId,
         probeKey,
         putEtag: put.ETag ?? null,
         gotLen: gotBytes.length,
         gotEtag: got.ETag ?? null,
-      });
-      if (ok) savescum.reachable("http_midstream_abort_recovered_ok");
+      } })));
+      if (ok) markReachable("http_midstream_abort_recovered_ok");
       await targetNode.client.send(
         new DeleteObjectCommand({ Bucket: DATA_BUCKET, Key: probeKey }),
         { abortSignal: abortSignal(3000) }
@@ -659,18 +665,18 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
     timeoutMs: 5000,
   });
   if (kaOutcome.kind === "framing_violation") {
-    savescum.always("s3_http_keepalive_framing_valid", false, {
+    assertAlways("s3_http_keepalive_framing_valid", false, undefined, oracleOpts(false, () => ({ details: {
       node: targetNode.nodeId,
       kaKey,
       step: kaOutcome.step,
       reason: kaOutcome.reason,
       preview: kaOutcome.preview,
-    });
+    } })));
   } else if (kaOutcome.kind === "ok" && kaOutcome.responses.length === 5) {
-    savescum.always("s3_http_keepalive_framing_valid", true, {
+    assertAlways("s3_http_keepalive_framing_valid", true, undefined, oracleOpts(true, () => ({ details: {
       node: targetNode.nodeId,
       kaKey,
-    });
+    } })));
     const kaRes = kaOutcome.responses;
     const [rPut, rHead, rRange, rMiss, rGet] = kaRes as [
       typeof kaRes[0],
@@ -697,7 +703,7 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
         rGet.status === 200 &&
         rGet.body.equals(kaBody) &&
         rGet.headers["etag"] === kaEtag;
-      savescum.always("s3_http_keepalive_reuse_exact", ok, {
+      assertAlways("s3_http_keepalive_reuse_exact", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: targetNode.nodeId,
         kaKey,
         statuses: kaRes.map((r) => r.status),
@@ -706,8 +712,8 @@ export async function doMidStreamAbortAndKeepAliveCheck(): Promise<void> {
         getLen: rGet.body.length,
         getEtag: rGet.headers["etag"] ?? null,
         wantEtag: kaEtag,
-      });
-      if (ok) savescum.reachable("http_keepalive_reuse_ok");
+      } })));
+      if (ok) markReachable("http_keepalive_reuse_ok");
     }
   }
 

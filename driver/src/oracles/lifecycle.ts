@@ -6,7 +6,7 @@ import {
   PutBucketVersioningCommand,
   PutObjectCommand,
 } from "@aws-sdk/client-s3";
-import * as savescum from "@savescum/sdk";
+import { assertAlways, markReachable, oracleOpts } from "../assertions";
 import { LIFECYCLE_BUCKET } from "../config";
 import { ensureBucketCreated, pickNode, type NodeTarget } from "../cluster";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf } from "../http-raw";
@@ -71,13 +71,13 @@ async function ensureLifecycleBucket(node: NodeTarget): Promise<boolean> {
       { abortSignal: abortSignal() }
     );
     const ok = (glc.Rules ?? []).length === 3;
-    savescum.always("s3_lifecycle_config_roundtrip", ok, {
+    assertAlways("s3_lifecycle_config_roundtrip", ok, undefined, oracleOpts(ok, () => ({ details: {
       node: node.nodeId,
       ruleCount: (glc.Rules ?? []).length,
-    });
+    } })));
     if (ok) {
       lcBucketReady = true;
-      savescum.reachable("s3_lifecycle_config_ok");
+      markReachable("s3_lifecycle_config_ok");
       return true;
     }
     return false;
@@ -107,7 +107,7 @@ export async function doBucketLifecycleCheck(): Promise<void> {
       assertAllowedHttpStatus("GetObject(lc-exp)", n2, st, err);
       if (st === 404) {
         expGone = true;
-        savescum.reachable("s3_lifecycle_current_expired_ok");
+        markReachable("s3_lifecycle_current_expired_ok");
       }
     }
 
@@ -117,19 +117,22 @@ export async function doBucketLifecycleCheck(): Promise<void> {
         { abortSignal: abortSignal() }
       );
       const kt = (await gk.Body?.transformToString()) ?? "";
-      savescum.always("s3_lifecycle_keeper_preserved", kt.startsWith("keep-"), {
+      {
+        const ok = kt.startsWith("keep-");
+        assertAlways("s3_lifecycle_keeper_preserved", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: n1.nodeId,
         key: p.keepKey,
-      });
+      } })));
+      }
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(lc-keep)", n1, st, err);
       if (st === 404) {
-        savescum.always("s3_lifecycle_keeper_preserved", false, {
+        assertAlways("s3_lifecycle_keeper_preserved", false, undefined, oracleOpts(false, () => ({ details: {
           node: n1.nodeId,
           key: p.keepKey,
           reason: "Non-matching keeper object was wrongly expired!",
-        });
+        } })));
       }
     }
 
@@ -144,7 +147,7 @@ export async function doBucketLifecycleCheck(): Promise<void> {
       assertAllowedHttpStatus("GetObject(lc-nc-v1)", n2, st, err);
       if (st === 404) {
         ncV1Gone = true;
-        savescum.reachable("s3_lifecycle_noncurrent_expired_ok");
+        markReachable("s3_lifecycle_noncurrent_expired_ok");
       }
     }
 
@@ -154,20 +157,23 @@ export async function doBucketLifecycleCheck(): Promise<void> {
         { abortSignal: abortSignal() }
       );
       const lt = (await gl.Body?.transformToString()) ?? "";
-      savescum.always("s3_lifecycle_noncurrent_preserved_latest", lt === p.ncV2Body && gl.VersionId === p.ncV2, {
+      {
+        const ok = lt === p.ncV2Body && gl.VersionId === p.ncV2;
+        assertAlways("s3_lifecycle_noncurrent_preserved_latest", ok, undefined, oracleOpts(ok, () => ({ details: {
         node: n1.nodeId,
         key: p.ncKey,
         gotVid: gl.VersionId ?? null,
         wantVid: p.ncV2,
-      });
+      } })));
+      }
     } catch (err) {
       const st = httpStatusOf(err);
       assertAllowedHttpStatus("GetObject(lc-nc-latest)", n1, st, err);
       if (st === 404) {
-        savescum.always("s3_lifecycle_noncurrent_preserved_latest", false, {
+        assertAlways("s3_lifecycle_noncurrent_preserved_latest", false, undefined, oracleOpts(false, () => ({ details: {
           node: n1.nodeId,
           key: p.ncKey,
-        });
+        } })));
       }
     }
 

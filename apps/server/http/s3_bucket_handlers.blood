@@ -188,14 +188,12 @@ priv fn sync_authoritative_bucket_config_to_data_shards(
                             cleanup_bucket_on_data_shards(server, bucket, sync_rev)
                             .Err(err)
                         },
+                        .FailClosed(err) => .Err(err),
                     }
                 },
                 .Err(err) => {
-                    match read_catalog_bucket_config(server, bucket) {
-                        .Missing => cleanup_bucket_on_data_shards(server, bucket, sync_rev),
-                        .Present(c) if c.lifecycle_state == .Deleting =>
-                            cleanup_bucket_on_data_shards(server, bucket, sync_rev),
-                        _ => (),
+                    if read_catalog_bucket_config(server, bucket) == .Missing {
+                        cleanup_bucket_on_data_shards(server, bucket, sync_rev)
                     }
                     .Err(err)
                 },
@@ -849,14 +847,11 @@ priv fn restore_deleted_bucket_shards(
     // DeleteBucket that completed during rollback cannot leave an orphaned shard bucket.
     match sanguine.shard.decide_post_repair_catalog_check(read_catalog_bucket_config(server, bucket)) {
         .Repaired(_) => .Restored,
-        .CleanupOrphan(.NoSuchBucket) => {
+        .CleanupOrphan(_) => {
             cleanup_bucket_on_data_shards(server, bucket, config.config_revision)
             .Superseded
         },
-        .CleanupOrphan(_) => {
-            cleanup_bucket_on_data_shards(server, bucket, config.config_revision)
-            .Uncertain
-        },
+        .FailClosed(_) => .Uncertain,
     }
 }
 
@@ -880,9 +875,45 @@ priv fn attempt_bucket_delete_once(
         }
     }
 
+    // 0. Fast read-only emptiness pre-check across Group 0 and all Data Groups BEFORE
+    //    committing `.Deleting` so rejecting a non-empty bucket causes zero Raft writes
+    //    and never interrupts live object traffic.
+    let pre_empty_out = server.handle.read_linearizable(.IsBucketEmpty { bucket: context.bucket.clone(), expected_range: g0_range })
+    let pre_empty_err: Option<BucketDeleteAttempt> = match move pre_empty_out {
+        .BucketEmpty(b) => if b { .None } else { .Some(.Done(context.error_response(.BucketNotEmpty))) },
+        .ShardOwnershipMismatch { current_epoch: _ } => .Some(.RetryEpoch(ep_before)),
+        .S3Error(err) => .Some(.Done(context.error_response(err))),
+        .NotLeader { leader_hint } =>
+            .Some(.Done(maybe_forward_to_leader(server.handle, request, context, request.body_bytes(), leader_hint, 0u64))),
+        other => {
+            S3ReadOutcome.release(move other)
+            .Some(.Done(context.error_response(.ServiceUnavailable)))
+        },
+    }
+    if move pre_empty_err is .Some(early) {
+        return move early
+    }
+    for sr in sm.shards_view() {
+        let group_id = sr.group_id
+        if group_id == 0u64 {
+            continue
+        }
+        let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
+        match shard_read_op(server, group_id, .IsBucketEmpty { bucket: context.bucket.clone(), expected_range: er }) {
+            .BucketEmpty(true) | .S3Error(.NoSuchBucket) => (),
+            .BucketEmpty(false) => return .Done(context.error_response(.BucketNotEmpty)),
+            .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
+            .S3Error(err) => return .Done(context.error_response(err)),
+            _ => return .Done(context.error_response(.ServiceUnavailable)),
+        }
+    }
+    if server.handle.shard_map_epoch() != ep_before {
+        return .RetryEpoch(ep_before)
+    }
+
     // 1. Mark bucket `.Deleting` on Group 0 FIRST (atomically checks existence, Group 0
     //    emptiness including DiskMetaStore LRU-evicted keys, range pin, and fences concurrent
-    //    writes, config updates, CreateBucket repair, and on-demand heals).
+    //    writes, config updates, CreateBucket repair, and on-demand repairs).
     match server.handle.propose(.SetBucketDeleting {
         bucket: context.bucket.clone(),
         deleting: true,
@@ -961,12 +992,14 @@ priv fn attempt_bucket_delete_once(
     }
 
     // 4. Commit final `DeleteBucket` on Group 0 fenced to `max_config_revision: .Some(del_rev)`.
+    //    If Group 0 returns `.NoSuchBucket`, this handler owned `del_rev` exclusively and deleted
+    //    every data shard, so the background reconciler finished our exact delete -> return 204.
     match server.handle.propose(.DeleteBucket {
         bucket: context.bucket.clone(),
         expected_range: g0_range,
         max_config_revision: .Some(del_rev),
     }) {
-        .Applied(.Ok(_)) => {
+        .Applied(.Ok(_)) | .Applied(.Err(.NoSuchBucket)) => {
             partial.complete()
             .Done(http.Response.no_content().with_header("x-amz-request-id", context.request_id))
         },

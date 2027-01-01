@@ -24,6 +24,9 @@ priv struct FanoutSimBugs {
     orphan_blocks_lifecycle: bool = false,
     skip_missing_bucket_repair: bool = false,
     skip_orphan_reap_rev_guard: bool = false,
+    cleanup_orphan_on_unavailable: bool = false,
+    reconciler_delete_before_empty_check: bool = false,
+    skip_bucket_delete_fence: bool = false,
 }
 
 priv fn fanout_allow_policy(bucket: str) -> Option<sanguine.auth.StoredBucketPolicy> {
@@ -57,6 +60,10 @@ priv fn MultiShardConfigSim.new(num_shards: u64, bugs: FanoutSimBugs) -> MultiSh
     for sr in sm.shards_view() {
         let eng = sanguine.meta.MemEngine.new()
         let _ = eng.eng.set_authority(sanguine.s3.ShardAuthority.from_range(sr.start_hash, sr.end_hash))
+        let _ = eng.eng.with_ready_mut({ mut re =>
+            re.state.bugs.skip_bucket_delete_fence = bugs.skip_bucket_delete_fence
+            re.state.bugs.skip_bucket_delete_rev_guard = bugs.skip_orphan_reap_rev_guard
+        })
         shards.insert(sr.group_id, move eng)
         log_indices.insert(sr.group_id, 0u64)
     }
@@ -203,6 +210,16 @@ priv fn MultiShardConfigSim.sync_shard_for_op(
                                         expected_range: er,
                                         max_config_revision: .Some(repaired_rev),
                                     })
+                                    .Err(err)
+                                },
+                                .FailClosed(err) => {
+                                    if sim.bugs.cleanup_orphan_on_unavailable {
+                                        let _ = sim.apply_on_group(group_id, .DeleteBucket {
+                                            bucket: bucket.clone(),
+                                            expected_range: er,
+                                            max_config_revision: .Some(repaired_rev),
+                                        })
+                                    }
                                     .Err(err)
                                 },
                             }
@@ -473,6 +490,149 @@ priv fn MultiShardConfigSim.shard_has_bucket(mut sim: MultiShardConfigSim, group
     let ok = sh.with_state({ st => st.head_bucket(bucket).is_ok() })
     sim.shards.insert(group_id, move sh)
     ok
+}
+
+priv fn MultiShardConfigSim.shard_has_upload(
+    mut sim: MultiShardConfigSim,
+    group_id: u64,
+    bucket: str,
+    upload_id: str,
+) -> bool {
+    let .Some(sh) = sim.shards.remove(group_id) else { return false }
+    let ok = sh.with_state({ st =>
+        match st.buckets.get_view(bucket) {
+            .Some(b) => b.uploads.contains(upload_id),
+            .None => false,
+        }
+    })
+    sim.shards.insert(group_id, move sh)
+    ok
+}
+
+priv fn MultiShardConfigSim.shard_bucket_empty(
+    mut sim: MultiShardConfigSim,
+    group_id: u64,
+    bucket: str,
+) -> Result<bool, sanguine.protocol.Error> {
+    if sim.partitioned_groups.contains(group_id) {
+        return .Err(.ServiceUnavailable)
+    }
+    let .Some(sh) = sim.shards.remove(group_id) else { return .Err(.ServiceUnavailable) }
+    let res = sh.with_state({ st => st.is_bucket_empty(bucket) })
+    sim.shards.insert(group_id, move sh)
+    res
+}
+
+// Mirrors production `reconcile_catalog_buckets_to_data_shards` using the shared
+// `decide_catalog_bucket_reconcile` decision helper, two-cycle grace period, and
+// pre-delete emptiness pass across all data shards.
+priv fn MultiShardConfigSim.reconcile_catalog_buckets(
+    mut sim: MultiShardConfigSim,
+    mut pending_deletes: Map<str, u64>,
+) -> (u64, u64) {
+    let .Some(g0) = sim.shards.remove(0u64) else { return (0u64, 0u64) }
+    let headers: Vec<(str, u64, sanguine.s3.BucketLifecycleState)> = g0.with_state({ st =>
+        let out: Vec<(str, u64, sanguine.s3.BucketLifecycleState)> = []
+        for bn in st.list_buckets() {
+            if st.buckets.get_view(bn) is .Some(b) {
+                out.push((bn.clone(), b.config_revision, b.lifecycle_state))
+            }
+        }
+        out
+    })
+    sim.shards.insert(0u64, move g0)
+
+    let completed = 0u64
+    let rolled_back = 0u64
+    for (bn, rev, lc_state) in headers {
+        match sanguine.shard.decide_catalog_bucket_reconcile(lc_state) {
+            .EnsurePresentOnDataShards => (),
+            .CompleteOrRollbackDelete => {
+                let seen_prev = pending_deletes.lookup(bn) is .Some(prev_rev) && prev_rev == rev
+                if !seen_prev {
+                    pending_deletes.insert(bn.clone(), rev)
+                    continue
+                }
+                let need_rollback = false
+                let shards_ok = true
+                if !sim.bugs.reconciler_delete_before_empty_check {
+                    for sr in sim.shard_map.shards_view() {
+                        if sr.group_id == 0u64 {
+                            continue
+                        }
+                        match sim.shard_bucket_empty(sr.group_id, bn) {
+                            .Ok(true) | .Err(.NoSuchBucket) => (),
+                            .Ok(false) => {
+                                need_rollback = true
+                                shards_ok = false
+                                break
+                            },
+                            .Err(_) => {
+                                shards_ok = false
+                                break
+                            },
+                        }
+                    }
+                }
+                let deleted_shards: Vec<u64> = []
+                if !need_rollback && shards_ok {
+                    for sr in sim.shard_map.shards_view() {
+                        if sr.group_id == 0u64 {
+                            continue
+                        }
+                        deleted_shards.push(sr.group_id)
+                        match sim.apply_on_group(sr.group_id, .DeleteBucket {
+                            bucket: bn.clone(),
+                            expected_range: .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash },
+                            max_config_revision: .Some(rev),
+                        }) {
+                            .Ok(_) | .Err(.NoSuchBucket) => (),
+                            .Err(.BucketNotEmpty) => {
+                                need_rollback = true
+                                shards_ok = false
+                                break
+                            },
+                            .Err(_) => {
+                                shards_ok = false
+                                break
+                            },
+                        }
+                    }
+                }
+                if need_rollback {
+                    if sim.apply_on_group(0u64, .SetBucketDeleting {
+                        bucket: bn.clone(),
+                        deleting: false,
+                        expected_range: .Unpinned,
+                        max_config_revision: .Some(rev),
+                    }).is_ok() {
+                        let _ = pending_deletes.remove(bn)
+                        if sim.catalog_lookup(bn) is .Present(active_cfg) && active_cfg.lifecycle_state == .Active {
+                            for gid in deleted_shards {
+                                let _ = sim.apply_on_group(gid, .RestoreBucketConfig {
+                                    bucket: bn.clone(),
+                                    config: active_cfg.clone(),
+                                    expected_range: .Unpinned,
+                                    restore_mode: .CreateIfMissing,
+                                })
+                            }
+                        }
+                        rolled_back += 1u64
+                    }
+                } else if shards_ok {
+                    if sim.apply_on_group(0u64, .DeleteBucket {
+                        bucket: bn.clone(),
+                        expected_range: .Unpinned,
+                        max_config_revision: .Some(rev),
+                    }).is_ok() {
+                        let _ = pending_deletes.remove(bn)
+                        completed += 1u64
+                    }
+                }
+            },
+        }
+    }
+    (completed, rolled_back)
 }
 
 priv fn MultiShardConfigSim.shard_has_compliance_retention(mut sim: MultiShardConfigSim, group_id: u64, bucket: str, key: str) -> bool {
@@ -830,11 +990,10 @@ priv fn run_bucket_config_fanout_sim(
     if aba_rev2 <= aba_rev1 {
         return sim_fail("aba_rev_not_monotonic", "recreated bucket rev did not advance")
     }
-    let reap_guard: Option<u64> = if sim.bugs.skip_orphan_reap_rev_guard { .None } else { .Some(aba_rev1) }
     let stale_reap = sim.apply_on_group(target_gid, .DeleteBucket {
         bucket: aba_bkt.clone(),
         expected_range: .Unpinned,
-        max_config_revision: reap_guard,
+        max_config_revision: .Some(aba_rev1),
     })
     if stale_reap.is_ok() || !sim.shard_has_bucket(target_gid, aba_bkt) {
         return sim_fail(
@@ -843,6 +1002,206 @@ priv fn run_bucket_config_fanout_sim(
         )
     }
     rt.reachable("orphan_reap_aba_safe")
+
+    // 7d. Post-repair verification safety (Finding 1):
+    //     (a) When Group 0 is transiently `.Unavailable` during post-repair check on a live bucket
+    //         that holds an active multipart upload (0 objects), MUST fail closed WITHOUT deleting
+    //         the shard bucket (preserving the multipart upload)!
+    //     (b) When Group 0 authoritatively returns `.Missing` after `.CreateIfMissing`, MUST clean up!
+    let post_bkt = "post-verify-$seed"
+    if sim.create_bucket_all_shards(post_bkt).is_err() {
+        return sim_fail("post_bkt_create_failed", "failed creating post_bkt")
+    }
+    let .Some(post_rev) = sim.shard_config_rev(target_gid, post_bkt) else {
+        return sim_fail("post_rev_missing", "missing post_bkt rev")
+    }
+    let k_post_up = find_key_for_shard(sim.shard_map, post_bkt, target_gid, "mpu-live")
+    if sim.apply_on_group(target_gid, .CreateMultipartUpload {
+        bucket: post_bkt.clone(),
+        key: k_post_up,
+        upload_id: "uid-live-1",
+        attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+        initiated_s: 1_700u64,
+    }).is_err() {
+        return sim_fail("post_bkt_mpu_failed", "failed creating live multipart upload on target_gid")
+    }
+    let _ = sim.partitioned_groups.insert(0u64)
+    let post_unavail = sim.catalog_lookup(post_bkt)
+    match sanguine.shard.decide_post_repair_catalog_check(post_unavail) {
+        .FailClosed(.ServiceUnavailable) => {
+            if sim.bugs.cleanup_orphan_on_unavailable {
+                let _ = sim.apply_on_group(target_gid, .DeleteBucket {
+                    bucket: post_bkt.clone(),
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(post_rev),
+                })
+            }
+        },
+        other => {
+            let _ = sim.partitioned_groups.remove(0u64)
+            return sim_fail("post_repair_unavailable_preserves_uploads", "expected FailClosed(ServiceUnavailable), got $other")
+        },
+    }
+    let _ = sim.partitioned_groups.remove(0u64)
+    if !sim.shard_has_upload(target_gid, post_bkt, "uid-live-1") {
+        return sim_fail(
+            "post_repair_unavailable_preserves_uploads",
+            "Group 0 outage during post-repair check wiped in-progress multipart upload on live bucket",
+        )
+    }
+    rt.reachable("post_repair_unavailable_preserves_uploads")
+
+    // Group 0 authoritatively `.Missing` during post-repair check -> `.CleanupOrphan` cleans up!
+    let post_miss = "post-miss-$seed"
+    if sim.apply_on_group(target_gid, .RestoreBucketConfig {
+        bucket: post_miss.clone(),
+        config: sanguine.s3.BucketConfig { owner: "sanguine", config_revision: 3u64 },
+        expected_range: .Unpinned,
+        restore_mode: .CreateIfMissing,
+    }).is_err() {
+        return sim_fail("post_miss_seed_failed", "failed seeding post_miss")
+    }
+    match sanguine.shard.decide_post_repair_catalog_check(sim.catalog_lookup(post_miss)) {
+        .CleanupOrphan(.NoSuchBucket) => {
+            let _ = sim.apply_on_group(target_gid, .DeleteBucket {
+                bucket: post_miss.clone(),
+                expected_range: .Unpinned,
+                max_config_revision: .Some(3u64),
+            })
+        },
+        other => return sim_fail("post_repair_cleanup_orphan", "expected CleanupOrphan(NoSuchBucket), got $other"),
+    }
+    if sim.shard_has_bucket(target_gid, post_miss) {
+        return sim_fail("post_repair_cleanup_orphan", "orphan bucket survived post-repair cleanup")
+    }
+    rt.reachable("post_repair_cleanup_orphan")
+
+    // 7e. Catalog reconciler crash recovery (Finding 2 + Finding 5):
+    //     (a) Interrupted delete completion (`cat_del_ok`): coordinator crashed after deleting
+    //         `target_gid` while `other_gid` still has the empty bucket -> Cycle 1 grace,
+    //         Cycle 2 deletes `other_gid` and Group 0 cleanly!
+    //     (b) Interrupted delete rollback preserving uploads (`cat_del_rb`): Shard 1 has NO objects
+    //         but holds an active multipart upload; Shard 2 holds a live object! Reconciler MUST
+    //         check emptiness across ALL shards BEFORE deleting any shard, rolling back to `.Active`
+    //         and preserving Shard 1's multipart upload!
+    let pending_del: Map<str, u64> = Map.new()
+    let cat_del_ok = "cat-del-ok-$seed"
+    if sim.create_bucket_all_shards(cat_del_ok).is_err() {
+        return sim_fail("cat_del_ok_create_failed", "failed creating cat_del_ok")
+    }
+    if sim.apply_on_group(0u64, .SetBucketDeleting {
+        bucket: cat_del_ok.clone(),
+        deleting: true,
+        expected_range: .Unpinned,
+    }).is_err() {
+        return sim_fail("cat_del_ok_mark_failed", "failed marking cat_del_ok .Deleting")
+    }
+    if sim.apply_on_group(target_gid, .DeleteBucket { bucket: cat_del_ok.clone(), expected_range: .Unpinned }).is_err() {
+        return sim_fail("cat_del_ok_partial_failed", "failed partial shard delete of cat_del_ok")
+    }
+    let (comp1, _) = sim.reconcile_catalog_buckets(mut pending_del)
+    if comp1 != 0u64 || !sim.shard_has_bucket(0u64, cat_del_ok) {
+        return sim_fail("catalog_reconcile_grace", "reconciler did not honor two-cycle grace period")
+    }
+    let (comp2, _) = sim.reconcile_catalog_buckets(mut pending_del)
+    if comp2 == 0u64 || sim.shard_has_bucket(0u64, cat_del_ok) || sim.shard_has_bucket(other_gid, cat_del_ok) {
+        return sim_fail("catalog_reconcile_complete_delete", "reconciler failed completing interrupted DeleteBucket")
+    }
+    rt.reachable("catalog_reconcile_complete_delete")
+
+    let cat_del_rb = "cat-del-rb-$seed"
+    if sim.create_bucket_all_shards(cat_del_rb).is_err() {
+        return sim_fail("cat_del_rb_create_failed", "failed creating cat_del_rb")
+    }
+    // Put upload ONLY on shard 1 (first shard in iteration order!) and live object on shard 2!
+    let k_s1_up = find_key_for_shard(sim.shard_map, cat_del_rb, 1u64, "rb-mpu")
+    let k_s2_obj = find_key_for_shard(sim.shard_map, cat_del_rb, 2u64, "rb-obj")
+    if sim.apply_on_group(1u64, .CreateMultipartUpload {
+        bucket: cat_del_rb.clone(),
+        key: k_s1_up,
+        upload_id: "uid-rb-preserve",
+        attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+        initiated_s: 1_750u64,
+    }).is_err() {
+        return sim_fail("cat_del_rb_mpu_failed", "failed seeding upload on shard 1")
+    }
+    if sim.put_object_synced(cat_del_rb, k_s2_obj, b"live-on-s2", 1_750u64).is_err() {
+        return sim_fail("cat_del_rb_obj_failed", "failed seeding live object on shard 2")
+    }
+    if sim.apply_on_group(0u64, .SetBucketDeleting {
+        bucket: cat_del_rb.clone(),
+        deleting: true,
+        expected_range: .Unpinned,
+    }).is_err() {
+        return sim_fail("cat_del_rb_mark_failed", "failed marking cat_del_rb .Deleting")
+    }
+    let (_, rb1) = sim.reconcile_catalog_buckets(mut pending_del)
+    if rb1 != 0u64 {
+        return sim_fail("catalog_reconcile_rb_grace", "reconciler rolled back before grace period")
+    }
+    let (_, rb2) = sim.reconcile_catalog_buckets(mut pending_del)
+    if rb2 != 1u64 || !sim.shard_has_upload(1u64, cat_del_rb, "uid-rb-preserve") {
+        return sim_fail(
+            "catalog_reconcile_rollback_preserves_uploads",
+            "reconciler purged shard 1 multipart upload before checking shard 2 emptiness",
+        )
+    }
+    rt.reachable("catalog_reconcile_rollback_preserves_uploads")
+
+    // 7f. Durable delete fence blocks late `.CreateIfMissing` during `DeleteBucket` (Finding 3):
+    //     `fence_bkt` is `.Active` at rev R_old on Group 0 but missing on `target_gid`.
+    //     A repairer captures `old_cfg` at R_old; meanwhile `DeleteBucket` marks `.Deleting` at
+    //     `del_rev > R_old` and sends `DeleteBucket(max_config_revision: .Some(del_rev))` to
+    //     `target_gid` (which returns `NoSuchBucket` AND durably records `deleted_bucket_fences`).
+    //     The late repairer's `.CreateIfMissing` at `R_old <= del_rev` MUST be rejected!
+    let fence_bkt = "fence-del-$seed"
+    if sim.apply_on_group(0u64, .CreateBucket { bucket: fence_bkt.clone(), owner: "sanguine" }).is_err() {
+        return sim_fail("fence_bkt_create_failed", "failed creating fence_bkt on G0")
+    }
+    let .Present(old_cfg) = sim.catalog_lookup(fence_bkt) else {
+        return sim_fail("fence_old_cfg_missing", "missing old_cfg for fence_bkt")
+    }
+    if sim.apply_on_group(0u64, .SetBucketDeleting {
+        bucket: fence_bkt.clone(),
+        deleting: true,
+        expected_range: .Unpinned,
+    }).is_err() {
+        return sim_fail("fence_mark_del_failed", "failed marking fence_bkt .Deleting")
+    }
+    let .Present(del_cfg) = sim.catalog_lookup(fence_bkt) else {
+        return sim_fail("fence_del_cfg_missing", "missing del_cfg for fence_bkt")
+    }
+    let del_rev = del_cfg.config_revision
+    // Shard `target_gid` lacks `fence_bkt` -> returns NoSuchBucket AND durably records fence `del_rev`!
+    let _ = sim.apply_on_group(target_gid, .DeleteBucket {
+        bucket: fence_bkt.clone(),
+        expected_range: .Unpinned,
+        max_config_revision: .Some(del_rev),
+    })
+    let late_create = sim.apply_on_group(target_gid, .RestoreBucketConfig {
+        bucket: fence_bkt.clone(),
+        config: old_cfg,
+        expected_range: .Unpinned,
+        restore_mode: .CreateIfMissing,
+    })
+    if late_create.is_ok() || sim.shard_has_bucket(target_gid, fence_bkt) {
+        return sim_fail(
+            "delete_fence_blocks_late_create",
+            "late CreateIfMissing at rev <= del_rev recreated bucket during DeleteBucket",
+        )
+    }
+    // Finish DeleteBucket on Group 0, recreate at strictly higher rev > del_rev -> MUST succeed!
+    if sim.apply_on_group(0u64, .DeleteBucket {
+        bucket: fence_bkt.clone(),
+        expected_range: .Unpinned,
+        max_config_revision: .Some(del_rev),
+    }).is_err() {
+        return sim_fail("fence_g0_del_failed", "failed finishing fence_bkt delete on G0")
+    }
+    if sim.create_bucket_all_shards(fence_bkt).is_err() || !sim.shard_has_bucket(target_gid, fence_bkt) {
+        return sim_fail("fence_recreate_failed", "recreating bucket at rev > del_rev failed")
+    }
+    rt.reachable("delete_fence_blocks_late_create")
 
     // 8. Concurrent SplitShard after partial fan-out:
     //    Enable Object Lock on a versioned bucket while dropping fan-out to `target_gid`,
@@ -892,6 +1251,19 @@ priv fn run_bucket_config_fanout_sim(
         sim.shards.insert(target_gid, move parent_eng)
         return sim_fail("child_restore_failed", "child snapshot restore failed")
     }
+    // Split child MUST inherit durable delete fences (`d/<bucket>`) from parent!
+    if !sim.bugs.skip_bucket_delete_fence {
+        let child_late = child_eng.apply(.RestoreBucketConfig {
+            bucket: cat_del_ok.clone(),
+            config: sanguine.s3.BucketConfig { owner: "sanguine", config_revision: 1u64 },
+            expected_range: .Unpinned,
+            restore_mode: .CreateIfMissing,
+        }, 1u64)
+        if child_late != .Err(.ServiceUnavailable) {
+            sim.shards.insert(target_gid, move parent_eng)
+            return sim_fail("split_child_delete_fence", "split child did not inherit deleted_bucket_fences")
+        }
+    }
     sim.shards.insert(target_gid, move parent_eng)
     sim.shards.insert(sp.new_group_id, move child_eng)
     sim.log_indices.insert(sp.new_group_id, 1u64)
@@ -925,6 +1297,11 @@ test "DST: Multi-shard partial bucket-config fan-out (policy, versioning, notifi
     reach.expect(.Reachable, "delete_race_no_resurrection")
     reach.expect(.Reachable, "partial_create_bucket_self_heal")
     reach.expect(.Reachable, "orphan_reap_aba_safe")
+    reach.expect(.Reachable, "post_repair_unavailable_preserves_uploads")
+    reach.expect(.Reachable, "post_repair_cleanup_orphan")
+    reach.expect(.Reachable, "catalog_reconcile_complete_delete")
+    reach.expect(.Reachable, "catalog_reconcile_rollback_preserves_uploads")
+    reach.expect(.Reachable, "delete_fence_blocks_late_create")
     reach.expect(.Reachable, "split_child_object_lock_enforced")
 
     let clean = verify.simulate_with(
@@ -977,6 +1354,21 @@ test "DST: Multi-shard partial bucket-config fan-out (policy, versioning, notifi
         verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
         { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { skip_orphan_reap_rev_guard: true }, mut rt) },
     )
+    let mut_unavail_cleanup = verify.simulate(
+        "mut_cleanup_orphan_on_unavailable",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { cleanup_orphan_on_unavailable: true }, mut rt) },
+    )
+    let mut_rec_del_first = verify.simulate(
+        "mut_reconciler_delete_before_empty_check",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { reconciler_delete_before_empty_check: true }, mut rt) },
+    )
+    let mut_del_fence = verify.simulate(
+        "mut_skip_bucket_delete_fence",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { skip_bucket_delete_fence: true }, mut rt) },
+    )
     verify.assert_all_break([
         verify.breaks("bypass_authoritative_auth_policy", mut_policy, verify.BreakOptions { op: .Some("policy_fanout_deny_enforced") }),
         verify.breaks("skip_data_shard_config_sync", mut_ver, verify.BreakOptions { op: .Some("versioning_fanout_enforced") }),
@@ -986,6 +1378,9 @@ test "DST: Multi-shard partial bucket-config fan-out (policy, versioning, notifi
         verify.breaks("orphan_blocks_lifecycle", mut_orphan, verify.BreakOptions { op: .Some("lifecycle_orphan_does_not_block_healthy") }),
         verify.breaks("skip_missing_bucket_repair", mut_repair, verify.BreakOptions { op: .Some("partial_create_bucket_self_heal") }),
         verify.breaks("skip_orphan_reap_rev_guard", mut_reap_aba, verify.BreakOptions { op: .Some("orphan_reap_preserves_recreated_bucket") }),
+        verify.breaks("cleanup_orphan_on_unavailable", mut_unavail_cleanup, verify.BreakOptions { op: .Some("post_repair_unavailable_preserves_uploads") }),
+        verify.breaks("reconciler_delete_before_empty_check", mut_rec_del_first, verify.BreakOptions { op: .Some("catalog_reconcile_rollback_preserves_uploads") }),
+        verify.breaks("skip_bucket_delete_fence", mut_del_fence, verify.BreakOptions { op: .Some("delete_fence_blocks_late_create") }),
     ])
 }
 
@@ -1146,12 +1541,37 @@ test "DST: Bucket ACL tightening + Object ACL preservation across partial fan-ou
                     expected_range: .Unpinned,
                     max_config_revision: .Some(7u64),
                 }, 13u64)? == .Err(.ServiceUnavailable)
-                // Matching `DeleteBucket` (`max_config_revision == 12`) succeeds!
+                // Matching `DeleteBucket` (`max_config_revision == 12`) succeeds and durably records
+                // delete fence `12` in DiskMetaStore!
                 assert eng_re.apply(.DeleteBucket {
                     bucket: "lru-del",
                     expected_range: .Unpinned,
                     max_config_revision: .Some(12u64),
                 }, 14u64)?.is_ok()
+            }
+        }
+        // Cold reopen DiskMetaStore AGAIN: durable delete fence `12` MUST survive crash/reopen
+        // and reject a late `RestoreBucketConfig(.CreateIfMissing)` at rev <= 12, while allowing rev > 12!
+        {
+            let ds_f = sanguine.store.meta.DiskMetaStore.open(dir_del)?
+            let kv_f = Shared.new_mutex(move ds_f)
+            defer Shared.release_mutex_with(move kv_f, { move s => s.close_quiet() })
+            let eng_f = provide { sanguine.store.meta.MetaKv(kv_f), sanguine.meta.KvAsRead } {
+                sanguine.meta.Engine.load_catalog_from_kv(1u64, 8u64)?
+            }
+            provide { sanguine.store.meta.MetaKv(kv_f), sanguine.meta.KvAsRead } {
+                assert eng_f.apply(.RestoreBucketConfig {
+                    bucket: "lru-del",
+                    config: sanguine.s3.BucketConfig { owner: "sanguine", config_revision: 12u64 },
+                    expected_range: .Unpinned,
+                    restore_mode: .CreateIfMissing,
+                }, 15u64)? == .Err(.ServiceUnavailable)
+                assert eng_f.apply(.RestoreBucketConfig {
+                    bucket: "lru-del",
+                    config: sanguine.s3.BucketConfig { owner: "sanguine", config_revision: 13u64 },
+                    expected_range: .Unpinned,
+                    restore_mode: .CreateIfMissing,
+                }, 16u64)?.is_ok()
             }
         }
     }

@@ -114,6 +114,25 @@ priv fn maybe_attach_live_cors_headers(
     response
 }
 
+priv fn cleanup_bucket_on_data_shards(
+    server: RuntimeRef,
+    bucket: str,
+    max_config_revision: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let sm = server.handle.shard_map()
+    for sr in sm.shards_view() {
+        if sr.group_id == 0u64 {
+            continue
+        }
+        let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
+        let _ = shard_propose_command(server, sr.group_id, .DeleteBucket {
+            bucket: bucket.clone(),
+            expected_range: er,
+            max_config_revision: .Some(max_config_revision),
+        })
+    }
+}
+
 priv fn sync_authoritative_bucket_config_to_data_shards(
     server: RuntimeRef,
     bucket: str,
@@ -124,6 +143,10 @@ priv fn sync_authoritative_bucket_config_to_data_shards(
     }
     match read_catalog_bucket_config(server, bucket) {
         .Present(config) => {
+            if config.lifecycle_state == .Deleting {
+                return .Err(.ServiceUnavailable)
+            }
+            let sync_rev = config.config_revision
             let sync_cmd: sanguine.s3.Command = .RestoreBucketConfig {
                 bucket: bucket.clone(),
                 config: config.clone(),
@@ -132,11 +155,51 @@ priv fn sync_authoritative_bucket_config_to_data_shards(
             }
             // When `create_if_missing` is `false` (config update), pass `allow_already_owned = false`
             // so a `.NoSuchBucket` on a data shard re-verifies Group 0 before ever recreating.
-            sync_bucket_command_to_data_shards(server, BucketSyncCommand {
+            let sync_res = sync_bucket_command_to_data_shards(server, BucketSyncCommand {
                 bucket: bucket.clone(),
                 command: move sync_cmd,
                 allow_already_owned: create_if_missing,
             })
+            if !create_if_missing {
+                return sync_res
+            }
+            match sync_res {
+                .Ok(_) => {
+                    let post = read_catalog_bucket_config(server, bucket)
+                    match sanguine.shard.decide_post_repair_catalog_check(post) {
+                        .Repaired(fresh_cfg) => {
+                            if fresh_cfg.config_revision > sync_rev {
+                                let upd_cmd: sanguine.s3.Command = .RestoreBucketConfig {
+                                    bucket: bucket.clone(),
+                                    config: fresh_cfg.clone(),
+                                    expected_range: .Unpinned,
+                                    restore_mode: .UpdateExisting,
+                                }
+                                sync_bucket_command_to_data_shards(server, BucketSyncCommand {
+                                    bucket: bucket.clone(),
+                                    command: move upd_cmd,
+                                    allow_already_owned: false,
+                                })
+                            } else {
+                                .Ok(())
+                            }
+                        },
+                        .CleanupOrphan(_) => {
+                            // Bucket was concurrently deleted on Group 0 right after our create
+                            // committed: clean up data shards and return Ok (matching `.Missing`).
+                            cleanup_bucket_on_data_shards(server, bucket, sync_rev)
+                            .Ok(())
+                        },
+                        .FailClosed(err) => .Err(err),
+                    }
+                },
+                .Err(err) => {
+                    if read_catalog_bucket_config(server, bucket) == .Missing {
+                        cleanup_bucket_on_data_shards(server, bucket, sync_rev)
+                    }
+                    .Err(err)
+                },
+            }
         },
         // Bucket was concurrently deleted on Group 0 right after our write; do NOT resurrect it.
         .Missing => .Ok(()),
@@ -610,50 +673,74 @@ priv fn classify_rollback_catalog_check(
     reply: sanguine.shard.ReadReply,
 ) -> RollbackCatalogCheck {
     match reply {
-        .BucketConfig(current_config) => .Restore(current_config.clone()),
+        .BucketConfig(current_config) => {
+            if current_config.lifecycle_state == .Active {
+                .Restore(current_config.clone())
+            } else {
+                .Uncertain
+            }
+        },
         .S3Error(.NoSuchBucket) => .Superseded,
         _ => .Uncertain,
     }
 }
 
-// Linear obligation tracking data-shard bucket deletions before Group 0 commits `DeleteBucket`.
+// Linear obligation tracking `.Deleting` state on Group 0 and any data-shard bucket
+// deletions before Group 0 commits final `DeleteBucket`.
 // Every exit path MUST consume it via `complete()` (after Group 0 commits) or `rollback()`.
 priv linear struct PartialBucketDelete {
     priv bucket: str,
     priv ep_before: u64,
+    priv del_rev: u64,
     priv deleted_shards: Vec<u64>,
 }
 
-priv fn PartialBucketDelete.begin(
+priv fn partial_bucket_delete_begin(
     bucket: str,
     ep_before: u64,
+    del_rev: u64,
 ) -> PartialBucketDelete {
-    PartialBucketDelete { bucket: bucket.clone(), ep_before, deleted_shards: [] }
+    PartialBucketDelete { bucket: bucket.clone(), ep_before, del_rev, deleted_shards: [] }
 }
 
-priv fn PartialBucketDelete.record_deleted(mut p: PartialBucketDelete, group_id: u64) {
+priv fn partial_bucket_delete_record_deleted(mut p: PartialBucketDelete, group_id: u64) {
     if !p.deleted_shards.contains(group_id) {
         p.deleted_shards.push(group_id)
     }
 }
 
-priv fn PartialBucketDelete.complete(move p: PartialBucketDelete) {
-    let PartialBucketDelete { bucket: _, ep_before: _, deleted_shards: _ } = move p
+priv fn partial_bucket_delete_complete(move p: PartialBucketDelete) {
+    let PartialBucketDelete { bucket: _, ep_before: _, del_rev: _, deleted_shards: _ } = move p
 }
 
-priv fn PartialBucketDelete.rollback(
+priv fn partial_bucket_delete_rollback(
     move p: PartialBucketDelete,
     server: RuntimeRef,
 ) -> RestoreResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
-    let PartialBucketDelete { bucket, ep_before, deleted_shards } = move p
-    if deleted_shards.is_empty() {
-        return .Restored
+    let PartialBucketDelete { bucket, ep_before, del_rev, deleted_shards } = move p
+    let clear_cmd: sanguine.s3.Command = .SetBucketDeleting {
+        bucket: bucket.clone(),
+        deleting: false,
+        expected_range: .Unpinned,
+        max_config_revision: .Some(del_rev),
+    }
+    match shard_propose_command(server, 0u64, clear_cmd) {
+        .AppliedOk => (),
+        .S3Error(.NoSuchBucket) => return .Superseded,
+        .S3Error(.ServiceUnavailable) => (),
+        _ => return .Uncertain,
     }
     let cat_check = classify_rollback_catalog_check(
         shard_read_op(server, 0u64, .GetBucketConfig { bucket: bucket.clone() }),
     )
     match move cat_check {
-        .Restore(current_config) => restore_deleted_bucket_shards(server, bucket, deleted_shards, current_config, ep_before),
+        .Restore(current_config) => {
+            if deleted_shards.is_empty() {
+                .Restored
+            } else {
+                restore_deleted_bucket_shards(server, bucket, deleted_shards, current_config, ep_before)
+            }
+        },
         .Superseded => .Superseded,
         .Uncertain => .Uncertain,
     }
@@ -665,7 +752,7 @@ priv fn rollback_partial_delete(
     move fallback: BucketDeleteAttempt,
     context: S3RequestContext,
 ) -> BucketDeleteAttempt needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
-    match partial.rollback(server) {
+    match partial_bucket_delete_rollback(move partial, server) {
         .Restored | .Superseded => move fallback,
         .Uncertain | .Incomplete(_) => .Done(context.error_response(.ServiceUnavailable)),
     }
@@ -755,10 +842,18 @@ priv fn restore_deleted_bucket_shards(
             missing.push(target_gid)
         }
     }
-    if missing.is_empty() {
-        .Restored
-    } else {
-        .Incomplete(move missing)
+    if !missing.is_empty() {
+        return .Incomplete(move missing)
+    }
+    // Re-verify Group 0 linearly after `.CreateIfMissing` restoration so a concurrent
+    // DeleteBucket that completed during rollback cannot leave an orphaned shard bucket.
+    match sanguine.shard.decide_post_repair_catalog_check(read_catalog_bucket_config(server, bucket)) {
+        .Repaired(_) => .Restored,
+        .CleanupOrphan(_) => {
+            cleanup_bucket_on_data_shards(server, bucket, config.config_revision)
+            .Superseded
+        },
+        .FailClosed(_) => .Uncertain,
     }
 }
 
@@ -782,9 +877,11 @@ priv fn attempt_bucket_delete_once(
         }
     }
 
-    // 1. Verify bucket exists and is empty on Group 0 first (handles NotLeader forwarding too).
-    let empty_out = server.handle.read_linearizable(.IsBucketEmpty { bucket: context.bucket.clone(), expected_range: g0_range })
-    let empty_err: Option<BucketDeleteAttempt> = match move empty_out {
+    // 0. Fast read-only emptiness pre-check across Group 0 and all Data Groups BEFORE
+    //    committing `.Deleting` so rejecting a non-empty bucket causes zero Raft writes
+    //    and never interrupts live object traffic.
+    let pre_empty_out = server.handle.read_linearizable(.IsBucketEmpty { bucket: context.bucket.clone(), expected_range: g0_range })
+    let pre_empty_err: Option<BucketDeleteAttempt> = match move pre_empty_out {
         .BucketEmpty(b) => if b { .None } else { .Some(.Done(context.error_response(.BucketNotEmpty))) },
         .ShardOwnershipMismatch { current_epoch: _ } => .Some(.RetryEpoch(ep_before)),
         .S3Error(err) => .Some(.Done(context.error_response(err))),
@@ -795,9 +892,54 @@ priv fn attempt_bucket_delete_once(
             .Some(.Done(context.error_response(.ServiceUnavailable)))
         },
     }
-    if move empty_err is .Some(early) {
+    if move pre_empty_err is .Some(early) {
         return move early
     }
+    for sr in sm.shards_view() {
+        let group_id = sr.group_id
+        if group_id == 0u64 {
+            continue
+        }
+        let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
+        match shard_read_op(server, group_id, .IsBucketEmpty { bucket: context.bucket.clone(), expected_range: er }) {
+            .BucketEmpty(true) | .S3Error(.NoSuchBucket) => (),
+            .BucketEmpty(false) => return .Done(context.error_response(.BucketNotEmpty)),
+            .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
+            .S3Error(err) => return .Done(context.error_response(err)),
+            _ => return .Done(context.error_response(.ServiceUnavailable)),
+        }
+    }
+    if server.handle.shard_map_epoch() != ep_before {
+        return .RetryEpoch(ep_before)
+    }
+
+    // 1. Mark bucket `.Deleting` on Group 0 FIRST (atomically checks existence, Group 0
+    //    emptiness including DiskMetaStore LRU-evicted keys, range pin, and fences concurrent
+    //    writes, config updates, CreateBucket repair, and on-demand repairs).
+    match server.handle.propose(.SetBucketDeleting {
+        bucket: context.bucket.clone(),
+        deleting: true,
+        expected_range: g0_range,
+    }) {
+        .Applied(.Ok(_)) => (),
+        .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
+        .Applied(.Err(err)) => return .Done(context.error_response(err)),
+        .NotLeader { leader_hint } =>
+            return .Done(maybe_forward_to_leader(server.handle, request, context, request.body_bytes(), leader_hint, 0u64)),
+        _ => return .Done(context.error_response(.ServiceUnavailable)),
+    }
+    let del_rev = match read_catalog_bucket_config(server, context.bucket) {
+        .Present(cfg) if cfg.lifecycle_state == .Deleting => cfg.config_revision,
+        .Missing => return .Done(context.error_response(.NoSuchBucket)),
+        .S3Error(err) => return .Done(context.error_response(err)),
+        _ => return .Done(context.error_response(.ServiceUnavailable)),
+    }
+
+    let partial = partial_bucket_delete_begin(context.bucket, ep_before, del_rev)
+    if server.handle.shard_map_epoch() != ep_before {
+        return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context)
+    }
+
     // 2. Verify bucket is empty across all active Data Groups at this exact ShardMap epoch.
     for sr in sm.shards_view() {
         let group_id = sr.group_id
@@ -807,42 +949,36 @@ priv fn attempt_bucket_delete_once(
         let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
         match shard_read_op(server, group_id, .IsBucketEmpty { bucket: context.bucket.clone(), expected_range: er }) {
             .BucketEmpty(true) => (),
-            .BucketEmpty(false) => return .Done(context.error_response(.BucketNotEmpty)),
-            .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
+            .BucketEmpty(false) =>
+                return rollback_partial_delete(move partial, server, .Done(context.error_response(.BucketNotEmpty)), context),
+            .ShardOwnershipMismatch { .. } =>
+                return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context),
             .S3Error(.NoSuchBucket) => (),
-            .S3Error(err) => return .Done(context.error_response(err)),
-            _ => return .Done(context.error_response(.ServiceUnavailable)),
+            .S3Error(err) =>
+                return rollback_partial_delete(move partial, server, .Done(context.error_response(err)), context),
+            _ =>
+                return rollback_partial_delete(move partial, server, .Done(context.error_response(.ServiceUnavailable)), context),
         }
     }
-    // Verify bucket still exists on Group 0 BEFORE mutating any data shard (handles NotLeader forwarding).
-    let pre_cfg_out = server.handle.read_linearizable(.GetBucketConfig { bucket: context.bucket.clone() })
-    match move pre_cfg_out {
-        .BucketConfig(_) => (),
-        .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
-        .S3Error(err) => return .Done(context.error_response(err)),
-        .NotLeader { leader_hint } =>
-            return .Done(maybe_forward_to_leader(server.handle, request, context, request.body_bytes(), leader_hint, 0u64)),
-        other => {
-            S3ReadOutcome.release(move other)
-            return .Done(context.error_response(.ServiceUnavailable))
-        },
-    }
     if server.handle.shard_map_epoch() != ep_before {
-        return .RetryEpoch(ep_before)
+        return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context)
     }
 
-    let partial = PartialBucketDelete.begin(context.bucket, ep_before)
-    // 3. Delete bucket on all Data Groups pinned to each shard's expected_range;
-    //    record each shard as possibly deleted BEFORE proposing so an ambiguous `.Unavailable`
-    //    result still triggers restoration on rollback.
+    // 3. Delete bucket on all Data Groups pinned to each shard's expected_range and fenced
+    //    to `max_config_revision: .Some(del_rev)`; record each shard BEFORE proposing so an
+    //    ambiguous `.Unavailable` result still triggers restoration on rollback.
     for sr in sm.shards_view() {
         let group_id = sr.group_id
         if group_id == 0u64 {
             continue
         }
         let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
-        partial.record_deleted(group_id)
-        match shard_propose_command(server, group_id, .DeleteBucket { bucket: context.bucket.clone(), expected_range: er }) {
+        partial_bucket_delete_record_deleted(mut partial, group_id)
+        match shard_propose_command(server, group_id, .DeleteBucket {
+            bucket: context.bucket.clone(),
+            expected_range: er,
+            max_config_revision: .Some(del_rev),
+        }) {
             .AppliedOk => (),
             .S3Error(.NoSuchBucket) => (),
             .ShardOwnershipMismatch { .. } =>
@@ -857,9 +993,16 @@ priv fn attempt_bucket_delete_once(
         return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context)
     }
 
-    match server.handle.propose(.DeleteBucket { bucket: context.bucket.clone(), expected_range: g0_range }) {
-        .Applied(.Ok(_)) => {
-            partial.complete()
+    // 4. Commit final `DeleteBucket` on Group 0 fenced to `max_config_revision: .Some(del_rev)`.
+    //    If Group 0 returns `.NoSuchBucket`, this handler owned `del_rev` exclusively and deleted
+    //    every data shard, so the background reconciler finished our exact delete -> return 204.
+    match server.handle.propose(.DeleteBucket {
+        bucket: context.bucket.clone(),
+        expected_range: g0_range,
+        max_config_revision: .Some(del_rev),
+    }) {
+        .Applied(.Ok(_)) | .Applied(.Err(.NoSuchBucket)) => {
+            partial_bucket_delete_complete(move partial)
             .Done(http.Response.no_content().with_header("x-amz-request-id", context.request_id))
         },
         .ShardOwnershipMismatch { .. } =>
@@ -869,7 +1012,7 @@ priv fn attempt_bucket_delete_once(
         .NotLeader { leader_hint } => {
             // Resolve rollback BEFORE forwarding to the new leader so a concurrently completed
             // delete can never cause a blind `.CreateIfMissing` restoration afterward.
-            match partial.rollback(server) {
+            match partial_bucket_delete_rollback(move partial, server) {
                 .Restored | .Superseded =>
                     .Done(maybe_forward_to_leader(server.handle, request, context, request.body_bytes(), leader_hint, 0u64)),
                 .Uncertain | .Incomplete(_) =>

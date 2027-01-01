@@ -292,6 +292,15 @@ priv const MAX_MAINTENANCE_CONFIG_RECONCILE_BUCKETS_COUNT: u64 = 16u64
 priv struct ReconcileBucketsOutcome {
     all_synced: bool = true,
     catalog_lookups: u64 = 0u64,
+    reaped_orphans: u64 = 0u64,
+}
+
+@derive(Copy, Eq, Show)
+priv struct CatalogReconcileOutcome {
+    all_converged: bool = true,
+    synced_shards: u64 = 0u64,
+    completed_deletes: u64 = 0u64,
+    rolled_back_deletes: u64 = 0u64,
 }
 
 @derive(Copy, Eq, Show)
@@ -302,9 +311,11 @@ priv struct LifecycleSweepOutcome {
 
 // Reconciles up to `max_buckets` of a data shard leader's local bucket configs against
 // Group 0's authoritative `BucketConfig.config_revision` using `.UpdateExisting` (never
-// resurrecting a bucket undergoing `DeleteBucket`). Aborts immediately on the first Group 0
-// `.Unavailable` so an unreachable catalog never stalls the maintenance loop across buckets,
-// and skips orphaned `.NoSuchBucket` shard entries without blocking healthy buckets.
+// resurrecting a bucket undergoing `DeleteBucket`), and safely reaps empty orphaned buckets
+// absent from Group 0 via `DeleteBucket { max_config_revision: .Some(local_rev) }` (which
+// can never delete a recreated bucket at a higher revision or a non-empty bucket). Aborts
+// immediately on the first Group 0 `.Unavailable` so an unreachable catalog never stalls the
+// maintenance loop across buckets.
 priv fn reconcile_data_shard_bucket_configs(
     server: RuntimeRef,
     group_id: u64,
@@ -312,29 +323,30 @@ priv fn reconcile_data_shard_bucket_configs(
     mut cursor: u64,
 ) -> ReconcileBucketsOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     if group_id == 0u64 {
-        return ReconcileBucketsOutcome { all_synced: true, catalog_lookups: 0u64 }
+        return ReconcileBucketsOutcome { all_synced: true, catalog_lookups: 0u64, reaped_orphans: 0u64 }
     }
     let buckets = server.handle.local_bucket_revisions(group_id)
     let total = buckets.len()
     if total == 0u64 {
         cursor = 0u64
-        return ReconcileBucketsOutcome { all_synced: true, catalog_lookups: 0u64 }
+        return ReconcileBucketsOutcome { all_synced: true, catalog_lookups: 0u64, reaped_orphans: 0u64 }
     }
     let count = if max_buckets == 0u64 || total <= max_buckets { total } else { max_buckets }
     let start = if max_buckets == 0u64 { 0u64 } else { cursor % total }
     let all_synced = true
     let processed = 0u64
     let lookups = 0u64
+    let reaped = 0u64
     for step in 0u64..count {
         if is_shutdown(server.handle.shutdown) {
-            return ReconcileBucketsOutcome { all_synced: false, catalog_lookups: lookups }
+            return ReconcileBucketsOutcome { all_synced: false, catalog_lookups: lookups, reaped_orphans: reaped }
         }
         let bh = buckets[(start + step) % total]
         processed += 1u64
         lookups += 1u64
         let catalog = read_catalog_bucket_config(server, bh.name)
-        match sanguine.shard.decide_shard_config_sync(group_id, catalog, .Some(bh.config_revision)) {
-            .AlreadyAuthoritative | .Synced => (),
+        match sanguine.shard.decide_data_shard_reconcile(group_id, catalog, bh.config_revision) {
+            .AlreadyAuthoritative | .Synced | .Skip => (),
             .SyncRequired(g0_cfg) => {
                 let er = shard_range_pin(server.handle.shard_map(), group_id)
                 let cmd: sanguine.s3.Command = .RestoreBucketConfig {
@@ -344,25 +356,380 @@ priv fn reconcile_data_shard_bucket_configs(
                     restore_mode: .UpdateExisting,
                 }
                 match server.handle.propose_for(group_id, move cmd) {
-                    .Applied(.Ok(_)) => (),
-                    .Applied(.Err(.NoSuchBucket)) => (),
+                    .Applied(.Ok(_)) | .Applied(.Err(.NoSuchBucket)) => (),
                     _ => {
                         all_synced = false
                         break
                     },
                 }
             },
-            .FailClosed(.ServiceUnavailable) => {
+            .ReapOrphan { max_config_revision } => {
+                let er = shard_range_pin(server.handle.shard_map(), group_id)
+                let empty_out = server.handle.read_linearizable_for(
+                    group_id,
+                    .IsBucketEmpty { bucket: bh.name.clone(), expected_range: er },
+                )
+                let empty_check: Option<bool> = match move empty_out {
+                    .BucketEmpty(b) => .Some(b),
+                    .S3Error(.NoSuchBucket) => .Some(false),
+                    other => {
+                        S3ReadOutcome.release(move other)
+                        .None
+                    },
+                }
+                let .Some(should_reap) = empty_check else {
+                    all_synced = false
+                    break
+                }
+                if !should_reap {
+                    continue
+                }
+                let reap_cmd: sanguine.s3.Command = .DeleteBucket {
+                    bucket: bh.name.clone(),
+                    expected_range: er,
+                    max_config_revision: .Some(max_config_revision),
+                }
+                match server.handle.propose_for(group_id, move reap_cmd) {
+                    .Applied(.Ok(_)) => { reaped += 1u64 },
+                    .Applied(.Err(.NoSuchBucket))
+                    | .Applied(.Err(.BucketNotEmpty))
+                    | .Applied(.Err(.ServiceUnavailable)) => (),
+                    _ => {
+                        all_synced = false
+                        break
+                    },
+                }
+            },
+            .AbortUnavailable => {
                 all_synced = false
                 break
             },
-            .FailClosed(_) => (),
         }
     }
     if max_buckets > 0u64 {
         cursor = (start + processed) % total
     }
-    ReconcileBucketsOutcome { all_synced, catalog_lookups: lookups }
+    ReconcileBucketsOutcome { all_synced, catalog_lookups: lookups, reaped_orphans: reaped }
+}
+
+priv struct CatalogDeleteRollbackTarget {
+    bucket: str,
+    del_rev: u64,
+    deleted_shards: Vec<u64>,
+    ep_before: u64,
+}
+
+priv fn rollback_catalog_deleting_bucket(
+    server: RuntimeRef,
+    target: CatalogDeleteRollbackTarget,
+    mut pending_deletes: Map<str, u64>,
+    mut rolled_back_deletes: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    match server.handle.propose(.SetBucketDeleting {
+        bucket: target.bucket.clone(),
+        deleting: false,
+        expected_range: .Unpinned,
+        max_config_revision: .Some(target.del_rev),
+    }) {
+        .Applied(.Ok(_)) => {
+            let _ = pending_deletes.remove(target.bucket)
+            if read_catalog_bucket_config(server, target.bucket) is .Present(active_cfg)
+                && active_cfg.lifecycle_state == .Active
+            {
+                let _ = restore_deleted_bucket_shards(
+                    server,
+                    target.bucket,
+                    target.deleted_shards,
+                    active_cfg,
+                    target.ep_before,
+                )
+            }
+            rolled_back_deletes += 1u64
+            true
+        },
+        .Applied(.Err(.NoSuchBucket)) | .Applied(.Err(.ServiceUnavailable)) => {
+            let _ = pending_deletes.remove(target.bucket)
+            true
+        },
+        _ => false,
+    }
+}
+
+// Reconciles Group 0's authoritative bucket catalog to data shards (runs on Group 0 leader):
+// - `.Active` buckets: ensures every data shard has the bucket at `>= config_revision` (self-heals
+//   partial `CreateBucket` 503 fan-out even with zero object traffic; skips shards already confirmed
+//   locally in RAM with zero RPCs).
+// - `.Deleting` buckets: after observing the same `(bucket, config_revision)` across two cycles
+//   (so in-flight HTTP `DeleteBucket` handlers finish without contention), completes interrupted
+//   multi-shard deletion across all data shards + Group 0, or rolls back to `.Active` and restores
+//   shards if any data shard is non-empty.
+priv fn reconcile_catalog_buckets_to_data_shards(
+    server: RuntimeRef,
+    max_buckets: u64,
+    mut cursor: u64,
+    mut pending_deletes: Map<str, u64>,
+) -> CatalogReconcileOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if is_shutdown(server.handle.shutdown) || server.handle.status_for(0u64).role != .Leader {
+        pending_deletes.clear()
+        return CatalogReconcileOutcome {}
+    }
+    let sm = server.handle.shard_map()
+    if sm.shard_count() <= 1u64 {
+        pending_deletes.clear()
+        return CatalogReconcileOutcome {}
+    }
+    let buckets = server.handle.local_bucket_revisions(0u64)
+    let total = buckets.len()
+    let live_deleting: Set<str> = Set.new()
+    for b in buckets {
+        if b.lifecycle_state == .Deleting {
+            let _ = live_deleting.insert(b.name.clone())
+        }
+    }
+    let stale_pending: Vec<str> = []
+    for k in pending_deletes.keys_view() {
+        if !live_deleting.contains(k) {
+            stale_pending.push(k.clone())
+        }
+    }
+    for k in stale_pending {
+        let _ = pending_deletes.remove(k)
+    }
+    if total == 0u64 {
+        cursor = 0u64
+        return CatalogReconcileOutcome {}
+    }
+
+    let count = if max_buckets == 0u64 || total <= max_buckets { total } else { max_buckets }
+    let start = if max_buckets == 0u64 { 0u64 } else { cursor % total }
+    let all_converged = true
+    let synced_shards = 0u64
+    let completed_deletes = 0u64
+    let rolled_back_deletes = 0u64
+    let processed = 0u64
+
+    for step in 0u64..count {
+        if is_shutdown(server.handle.shutdown) {
+            return CatalogReconcileOutcome {
+                all_converged: false,
+                synced_shards,
+                completed_deletes,
+                rolled_back_deletes,
+            }
+        }
+        let bh = buckets[(start + step) % total]
+        processed += 1u64
+        match sanguine.shard.decide_catalog_bucket_reconcile(bh.lifecycle_state) {
+            .EnsurePresentOnDataShards => {
+                let cur_sm = server.handle.shard_map()
+                let shards_to_check: Vec<u64> = []
+                for sr in cur_sm.shards_view() {
+                    if sr.group_id == 0u64 {
+                        continue
+                    }
+                    let local_rev = server.handle.local_bucket_config_revision(sr.group_id, bh.name)
+                    let already_synced_local = bh.config_revision > 0u64
+                        && (local_rev is .Some(srev) && srev >= bh.config_revision)
+                    if !already_synced_local {
+                        shards_to_check.push(sr.group_id)
+                    }
+                }
+                if shards_to_check.is_empty() {
+                    continue
+                }
+                let catalog = read_catalog_bucket_config(server, bh.name)
+                let active_cfg = match catalog {
+                    .Present(cfg) if cfg.lifecycle_state == .Active => move cfg,
+                    .Unavailable => {
+                        all_converged = false
+                        break
+                    },
+                    _ => continue,
+                }
+                let abort_loop = false
+                for gid in shards_to_check {
+                    if is_shutdown(server.handle.shutdown) {
+                        abort_loop = true
+                        all_converged = false
+                        break
+                    }
+                    match ensure_shard_bucket_config_synced(server, gid, bh.name, .Some(active_cfg.clone())) {
+                        .Ready(_) => { synced_shards += 1u64 },
+                        .RetryEpoch | .Err(.ServiceUnavailable) => {
+                            all_converged = false
+                            abort_loop = true
+                            break
+                        },
+                        .Err(_) => (),
+                    }
+                }
+                if abort_loop {
+                    break
+                }
+            },
+            .CompleteOrRollbackDelete => {
+                let del_rev = bh.config_revision
+                let seen_prev = pending_deletes.lookup(bh.name) is .Some(prev_rev) && prev_rev == del_rev
+                if !seen_prev {
+                    pending_deletes.insert(bh.name.clone(), del_rev)
+                    continue
+                }
+                let verified = match read_catalog_bucket_config(server, bh.name) {
+                    .Present(cfg) if cfg.lifecycle_state == .Deleting && cfg.config_revision == del_rev => true,
+                    .Unavailable => {
+                        all_converged = false
+                        break
+                    },
+                    _ => {
+                        let _ = pending_deletes.remove(bh.name)
+                        false
+                    },
+                }
+                if !verified {
+                    continue
+                }
+                let cur_sm = server.handle.shard_map()
+                let ep_before = cur_sm.epoch()
+                let deleted_shards: Vec<u64> = []
+                let need_rollback = false
+                let shards_ok = true
+                let abort_loop = false
+                // Check emptiness across ALL data shards BEFORE deleting any shard so an
+                // empty shard's in-progress multipart uploads are never purged when another
+                // shard still holds live objects.
+                let empty_replies: Vec<sanguine.shard.ReadReply> = []
+                for sr in cur_sm.shards_view() {
+                    if sr.group_id == 0u64 {
+                        continue
+                    }
+                    let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
+                    let rep = shard_read_op(server, sr.group_id, .IsBucketEmpty { bucket: bh.name.clone(), expected_range: er })
+                    let stop_scan = match rep {
+                        .BucketEmpty(true) | .S3Error(.NoSuchBucket) => false,
+                        _ => true,
+                    }
+                    empty_replies.push(move rep)
+                    if stop_scan {
+                        break
+                    }
+                }
+                match sanguine.shard.decide_catalog_delete_emptiness(empty_replies.view_of()) {
+                    .ProceedDelete => (),
+                    .RollbackNonEmpty => {
+                        need_rollback = true
+                        shards_ok = false
+                    },
+                    .DeferUnavailable => {
+                        all_converged = false
+                        shards_ok = false
+                        abort_loop = true
+                    },
+                }
+                if abort_loop {
+                    break
+                }
+                if !need_rollback && server.handle.shard_map_epoch() != ep_before {
+                    all_converged = false
+                    break
+                }
+                if !need_rollback {
+                    for sr in cur_sm.shards_view() {
+                        if sr.group_id == 0u64 {
+                            continue
+                        }
+                        let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
+                        deleted_shards.push(sr.group_id)
+                        match shard_propose_command(server, sr.group_id, .DeleteBucket {
+                            bucket: bh.name.clone(),
+                            expected_range: er,
+                            max_config_revision: .Some(del_rev),
+                        }) {
+                            .AppliedOk | .S3Error(.NoSuchBucket) => (),
+                            .S3Error(.BucketNotEmpty) => {
+                                need_rollback = true
+                                shards_ok = false
+                                break
+                            },
+                            .S3Error(.ServiceUnavailable) => {
+                                shards_ok = false
+                                break
+                            },
+                            _ => {
+                                all_converged = false
+                                shards_ok = false
+                                abort_loop = true
+                                break
+                            },
+                        }
+                    }
+                }
+                if abort_loop {
+                    break
+                }
+                if need_rollback {
+                    if !rollback_catalog_deleting_bucket(
+                        server,
+                        CatalogDeleteRollbackTarget {
+                            bucket: bh.name.clone(),
+                            del_rev,
+                            deleted_shards,
+                            ep_before,
+                        },
+                        mut pending_deletes,
+                        mut rolled_back_deletes,
+                    ) {
+                        all_converged = false
+                        break
+                    }
+                } else if shards_ok && server.handle.shard_map_epoch() == ep_before {
+                    match server.handle.propose(.DeleteBucket {
+                        bucket: bh.name.clone(),
+                        expected_range: shard_range_pin(cur_sm, 0u64),
+                        max_config_revision: .Some(del_rev),
+                    }) {
+                        .Applied(.Ok(_)) | .Applied(.Err(.NoSuchBucket)) => {
+                            let _ = pending_deletes.remove(bh.name)
+                            completed_deletes += 1u64
+                        },
+                        .Applied(.Err(.BucketNotEmpty)) => {
+                            if !rollback_catalog_deleting_bucket(
+                                server,
+                                CatalogDeleteRollbackTarget {
+                                    bucket: bh.name.clone(),
+                                    del_rev,
+                                    deleted_shards,
+                                    ep_before,
+                                },
+                                mut pending_deletes,
+                                mut rolled_back_deletes,
+                            ) {
+                                all_converged = false
+                                break
+                            }
+                        },
+                        .Applied(.Err(.ServiceUnavailable)) => {
+                            let _ = pending_deletes.remove(bh.name)
+                        },
+                        _ => {
+                            all_converged = false
+                            break
+                        },
+                    }
+                } else if shards_ok {
+                    all_converged = false
+                }
+            },
+        }
+    }
+    if max_buckets > 0u64 {
+        cursor = (start + processed) % total
+    }
+    CatalogReconcileOutcome {
+        all_converged,
+        synced_shards,
+        completed_deletes,
+        rolled_back_deletes,
+    }
 }
 
 priv fn propose_bucket_lifecycle_sweep(
@@ -487,9 +854,22 @@ priv fn reconcile_data_shard_configs_periodic(
     group_ids: Vec<u64>,
     cycle: u64,
     mut cursors: Map<u64, u64>,
+    mut pending_catalog_deletes: Map<str, u64>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     if group_ids.len() <= 1u64 || cycle % 2u64 != 0u64 || is_shutdown(server.handle.shutdown) {
         return
+    }
+    if server.handle.status_for(0u64).role == .Leader {
+        let g0_cur = cursors.lookup(0u64) ?? 0u64
+        let _ = reconcile_catalog_buckets_to_data_shards(
+            server,
+            MAX_MAINTENANCE_CONFIG_RECONCILE_BUCKETS_COUNT,
+            mut g0_cur,
+            mut pending_catalog_deletes,
+        )
+        cursors.insert(0u64, g0_cur)
+    } else {
+        pending_catalog_deletes.clear()
     }
     for group_id in group_ids {
         if group_id == 0u64 || is_shutdown(server.handle.shutdown) {
@@ -1416,6 +1796,7 @@ priv fn run_maintenance_loop(
     let gc_collection = new_gc_collection_state()
     let repair = RepairCursors {}
     let config_reconcile_cursors: Map<u64, u64> = Map.new()
+    let pending_catalog_deletes: Map<str, u64> = Map.new()
 
     let wf = std.sync.WaitFlag.new()
     defer { wf.close() }
@@ -1475,7 +1856,13 @@ priv fn run_maintenance_loop(
             deliver_due_notifications(h, state.due_notifications_by_group, wall.secs())
         }
         reconcile_shard_voters_and_gossip(h, cur_meta, group_ids, cycle)
-        reconcile_data_shard_configs_periodic(server, group_ids, cycle, mut config_reconcile_cursors)
+        reconcile_data_shard_configs_periodic(
+            server,
+            group_ids,
+            cycle,
+            mut config_reconcile_cursors,
+            mut pending_catalog_deletes,
+        )
 
         run_maintenance_post_collect(
             server,

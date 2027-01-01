@@ -531,7 +531,7 @@ priv fn scan_prefix_into_catalog(
     }
 }
 
-// Loads ONLY the bounded catalog (`m/`, `b/`, `l/`, `n/`, `c/`, `e/`) from `MetaKv`.
+// Loads ONLY the bounded catalog (`m/`, `b/`, `d/` [<= MAX_DELETED_BUCKET_FENCES], `l/`, `n/`, `c/`, `e/`) from `MetaKv`.
 // Never scans `o/` or `u/`, so startup RAM and latency are O(buckets + credentials).
 pub fn Engine.load_catalog_from_kv(
     max_cached_keys: u64 = DEFAULT_META_CACHE_MAX_KEYS,
@@ -540,6 +540,7 @@ pub fn Engine.load_catalog_from_kv(
     let state = sanguine.s3.State.new()
     scan_prefix_into_catalog(mut state, "m/")?
     scan_prefix_into_catalog(mut state, "b/")?
+    scan_prefix_into_catalog(mut state, "d/")?
     scan_prefix_into_catalog(mut state, "l/")?
     scan_prefix_into_catalog(mut state, "n/")?
     scan_prefix_into_catalog(mut state, "c/")?
@@ -983,6 +984,7 @@ priv fn push_engine_bucket_header_op(mut ops: Vec<Op>, s: sanguine.s3.State, buc
             key: kv_key_bucket(bucket),
             value: encode_bucket_header(b, s.bugs.drop_cors_on_snapshot),
         })
+        ops.push(.Delete { key: kv_key_bucket_delete_fence(bucket) })
     } else {
         ops.push(.Delete { key: kv_key_bucket(bucket) })
     }
@@ -1155,10 +1157,14 @@ priv fn engine_apply_lifecycle(
     }
     for bname in bnames {
         let rules_opt: Option<Vec<sanguine.protocol.LifecycleRule>> = match eng.state.buckets.get_view(bname) {
-            .Some(b) => if b.lifecycle.is_empty() || (min_config_revision > 0u64 && b.config_revision < min_config_revision) {
-                .None
-            } else {
-                .Some(b.lifecycle.clone())
+            .Some(b) => {
+                let is_deleting = b.lifecycle_state == .Deleting
+                let rev_stale = min_config_revision > 0u64 && b.config_revision < min_config_revision
+                if b.lifecycle.is_empty() || is_deleting || rev_stale {
+                    .None
+                } else {
+                    .Some(b.lifecycle.clone())
+                }
             },
             .None => .None,
         }
@@ -1378,6 +1384,17 @@ priv fn split_by_hash_range_ready(
                     bytes: w.out.len().saturating_add(26u64).saturating_add(nk.len()).saturating_add(nb.len()),
                     limit: max_snapshot_bytes,
                 }
+            }
+        }
+    }
+
+    for (bname, fence_rev) in eng.state.list_deleted_bucket_fences() {
+        let fk = kv_key_bucket_delete_fence(bname)
+        let fv = encode_u64_le_value(fence_rev)
+        if !w.try_push_entry(fk.view_of(), fv.view_of(), max_snapshot_bytes) {
+            return .TooLarge {
+                bytes: w.out.len().saturating_add(26u64).saturating_add(fk.len()).saturating_add(fv.len()),
+                limit: max_snapshot_bytes,
             }
         }
     }
@@ -1911,11 +1928,34 @@ priv fn apply_ready(
 ) -> Result<sanguine.s3.ApplyResult, sanguine.protocol.Error> needs { Kv } fails { Error } {
     // 1. Handle commands that require prefix checks or full-prefix streaming directly.
     match command {
-        .DeleteBucket { bucket, .. } => {
-            if !eng.state.buckets.contains(bucket) {
-                set_applied_index(applied_index)?
+        .DeleteBucket { bucket, max_config_revision, .. } => {
+            let existing_rev_opt: Option<u64> = match eng.state.buckets.get_view(bucket) {
+                .Some(b) => .Some(b.config_revision),
+                .None => .None,
+            }
+            let .Some(existing_rev) = existing_rev_opt else {
+                let ops: Vec<Op> = []
+                if max_config_revision is .Some(del_rev) {
+                    let (fence, evicted) = eng.state.record_bucket_delete_fence(bucket, del_rev)
+                    if fence > 0u64 {
+                        ops.push(.Put { key: kv_key_bucket_delete_fence(bucket), value: encode_u64_le_value(fence) })
+                        ops.push(.Put { key: kv_key_config_revision(), value: encode_u64_le_value(eng.state.next_config_revision) })
+                    }
+                    for ev_bkt in evicted {
+                        ops.push(.Delete { key: kv_key_bucket_delete_fence(ev_bkt) })
+                    }
+                }
+                ops.push(.Put { key: kv_key_meta_applied_index(), value: encode_u64_le_value(applied_index) })
+                Kv.apply_batch(ops)?
                 eng.state.applied_index = applied_index
                 return .Err(.NoSuchBucket)
+            }
+            if !eng.state.bugs.skip_bucket_delete_rev_guard {
+                if max_config_revision is .Some(max_rev) && existing_rev > max_rev {
+                    set_applied_index(applied_index)?
+                    eng.state.applied_index = applied_index
+                    return .Err(.ServiceUnavailable)
+                }
             }
             let dirty_marked = false
             if !eng.state.bugs.allow_non_empty_bucket_delete {
@@ -1946,6 +1986,16 @@ priv fn apply_ready(
                 .Delete { key: kv_key_lifecycle(bucket) },
                 .Delete { key: kv_key_notification(bucket) },
             ]
+            if max_config_revision is .Some(del_rev) {
+                let (fence, evicted) = eng.state.record_bucket_delete_fence(bucket, del_rev)
+                if fence > 0u64 {
+                    ops.push(.Put { key: kv_key_bucket_delete_fence(bucket), value: encode_u64_le_value(fence) })
+                    ops.push(.Put { key: kv_key_config_revision(), value: encode_u64_le_value(eng.state.next_config_revision) })
+                }
+                for ev_bkt in evicted {
+                    ops.push(.Delete { key: kv_key_bucket_delete_fence(ev_bkt) })
+                }
+            }
             if dirty_marked {
                 ops.push(.Delete { key: kv_key_meta_dirty() })
             }
@@ -1953,6 +2003,40 @@ priv fn apply_ready(
             Kv.apply_batch(ops)?
             eng.state.applied_index = applied_index
             return .Ok(.Unit)
+        },
+        .SetBucketDeleting { bucket, deleting, max_config_revision, .. } => {
+            if eng.state.check_set_bucket_deleting_preconditions(bucket, deleting, max_config_revision) is .Err(e) {
+                set_applied_index(applied_index)?
+                eng.state.applied_index = applied_index
+                return .Err(e)
+            }
+            if deleting && !eng.state.bugs.allow_non_empty_bucket_delete {
+                let empty = match provide { KvAsRead } { is_bucket_empty_ready(eng, bucket)? } {
+                    .Ok(e) => e,
+                    .Err(e) => {
+                        set_applied_index(applied_index)?
+                        eng.state.applied_index = applied_index
+                        return .Err(e)
+                    },
+                }
+                if !empty {
+                    set_applied_index(applied_index)?
+                    eng.state.applied_index = applied_index
+                    return .Err(.BucketNotEmpty)
+                }
+            }
+            let res = eng.state.set_bucket_deleting(bucket, deleting, applied_index, max_config_revision)
+            let ops: Vec<Op> = []
+            if res.is_ok() {
+                push_engine_bucket_header_op(mut ops, eng.state, bucket)
+            }
+            ops.push(.Put { key: kv_key_meta_applied_index(), value: encode_u64_le_value(applied_index) })
+            Kv.apply_batch(ops)?
+            eng.state.applied_index = applied_index
+            return match res {
+                .Ok(_) => .Ok(.Unit),
+                .Err(e) => .Err(e),
+            }
         },
         .ApplyLifecycleExpiration { now_ms, day_ms, target_bucket, min_config_revision } => {
             let lres = engine_apply_lifecycle(mut eng, now_ms, day_ms, applied_index, target_bucket, min_config_revision)?
@@ -2020,6 +2104,7 @@ priv fn apply_ready(
 pub fn is_batchable_s3_command(command: sanguine.s3.Command) -> bool {
     match command {
         .DeleteBucket { .. }
+        | .SetBucketDeleting { .. }
         | .ApplyLifecycleExpiration { .. }
         | .SplitShard { .. }
         | .AckNotificationEvents { .. } => false,

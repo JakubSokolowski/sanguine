@@ -53,6 +53,9 @@ pub fn decide_shard_config_sync(
     }
     match catalog {
         .Present(config) => {
+            if config.lifecycle_state == .Deleting {
+                return .FailClosed(.ServiceUnavailable)
+            }
             if config.config_revision > 0u64 {
                 if shard_revision is .Some(srev) && srev >= config.config_revision {
                     return .Synced
@@ -90,17 +93,161 @@ pub fn classify_shard_config_apply(reply: CommandReply) -> ConfigApplyOutcome {
     }
 }
 
-// Resolves a data-shard `NoSuchBucket` from `.UpdateExisting` against a fresh Group 0 lookup
-// without resurrecting a bucket undergoing `DeleteBucket`:
-// - Group 0 missing -> `.NoSuchBucket`.
-// - Group 0 still present (mid-delete or incomplete CreateBucket fan-out) or unavailable ->
-//   fail closed with `.ServiceUnavailable`.
-pub fn resolve_missing_shard_bucket(recheck: CatalogBucketLookup) -> sanguine.protocol.Error {
+// Resolves a data-shard `NoSuchBucket` from `.UpdateExisting` against a fresh Group 0 lookup:
+// - Group 0 missing -> `.FailClosed(.NoSuchBucket)`.
+// - Group 0 `.Active` -> `.RepairMissing(cfg)` (repair partial `CreateBucket` 503 fan-out
+//   using `.CreateIfMissing`, followed by a mandatory post-repair Group 0 verification!).
+// - Group 0 `.Deleting` or unavailable -> `.FailClosed(.ServiceUnavailable)`.
+@derive(Eq, Show)
+pub enum MissingShardBucketDecision {
+    RepairMissing(sanguine.s3.BucketConfig),
+    FailClosed(sanguine.protocol.Error),
+}
+
+pub fn decide_missing_shard_bucket(recheck: CatalogBucketLookup) -> MissingShardBucketDecision {
     match recheck {
-        .Missing => .NoSuchBucket,
-        .S3Error(err) => err,
-        .Present(_) | .Unavailable => .ServiceUnavailable,
+        .Present(cfg) => {
+            if cfg.lifecycle_state == .Active {
+                .RepairMissing(cfg.clone())
+            } else {
+                .FailClosed(.ServiceUnavailable)
+            }
+        },
+        .Missing => .FailClosed(.NoSuchBucket),
+        .S3Error(err) => .FailClosed(err),
+        .Unavailable => .FailClosed(.ServiceUnavailable),
     }
+}
+
+// Verifies Group 0 immediately AFTER a `.CreateIfMissing` repair landed on a data shard:
+// - Group 0 still `.Active` -> `.Repaired(cfg)` (bucket is live and synced).
+// - Group 0 authoritatively `.Missing` -> `.CleanupOrphan(.NoSuchBucket)` so the caller
+//   deletes the orphaned shard bucket guarded by `max_config_revision`.
+// - Group 0 `.Deleting` / `.Unavailable` / `.S3Error` -> `.FailClosed(...)` WITHOUT deleting
+//   the shard bucket (never purge multipart uploads on an ambiguous outage or a `.Deleting`
+//   bucket that may still roll back to `.Active`).
+@derive(Eq, Show)
+pub enum PostRepairVerifyDecision {
+    Repaired(sanguine.s3.BucketConfig),
+    CleanupOrphan(sanguine.protocol.Error),
+    FailClosed(sanguine.protocol.Error),
+}
+
+pub fn decide_post_repair_catalog_check(recheck: CatalogBucketLookup) -> PostRepairVerifyDecision {
+    match recheck {
+        .Present(cfg) => {
+            if cfg.lifecycle_state == .Active {
+                .Repaired(cfg.clone())
+            } else {
+                .FailClosed(.ServiceUnavailable)
+            }
+        },
+        .Missing => .CleanupOrphan(.NoSuchBucket),
+        .S3Error(err) => .FailClosed(err),
+        .Unavailable => .FailClosed(.ServiceUnavailable),
+    }
+}
+
+// Periodic background reconciliation decision for a bucket present on a data shard (`group_id > 0`):
+// - Group 0 `.Active` & behind -> `.SyncRequired(cfg)`
+// - Group 0 `.Missing` -> `.ReapOrphan { max_config_revision }` (safe deletion guarded by
+//   `max_config_revision` so a concurrent brand-new `CreateBucket` with higher revision is never deleted)
+// - Group 0 `.Deleting` -> `.Skip` (Group 0's catalog reconciler owns `.Deleting` completion/rollback)
+// - Group 0 `.Unavailable` -> `.AbortUnavailable`
+@derive(Eq, Show)
+pub enum DataShardReconcileDecision {
+    AlreadyAuthoritative,
+    Synced,
+    SyncRequired(sanguine.s3.BucketConfig),
+    ReapOrphan { max_config_revision: u64 },
+    Skip,
+    AbortUnavailable,
+}
+
+pub fn decide_data_shard_reconcile(
+    group_id: u64,
+    catalog: CatalogBucketLookup,
+    local_revision: u64,
+) -> DataShardReconcileDecision {
+    if group_id == 0u64 {
+        return .AlreadyAuthoritative
+    }
+    match catalog {
+        .Present(config) => {
+            if config.lifecycle_state == .Deleting {
+                return .Skip
+            }
+            if config.config_revision > 0u64 && local_revision >= config.config_revision {
+                .Synced
+            } else {
+                .SyncRequired(config.clone())
+            }
+        },
+        .Missing => .ReapOrphan { max_config_revision: local_revision },
+        .S3Error(_) => .Skip,
+        .Unavailable => .AbortUnavailable,
+    }
+}
+
+// Periodic background reconciliation action for a bucket present on Group 0 (catalog leader):
+// - `.Active` -> ensure every data shard has this bucket at `>= config_revision` (self-heals
+//   partial `CreateBucket` 503 fan-out even with zero object traffic).
+// - `.Deleting` -> complete interrupted `DeleteBucket` across data shards and Group 0 (or roll
+//   back to `.Active` if any data shard is non-empty).
+@derive(Copy, Eq, Show)
+pub enum CatalogBucketReconcileDecision {
+    EnsurePresentOnDataShards,
+    CompleteOrRollbackDelete,
+}
+
+pub fn decide_catalog_bucket_reconcile(
+    lifecycle_state: sanguine.s3.BucketLifecycleState,
+) -> CatalogBucketReconcileDecision {
+    match lifecycle_state {
+        .Active => .EnsurePresentOnDataShards,
+        .Deleting => .CompleteOrRollbackDelete,
+    }
+}
+
+// Fail-closed decision across all data shards' `IsBucketEmpty` replies BEFORE issuing any
+// `DeleteBucket` during Group 0's `.Deleting` reconciliation:
+// - Every shard empty / `NoSuchBucket` -> `.ProceedDelete`.
+// - Any shard non-empty -> `.RollbackNonEmpty` (never deletes any empty shard's uploads!).
+// - Any shard unavailable / epoch mismatch / error -> `.DeferUnavailable`.
+@derive(Copy, Eq, Show)
+pub enum CatalogDeleteEmptinessDecision {
+    ProceedDelete,
+    RollbackNonEmpty,
+    DeferUnavailable,
+}
+
+pub fn decide_catalog_delete_emptiness(
+    replies: [ReadReply],
+) -> CatalogDeleteEmptinessDecision {
+    for rep in replies {
+        match rep {
+            .BucketEmpty(true) | .S3Error(.NoSuchBucket) => (),
+            .BucketEmpty(false) => return .RollbackNonEmpty,
+            .S3Error(_)
+            | .ListV2(_)
+            | .ListVersions(_)
+            | .ListMultipartUploads(_)
+            | .ObjectVersionEntry { .. }
+            | .DeleteMarkerCurrent { .. }
+            | .DeleteMarkerVersion { .. }
+            | .Credential(_)
+            | .BucketAccess(_)
+            | .Cors(_)
+            | .BucketConfig(_)
+            | .ShardAppliedIndex(_)
+            | .UploadChecksumAlgorithm(_)
+            | .MaintenanceDigest(_)
+            | .NotLeader { .. }
+            | .ShardOwnershipMismatch { .. }
+            | .Unavailable => return .DeferUnavailable,
+        }
+    }
+    .ProceedDelete
 }
 
 // Combines Group 0's authoritative bucket-level access control (`owner`, `policy`, `acl`)
@@ -162,6 +309,9 @@ pub fn decide_lifecycle_bucket_sync(
 ) -> LifecycleBucketSyncDecision {
     match catalog {
         .Present(config) => {
+            if config.lifecycle_state == .Deleting {
+                return .SkipBucket
+            }
             let still_has_lifecycle = has_enabled_lifecycle_rule(config.lifecycle.view_of())
             let synced = config.config_revision > 0u64
                 && (shard_revision is .Some(srev) && srev >= config.config_revision)

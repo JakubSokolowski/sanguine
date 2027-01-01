@@ -95,6 +95,9 @@ pub fn State.create_bucket(
         return .Err(.InvalidBucketName)
     }
     if s.buckets.get_view(bucket) is .Some(existing) {
+        if existing.lifecycle_state == .Deleting {
+            return .Err(.ServiceUnavailable)
+        }
         if existing.owner == owner {
             return .Err(.BucketAlreadyOwnedByYou)
         } else {
@@ -123,6 +126,7 @@ pub fn State.create_bucket(
             uploads: Map.new(),
         },
     )
+    let _ = s.deleted_bucket_fences.remove(bucket)
     .Ok(())
 }
 
@@ -155,18 +159,135 @@ pub fn State.get_bucket_config(s: State, bucket: str) -> Result<BucketConfig, sa
         tags: entry.tags.clone(),
         notification_rules: entry.notification_rules.clone(),
         config_revision: entry.config_revision,
+        lifecycle_state: entry.lifecycle_state,
     })
 }
 
-pub fn State.delete_bucket(mut s: State, bucket: str) -> Result<(), sanguine.protocol.Error> {
+// Records a monotonic delete fence for `bucket` so any stale `RestoreBucketConfig` at
+// `config_revision <= del_rev` is rejected even if this shard never held `bucket`.
+// Deterministically evicts the lowest `(fence_rev, bucket_name)` entries if the map
+// exceeds `MAX_DELETED_BUCKET_FENCES`, returning `(next_fence, evicted_bucket_names)` so
+// `MetaKv` removes evicted `d/<bucket>` keys in the same atomic batch.
+pub fn State.record_bucket_delete_fence(mut s: State, bucket: str, del_rev: u64) -> (u64, Vec<str>) {
+    if s.bugs.skip_bucket_delete_fence {
+        return (0u64, [])
+    }
+    let prev = s.deleted_bucket_fences.lookup(bucket) ?? 0u64
+    let next_fence = if del_rev > prev { del_rev } else { prev }
+    s.deleted_bucket_fences.insert(bucket.clone(), next_fence)
+    if next_fence >= s.next_config_revision {
+        s.next_config_revision = next_fence + 1u64
+    }
+    let evicted: Vec<str> = []
+    while s.deleted_bucket_fences.len() > MAX_DELETED_BUCKET_FENCES {
+        let victim: Option<(str, u64)> = .None
+        for k in s.deleted_bucket_fences.keys_view() {
+            if k == bucket {
+                continue
+            }
+            let rev = s.deleted_bucket_fences.lookup(k) ?? 0u64
+            let is_smaller = match victim {
+                .None => true,
+                .Some((vname, vrev)) => rev < vrev || (rev == vrev && k < vname),
+            }
+            if is_smaller {
+                victim = .Some((k.clone(), rev))
+            }
+        }
+        let .Some((vname, _)) = victim else {
+            break
+        }
+        let _ = s.deleted_bucket_fences.remove(vname)
+        evicted.push(vname)
+    }
+    (next_fence, evicted)
+}
+
+pub fn State.list_deleted_bucket_fences(s: State) -> Vec<(str, u64)> {
+    let names: Vec<str> = []
+    for k in s.deleted_bucket_fences.keys_view() {
+        names.push(k.clone())
+    }
+    names.sort()
+    let out: Vec<(str, u64)> = []
+    for name in names {
+        if s.deleted_bucket_fences.lookup(name) is .Some(rev) {
+            out.push((name.clone(), rev))
+        }
+    }
+    out
+}
+
+// Single source of truth for non-emptiness preconditions on `SetBucketDeleting` (shared
+// between `State.set_bucket_deleting` and `meta_engine.blood` streaming apply).
+pub fn State.check_set_bucket_deleting_preconditions(
+    s: State,
+    bucket: str,
+    deleting: bool,
+    max_config_revision: Option<u64> = .None,
+) -> Result<(), sanguine.protocol.Error> {
+    let .Some(entry) = s.buckets.get_view(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    if !s.bugs.skip_bucket_delete_rev_guard {
+        if max_config_revision is .Some(max_rev) && entry.config_revision > max_rev {
+            return .Err(.ServiceUnavailable)
+        }
+    }
+    if deleting && entry.lifecycle_state == .Deleting {
+        return .Err(.ServiceUnavailable)
+    }
+    .Ok(())
+}
+
+pub fn State.set_bucket_deleting(
+    mut s: State,
+    bucket: str,
+    deleting: bool,
+    entry_index: u64 = 0u64,
+    max_config_revision: Option<u64> = .None,
+) -> Result<(), sanguine.protocol.Error> {
+    s.check_set_bucket_deleting_preconditions(bucket, deleting, max_config_revision)?
+    let .Some(entry) = s.buckets.get_view(bucket) else {
+        return .Err(.NoSuchBucket)
+    }
+    if deleting {
+        if !s.bugs.allow_non_empty_bucket_delete && entry.versions.len() > 0u64 {
+            return .Err(.BucketNotEmpty)
+        }
+    } else if entry.lifecycle_state == .Active {
+        return .Ok(())
+    }
+    let next_state: BucketLifecycleState = if deleting { .Deleting } else { .Active }
+    let _ = s.buckets.modify(bucket, { mut b => b.lifecycle_state = next_state })
+    s.bump_bucket_config_revision(bucket, entry_index)
+    .Ok(())
+}
+
+pub fn State.delete_bucket(
+    mut s: State,
+    bucket: str,
+    max_config_revision: Option<u64> = .None,
+) -> Result<(), sanguine.protocol.Error> {
     if s.buckets.get_view(bucket) is .Some(entry) {
+        if !s.bugs.skip_bucket_delete_rev_guard {
+            if max_config_revision is .Some(max_rev) && entry.config_revision > max_rev {
+                return .Err(.ServiceUnavailable)
+            }
+        }
         if !s.bugs.allow_non_empty_bucket_delete && entry.versions.len() > 0u64 {
             return .Err(.BucketNotEmpty)
         }
     } else {
+        if max_config_revision is .Some(del_rev) {
+            let _ = s.record_bucket_delete_fence(bucket, del_rev)
+        }
         return .Err(.NoSuchBucket)
     }
     let _ = s.buckets.remove(bucket)
+    if max_config_revision is .Some(del_rev) {
+        let _ = s.record_bucket_delete_fence(bucket, del_rev)
+    }
     .Ok(())
 }
 
@@ -541,10 +662,62 @@ pub fn State.copy_object(
     .Ok((out_etag, options.last_modified_s, dst_vid, resolved_src_vid, dst_checksums))
 }
 
+priv fn command_bucket_requires_active(command: Command) -> Option<str> {
+    match command {
+        .PutObjectRef { bucket, .. }
+        | .PutObjectWalInline { bucket, .. }
+        | .PutObjectEc { bucket, .. }
+        | .PutObjectChunked { bucket, .. }
+        | .DeleteObject { bucket, .. }
+        | .DeleteObjects { bucket, .. }
+        | .CreateMultipartUpload { bucket, .. }
+        | .UploadPartRef { bucket, .. }
+        | .UploadPartEc { bucket, .. }
+        | .UploadPartChunked { bucket, .. }
+        | .CompleteMultipartUpload { bucket, .. }
+        | .AbortMultipartUpload { bucket, .. }
+        | .PutBucketVersioning { bucket, .. }
+        | .PutBucketLifecycle { bucket, .. }
+        | .DeleteBucketLifecycle { bucket, .. }
+        | .PutObjectTagging { bucket, .. }
+        | .DeleteObjectTagging { bucket, .. }
+        | .PutBucketPolicy { bucket, .. }
+        | .DeleteBucketPolicy { bucket, .. }
+        | .PutBucketAcl { bucket, .. }
+        | .PutObjectAcl { bucket, .. }
+        | .PutBucketTagging { bucket, .. }
+        | .DeleteBucketTagging { bucket, .. }
+        | .PutBucketObjectLock { bucket, .. }
+        | .PutObjectRetention { bucket, .. }
+        | .PutObjectLegalHold { bucket, .. }
+        | .PutBucketNotification { bucket, .. }
+        | .PutBucketCors { bucket, .. }
+        | .DeleteBucketCors { bucket, .. } => .Some(bucket.clone()),
+        .CopyObject { dst_bucket, .. } => .Some(dst_bucket.clone()),
+        .CreateBucket { .. }
+        | .DeleteBucket { .. }
+        | .SetBucketDeleting { .. }
+        | .ApplyLifecycleExpiration { .. }
+        | .SplitShard { .. }
+        | .UpsertCredential { .. }
+        | .RotateCredential { .. }
+        | .UpdateCredential { .. }
+        | .RevokeCredential { .. }
+        | .AckNotificationEvents { .. }
+        | .AdvanceGcFence { .. }
+        | .RestoreBucketConfig { .. } => .None,
+    }
+}
+
 pub fn State.apply(mut s: State, move command: Command, entry_index: u64 = 0u64) -> Result<ApplyResult, sanguine.protocol.Error> {
     if command.granted_gc_fence() is .Some(token) {
         if !gc_lease_holds(token, s.gc_fence) {
             // The nodes that hold the blobs may have collected them by now.
+            return .Err(.ServiceUnavailable)
+        }
+    }
+    if command_bucket_requires_active(command) is .Some(active_bkt) {
+        if s.buckets.get_view(active_bkt) is .Some(b) && b.lifecycle_state == .Deleting {
             return .Err(.ServiceUnavailable)
         }
     }
@@ -564,8 +737,14 @@ pub fn State.apply(mut s: State, move command: Command, entry_index: u64 = 0u64)
                 .Err(e) => .Err(e),
             }
         },
-        .DeleteBucket { bucket, .. } => {
-            match s.delete_bucket(bucket) {
+        .DeleteBucket { bucket, max_config_revision, .. } => {
+            match s.delete_bucket(bucket, max_config_revision) {
+                .Ok(_) => .Ok(.Unit),
+                .Err(e) => .Err(e),
+            }
+        },
+        .SetBucketDeleting { bucket, deleting, max_config_revision, .. } => {
+            match s.set_bucket_deleting(bucket, deleting, entry_index, max_config_revision) {
                 .Ok(_) => .Ok(.Unit),
                 .Err(e) => .Err(e),
             }
@@ -878,6 +1057,13 @@ pub fn State.apply(mut s: State, move command: Command, entry_index: u64 = 0u64)
             if !sanguine.protocol.is_valid_bucket_name(bucket) {
                 return .Err(.InvalidBucketName)
             }
+            if !s.bugs.skip_bucket_delete_fence {
+                if s.deleted_bucket_fences.lookup(bucket) is .Some(fence_rev)
+                    && config.config_revision <= fence_rev
+                {
+                    return .Err(.ServiceUnavailable)
+                }
+            }
             if s.buckets.remove(bucket) is .Some(existing) {
                 // Monotonic config revision guard: never let an out-of-order sync or stale
                 // rollback clobber a bucket that already has an equal or newer revision.
@@ -900,7 +1086,8 @@ pub fn State.apply(mut s: State, move command: Command, entry_index: u64 = 0u64)
                 existing.tags = move config.tags
                 existing.notification_rules = move config.notification_rules
                 existing.config_revision = next_rev
-                s.buckets.insert(bucket, move existing)
+                existing.lifecycle_state = config.lifecycle_state
+                s.buckets.insert(bucket.clone(), move existing)
             } else {
                 match restore_mode {
                     .UpdateExisting => return .Err(.NoSuchBucket),
@@ -912,7 +1099,7 @@ pub fn State.apply(mut s: State, move command: Command, entry_index: u64 = 0u64)
                         s.buckets.insert(
                             bucket.clone(),
                             BucketEntry {
-                                name: bucket,
+                                name: bucket.clone(),
                                 owner: config.owner,
                                 protection: config.protection,
                                 lifecycle: move config.lifecycle,
@@ -922,6 +1109,7 @@ pub fn State.apply(mut s: State, move command: Command, entry_index: u64 = 0u64)
                                 tags: move config.tags,
                                 notification_rules: move config.notification_rules,
                                 config_revision: init_rev,
+                                lifecycle_state: config.lifecycle_state,
                                 versions: Map.new(),
                                 uploads: Map.new(),
                             },
@@ -929,6 +1117,7 @@ pub fn State.apply(mut s: State, move command: Command, entry_index: u64 = 0u64)
                     },
                 }
             }
+            let _ = s.deleted_bucket_fences.remove(bucket)
             .Ok(.Unit)
         },
     }

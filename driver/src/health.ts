@@ -48,6 +48,21 @@ export function milestoneBucket(value: number, low: number, high: number): strin
   return `${high}_plus`;
 }
 
+function recordFrontierExploreSignals(info: HealthzInfo): void {
+  if (info.clusterHealth !== undefined) {
+    savescum.explore("cluster_health", info.clusterHealth);
+  }
+  if ((info.voterCount ?? 0) > 0) {
+    savescum.explore("voter_topology", `${info.voterCount}_${info.isJoint ? "joint" : "single"}`);
+  }
+  if ((info.drivesTotal ?? 0) > 0) {
+    savescum.explore("drives_offline", String(Math.min(info.drivesOffline ?? 0, 2)));
+  }
+  savescum.explore("ec_recon_bucket", milestoneBucket(info.ecReconstructed ?? 0, 2, 6));
+  savescum.explore("gc_reclaim_bucket", milestoneBucket(info.gcReclaimed ?? 0, 2, 10));
+  savescum.explore("snap_inst_bucket", milestoneBucket(info.snapshotsInstalled ?? 0, 2, 4));
+}
+
 export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions = true): Promise<HealthzInfo> {
   try {
     const res = await rawHttpRequest({
@@ -185,19 +200,7 @@ export async function probeHealthz(node: NodeTarget, recordPostSetupAssertions =
       driveFaults: typeof body.drive_faults === "number" ? body.drive_faults : 0,
     };
     if (valid && recordPostSetupAssertions) {
-      // Independent low-cardinality state-space signals for frontier scheduling.
-      if (clusterHealth !== undefined) {
-        savescum.explore("cluster_health", clusterHealth);
-      }
-      if ((info.voterCount ?? 0) > 0) {
-        savescum.explore("voter_topology", `${info.voterCount}_${info.isJoint ? "joint" : "single"}`);
-      }
-      if ((info.drivesTotal ?? 0) > 0) {
-        savescum.explore("drives_offline", String(Math.min(info.drivesOffline ?? 0, 2)));
-      }
-      savescum.explore("ec_recon_bucket", milestoneBucket(info.ecReconstructed ?? 0, 2, 6));
-      savescum.explore("gc_reclaim_bucket", milestoneBucket(info.gcReclaimed ?? 0, 2, 10));
-      savescum.explore("snap_inst_bucket", milestoneBucket(info.snapshotsInstalled ?? 0, 2, 4));
+      recordFrontierExploreSignals(info);
 
       if ((info.lifecycleExpired ?? 0) > 0) {
         markReachable("s3_lifecycle_sweeper_expired");

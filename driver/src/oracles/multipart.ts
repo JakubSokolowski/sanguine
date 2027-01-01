@@ -23,6 +23,12 @@ let mpuOvSeq = 0;
 let largeDone = false;
 let largeUploadPartCopyDone = false;
 
+const LARGE_OBJECT_BYTES = 1_150_000;
+const COPY_PART1_END = 699_999;
+const COPY_PART2_START = 700_000;
+const COPY_PART2_END = 1_599_999;
+const COPY_PART3_START = 1_600_000;
+
 export function isLargeObjectDone(): boolean {
   return largeDone;
 }
@@ -33,7 +39,6 @@ export async function doMultipartUploadFlow(): Promise<void> {
   const abortKey = `mpu/abort-${mpuSeq}.bin`;
   const [n1, n2, n3] = pickThreeNodes();
 
-  // 1. Full Create -> UploadPart x2 (across different nodes) -> ListParts -> ListMultipartUploads -> Complete -> Get + Cross-Part Range.
   let uploadId: string | undefined;
   try {
     const initRes = await n1.client.send(
@@ -130,7 +135,6 @@ export async function doMultipartUploadFlow(): Promise<void> {
     }
   }
 
-  // ListParts + ListMultipartUploads checks.
   try {
     const lp = await n1.client.send(
       new ListPartsCommand({ Bucket: DATA_BUCKET, Key: key, UploadId: uploadId }),
@@ -164,7 +168,6 @@ export async function doMultipartUploadFlow(): Promise<void> {
     assertAllowedHttpStatus("ListMultipartUploads", n2, httpStatusOf(err), err);
   }
 
-  // CompleteMultipartUpload on n3.
   const expectedComposite = compositeEtag([etag1, etag2]);
   try {
     const comp = await n3.client.send(
@@ -242,7 +245,6 @@ export async function doMultipartUploadFlow(): Promise<void> {
     assertAllowedHttpStatus("GetObject(mpu-range)", n2, httpStatusOf(err), err);
   }
 
-  // 2. AbortMultipartUpload flow.
   try {
     const abInit = await n2.client.send(
       new CreateMultipartUploadCommand({ Bucket: DATA_BUCKET, Key: abortKey }),
@@ -277,10 +279,9 @@ export async function doMultipartUploadFlow(): Promise<void> {
 export async function doLargeObjectRoundtrip(): Promise<void> {
   if (largeDone) return;
   const key = "large/big.bin";
-  // 1.1 MiB payload (> 1 MiB) with deterministic content.
   const chunk = Buffer.from("SANGUINE-LARGE-1MIB-BLOCK-0123456789abcdef\n", "utf8");
-  const repeats = Math.ceil(1_150_000 / chunk.length);
-  const payload = Buffer.concat(Array.from({ length: repeats }, () => chunk)).subarray(0, 1_150_000);
+  const repeats = Math.ceil(LARGE_OBJECT_BYTES / chunk.length);
+  const payload = Buffer.concat(Array.from({ length: repeats }, () => chunk)).subarray(0, LARGE_OBJECT_BYTES);
   const expectedEtag = md5Etag(payload);
   const expectedSha = sha256Hex(payload);
 
@@ -317,8 +318,6 @@ export async function doLargeObjectRoundtrip(): Promise<void> {
     );
     assertAlways("s3_large_object_durable", true, undefined, oracleOpts(true, () => ({})));
     const bytes = Buffer.from(await got.Body!.transformToByteArray());
-    // Under mid-stream tcp_rst faults, Bun's fetch stream can resolve short instead of throwing.
-    // Only treat a short read as transport truncation when the server declared the exact Content-Length.
     if (got.ContentLength === payload.length && bytes.length < payload.length) {
       return;
     }
@@ -555,7 +554,6 @@ export async function checkLargeEcUploadPartCopy(): Promise<void> {
 
   if (largeUploadPartCopyDone) return;
 
-  // Upload a 2.2 MiB 3-part EC multipart source object across 3 nodes, then server-side copy via
   const srcKey = "adv-large/src-2m.bin";
   const dstKey = "adv-large/upc-2m.bin";
   const p1Size = 750_000;
@@ -623,7 +621,6 @@ export async function checkLargeEcUploadPartCopy(): Promise<void> {
       { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
     );
 
-    // Non-aligned 3-part UploadPartCopy: [0..699999], [700000..1599999], [1600000..totalSize-1]
     const initDst = await n3.client.send(
       new CreateMultipartUploadCommand({ Bucket: DATA_BUCKET, Key: dstKey }),
       { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
@@ -637,7 +634,7 @@ export async function checkLargeEcUploadPartCopy(): Promise<void> {
           UploadId: initDst.UploadId,
           PartNumber: 1,
           CopySource: `${DATA_BUCKET}/${srcKey}`,
-          CopySourceRange: "bytes=0-699999",
+          CopySourceRange: `bytes=0-${COPY_PART1_END}`,
         }),
         { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
       ),
@@ -648,7 +645,7 @@ export async function checkLargeEcUploadPartCopy(): Promise<void> {
           UploadId: initDst.UploadId,
           PartNumber: 2,
           CopySource: `${DATA_BUCKET}/${srcKey}`,
-          CopySourceRange: "bytes=700000-1599999",
+          CopySourceRange: `bytes=${COPY_PART2_START}-${COPY_PART2_END}`,
         }),
         { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
       ),
@@ -659,7 +656,7 @@ export async function checkLargeEcUploadPartCopy(): Promise<void> {
           UploadId: initDst.UploadId,
           PartNumber: 3,
           CopySource: `${DATA_BUCKET}/${srcKey}`,
-          CopySourceRange: `bytes=1600000-${totalSize - 1}`,
+          CopySourceRange: `bytes=${COPY_PART3_START}-${totalSize - 1}`,
         }),
         { abortSignal: abortSignal(LARGE_TIMEOUT_MS) }
       ),

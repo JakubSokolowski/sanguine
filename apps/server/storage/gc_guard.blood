@@ -1,29 +1,9 @@
 namespace sanguine.server.gc
 
-// Sealed GC coverage and deletion authority.
-//
-// `VerifiedLiveBlobs` and linear `SweepPermit` live in a dedicated sub-namespace so
-// `sanguine.server` cannot accidentally construct a coverage proof or call
-// `pack_delete_blob` without:
-//   1. Every expected Raft group reporting once (no missing, extra, or duplicate groups),
-//   2. Every group having a leader and `applied_index >= commit_index`,
-//   3. Owned shard hash ranges strictly tiling `[0, u64::MAX]` with no gaps and no overlaps,
-//   4. The GC fence gate being open for every covered group,
-//   5. The candidate digest not being present in the covered live reference set,
-//   6. The final per-digest pin/lease/recent-write lock succeeding against the exact
-//      per-group fences captured in the same snapshot, and
-//   7. Consuming the linear `SweepPermit` through `release(...)` to clear the sweeping lock.
-
-// Provenance of a per-group maintenance report fed into `VerifiedLiveBlobs`.
-// A local Raft replica is authoritative ONLY when this node is in the group's
-// committed voter set and observes an active leader; a non-voter's local replica
-// receives no Raft replication and is frozen at a stale index/fence, so it MUST
-// NOT be accepted as `.LocalVoter` and MUST instead be fetched via linearizable
-// `ReadIndex` from the group's leader (`.RemoteLinearizable`).
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum GroupAuthority {
     LocalVoter { leader_id: u64 },
-    RemoteLinearizable { leader_id: u64 },
+    RemoteLinearizable { leader_id: u64, checked_candidates: Vec<str> },
     Unauthoritative,
 }
 
@@ -48,15 +28,8 @@ pub struct GroupMaintenanceReport {
     pub commit_index: u64,
     pub gc_fence: u64,
     pub referenced_digests: Vec<str>,
-    // `.None` means `referenced_digests` is a full scan of the shard; `.Some(cands)`
-    // means only digests in `cands` were checked at a single ReadIndex, so `VerifiedLiveBlobs`
-    // MUST refuse `SweepPermit` for any digest outside the intersection of checked sets.
-    pub checked_candidates: Option<Vec<str>> = .None,
 }
 
-// Verifies that the collected shard ranges strictly tile `[0, u64::MAX]` with no gaps
-// and no overlaps/duplicates. Prevents GC from ever sweeping live blobs belonging to an
-// unopened, missing, or mis-ranged shard group.
 pub fn ranges_tile_full_hash_space(ranges: Vec<(u64, u64)>) -> bool {
     if ranges.is_empty() {
         return false
@@ -83,28 +56,23 @@ pub fn ranges_tile_full_hash_space(ranges: Vec<(u64, u64)>) -> bool {
         return false
     }
     for i in 1u64..sorted.len() {
-        let (sh, eh): (u64, u64) = sorted[i]
-        if sh > eh {
+        let (range_start, range_end): (u64, u64) = sorted[i]
+        if range_start > range_end {
             return false
         }
-        // Any remaining range after reaching MAX is either a duplicate or an overlap.
-        if covered_end == std.u64.MAX {
+        let has_trailing_overlap = covered_end == std.u64.MAX
+        if has_trailing_overlap {
             return false
         }
-        // Require exact contiguity: rejects both gaps (`sh > covered_end + 1`) and
-        // overlaps/duplicates (`sh <= covered_end`).
-        if sh != covered_end + 1u64 {
+        let is_contiguous = range_start == covered_end + 1u64
+        if !is_contiguous {
             return false
         }
-        covered_end = eh
+        covered_end = range_end
     }
     covered_end == std.u64.MAX
 }
 
-// Monotonic per-group applied-index and GC-fence watermarks.
-// Prevents remote-to-local authority regression (e.g. a node switching from an
-// authoritative remote snapshot back to a stale local follower mid-snapshot-install)
-// from ever settling leases or sweeping blobs against an older state.
 @derive(Copy, Eq, Show)
 pub struct GroupFloor {
     pub applied_index: u64 = 0u64,
@@ -193,14 +161,12 @@ pub fn VerifiedLiveBlobs.build(
         }
         let authoritative = match r.authority {
             .LocalVoter { leader_id } => leader_id > 0u64 && r.applied_index >= r.commit_index,
-            .RemoteLinearizable { leader_id } => leader_id > 0u64 && r.applied_index >= r.commit_index,
+            .RemoteLinearizable { leader_id, .. } => leader_id > 0u64 && r.applied_index >= r.commit_index,
             .Unauthoritative => false,
         }
         if !authoritative {
             return .None
         }
-        // Reject any per-group applied_index or gc_fence regression below our monotonic
-        // high-water mark or below any fence already published to local PinStripes.
         let floor = watermark.floor_for(r.group_id)
         let pub_fence = published_fences.lookup(r.group_id) ?? 0u64
         let observed = GroupFloor { applied_index: r.applied_index, gc_fence: r.gc_fence }
@@ -224,7 +190,7 @@ pub fn VerifiedLiveBlobs.build(
         for d in r.referenced_digests {
             let _ = live_digests.insert(d.clone())
         }
-        if r.checked_candidates is .Some(cands) {
+        if r.authority is .RemoteLinearizable { checked_candidates: cands, .. } {
             let cur_set: Set<str> = Set.new()
             for c in cands {
                 let _ = cur_set.insert(c.clone())
@@ -265,8 +231,6 @@ pub fn VerifiedLiveBlobs.group_ids(c: VerifiedLiveBlobs) -> Vec<u64> {
     c.group_ids.clone()
 }
 
-// `VerifiedLiveBlobs` can only be constructed by `VerifiedLiveBlobs.build` after strictly
-// validating that observed shard ranges tile `[0, u64::MAX]` with zero gaps or overlaps.
 pub fn VerifiedLiveBlobs.tiles_hash_space(c: VerifiedLiveBlobs) -> bool {
     !c.group_ids.is_empty()
 }
@@ -279,25 +243,18 @@ pub fn VerifiedLiveBlobs.contains_live(c: VerifiedLiveBlobs, digest: str) -> boo
     c.live_digests.contains(digest)
 }
 
-// Reports the number of live (or not-yet-checked in this cycle's bounded remote window)
-// blobs for `/healthz` observability (`live_blob_count`).
-// - When every group reported a full local snapshot (`authorized_candidates == .None`),
-//   returns `live_digests.len()` directly.
-// - When one or more groups fell back to a bounded remote candidate check
-//   (`authorized_candidates == .Some(checked)`), any on-disk blob outside `checked` and
-//   outside `live_digests` has not been proven unreferenced in this cycle, so it is
-//   counted conservatively as live rather than garbage.
 pub fn VerifiedLiveBlobs.live_blob_count(c: VerifiedLiveBlobs, disk_blobs: Vec<str>) -> u64 {
-    let count = c.live_digests.len()
-    if c.authorized_candidates is .Some(checked) {
-        let unchecked_seen: Set<str> = Set.new()
-        for d in disk_blobs {
-            if !checked.contains(d) && !c.live_digests.contains(d) && unchecked_seen.insert(d.clone()) {
-                count += 1u64
+    let live_count = c.live_digests.len()
+    if c.authorized_candidates is .Some(checked_digests) {
+        let unchecked_treated_as_live: Set<str> = Set.new()
+        for digest in disk_blobs {
+            let is_unchecked_and_unknown = !checked_digests.contains(digest) && !c.live_digests.contains(digest)
+            if is_unchecked_and_unknown && unchecked_treated_as_live.insert(digest.clone()) {
+                live_count += 1u64
             }
         }
     }
-    count
+    live_count
 }
 
 pub fn VerifiedLiveBlobs.has_unreferenced_checked(c: VerifiedLiveBlobs, disk_blobs: Vec<str>) -> bool {

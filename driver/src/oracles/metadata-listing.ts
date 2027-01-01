@@ -11,6 +11,7 @@ import { md5Base64 } from "../crypto";
 import { buildSigV4Headers } from "../sigv4";
 import { abortSignal, assertAllowedHttpStatus, errorNameOf, httpStatusOf, rawHttpRequest } from "../http-raw";
 
+const OVERSIZED_USER_METADATA_BYTES = 2_050;
 let metaSeq = 0;
 let listEncSeq = 0;
 
@@ -93,7 +94,6 @@ export async function doObjectMetadataCheck(): Promise<void> {
     assertAllowedHttpStatus("GetObject(metadata)", n3, httpStatusOf(err), err);
   }
 
-  // CopyObject COPY directive preserves all metadata & HTTP headers.
   try {
     await n2.client.send(
       new CopyObjectCommand({
@@ -122,7 +122,6 @@ export async function doObjectMetadataCheck(): Promise<void> {
     assertAllowedHttpStatus("CopyObject(metadata-keep)", n2, httpStatusOf(err), err);
   }
 
-  // CopyObject REPLACE directive replaces HTTP headers & user metadata cleanly.
   try {
     await n3.client.send(
       new CopyObjectCommand({
@@ -157,14 +156,13 @@ export async function doObjectMetadataCheck(): Promise<void> {
     assertAllowedHttpStatus("CopyObject(metadata-replace)", n3, httpStatusOf(err), err);
   }
 
-  // >2 KiB user metadata MUST be rejected with 400 MetadataTooLarge.
   try {
     await n1.client.send(
       new PutObjectCommand({
         Bucket: DATA_BUCKET,
         Key: `objmeta/toobig-${metaSeq}.txt`,
         Body: "x",
-        Metadata: { huge: "Z".repeat(2050) },
+        Metadata: { huge: "Z".repeat(OVERSIZED_USER_METADATA_BYTES) },
       }),
       { abortSignal: abortSignal() }
     );

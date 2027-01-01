@@ -1,7 +1,5 @@
 namespace sanguine.sim
 
-// WorldSim node persistence, blob storage/repair, committed apply, compaction, GC, and read serving.
-
 pub struct WorldReadQuery {
     pub node_index: u64,
     pub enforce_net: bool,
@@ -163,8 +161,6 @@ pub fn world_persist_and_dispatch(
             if move prev_d is .Some(old_d) { old_d.abandon() }
             break
         } else {
-            // Surface `DurableWalProof` mismatch explicitly as a simulation failure rather
-            // than silently treating it as an empty successful step.
             let msg = match err_opt {
                 .Some(e) => "DurableWalProof mismatch on node ${node.id}: $e",
                 .None => "PendingStep.confirm returned empty outcome on node ${node.id}",
@@ -309,7 +305,6 @@ priv fn world_try_repair_from_peer(
         }
         return .Fatal("repair write failed for $digest on node $node_index")
     }
-    // Verify repaired bytes are genuinely readable & SHA-256 valid from local PackStore!
     set_active_chaos_disk(disks, node_index)
     let .Some(lidx) = ios[node_index].pack_index else {
         return .Fatal("local reread verification failed after repair for $digest on node $node_index")
@@ -400,10 +395,8 @@ pub fn world_read_blob_with_repair(
     } else {
         false
     }
-    if query.enforce_net && some_peer_unavailable {
-        // Under active partition/crash during chaos, if this replica's copy is bit-rotted or
-        // missing and healthy peers are temporarily unreachable, fail closed with 503 instead
-        // of serving corrupt bytes; final convergence verifies 100% durability across all nodes.
+    let fail_closed_until_peers_reachable = query.enforce_net && some_peer_unavailable
+    if fail_closed_until_peers_reachable {
         return .TemporarilyUnavailable
     }
     let diag = ""
@@ -477,6 +470,12 @@ priv fn world_complete_pending_writes_for_entry(
     tracker.pending_writes = move next_pw
 }
 
+priv enum ApplyEntryOutcome {
+    Applied,
+    DiskFault,
+    DecodeError(str),
+}
+
 priv fn world_apply_app_entry(
     disks: Shared<Mutex<ChaosDiskCluster>>,
     entry: sanguine.raft.LogEntry,
@@ -484,10 +483,10 @@ priv fn world_apply_app_entry(
     mut node: WorldNode,
     mut io: WorldNodeIo,
     mut tracker: WorldClientTracker,
-) -> Result<bool, str> needs { std.sys.Fs } {
-    let .Some(kv_box) = io.meta_kv else { return .Ok(true) }
+) -> ApplyEntryOutcome needs { std.sys.Fs } {
+    let .Some(kv_box) = io.meta_kv else { return .DiskFault }
     let .Some(cmd) = decode_s3_command_opt(data.view_of()) else {
-        return .Err("decode_s3_command failed at committed raft index ${entry.index}")
+        return .DecodeError("decode_s3_command failed at committed raft index ${entry.index}")
     }
     let inline_blob: Option<(str, Vec<u8>)> = match cmd {
         .PutObjectWalInline { digest, body, .. } => .Some((digest.clone(), body.clone())),
@@ -497,18 +496,15 @@ priv fn world_apply_app_entry(
         .PutObjectRef { digest, .. } => .Some(digest.clone()),
         _ => .None,
     }
-    // Match production `raft_engine.blood`: materialize `PutObjectWalInline` to
-    // `PackStore` BEFORE mutating `DiskMetaStore`, failing closed on I/O error so
-    // metadata can never reference a blob that failed to materialize.
     if move inline_blob is .Some((dig, body)) {
-        let ok = world_pack_put_blob(
+        let materialized_ok = world_pack_put_blob(
             disks,
             node.id,
             mut io,
             move WorldBlobWrite { digest: dig, body: move body, sync_mode: .Ordered },
         )
-        if !ok {
-            return .Ok(true)
+        if !materialized_ok {
+            return .DiskFault
         }
         let next_bytes = node.inline_backlog.log_bytes() + data.len()
         node.inline_backlog = node.inline_backlog.with_log_bytes(next_bytes).mark_ordered_pending()
@@ -536,7 +532,7 @@ priv fn world_apply_app_entry(
         }
     let apply_res = match move apply_res_outer {
         .Ok(r) => move r,
-        .Err(_) => return .Ok(true),
+        .Err(_) => return .DiskFault,
     }
 
     if existed_before && apply_res.is_ok() {
@@ -559,7 +555,7 @@ priv fn world_apply_app_entry(
             let _ = node.write_pins.remove(d)
         }
     }
-    .Ok(false)
+    .Applied
 }
 
 pub fn world_apply_committed(
@@ -588,11 +584,10 @@ pub fn world_apply_committed(
         tracker.telemetry.commits_applied_count += 1u64
         match entry.payload {
             .App(data) if !data.is_empty() => {
-                let app_res = world_apply_app_entry(disks, entry, data, mut node, mut io, mut tracker)
-                match app_res {
-                    .Ok(true) => return .Ok(([], true)),
-                    .Ok(false) => (),
-                    .Err(msg) => return .Err(msg.clone()),
+                match world_apply_app_entry(disks, entry, data, mut node, mut io, mut tracker) {
+                    .DiskFault => return .Ok(([], true)),
+                    .Applied => (),
+                    .DecodeError(msg) => return .Err(msg.clone()),
                 }
             },
             .NoOp | .App(_) | .Config(_) => {
@@ -625,44 +620,60 @@ pub fn world_apply_committed(
     .Ok((move ready_reads, false))
 }
 
+priv fn sync_world_pack_writer(
+    mut pw_opt: Option<sanguine.store.blob.PackWriterState>,
+    move sync_request: sanguine.store.blob.SyncBarrierRequest,
+) -> Result<sanguine.store.blob.SyncedOrderedSegments, sanguine.store.recovery.InlineBarrierError> needs { std.sys.Fs } {
+    let cur_pw = std.mem.replace(mut pw_opt, .None)
+    let .Some(pw) = move cur_pw else {
+        sync_request.release()
+        return .Err(.PackSyncFailed)
+    }
+    let res: Result<sanguine.store.blob.SyncedOrderedSegments, sanguine.store.recovery.InlineBarrierError> =
+        try {
+            .Ok(pw.sync_all_ordered_segments(move sync_request)?)
+        } catch {
+            err => {
+                let _ = err
+                .Err(.PackSyncFailed)
+            },
+        }
+    let prev_pw = std.mem.replace(mut pw_opt, .Some(move pw))
+    if move prev_pw is .Some(old_pw) { old_pw.close() }
+    move res
+}
+
 priv fn world_strip_durable_wal_inline(
     applied: u64,
     mut node: WorldNode,
     mut io: WorldNodeIo,
     mut telemetry: WorldTelemetry,
 ) -> bool needs { std.sys.Fs } {
-    let pw_opt = std.mem.replace(mut io.pack_writer, .None)
-    let sync_ok = match move pw_opt {
-        .Some(pw) => {
-            let ok = try { pw.sync_all_ordered_segments()?; true } catch { err => { let _ = err; false } }
-            let prev_pw = std.mem.replace(mut io.pack_writer, .Some(move pw))
-            if move prev_pw is .Some(old_pw) { old_pw.close() }
-            ok
-        },
-        .None => false,
-    }
-    if !sync_ok {
-        return true
-    }
-    let .Some(store) = io.store else {
+    if io.store.is_none() {
         return true
     }
     let id = sanguine.store.recovery.InlineGroupId {
         group_id: 0u64,
         incarnation: node.incarnation,
     }
+    let pw_opt = std.mem.replace(mut io.pack_writer, .None)
     let barrier_res: Result<(sanguine.store.recovery.InlineBarrierResult, sanguine.store.recovery.InlineBacklog), sanguine.store.recovery.InlineBarrierError> =
-        try {
-            .Ok(sanguine.store.recovery.establish_durable_inline_prefix(
-                id,
-                store,
-                node.inline_backlog,
-                applied,
-                { => .Ok(()) },
-            )?)
-        } catch {
-            err => .Err(err),
+        match io.store {
+            .Some(store) => try {
+                .Ok(sanguine.store.recovery.establish_durable_inline_prefix(
+                    id,
+                    store,
+                    node.inline_backlog,
+                    applied,
+                    { move sync_request => sync_world_pack_writer(mut pw_opt, move sync_request) },
+                )?)
+            } catch {
+                err => .Err(err),
+            },
+            .None => .Err(.PackSyncFailed),
         }
+    let prev_pw = std.mem.replace(mut io.pack_writer, move pw_opt)
+    if move prev_pw is .Some(old_pw) { old_pw.close() }
     let (bres, next_backlog) = match move barrier_res {
         .Ok((b, nb)) => (move b, nb),
         .Err(_) => return true,
@@ -673,10 +684,9 @@ priv fn world_strip_durable_wal_inline(
     }
     let outcome = sanguine.store.recovery.strip_applied_wal_inline_entries(
         mut node.raft.log,
-        proof,
+        move proof,
         id,
     )
-    proof.release()
     let stripped_n = match outcome {
         .Stripped(n) => n,
         _ => 0u64,
@@ -708,10 +718,6 @@ priv fn world_strip_durable_wal_inline(
     false
 }
 
-// Mirrors production `raft_engine.blood`:
-//   1. Never falls through from a failed pack sync / watermark / WAL rewrite into compaction.
-//   2. Persists the candidate snapshot & compacted WAL BEFORE mutating `node.raft.compact_to`.
-//   3. Returns `true` (fail-closed disk fault -> node enters recovery) on any persistence error.
 pub fn world_maybe_strip_and_compact(
     disks: Shared<Mutex<ChaosDiskCluster>>,
     mut node: WorldNode,
@@ -723,9 +729,6 @@ pub fn world_maybe_strip_and_compact(
     let applied = node.raft.applied_index
     let snap_idx = node.raft.snapshot_index()
 
-    // Legal-path production `savescum.buggify` sites exercised under two-stage `BuggifyWire`:
-    //   1. `sanguine_pack_rotate_early`: forces early pack segment rotation/sealing.
-    //   2. `sanguine_meta_cache_evict_early`: evicts one cached DiskMetaStore entry from RAM.
     if savescum.buggify("sanguine_pack_rotate_early", 60u32) {
         telemetry.buggify_fired_count += 1u64
         if io.pack_index is .Some(pidx_rot) {
@@ -846,10 +849,8 @@ pub fn world_run_gc_on_node(
         telemetry.buggify_fired_count += 1u64
         return
     }
-    // Match production `gc_guard.blood` authority rule: only sweep when the replica observes an
-    // active leader and has applied through its committed index.
-    let has_leader = node.raft.leader_id() is .Some(_)
-    if !has_leader || node.raft.applied_index < node.raft.commit_index {
+    let has_gc_sweep_authority = node.raft.leader_id().is_some() && node.raft.applied_index >= node.raft.commit_index
+    if !has_gc_sweep_authority {
         return
     }
     set_active_chaos_disk(disks, node.id)
@@ -921,8 +922,8 @@ pub fn world_run_gc_on_node(
     let _ = swept_ok
 }
 
-pub fn world_record_lease_ack(mut node: WorldNode, ack_from: u64, aterm: Option<u64>, aseq: u64, lease_ns: u64) {
-    node.lease.record_ack(node.raft, ack_from, aterm, aseq, lease_ns)
+pub fn world_record_lease_ack(mut node: WorldNode, ack: sanguine.raft.LeaseAck, lease_ns: u64) {
+    node.lease.record_ack(node.raft, ack, lease_ns)
 }
 
 pub fn world_pin_write_digest(mut node: WorldNode, digest: str) {
@@ -933,8 +934,6 @@ pub fn world_record_acked_blob(mut node: WorldNode, digest: str) {
     let _ = node.acked_blobs.insert(digest.clone())
 }
 
-// Reaps pending writes whose `(log_index, term)` was superseded/overwritten by a higher term so
-// neither the originating client slot nor GC `write_pins` leak indefinitely.
 pub fn world_reap_overwritten_pending_writes(
     mut nodes: Vec<WorldNode>,
     mut tracker: WorldClientTracker,

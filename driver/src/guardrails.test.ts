@@ -276,17 +276,12 @@ describe("driver payload sizing and health helpers", () => {
 describe("Wing-Gong register linearizability checker", () => {
   test("accepts valid concurrent PUT, CAS, idempotent DELETE, and indeterminate write histories", () => {
     const validOps: RegisterHistoryOp[] = [
-      // Idempotent DELETE on initially-absent key
       { id: 1, clientId: "n1", kind: "delete", outcome: "ok", invokeNs: 1, completeNs: 5 },
-      // Concurrent If-None-Match race: op 2 wins, op 3 gets 412
       { id: 2, clientId: "n1", kind: "cas_create", outcome: "ok", value: "v1", invokeNs: 10, completeNs: 20 },
       { id: 3, clientId: "n2", kind: "cas_create", outcome: "precondition_failed", value: "v2", invokeNs: 12, completeNs: 22 },
-      // Indeterminate PUT that DOES take effect and is read by op 5
       { id: 4, clientId: "n2", kind: "put", outcome: "indeterminate", value: "v3", invokeNs: 25, completeNs: 35 },
       { id: 5, clientId: "n3", kind: "get", outcome: "ok", observedValue: "v3", invokeNs: 30, completeNs: 40 },
-      // Indeterminate PUT that NEVER takes effect
       { id: 6, clientId: "n1", kind: "put", outcome: "indeterminate", value: "v4", invokeNs: 41, completeNs: 45 },
-      // If-Match update from v3 -> v5 succeeds
       { id: 7, clientId: "n3", kind: "cas_update", outcome: "ok", expectedValue: "v3", value: "v5", invokeNs: 42, completeNs: 50 },
       { id: 8, clientId: "n1", kind: "get", outcome: "ok", observedValue: "v5", invokeNs: 51, completeNs: 55 },
     ];
@@ -304,7 +299,6 @@ describe("Wing-Gong register linearizability checker", () => {
   });
 
   test("rejects read-to-read inversion involving an indeterminate write", () => {
-    // R1 sees indeterminate W2 (forcing W2 after W1), then strictly later R2 sees W1!
     const inversionOps: RegisterHistoryOp[] = [
       { id: 1, clientId: "n1", kind: "put", outcome: "ok", value: "v1", invokeNs: 1, completeNs: 10 },
       { id: 2, clientId: "n2", kind: "put", outcome: "indeterminate", value: "v2", invokeNs: 11, completeNs: 15 },
@@ -312,6 +306,44 @@ describe("Wing-Gong register linearizability checker", () => {
       { id: 4, clientId: "n1", kind: "get", outcome: "ok", observedValue: "v1", invokeNs: 21, completeNs: 30 },
     ];
     expect(checkRegisterLinearizability(inversionOps).kind).toBe("violation");
+  });
+
+  test("preserves invocation-time tie-breaker across reversed indeterminate writes", () => {
+    const ops: RegisterHistoryOp[] = [];
+    let nextId = 1;
+    for (let i = 12; i >= 1; i--) {
+      ops.push({
+        id: nextId++,
+        clientId: "w-put",
+        kind: "put",
+        outcome: "indeterminate",
+        value: `put-${i}`,
+        invokeNs: 10 + i,
+        completeNs: 200 + i,
+      });
+    }
+    ops.push({
+      id: nextId++,
+      clientId: "w-cas",
+      kind: "cas_create",
+      outcome: "indeterminate",
+      value: "cas-win",
+      invokeNs: 10,
+      completeNs: 20,
+    });
+    for (let i = 0; i < 6; i++) {
+      ops.push({
+        id: nextId++,
+        clientId: "r",
+        kind: "get",
+        outcome: "ok",
+        observedValue: "cas-win",
+        invokeNs: 30 + i * 10,
+        completeNs: 35 + i * 10,
+      });
+    }
+    const res = checkRegisterLinearizability(ops);
+    expect(res.kind).toBe("ok");
   });
 
   test("rejects resurrection after confirmed DELETE", () => {
@@ -430,7 +462,6 @@ describe("HTTP/1.1 keep-alive frame parser", () => {
         });
       });
 
-    // Case 1: Server illegally writes body bytes on HEAD -> framing_violation (not transport!)
     const badHead = await startMockServer((step) =>
       step === 0
         ? "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
@@ -451,7 +482,6 @@ describe("HTTP/1.1 keep-alive frame parser", () => {
       badHead.server.close();
     }
 
-    // Case 2: Surplus trailing bytes after final Content-Length response -> framing_violation
     const extraTail = await startMockServer(
       () => "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokEXTRA"
     );
@@ -467,7 +497,6 @@ describe("HTTP/1.1 keep-alive frame parser", () => {
       extraTail.server.close();
     }
 
-    // Case 3: Clean sequential HEAD + GET over one persistent socket -> ok
     const clean = await startMockServer((step) =>
       step === 0
         ? "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n"
@@ -617,7 +646,6 @@ describe("Savescum assertion catalog and AST guardrails", () => {
     const fiveNodeIds = new Set(fiveNodeDefs.map((d) => d.id));
     const singleIds = new Set(singleDefs.map((d) => d.id));
 
-    // Single-node vs multi-node vs quorum vs 4-node vs 5-node topology filtering.
     expect(singleIds.has("s3_wal_inline_put_etag_exact")).toBe(true);
     expect(clusterIds.has("s3_wal_inline_put_etag_exact")).toBe(false);
     expect(singleIds.has("s3_cas_c16_healthy_no_503_storm")).toBe(false);
@@ -641,7 +669,6 @@ describe("Savescum assertion catalog and AST guardrails", () => {
     expect(fiveNodeIds.has("s3_node_5_served")).toBe(true);
     expect(nodeHealthzReachableId(5)).toBe("healthz_node_5_ok");
     expect(nodeServedReachableId(5)).toBe("s3_node_5_served");
-    // Golden entry family expansion covers all 9 concrete entries (including versioned_v1/v2).
     for (const entryId of GOLDEN_ENTRY_IDS) {
       expect(clusterIds.has(`s3_golden_scrub_${entryId}_ok`)).toBe(true);
       expect(singleIds.has(`s3_golden_scrub_${entryId}_ok`)).toBe(true);
@@ -746,7 +773,6 @@ describe("core KV durability and resurrection verdict helpers", () => {
     expect(evaluateNoDeleteResurrection(cleanAbsent, absentState)).toBe("pass");
     expect(evaluateNoDeleteResurrection(cleanAbsent, presentState)).toBe("fail");
 
-    // In-flight indeterminate PUT makes both 200 and 404 inconclusive.
     const inflightPut: KeyTracker = {
       confirmed: absentState,
       indeterminate: new Map([["present:1", presentState]]),
@@ -755,7 +781,6 @@ describe("core KV durability and resurrection verdict helpers", () => {
     expect(evaluateNoDeleteResurrection(inflightPut, absentState)).toBe("inconclusive");
     expect(evaluateNoDeleteResurrection(inflightPut, presentState)).toBe("inconclusive");
 
-    // Unrelated confirmed-present GET must NOT satisfy delete-resurrection.
     const cleanPresent: KeyTracker = {
       confirmed: presentState,
       indeterminate: new Map(),
@@ -774,7 +799,6 @@ describe("core KV durability and resurrection verdict helpers", () => {
     expect(evaluateDurableGet(cleanPresent, presentState)).toBe("pass");
     expect(evaluateDurableGet(cleanPresent, absentState)).toBe("fail");
 
-    // In-flight indeterminate DELETE makes both 200 and 404 inconclusive.
     const inflightDel: KeyTracker = {
       confirmed: presentState,
       indeterminate: new Map([["absent", absentState]]),
@@ -783,7 +807,6 @@ describe("core KV durability and resurrection verdict helpers", () => {
     expect(evaluateDurableGet(inflightDel, presentState)).toBe("inconclusive");
     expect(evaluateDurableGet(inflightDel, absentState)).toBe("inconclusive");
 
-    // Confirmed absent is inconclusive for durable-get.
     const cleanAbsent: KeyTracker = {
       confirmed: absentState,
       indeterminate: new Map(),
@@ -818,7 +841,6 @@ describe("Savescum SDK wire-level assertions, stack frames, and concurrent attri
       const localAlways: typeof assertAlways = sdk.always;
       const localAlwaysLte: typeof assertAlwaysLte = sdk.alwaysLte;
 
-      // 1. Passing evaluation omits details/message/expected/actual and carries lean origin + context.
       await runWithActionOp("pass_op", async () => {
         localAlways(
           "s3_policy_fanout_deny_enforced",
@@ -831,8 +853,6 @@ describe("Savescum SDK wire-level assertions, stack frames, and concurrent attri
         );
       });
 
-      // 2. Failing evaluation preserves exact caller file (guardrails.test.ts, NOT assertions.ts)
-      //    and emits expected/actual/message/details/context.
       await runWithActionOp("fail_op", async () => {
         localAlways(
           "s3_policy_fanout_deny_enforced",
@@ -847,7 +867,6 @@ describe("Savescum SDK wire-level assertions, stack frames, and concurrent attri
         );
       });
 
-      // 3. Bound-LTE failing evaluation emits bound_lte guidance with left/right + diagnostics.
       await runWithActionOp("cas_op", async () => {
         localAlwaysLte(
           "s3_cas_c16_unique_winner",
@@ -862,7 +881,6 @@ describe("Savescum SDK wire-level assertions, stack frames, and concurrent attri
         );
       });
 
-      // 4. Concurrent AsyncLocalStorage action attribution across interleaved awaits.
       await Promise.all([
         runWithActionOp("concurrent_alpha", async () => {
           await Bun.sleep(15);
@@ -898,7 +916,6 @@ describe("Savescum SDK wire-level assertions, stack frames, and concurrent attri
         .filter((l) => l.startsWith("sdk assert "))
         .map((l) => JSON.parse(l.slice("sdk assert ".length)) as Record<string, unknown>);
 
-      // Every registered definition appeared with description and tags.
       expect(defineRecords.length).toBeGreaterThanOrEqual(defs.length);
       const policyFanoutDef = defineRecords.find((d) => d.id === "s3_policy_fanout_deny_enforced");
       expect(policyFanoutDef).toBeDefined();
@@ -910,7 +927,6 @@ describe("Savescum SDK wire-level assertions, stack frames, and concurrent attri
       );
       expect(policyFanoutDef!.origin).toBe("oracle");
 
-      // Passing evaluation omitted details/message/expected/actual.
       const passRec = assertRecords.find(
         (a) => a.id === "s3_policy_fanout_deny_enforced" && a.ok === true
       );
@@ -919,7 +935,6 @@ describe("Savescum SDK wire-level assertions, stack frames, and concurrent attri
       expect(passRec!.message).toBeUndefined();
       expect(passRec!.origin).toBe("oracle");
 
-      // Failing evaluation points to guardrails.test.ts (zero wrapper frame!) and has full context.
       const failRec = assertRecords.find(
         (a) => a.id === "s3_policy_fanout_deny_enforced" && a.ok === false
       );
@@ -935,7 +950,6 @@ describe("Savescum SDK wire-level assertions, stack frames, and concurrent attri
         features: ["core_kv_and_cas", "sharding_and_membership"],
       });
 
-      // Bound-LTE failure carries bound_lte guidance + left/right.
       const lteFail = assertRecords.find((a) => a.id === "s3_cas_c16_unique_winner");
       expect(lteFail).toBeDefined();
       expect(lteFail!.guidance).toBe("bound_lte");
@@ -943,7 +957,6 @@ describe("Savescum SDK wire-level assertions, stack frames, and concurrent attri
       expect(lteFail!.right).toBe(1);
       expect((lteFail!.context as { op?: string })?.op).toBe("cas_op");
 
-      // Concurrent Promise.all tasks preserved distinct AsyncLocalStorage ops + swarm features.
       const alphaRec = assertRecords.find((a) => a.id === "s3_put_etag_valid");
       const betaRec = assertRecords.find((a) => a.id === "s3_copy_object_etag");
       expect(alphaRec?.context).toEqual({

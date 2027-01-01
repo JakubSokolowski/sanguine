@@ -1,13 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible real-world S3 compatibility verification harness for Sanguine:
-#   1. Spawns a local 3-node Sanguine cluster in 2+1 EC mode (or targets SANGUINE_ENDPOINT)
-#   2. Runs Python S3 conformance suite (Ceph s3-tests-style wire/XML/header checks)
-#   3. Runs real `aws` CLI v2 (`aws s3` + `aws s3api` versioning, tagging, lifecycle, presign, >5 MiB multipart)
-#   4. Runs real `rclone` (local binary or `rclone/rclone` Docker container: copy, sync, check, server-side copy, >5 MiB multipart, purge)
-
-ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SANGUINE_BIN="${SANGUINE_BIN:-/tmp/sanguine}"
 AK="${SANGUINE_ACCESS_KEY:-sanguine-dev}"
 SK="${SANGUINE_SECRET_KEY:-sanguine-dev-secret}"
@@ -16,8 +11,7 @@ RCLONE_IMAGE="${RCLONE_IMAGE:-rclone/rclone:1.69.1}"
 SKIPPED_COUNT=0
 RUN_ID="$(date +%s)-$$"
 
-# shellcheck source=../lib/cluster_3node.sh
-source "$ROOT_DIR/scripts/lib/cluster_3node.sh"
+source "$SCRIPT_DIR/../lib/cluster_3node.sh"
 
 TMPDIR_WORK="$(mktemp -d /tmp/sanguine-compat.XXXXXX)"
 
@@ -65,7 +59,6 @@ if command -v aws >/dev/null 2>&1; then
   export AWS_SECRET_ACCESS_KEY="$SK"
   export AWS_DEFAULT_REGION="us-east-1"
   export AWS_EC2_METADATA_DISABLED="true"
-  # Force AWS CLI multipart threshold/chunksize = 5MB so 6 MiB server-side `s3 cp` exercises real UploadPartCopy!
   cat > "$TMPDIR_WORK/aws-config" <<'EOF'
 [default]
 s3 =
@@ -78,7 +71,6 @@ EOF
   mkdir -p "$TMPDIR_WORK/aws-src/sub" "$TMPDIR_WORK/aws-dst"
   printf "hello from aws cli\n" > "$TMPDIR_WORK/aws-src/hello.txt"
   printf "nested file\n" > "$TMPDIR_WORK/aws-src/sub/nested.txt"
-  # 6 MiB payload to force real AWS CLI multipart upload & UploadPartCopy (>5 MiB)
   dd if=/dev/urandom of="$TMPDIR_WORK/aws-big.bin" bs=1048576 count=6 2>/dev/null
 
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 mb "s3://$AWS_BKT"
@@ -148,7 +140,6 @@ EOF
   echo "$ATTR_SINGLE" | grep -q '"ObjectSize": 9'
   echo "$ATTR_SINGLE" | grep -q '"StorageClass": "STANDARD"'
 
-  # Bad checksum mismatch MUST fail with BadDigest
   if aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-object \
       --bucket "$AWS_BKT" --key "ck/bad.txt" --body "$TMPDIR_WORK/ck9.txt" \
       --checksum-crc32-c "AAAAAA==" >/dev/null 2>"$TMPDIR_WORK/baddigest.err"; then
@@ -157,7 +148,6 @@ EOF
   fi
   grep -q "BadDigest" "$TMPDIR_WORK/baddigest.err"
 
-  # Multipart upload with CRC32C composite checksum + GetObjectAttributes ObjectParts!
   CK_UID="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api create-multipart-upload \
     --bucket "$AWS_BKT" --key "ck/mpu-crc32c.bin" --checksum-algorithm CRC32C \
     --query UploadId --output text)"
@@ -194,11 +184,9 @@ PY
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 sync "s3://$AWS_BKT/synced" "$TMPDIR_WORK/aws-dst"
   cmp -s "$TMPDIR_WORK/aws-src/sub/nested.txt" "$TMPDIR_WORK/aws-dst/sub/nested.txt"
 
-  # Presigned URL via aws s3 presign
   PRESIGN_URL="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3 presign "s3://$AWS_BKT/hello.txt" --expires-in 300)"
   curl -fsS "$PRESIGN_URL" | grep -qx "hello from aws cli"
 
-  # s3api versioning + delete marker + restore + tagging + lifecycle
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-bucket-versioning \
     --bucket "$AWS_BKT" --versioning-configuration Status=Enabled
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api get-bucket-versioning \
@@ -217,7 +205,6 @@ PY
     --bucket "$AWS_BKT" --key ver.txt --version-id "$V1_ID" "$TMPDIR_WORK/ver-v1-dl.txt" >/dev/null
   cmp -s "$TMPDIR_WORK/aws-src/hello.txt" "$TMPDIR_WORK/ver-v1-dl.txt"
 
-  # Tagging via s3api
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api get-object-tagging \
     --bucket "$AWS_BKT" --key ver.txt --version-id "$V1_ID" | grep -q '"stage"'
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api put-object-tagging \
@@ -226,7 +213,6 @@ PY
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api get-object-tagging \
     --bucket "$AWS_BKT" --key ver.txt --version-id "$V2_ID" | grep -q '"prod"'
 
-  # Delete marker + list-object-versions + restore
   DM_ID="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api delete-object \
     --bucket "$AWS_BKT" --key ver.txt --query VersionId --output text)"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api list-object-versions \
@@ -237,7 +223,6 @@ PY
     --bucket "$AWS_BKT" --key ver.txt "$TMPDIR_WORK/ver-restored.txt" >/dev/null
   cmp -s "$TMPDIR_WORK/v2.txt" "$TMPDIR_WORK/ver-restored.txt"
 
-  # Lifecycle via s3api
   cat > "$TMPDIR_WORK/lifecycle.json" <<'EOF'
 {
   "Rules": [
@@ -256,7 +241,6 @@ EOF
     --bucket "$AWS_BKT" | grep -q "expire-old-logs"
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api delete-bucket-lifecycle --bucket "$AWS_BKT"
 
-  # Bucket CORS, OPTIONS preflight, browser-style curl -F SigV4 Presigned POST, multi-range & Expect: 100-continue
   cat > "$TMPDIR_WORK/cors.json" <<'EOF'
 {
   "CORSRules": [
@@ -335,7 +319,6 @@ PY
 
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3api delete-bucket-cors --bucket "$AWS_BKT"
 
-  # Clean up aws-compat bucket (including all versions)
   aws --endpoint-url "$SANGUINE_ENDPOINT" s3 rm "s3://$AWS_BKT" --recursive >/dev/null
   VERSIONS_JSON="$(aws --endpoint-url "$SANGUINE_ENDPOINT" s3api list-object-versions --bucket "$AWS_BKT" --output json)"
   python3 - "$VERSIONS_JSON" "$SANGUINE_ENDPOINT" "$AWS_BKT" "$AK" "$SK" <<'PY'
@@ -435,7 +418,6 @@ if [[ "$HAS_RCLONE" == "1" ]]; then
     exit 1
   fi
   echo "$RC_CHECK_OUT" | grep -q "0 differences found"
-  # Server-side CopyObject (<5 MiB) AND server-side UploadPartCopy (>5 MiB)!
   run_rclone copyto "sang:$RCLONE_BKT/tree/alpha.txt" "sang:$RCLONE_BKT/copied-alpha.txt"
   run_rclone copyto "sang:$RCLONE_BKT/tree/multipart-6m.bin" "sang:$RCLONE_BKT/copied-6m.bin"
   run_rclone copyto "sang:$RCLONE_BKT/copied-6m.bin" "$RC_DST/copied-6m.bin"

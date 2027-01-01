@@ -96,8 +96,6 @@ await savescum.flush();
 markReachable("all_three_nodes_ready");
 await savescum.flush();
 
-// 8 coarse orthogonal subsystem groups, redrawn periodically so branches forked at depth > 0
-// explore fresh focused feature subsets instead of inheriting a single diluted root mask.
 const SWARM_GROUPS = [
   "core_kv_and_cas",
   "multipart_and_streaming",
@@ -112,7 +110,9 @@ const SWARM_GROUPS = [
 type SwarmGroup = (typeof SWARM_GROUPS)[number];
 type SwarmMask = Record<SwarmGroup, boolean>;
 
-const SWARM_REDRAW_INTERVAL = 8;
+const SWARM_REDRAW_ROUND_INTERVAL = 8;
+const DEFAULT_MEMBERSHIP_ACTION_WEIGHT = 3;
+const FOUR_VOTER_REMOVAL_BOOST_WEIGHT = 5;
 
 function drawSwarmGroups(): SwarmMask {
   const mask = savescum.swarmFeatures(SWARM_GROUPS, {
@@ -132,20 +132,17 @@ interface WeightedAction {
   id: string;
   enabled: () => boolean;
   weight: number | (() => number);
-  /** Touches shared `object-operations` `keyTrackers` / `ephemeralBucketExists`; never run two concurrently. */
-  sharedCoreKv?: boolean;
-  /** Runs without concurrent driver chaos (e.g. healthy-quorum c=16 503-storm measurement). */
-  exclusive?: boolean;
+  usesSharedCoreKvState?: boolean;
+  requiresExclusiveRound?: boolean;
   run: () => Promise<void>;
 }
 
 const weightedActions: WeightedAction[] = [
-  // --- core_kv_and_cas ---
   {
     id: "core_kv_put",
     enabled: () => features.core_kv_and_cas,
     weight: 2,
-    sharedCoreKv: true,
+    usesSharedCoreKvState: true,
     run: async () => {
       const key = keyNames[savescum.randomInt(keyNames.length)]!;
       const writerNode = pickNode();
@@ -163,7 +160,7 @@ const weightedActions: WeightedAction[] = [
     id: "core_kv_del",
     enabled: () => features.core_kv_and_cas,
     weight: 2,
-    sharedCoreKv: true,
+    usesSharedCoreKvState: true,
     run: async () => {
       const key = pickKeyPreferPresent();
       const writerNode = pickNode();
@@ -180,7 +177,7 @@ const weightedActions: WeightedAction[] = [
     id: "core_kv_list",
     enabled: () => features.core_kv_and_cas,
     weight: 1,
-    sharedCoreKv: true,
+    usesSharedCoreKvState: true,
     run: async () => {
       await doListObjectsAndVerify(pickNode());
       await doGetAndVerify(pickNode(), keyNames[savescum.randomInt(keyNames.length)]!);
@@ -190,7 +187,7 @@ const weightedActions: WeightedAction[] = [
     id: "core_kv_bucket",
     enabled: () => features.core_kv_and_cas,
     weight: 1,
-    sharedCoreKv: true,
+    usesSharedCoreKvState: true,
     run: () => doBucketNotEmptyAndConflictChecks(pickNode()),
   },
   {
@@ -204,7 +201,7 @@ const weightedActions: WeightedAction[] = [
     id: "cas_high_concurrency",
     enabled: () => features.core_kv_and_cas,
     weight: 2,
-    exclusive: true,
+    requiresExclusiveRound: true,
     run: doHighConcurrencyCasContention,
   },
   {
@@ -235,14 +232,14 @@ const weightedActions: WeightedAction[] = [
     id: "post_heal_convergence_sweep",
     enabled: () => features.core_kv_and_cas,
     weight: 1,
-    exclusive: true,
+    requiresExclusiveRound: true,
     run: doPostHealConvergenceSweep,
   },
   {
     id: "safe_node_wipe_replace",
     enabled: () => !SINGLE_NODE_MODE && features.sharding_and_membership && activeVoterIds.size >= 4,
     weight: 2,
-    exclusive: true,
+    requiresExclusiveRound: true,
     run: doSafeNodeWipeAndReplace,
   },
   {
@@ -252,7 +249,6 @@ const weightedActions: WeightedAction[] = [
     run: doMidStreamAbortAndKeepAliveCheck,
   },
 
-  // --- multipart_and_streaming ---
   { id: "multipart", enabled: () => features.multipart_and_streaming, weight: 2, run: doMultipartUploadFlow },
   {
     id: "large_objects",
@@ -281,12 +277,13 @@ const weightedActions: WeightedAction[] = [
     run: doStreamingMultipartOracle,
   },
 
-  // --- sharding_and_membership ---
   {
     id: "admin_cluster_membership",
     enabled: () => features.sharding_and_membership,
-    // Boost weight when at 4 voters so branches reliably exercise 4 -> 3 removal & post-remove GET.
-    weight: () => (activeVoterIds.size >= 4 ? 5 : 3),
+    weight: () =>
+      activeVoterIds.size >= 4
+        ? FOUR_VOTER_REMOVAL_BOOST_WEIGHT
+        : DEFAULT_MEMBERSHIP_ACTION_WEIGHT,
     run: () => doAdminClusterAndJointReconfig(pickNode()),
   },
   {
@@ -314,7 +311,6 @@ const weightedActions: WeightedAction[] = [
     run: doBucketConfigFanoutConsistencyCheck,
   },
 
-  // --- versioning_and_lifecycle ---
   { id: "bucket_versioning", enabled: () => features.versioning_and_lifecycle, weight: 2, run: doBucketVersioningCheck },
   { id: "object_tagging", enabled: () => features.versioning_and_lifecycle, weight: 2, run: doObjectTaggingCheck },
   { id: "bucket_lifecycle", enabled: () => features.versioning_and_lifecycle, weight: 2, run: doBucketLifecycleCheck },
@@ -331,7 +327,6 @@ const weightedActions: WeightedAction[] = [
     run: checkSuspendedVersioning,
   },
 
-  // --- churn_gc_and_jbod ---
   { id: "churn_and_compaction", enabled: () => features.churn_gc_and_jbod, weight: 3, run: doChurnAndCompactionBurst },
   { id: "gc_read_race", enabled: () => features.churn_gc_and_jbod, weight: 3, run: doGcConcurrentReadRace },
   {
@@ -347,7 +342,6 @@ const weightedActions: WeightedAction[] = [
     run: doStreamingSnapshotAndKvListingOracle,
   },
 
-  // --- security_and_worm ---
   {
     id: "sigv4_and_presigned",
     enabled: () => features.security_and_worm,
@@ -379,19 +373,18 @@ const weightedActions: WeightedAction[] = [
     run: doBucketNotificationCheck,
   },
 
-  // --- range_copy_and_batch ---
   {
     id: "range_reads",
     enabled: () => features.range_copy_and_batch,
     weight: 2,
-    sharedCoreKv: true,
+    usesSharedCoreKvState: true,
     run: () => doRangeReadChecks(pickNode()),
   },
   {
     id: "copy_object",
     enabled: () => features.range_copy_and_batch,
     weight: 2,
-    sharedCoreKv: true,
+    usesSharedCoreKvState: true,
     run: doCopyObjectCheck,
   },
   { id: "delete_objects", enabled: () => features.range_copy_and_batch, weight: 2, run: doDeleteObjectsBatchCheck },
@@ -408,7 +401,6 @@ const weightedActions: WeightedAction[] = [
     run: doMultiRangeAndCondDeleteCheck,
   },
 
-  // --- metadata_checksums_compat ---
   { id: "object_metadata", enabled: () => features.metadata_checksums_compat, weight: 2, run: doObjectMetadataCheck },
   {
     id: "listing_and_overrides",
@@ -428,12 +420,36 @@ const weightedActions: WeightedAction[] = [
   },
 ];
 
+function selectConcurrentRoundBatch(
+  primary: WeightedAction,
+  pool: readonly WeightedAction[]
+): WeightedAction[] {
+  const batch: WeightedAction[] = [primary];
+  const usedIds = new Set<string>([primary.id]);
+  let hasSharedCoreKv = primary.usesSharedCoreKvState === true;
+  const extraCount = 1 + savescum.randomInt(2);
+  const candidates = pool.filter(
+    (action) =>
+      !action.requiresExclusiveRound &&
+      !usedIds.has(action.id) &&
+      !(hasSharedCoreKv && action.usesSharedCoreKvState)
+  );
+  for (let e = 0; e < extraCount && candidates.length > 0; e++) {
+    const pick = candidates[savescum.randomInt(candidates.length)]!;
+    if (usedIds.has(pick.id) || (hasSharedCoreKv && pick.usesSharedCoreKvState)) continue;
+    usedIds.add(pick.id);
+    if (pick.usesSharedCoreKvState) hasSharedCoreKv = true;
+    batch.push(pick);
+  }
+  return batch;
+}
+
 let lastLeaderSeen: number | null = null;
 let round = 0;
 while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
   round += 1;
 
-  if (round > 1 && (round - 1) % SWARM_REDRAW_INTERVAL === 0) {
+  if (round > 1 && (round - 1) % SWARM_REDRAW_ROUND_INTERVAL === 0) {
     features = drawSwarmGroups();
   }
 
@@ -463,26 +479,11 @@ while (DRIVER_MAX_ROUNDS === 0 || round < DRIVER_MAX_ROUNDS) {
 
   if (pool.length > 0) {
     const primary = pool[savescum.randomInt(pool.length)]!;
-    if (primary.exclusive || savescum.randomInt(5) >= 3) {
+    if (primary.requiresExclusiveRound || savescum.randomInt(5) >= 3) {
       savescum.op(primary.id);
       await runWithActionOp(primary.id, () => primary.run());
     } else {
-      // Mixed concurrent round: overlap 1-2 distinct isolated actions alongside primary so
-      // splits, cross-shard listings, churn, and S3 ops genuinely interleave in flight.
-      const batch: WeightedAction[] = [primary];
-      const usedIds = new Set<string>([primary.id]);
-      let hasCoreKv = primary.sharedCoreKv === true;
-      const extraCount = 1 + savescum.randomInt(2);
-      const candidates = pool.filter(
-        (a) => !a.exclusive && !usedIds.has(a.id) && !(hasCoreKv && a.sharedCoreKv)
-      );
-      for (let e = 0; e < extraCount && candidates.length > 0; e++) {
-        const pick = candidates[savescum.randomInt(candidates.length)]!;
-        if (usedIds.has(pick.id) || (hasCoreKv && pick.sharedCoreKv)) continue;
-        usedIds.add(pick.id);
-        if (pick.sharedCoreKv) hasCoreKv = true;
-        batch.push(pick);
-      }
+      const batch = selectConcurrentRoundBatch(primary, pool);
       savescum.op("mixed_round", { actions: batch.map((a) => a.id) });
       await Promise.all(batch.map((a) => runWithActionOp(a.id, () => a.run())));
     }

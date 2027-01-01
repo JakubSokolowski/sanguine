@@ -127,7 +127,6 @@ export async function doBucketVersioningCheck(): Promise<void> {
   }
   markReachable("s3_versioning_put_ok");
 
-  // Cross-node GET of noncurrent v1 and current v2.
   const n3 = pickNode(n2.index);
   try {
     const g1 = await n3.client.send(
@@ -230,8 +229,6 @@ export async function doBucketVersioningCheck(): Promise<void> {
     }
   } catch (err) {
     assertAllowedHttpStatus("ListObjectVersions", n2, httpStatusOf(err), err);
-    // Without ListObjectVersions we cannot be sure an indeterminate DELETE retry did not
-    // leave an additional delete marker beneath dmVid, so skip the restore check cleanly.
     return;
   }
 
@@ -315,7 +312,6 @@ export async function doObjectTaggingCheck(): Promise<void> {
     return;
   }
 
-  // Verify GetObjectTagging & HeadObject x-amz-tagging-count on a different node.
   try {
     const gt = await n2.client.send(
       new GetObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
@@ -333,7 +329,6 @@ export async function doObjectTaggingCheck(): Promise<void> {
     assertAllowedHttpStatus("GetObjectTagging", n2, httpStatusOf(err), err);
   }
 
-  // Update tags via PutObjectTagging.
   try {
     await n2.client.send(
       new PutObjectTaggingCommand({
@@ -394,7 +389,6 @@ export async function doObjectTaggingCheck(): Promise<void> {
     }
   }
 
-  // DeleteObjectTagging clears tags cleanly.
   try {
     await n1.client.send(
       new DeleteObjectTaggingCommand({ Bucket: bucket, Key: key, VersionId: vid }),
@@ -475,7 +469,6 @@ export async function checkVersionedCopyMetadata(): Promise<void> {
   }
   if (!uploadId) return;
 
-  // CONCURRENTLY run 3 cross-version UploadPartCopy calls (v1[0..2047], v2[1024..4095], v1[2048..4095])
   const [c1Res, c2Res, c3Res, dmRes] = await Promise.all([
     n1.client
       .send(
@@ -668,7 +661,6 @@ export async function checkSuspendedVersioning(): Promise<void> {
   const nullBody2 = `suspended-null-2-${suspSeq}`;
 
   try {
-    // 1. Enabled -> write v1
     await n1.client.send(
       new PutBucketVersioningCommand({
         Bucket: SUSPENDED_BUCKET,

@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fast CI E2E smoke test: spawn a local 3-node Sanguine cluster using the built
-# binary, run the stdlib-only Python S3 conformance suite across all 3 nodes,
-# then verify follower SIGKILL failover + recovery and strict graceful SIGTERM
-# drain + full-cluster restart persistence.
-
-ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SANGUINE_BIN="${SANGUINE_BIN:-$ROOT_DIR/sanguine}"
 AK="${SANGUINE_ACCESS_KEY:-sanguine-dev}"
 SK="${SANGUINE_SECRET_KEY:-sanguine-dev-secret}"
@@ -20,8 +16,7 @@ if [ ! -x "$SANGUINE_BIN" ]; then
   exit 1
 fi
 
-# shellcheck source=../lib/cluster_3node.sh
-source "$ROOT_DIR/scripts/lib/cluster_3node.sh"
+source "$SCRIPT_DIR/../lib/cluster_3node.sh"
 
 TMPDIR_WORK="$(mktemp -d /tmp/sanguine-ci-smoke.XXXXXX)"
 
@@ -58,7 +53,6 @@ SANGUINE_EXPECT_DRIVES="2" \
 echo "==> Verifying follower SIGKILL degraded read/write, restart recovery, and strict SIGTERM drain..."
 SENTINEL_BKT="smoke-lifecycle-verify"
 
-# Seed sentinel object and discover a follower index (1..3) to kill.
 FOLLOWER_IDX="$(
   python3 - "$ROOT_DIR/scripts/compat" "$ENDPOINTS" "$AK" "$SK" "$SENTINEL_BKT" <<'PY'
 import json, sys
@@ -92,7 +86,6 @@ FOLLOWER_PID="${SANGUINE_CLUSTER_PIDS[FOLLOWER_IDX - 1]}"
 kill -KILL "$FOLLOWER_PID"
 wait "$FOLLOWER_PID" 2>/dev/null || true
 
-# Verify degraded read + new write succeed across the surviving 2 nodes.
 python3 - "$ROOT_DIR/scripts/compat" "$ENDPOINTS" "$AK" "$SK" "$SENTINEL_BKT" "$FOLLOWER_IDX" <<'PY'
 import sys, time
 sys.path.insert(0, sys.argv[1])
@@ -128,7 +121,6 @@ st, _, got = retry_503(lambda: survivors[1].request("GET", f"/{bkt}/degraded.bin
 assert st == 200 and got == degraded, f"degraded GET failed on {survivors[1].host_port}: {st}"
 PY
 
-# Restart killed follower on its existing data dir and verify it rejoins & serves both objects.
 sanguine_cluster_start_node "$FOLLOWER_IDX" "$SANGUINE_BIN" "$TMPDIR_WORK" "$AK" "$SK" "$PORT1" "$PORT2" "$PORT3"
 if ! sanguine_cluster_wait_all_ready "$PORT1" "$PORT2" "$PORT3" 80; then
   echo "ERROR: restarted follower ${FOLLOWER_IDX} failed to rejoin cluster" >&2
@@ -158,10 +150,8 @@ for key, want in [
     assert st == 200 and got == want, f"rejoined follower readback failed for {key}: status={st}"
 PY
 
-# Assert strict graceful SIGTERM shutdown (all 3 nodes exit 0 within 10s + log clean drain).
 sanguine_cluster_stop_strict 10 "$TMPDIR_WORK"
 
-# Restart all 3 nodes from the same data dirs and confirm durable recovery.
 sanguine_cluster_start "$SANGUINE_BIN" "$TMPDIR_WORK" "$AK" "$SK" "$PORT1" "$PORT2" "$PORT3"
 if ! sanguine_cluster_wait_all_ready "$PORT1" "$PORT2" "$PORT3" 80; then
   echo "ERROR: cluster failed to recover after graceful SIGTERM restart" >&2

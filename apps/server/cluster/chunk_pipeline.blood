@@ -1,34 +1,14 @@
 namespace sanguine.server
 
-// Concurrent chunk storage for streaming uploads, for every topology: single node, local JBOD-EC,
-// and multi-node EC or Replicated. While the connection worker receives chunk N+1 and runs the
-// serial object MD5, forked jobs hash, encode and durably store the chunks before it.
-//
-// Rules that hold for every upload:
-//   - the bytes a chunk will need are reserved from one node-wide budget before its buffer exists;
-//   - a chunk is pinned and leased before any deduplication or write, and stays so until its metadata
-//     has committed or can no longer commit (`WriteLeases`);
-//   - each job is a task of its own that runs once and never waits for the upload. A fork that has to
-//     run inline, because no thread could be created, therefore just stores its chunk right there;
-//   - whatever the upload waits for (the client, budget, a job), it keeps collecting finished jobs
-//     and renewing leases meanwhile;
-//   - results are assembled by chunk ordinal, one missing or failed chunk fails the upload, and every
-//     job is joined before the upload answers.
-
-// Jobs one upload may have running at a time.
 priv const UPLOAD_PIPELINE_DEPTH: u64 = 4u64
-// Default node-wide budget for chunk bytes, encoded shards and pack frames of uploads.
-pub const DEFAULT_UPLOAD_INFLIGHT_BYTES: u64 = 201_326_592u64 // 192 MiB
-// How long a chunk waits for a free job slot and budget before the upload answers `SlowDown`.
+pub const DEFAULT_UPLOAD_INFLIGHT_BYTES: u64 = 201_326_592u64
 priv const UPLOAD_ADMISSION_TIMEOUT_NS: u64 = 30_000_000_000u64
-// Longest wait of an upload before it looks after its running jobs and leases again.
 priv const UPLOAD_SERVICE_NS: u64 = 200_000_000u64
 
 priv linear struct ChunkJob {
     h: RaftHandle,
     ticket: sanguine.s3.ChunkSlotTicket,
     group_id: u64,
-    // `header_space` reserved bytes, then the payload.
     buf: std.bytes.Bytes,
     header_space: u64,
     reservation: Shared<Mutex<ByteReservation>>,
@@ -47,7 +27,6 @@ priv linear struct StoredChunk {
     leases: sanguine.server.lease.WriteLeases,
 }
 
-// What an upload has stored so far.
 pub linear struct UploadProgress {
     pub assembly: sanguine.s3.ChunkAssembly,
     pub leases: sanguine.server.lease.WriteLeases,
@@ -68,7 +47,6 @@ priv fn UploadProgress.record(mut p: UploadProgress, move sc: StoredChunk, pins:
     }
 }
 
-// Bytes to reserve in front of each chunk so a single-node Replicated chunk is framed in place.
 pub fn upload_chunk_header_space(server: RuntimeRef, chunk_size: u64) -> u64 {
     if server.static_info.storage_mode == .Replicated
         && chunk_size <= sanguine.store.blob.PACK_MAX_BLOB_BYTES
@@ -80,10 +58,8 @@ pub fn upload_chunk_header_space(server: RuntimeRef, chunk_size: u64) -> u64 {
     }
 }
 
-// Hashes, pins, encodes and durably stores one chunk. Never returns `.Ok` without durable quorum.
 priv fn run_chunk_job(move j: ChunkJob) -> StoredChunk needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let ChunkJob { h, ticket, group_id, buf, header_space, reservation } = move j
-    // Frames this job queues share its reservation.
     let pack = h.pack.share_with_reservation(reservation)
     defer {
         pack.release()
@@ -103,9 +79,13 @@ priv fn run_chunk_job(move j: ChunkJob) -> StoredChunk needs { std.sys.Fs, std.s
     sc
 }
 
-priv fn upload_voter_peers(server: RuntimeRef) -> Vec<PeerInfo> {
+priv fn upload_voter_peers(server: RuntimeRef) -> VoterPeers {
     let peers = server.handle.current_peers()
-    if peers.is_empty() { [] } else { filter_voter_peers(peers, server.handle.active_voters(), server.static_info.raft_id) }
+    if peers.is_empty() {
+        VoterPeers.empty()
+    } else {
+        filter_voter_peers(peers, server.handle.active_voters(), server.static_info.raft_id)
+    }
 }
 
 priv fn store_ec_chunk(
@@ -117,7 +97,6 @@ priv fn store_ec_chunk(
     mut sc: StoredChunk,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let stripe = encode_framed_stripe(buf.view_range(header_space, buf.len()), layout)
-    // The shards replace the chunk; free it before the disk and network waits.
     buf = std.bytes.Bytes.new()
     if !sc.leases.pin_local(server.handle.pins, stripe.manifest.shard_digests(), std.sys.Clock.now()) {
         return
@@ -158,12 +137,11 @@ priv fn store_replicated_chunk(
     }
     let chunk: sanguine.s3.ChunkStorage = .Blob { digest: digest.clone(), size }
 
-    // Membership may have changed since the buffer was laid out, so decide on the current peers.
     if server.handle.current_peers().is_empty() {
         let stored: Result<Option<sanguine.store.blob.DriveAck>, sanguine.store.Error> = try {
             if header_space == sanguine.store.blob.PACK_FRAME_HEADER_BYTES {
                 let frame = sanguine.store.blob.seal_pack_put_frame(digest, move buf)
-                .Ok(pack_store_sealed(pack, server.static_info.blobs_dir, digest, move frame)?)
+                .Ok(pack_store_sealed(pack, server.static_info.blobs_dir, move frame)?)
             } else {
                 let (_, ack) = pack_put_blob_tracked(
                     pack,
@@ -221,8 +199,6 @@ priv fn release_stored_chunk(move sc: StoredChunk, pins: sanguine.server.pins.Pi
     leases.release(pins, now_ns)
 }
 
-// Body of one forked job: takes one queued chunk and stores it. `done` has room for every job the
-// upload starts, so sending the result never blocks.
 priv fn run_queued_chunk(
     jobs: Shared<Mutex<Vec<ChunkJob>>>,
     done: std.sync.Sink<StoredChunk>,
@@ -248,9 +224,6 @@ priv linear struct UploadPipelineState {
     progress: UploadProgress,
 }
 
-// Reads `body` to its end and stores its chunks concurrently, recording every result in `progress`.
-// Every job has finished and is joined before this returns, on success and on any error.
-// Returns `DrainedUploadBody` iff the entire body was cleanly received and verified to EOF.
 pub fn store_upload_chunks(
     server: RuntimeRef,
     fd: std.os.Fd,
@@ -337,7 +310,6 @@ pub fn store_upload_chunks(
                 reservation: move reservation,
             }
             if state.running == 0u64 && at_eof_now {
-                // A single or last chunk has nothing left to overlap with: skip the hand-over.
                 state.progress.record(run_chunk_job(move job), server.handle.pins, std.sys.Clock.now())
                 continue
             }
@@ -380,8 +352,6 @@ pub fn store_upload_chunks(
     move drained_opt
 }
 
-// Collects every finished job, waiting up to `wait_ns` for the first one, and renews leases that need
-// it. A failed renewal fails the upload.
 priv fn service_upload(
     server: RuntimeRef,
     mut state: UploadPipelineState,
@@ -412,8 +382,6 @@ priv fn service_upload(
     }
 }
 
-// Waits until this upload has a free job slot and the node has `charge` bytes of budget, for at most
-// `UPLOAD_ADMISSION_TIMEOUT_NS` whatever it is waiting for. `.None` when the upload has failed.
 priv fn reserve_for_chunk(
     server: RuntimeRef,
     charge: u64,
@@ -435,7 +403,6 @@ priv fn reserve_for_chunk(
         } else if now_ns >= give_up_ns {
             state.progress.assembly.fail_with(.SlowDown)
         } else if state.running < UPLOAD_PIPELINE_DEPTH {
-            // Other uploads hold the budget, and nothing signals when they give it back.
             std.sys.Clock.sleep(std.time.Duration { ns: BUDGET_POLL_NS })
             service_upload(server, mut state, 0u64)
         } else {
@@ -444,7 +411,6 @@ priv fn reserve_for_chunk(
     }
 }
 
-// Receives the next chunk of the body, however slowly the client sends it.
 priv fn receive_chunk(
     server: RuntimeRef,
     fd: std.os.Fd,

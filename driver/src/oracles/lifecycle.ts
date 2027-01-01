@@ -136,7 +136,6 @@ export async function doBucketLifecycleCheck(): Promise<void> {
       }
     }
 
-    // Check noncurrent version expiration & latest version preservation.
     try {
       await n2.client.send(
         new GetObjectCommand({ Bucket: LIFECYCLE_BUCKET, Key: p.ncKey, VersionId: p.ncV1 }),
@@ -183,7 +182,6 @@ export async function doBucketLifecycleCheck(): Promise<void> {
     return;
   }
 
-  // Otherwise seed a fresh lifecycle batch (tagged expirable + non-matching keeper + 2-version nc key + incomplete mpu).
   lcSeq += 1;
   const expKey = `exp/item-${lcSeq}.txt`;
   const keepKey = `exp/keep-${lcSeq}.txt`;

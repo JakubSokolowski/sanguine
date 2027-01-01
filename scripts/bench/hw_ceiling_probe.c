@@ -1,29 +1,3 @@
-/*
- * Reproducible OS & Hardware Ceiling Microbenchmark for Sanguine Performance North Star.
- *
- * Measures host hardware and kernel primitives directly with fail-closed syscall checking:
- *   1. Memory bandwidth (1T / 4T / 8T memcpy)
- *   2. CPU crypto & erasure primitives (HW SHA-256, MD5, HW CRC32C, verified NEON GF(2^8)
- *      split-nibble mul-xor checked against scalar GF(2^8), SigV4 cached-key verify)
- *   3. Cold NVMe (macOS F_NOCACHE; Linux O_DIRECT with 4 KiB alignment) sequential &
- *      random 4K/256K I/O + hot OS page cache pread
- *   4. Durable sync barrier curve (macOS F_FULLFSYNC & F_BARRIERFSYNC; Linux fsync &
- *      fdatasync), 1.5 GiB short-horizon sustained sync, and multi-file sync contention
- *   5. Two-process loopback (lo0) TCP single-stream bulk & request/response envelope
- *
- * Build & run (macOS arm64):
- *   clang -O3 -Wall -Wextra -march=armv8.2-a+crc+crypto scripts/bench/hw_ceiling_probe.c -o /tmp/hw_ceiling_probe -lpthread
- *   /tmp/hw_ceiling_probe /tmp
- *
- * Build & run (Linux x86_64, requires OpenSSL libcrypto; pass a real NVMe dir for O_DIRECT):
- *   cc -O3 -Wall -Wextra scripts/bench/hw_ceiling_probe.c -o /tmp/hw_ceiling_probe -lpthread -lcrypto
- *   /tmp/hw_ceiling_probe /var/tmp
- *
- * Build & run (Linux arm64, enable hardware CRC32C):
- *   cc -O3 -Wall -Wextra -march=armv8.2-a+crc scripts/bench/hw_ceiling_probe.c -o /tmp/hw_ceiling_probe -lpthread -lcrypto
- *   /tmp/hw_ceiling_probe /var/tmp
- */
-
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #include <CommonCrypto/CommonDigest.h>
@@ -124,18 +98,24 @@ static int pread_exact(int fd, uint8_t *buf, size_t n, off_t pos) {
     return 0;
 }
 
-static int do_sync(int fd, int mode) {
+typedef enum {
+    SYNC_BARRIER_FSYNC = 0,
+    SYNC_BARRIER_ORDERED = 1,
+    SYNC_BARRIER_STABLE = 2,
+} sync_barrier_mode_t;
+
+static int do_sync(int fd, sync_barrier_mode_t mode) {
     int rc;
 #if defined(__APPLE__)
-    if (mode == 2) rc = fcntl(fd, F_FULLFSYNC);
-    else if (mode == 1) rc = fcntl(fd, F_BARRIERFSYNC);
+    if (mode == SYNC_BARRIER_STABLE) rc = fcntl(fd, F_FULLFSYNC);
+    else if (mode == SYNC_BARRIER_ORDERED) rc = fcntl(fd, F_BARRIERFSYNC);
     else rc = fsync(fd);
 #else
-    if (mode == 1) rc = fdatasync(fd);
+    if (mode == SYNC_BARRIER_ORDERED) rc = fdatasync(fd);
     else rc = fsync(fd);
 #endif
     if (rc != 0) {
-        fail_msg(mode == 2 ? "sync(stable)" : (mode == 1 ? "sync(ordered)" : "fsync"), errno);
+        fail_msg(mode == SYNC_BARRIER_STABLE ? "sync(stable)" : (mode == SYNC_BARRIER_ORDERED ? "sync(ordered)" : "fsync"), errno);
         return -1;
     }
     return 0;
@@ -146,14 +126,15 @@ static int cmp_u64(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-/* GF(2^8) primitive polynomial 0x11D (matches libs/erasure/erasure.blood) */
+static const uint8_t GF256_PRIMITIVE_POLY_LOW_BYTE = 0x1du;
+
 static uint8_t gf256_mul_scalar(uint8_t a, uint8_t b) {
     uint8_t p = 0;
     for (int i = 0; i < 8; i++) {
         if (b & 1u) p ^= a;
         uint8_t hi = a & 0x80u;
         a <<= 1;
-        if (hi) a ^= 0x1du;
+        if (hi) a ^= GF256_PRIMITIVE_POLY_LOW_BYTE;
         b >>= 1;
     }
     return p;
@@ -166,7 +147,6 @@ static void build_gf_nibble_tables(uint8_t coeff, uint8_t lo[16], uint8_t hi[16]
     }
 }
 
-/* 1. Memory bandwidth */
 typedef struct { uint8_t *src; uint8_t *dst; size_t len; int iters; } memcpy_arg_t;
 static void *memcpy_worker(void *p) {
     memcpy_arg_t *a = (memcpy_arg_t *)p;
@@ -202,13 +182,19 @@ static void bench_memcpy(int threads) {
     for (int i = 0; i < threads; i++) { free(args[i].src); free(args[i].dst); }
 }
 
-/* 2. Crypto & verified GF(2^8) erasure */
+typedef enum {
+    CRYPTO_BENCH_SHA256 = 0,
+    CRYPTO_BENCH_MD5 = 1,
+    CRYPTO_BENCH_CRC32C = 2,
+    CRYPTO_BENCH_NEON_GF256 = 3,
+} crypto_bench_mode_t;
+
 typedef struct {
     const uint8_t *buf;
     uint8_t *dst;
     size_t len;
     int iters;
-    int mode;
+    crypto_bench_mode_t mode;
     uint8_t gf_lo[16];
     uint8_t gf_hi[16];
     uint64_t sink;
@@ -219,7 +205,7 @@ static void *crypto_worker(void *p) {
     uint8_t digest[32];
     uint64_t sink = 0;
     for (int it = 0; it < a->iters; it++) {
-        if (a->mode == 0) {
+        if (a->mode == CRYPTO_BENCH_SHA256) {
 #if defined(__APPLE__)
             CC_SHA256(a->buf, (CC_LONG)a->len, digest);
 #else
@@ -230,7 +216,7 @@ static void *crypto_worker(void *p) {
             }
 #endif
             sink ^= digest[0];
-        } else if (a->mode == 1) {
+        } else if (a->mode == CRYPTO_BENCH_MD5) {
 #if defined(__APPLE__)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -244,7 +230,7 @@ static void *crypto_worker(void *p) {
             }
 #endif
             sink ^= digest[0];
-        } else if (a->mode == 2) {
+        } else if (a->mode == CRYPTO_BENCH_CRC32C) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
             uint32_t crc = 0xFFFFFFFFu;
             const uint8_t *q = a->buf;
@@ -253,7 +239,7 @@ static void *crypto_worker(void *p) {
             while (n--) crc = __crc32cb(crc, *q++);
             sink ^= ~crc;
 #endif
-        } else if (a->mode == 3) {
+        } else if (a->mode == CRYPTO_BENCH_NEON_GF256) {
 #if defined(__aarch64__)
             uint8x16_t lo_tbl = vld1q_u8(a->gf_lo);
             uint8x16_t hi_tbl = vld1q_u8(a->gf_hi);
@@ -297,7 +283,7 @@ static void verify_neon_gf256(void) {
 #endif
 }
 
-static void bench_crypto(const char *name, int mode, int threads, size_t len, int iters) {
+static void bench_crypto(const char *name, crypto_bench_mode_t mode, int threads, size_t len, int iters) {
     uint8_t *buf = malloc(len);
     if (!buf) die("malloc", ENOMEM);
     fill_pattern(buf, len);
@@ -306,8 +292,8 @@ static void bench_crypto(const char *name, int mode, int threads, size_t len, in
     pthread_t th[16];
     crypto_arg_t args[16];
     for (int i = 0; i < threads; i++) {
-        args[i] = (crypto_arg_t){ buf, (mode == 3) ? calloc(1, len) : NULL, len, iters, mode, {0}, {0}, 0 };
-        if (mode == 3 && !args[i].dst) die("calloc", ENOMEM);
+        args[i] = (crypto_arg_t){ buf, (mode == CRYPTO_BENCH_NEON_GF256) ? calloc(1, len) : NULL, len, iters, mode, {0}, {0}, 0 };
+        if (mode == CRYPTO_BENCH_NEON_GF256 && !args[i].dst) die("calloc", ENOMEM);
         memcpy(args[i].gf_lo, lo, 16);
         memcpy(args[i].gf_hi, hi, 16);
     }
@@ -328,7 +314,6 @@ static void bench_crypto(const char *name, int mode, int threads, size_t len, in
     free(buf);
 }
 
-/* SigV4 cached-key crypto benchmark */
 typedef struct { int iters; uint64_t sink; } sigv4_arg_t;
 static void *sigv4_worker(void *p) {
     sigv4_arg_t *a = (sigv4_arg_t *)p;
@@ -375,7 +360,6 @@ static void bench_sigv4(int threads) {
     printf("SIGV4_CRYPTO threads=%d: %10.1f ops/s (%.2f us/core)\n", threads, (double)(threads * iters) / s, (s * 1e6) / iters);
 }
 
-/* 3. Cold NVMe (F_NOCACHE on macOS, O_DIRECT on Linux) & Page Cache */
 typedef struct { int fd; size_t fsz; size_t iosz; int ops; uint64_t seed; } nvme_arg_t;
 static void *nvme_rand_worker(void *p) {
     nvme_arg_t *a = (nvme_arg_t *)p;
@@ -428,7 +412,7 @@ static void bench_nvme(const char *dir) {
     for (size_t off = 0; off < total; off += chunk) {
         if (write_exact(fd, buf, chunk) != 0) { close(fd); unlink(path); exit(1); }
     }
-    if (do_sync(fd, 2) != 0) { close(fd); unlink(path); exit(1); }
+    if (do_sync(fd, SYNC_BARRIER_STABLE) != 0) { close(fd); unlink(path); exit(1); }
     double sw = (double)(now_ns() - t0) / 1e9;
     printf("NVME seq write 1GiB + stable sync: %8.1f MiB/s (%.2f GiB/s)\n", 1024.0 / sw, 1.0 / sw);
     if (close(fd) != 0) die("close", errno);
@@ -472,7 +456,6 @@ static void bench_nvme(const char *dir) {
     }
     if (close(fd) != 0) die("close", errno);
 
-    /* Hot OS page-cache pread (cached, 1T) on 128 MiB */
     fd = open(path, O_RDONLY);
     if (fd < 0) die("open(cached)", errno);
     size_t hot = 128 * 1024 * 1024;
@@ -499,8 +482,7 @@ static void bench_nvme(const char *dir) {
     free(buf);
 }
 
-/* 4. Sync barrier curve, ordered barrier (p50 + mean), sustained 1.5 GiB & multi-file contention */
-typedef struct { char path[640]; size_t sz; int ops; int mode; } conc_sync_t;
+typedef struct { char path[640]; size_t sz; int ops; sync_barrier_mode_t mode; } conc_sync_t;
 static void *conc_sync_w(void *p) {
     conc_sync_t *a = (conc_sync_t *)p;
     int fd = open(a->path, O_CREAT | O_RDWR | O_EXCL, 0644);
@@ -522,7 +504,7 @@ static void bench_conc_sync(const char *dir, int nf, size_t sz, int ops, const c
     for (int i = 0; i < nf; i++) {
         int pn = snprintf(args[i].path, sizeof(args[i].path), "%s/cs_%s_%d.bin", dir, label, i);
         if (pn < 0 || (size_t)pn >= sizeof(args[i].path)) die("snprintf", ENAMETOOLONG);
-        args[i].sz = sz; args[i].ops = ops; args[i].mode = 2;
+        args[i].sz = sz; args[i].ops = ops; args[i].mode = SYNC_BARRIER_STABLE;
     }
     uint64_t t0 = now_ns();
     for (int i = 0; i < nf; i++) {
@@ -552,12 +534,12 @@ static void bench_sync_curve(const char *dir) {
         uint8_t *buf = malloc(sizes[si]);
         if (!buf) die("malloc", ENOMEM);
         fill_pattern(buf, sizes[si]);
-        if (write_exact(fd, buf, sizes[si]) != 0 || do_sync(fd, 2) != 0) { close(fd); unlink(path); exit(1); }
+        if (write_exact(fd, buf, sizes[si]) != 0 || do_sync(fd, SYNC_BARRIER_STABLE) != 0) { close(fd); unlink(path); exit(1); }
         uint64_t lats[64];
         uint64_t t0 = now_ns();
         for (int i = 0; i < counts[si]; i++) {
             uint64_t s0 = now_ns();
-            if (write_exact(fd, buf, sizes[si]) != 0 || do_sync(fd, 2) != 0) { close(fd); unlink(path); exit(1); }
+            if (write_exact(fd, buf, sizes[si]) != 0 || do_sync(fd, SYNC_BARRIER_STABLE) != 0) { close(fd); unlink(path); exit(1); }
             lats[i] = now_ns() - s0;
         }
         double s = (double)(now_ns() - t0) / 1e9;
@@ -569,7 +551,6 @@ static void bench_sync_curve(const char *dir) {
         if (unlink(path) != 0) die("unlink(sync)", errno);
         free(buf);
     }
-    /* Ordered barrier (F_BARRIERFSYNC / fdatasync) at 4K & 1M */
     size_t osz[] = { 4096, 1048576 };
     for (int oi = 0; oi < 2; oi++) {
         char path[640];
@@ -583,7 +564,7 @@ static void bench_sync_curve(const char *dir) {
         uint64_t t0 = now_ns();
         for (int i = 0; i < 60; i++) {
             uint64_t s0 = now_ns();
-            if (write_exact(fd, buf, osz[oi]) != 0 || do_sync(fd, 1) != 0) { close(fd); unlink(path); exit(1); }
+            if (write_exact(fd, buf, osz[oi]) != 0 || do_sync(fd, SYNC_BARRIER_ORDERED) != 0) { close(fd); unlink(path); exit(1); }
             lats[i] = now_ns() - s0;
         }
         double s = (double)(now_ns() - t0) / 1e9;
@@ -595,7 +576,6 @@ static void bench_sync_curve(const char *dir) {
         if (unlink(path) != 0) die("unlink(ord)", errno);
         free(buf);
     }
-    /* Short-horizon sustained 1.5 GiB (48x32 MiB) */
     {
         char path[640];
         int pn = snprintf(path, sizeof(path), "%s/sust.bin", dir);
@@ -607,7 +587,7 @@ static void bench_sync_curve(const char *dir) {
         fill_pattern(buf, bsz);
         uint64_t t0 = now_ns();
         for (int i = 0; i < 48; i++) {
-            if (write_exact(fd, buf, bsz) != 0 || do_sync(fd, 2) != 0) { close(fd); unlink(path); exit(1); }
+            if (write_exact(fd, buf, bsz) != 0 || do_sync(fd, SYNC_BARRIER_STABLE) != 0) { close(fd); unlink(path); exit(1); }
         }
         double s = (double)(now_ns() - t0) / 1e9;
         printf("SYNC_SUST 1.5GiB (48x32M): %8.1f MiB/s (mean %5.2f ms/32M)\n", (48.0 * 32.0) / s, (s * 1e3) / 48.0);
@@ -620,7 +600,6 @@ static void bench_sync_curve(const char *dir) {
     bench_conc_sync(dir, 4, 1048576, 40, "4f_1M");
 }
 
-/* 5. Two-process loopback req/resp & single-stream bulk */
 static int rfull(int fd, uint8_t *b, size_t n) {
     size_t g = 0;
     while (g < n) {
@@ -750,17 +729,17 @@ int main(int argc, char **argv) {
     printf("=== 1. MEMORY BANDWIDTH ===\n");
     bench_memcpy(1); bench_memcpy(4); bench_memcpy(8);
     printf("\n=== 2. CPU HARDWARE CRYPTO & VERIFIED ERASURE ===\n");
-    bench_crypto("HW SHA-256", 0, 1, 1024 * 1024, 500);
-    bench_crypto("HW SHA-256", 0, 8, 1024 * 1024, 500);
-    bench_crypto("MD5", 1, 1, 1024 * 1024, 300);
-    bench_crypto("MD5", 1, 8, 1024 * 1024, 300);
+    bench_crypto("HW SHA-256", CRYPTO_BENCH_SHA256, 1, 1024 * 1024, 500);
+    bench_crypto("HW SHA-256", CRYPTO_BENCH_SHA256, 8, 1024 * 1024, 500);
+    bench_crypto("MD5", CRYPTO_BENCH_MD5, 1, 1024 * 1024, 300);
+    bench_crypto("MD5", CRYPTO_BENCH_MD5, 8, 1024 * 1024, 300);
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
-    bench_crypto("ARMv8 HW CRC32C", 2, 1, 1024 * 1024, 1000);
-    bench_crypto("ARMv8 HW CRC32C", 2, 8, 1024 * 1024, 1000);
+    bench_crypto("ARMv8 HW CRC32C", CRYPTO_BENCH_CRC32C, 1, 1024 * 1024, 1000);
+    bench_crypto("ARMv8 HW CRC32C", CRYPTO_BENCH_CRC32C, 8, 1024 * 1024, 1000);
 #endif
 #if defined(__aarch64__)
-    bench_crypto("NEON GF256 mul-xor", 3, 1, 1024 * 1024, 1000);
-    bench_crypto("NEON GF256 mul-xor", 3, 8, 1024 * 1024, 1000);
+    bench_crypto("NEON GF256 mul-xor", CRYPTO_BENCH_NEON_GF256, 1, 1024 * 1024, 1000);
+    bench_crypto("NEON GF256 mul-xor", CRYPTO_BENCH_NEON_GF256, 8, 1024 * 1024, 1000);
 #endif
     bench_sigv4(1); bench_sigv4(8);
     printf("\n=== 3. COLD NVME & PAGE CACHE ===\n");

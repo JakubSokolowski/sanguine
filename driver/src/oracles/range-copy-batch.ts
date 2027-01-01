@@ -15,7 +15,6 @@ let copySeq = 0;
 let batchSeq = 0;
 
 export async function doRangeReadChecks(node: NodeTarget): Promise<void> {
-  // Pick any clean confirmed present key (no indeterminate mutations), or fall back to sentinel.
   const picked = pickCleanPresentKey();
   const targetKey = picked?.key ?? SENTINEL_KEY;
   const targetPayload = picked?.payload ?? SENTINEL_BODY;
@@ -168,7 +167,6 @@ export async function doDeleteObjectsBatchCheck(): Promise<void> {
     return;
   }
 
-  // Verify deleted keys return 404 on another node.
   const n3 = pickNode(n2.index);
   for (const k of [k1, k2]) {
     try {

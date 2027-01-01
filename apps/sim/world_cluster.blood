@@ -1,33 +1,21 @@
 namespace sanguine.sim
 
-// Full-stack real-production multi-node Deterministic Simulation Engine ("WorldSim").
-//
-// Every node in `WorldCluster` runs unmodified production storage and consensus modules on its
-// own isolated `ChaosNodeDisk` (`MultiNodeChaosDisk` + `std.sys.SimFs`):
-//   - `sanguine.raft.Node` (`report_persist: true`, pipelined `early_appends`, `ReadIndex`,
-//     `LeaderLease`, chunked `InstallSnapshot`, log compaction, CheckQuorum, and PreVote)
-//   - `sanguine.store.raft.LocalStore` (3-slot mirrored HardState/Checkpoint + framed WAL +
-//     `LocalStore.durable_wal_proof` + `save_snapshot_and_compact` + `pack_durable_idx.bin`)
-//   - `sanguine.store.meta.DiskMetaStore` + `sanguine.meta.Engine` (real `pkg/kv` LSM, bounded
-//     LRU cache, dirty-rebuild snapshot streaming, `fsck`, `check_live_digests`)
-//   - `sanguine.store.blob.PackIndex` + `PackWriterState` (64 KiB CRC32C pack frames, segment
-//     rotation, compaction, `SyncMode.Ordered` + `SyncMode.Stable`, verified range preads)
-//   - `sanguine.store.recovery` (`recover_wal_inline_blobs_direct`, `establish_durable_inline_prefix`,
-//     `strip_applied_wal_inline_entries`)
-//   - `sanguine.s3.BlobGcTracker` (grace-window + read/write pin-safe GC sweeping dead pack blobs)
-//   - `ChaosNet` (bimodal latency, reordering, loss, replay, wire corruption, symmetric &
-//     asymmetric partitions, rolling network clogging, two-phase liveness mode)
-//   - `ClusterClocks` (per-node linear drift & NTP/VM-pause jumps)
-
 pub const WORLD_SIM_BUCKET: str = "sim-bucket"
-priv const WORLD_TICK_NS: u64 = 10_000_000u64 // 10 ms per logical tick
+priv const WORLD_TICK_NS: u64 = 10_000_000u64
+priv const CLOCK_PAUSE_TICKS_PRESERVING_LEASE: u64 = 3u64
+priv const STALE_PROBE_SEED_V1: u64 = 0u64
+priv const STALE_PROBE_ISOLATE_OLD_LEADER: u64 = 1u64
+priv const STALE_PROBE_COMMIT_V2_WHILE_OLD_PAUSED: u64 = 2u64
+priv const STALE_PROBE_WAIT_V2_REAL_TIME_TICK: u64 = 3u64
+priv const STALE_PROBE_READ_FROM_DEPOSED_LEADER: u64 = 4u64
+priv const STALE_PROBE_DONE: u64 = 5u64
 
 @derive(Copy, Eq, Show)
 pub struct WorldFaultBudget {
     pub chaos_steps: u64 = 110u64,
     pub liveness_steps: u64 = 130u64,
     pub converge_steps: u64 = 55u64,
-    pub lease_duration_ns: u64 = 0u64, // 0 => safely derived from swarmed election_timeout_min
+    pub lease_duration_ns: u64 = 0u64,
     pub weaken_blob_fsync: bool = false,
     pub directed_stale_read_probe: bool = false,
     pub early_exit_liveness: bool = true,
@@ -536,12 +524,6 @@ pub enum WorldBootStatus {
     Fatal(str, str),
 }
 
-// Production-faithful node boot & crash-recovery sequence:
-//   1. `LocalStore.open_group` (3-slot HardState, Checkpoint, Snapshot, WAL)
-//   2. `open_pack_store` (pack segments + CRC32C index)
-//   3. `DiskMetaStore.open` -> fast reuse OR dirty rebuild from snapshot
-//   4. `recover_wal_inline_blobs_direct` (re-materializes lost `SyncMode.Ordered` inline blobs!)
-//   5. `Node.recover_with_config` (restores Raft state machine)
 pub fn world_boot_node(
     disks: Shared<Mutex<ChaosDiskCluster>>,
     context: WorldStepContext,
@@ -597,11 +579,8 @@ pub fn world_boot_node(
         },
     }
 
-    // Observe `pack_durable_index` ONCE and bind it into `WalInlineLiveCheck` so candidate
-    // selection and `recover_wal_inline_blobs_direct` never observe divergent watermarks across
-    // transient read faults.
-    let sim_pack_dur_idx: u64 = match sanguine.store.recovery.classify_pack_durable_index_load(store.load_pack_durable_index()) {
-        .Present(idx) => idx,
+    let bound_pack_durable_index: u64 = match sanguine.store.recovery.classify_pack_durable_index_load(store.load_pack_durable_index()) {
+        .Present(index) => index,
         .Absent | .CorruptRescan => 0u64,
         .IoError(_) => {
             pwriter.close()
@@ -614,7 +593,7 @@ pub fn world_boot_node(
     let inline_candidates = sanguine.store.recovery.collect_wal_inline_live_check_digests(
         rec.log,
         kv_applied_idx,
-        sim_pack_dur_idx,
+        bound_pack_durable_index,
     )
     let live_inline_res: Result<Set<str>, sanguine.meta.Error> = if inline_candidates.is_empty() {
         .Ok(Set.new())
@@ -634,7 +613,7 @@ pub fn world_boot_node(
     }
     let live_inline_check: sanguine.store.recovery.WalInlineLiveCheck = match move live_inline_res {
         .Ok(s) => sanguine.store.recovery.WalInlineLiveCheck {
-            pack_durable_index: sim_pack_dur_idx,
+            pack_durable_index: bound_pack_durable_index,
             live_digests: s.clone(),
         },
         .Err(sanguine.meta.Error.Io(_)) => {
@@ -863,9 +842,7 @@ priv fn world_step_chaos_faults(
         if profile.enable_clock_skew {
             let paused = random_mod(mut state.phase.rng, node_count)
             state.clocks.inject_pause(paused, 60_000_000u64)
-            // Suspend the paused node for 3 ticks WITHOUT clearing its lease so
-            // `LeaderLease.permit_at` must expire naturally via wall-clock advance!
-            nodes[paused].paused_until_tick = step + 3u64
+            nodes[paused].paused_until_tick = step + CLOCK_PAUSE_TICKS_PRESERVING_LEASE
         }
     } else if roll == 5u64 && profile.enable_disk_wipe {
         if world_count_alive_nodes(nodes) > state.phase.quorum_sz {
@@ -995,14 +972,10 @@ priv fn world_step_deliver_messages(
                 state.tracker.telemetry.wire_corrupt_rejected_count += 1u64
                 continue
             }
-            let ack_from = env.from
-            let ack_info: Option<(Option<u64>, u64)> = match env.message {
-                .AppendEntriesResponse { ack_term, read_seq, .. } => .Some((ack_term, read_seq)),
-                _ => .None,
-            }
+            let lease_ack = env.lease_ack()
             let pstep = nodes[i].raft.step(move env)
-            if ack_info is .Some((aterm, aseq)) {
-                world_record_lease_ack(mut nodes[i], ack_from, aterm, aseq, state.phase.effective_lease_ns)
+            if lease_ack is .Some(ack) {
+                world_record_lease_ack(mut nodes[i], ack, state.phase.effective_lease_ns)
             }
             if !sanguine.raft.lease_allowed(nodes[i].raft) {
                 nodes[i].lease.invalidate()
@@ -1036,6 +1009,10 @@ priv fn world_step_deliver_messages(
     .None
 }
 
+priv fn keep_old_leader_paused_past_check_quorum(mut node: WorldNode, step: u64) {
+    node.paused_until_tick = step + 2u64
+}
+
 priv fn world_step_directed_stale_probe(
     sim: WorldSimConfig,
     leader_opt: Option<u64>,
@@ -1046,7 +1023,7 @@ priv fn world_step_directed_stale_probe(
     let node_count = nodes.len()
     let step = state.phase.step
     let now_t = state.phase.now_t
-    if state.phase.stale_stage == 0u64 {
+    if state.phase.stale_stage == STALE_PROBE_SEED_V1 {
         let .Some(lid) = leader_opt else { return .None }
         if nodes[lid].lease.permit_at(0u64, state.clocks.now_ns(lid)).is_none() {
             return .None
@@ -1072,7 +1049,7 @@ priv fn world_step_directed_stale_probe(
         if move nodes[lid].raft.propose(move sanguine.codec.encode_s3_command(p1_cmd)) is .Ok((v1_idx, p1_out)) {
             state.phase.stale_old_lid = lid
             state.phase.stale_v1_index = v1_idx
-            state.phase.stale_stage = 1u64
+            state.phase.stale_stage = STALE_PROBE_ISOLATE_OLD_LEADER
             state.tracker.pending_writes.push(WorldPendingWrite {
                 client_id: 1u16, invoke_t: now_t, leader_id: lid, log_index: v1_idx,
                 term: nodes[lid].raft.current_term, kind: .PutObject, key_id: 0u8, value_id: 1u8, wal_inline: false,
@@ -1081,7 +1058,7 @@ priv fn world_step_directed_stale_probe(
         }
         return .None
     }
-    if state.phase.stale_stage == 1u64 {
+    if state.phase.stale_stage == STALE_PROBE_ISOLATE_OLD_LEADER {
         let all_v1 = for k in 0u64..node_count {
             if nodes[k].raft.applied_index < state.phase.stale_v1_index { break false }
         } else { true }
@@ -1089,16 +1066,14 @@ priv fn world_step_directed_stale_probe(
         if all_v1 && nodes[old_lid].raft.is_leader() && nodes[old_lid].lease.permit_at(0u64, state.clocks.now_ns(old_lid)).is_some() {
             state.net.isolate_node(old_lid)
             state.phase.stale_iso_step = step
-            nodes[old_lid].paused_until_tick = step + 2u64
-            state.phase.stale_stage = 2u64
+            keep_old_leader_paused_past_check_quorum(mut nodes[old_lid], step)
+            state.phase.stale_stage = STALE_PROBE_COMMIT_V2_WHILE_OLD_PAUSED
         }
         return .None
     }
-    if state.phase.stale_stage == 2u64 {
-        // Keep old leader VM-paused while the new quorum elects & commits value 2 so
-        // CheckQuorum has not yet stepped it down when we probe it!
+    if state.phase.stale_stage == STALE_PROBE_COMMIT_V2_WHILE_OLD_PAUSED {
         let old_lid = state.phase.stale_old_lid
-        nodes[old_lid].paused_until_tick = step + 2u64
+        keep_old_leader_paused_past_check_quorum(mut nodes[old_lid], step)
         let new_lid_opt: Option<u64> = for k in 0u64..node_count {
             if k != old_lid && nodes[k].alive && nodes[k].raft.is_leader() {
                 break .Some(k)
@@ -1116,7 +1091,7 @@ priv fn world_step_directed_stale_probe(
         }
         let p2_cmd = put_ref_command(WORLD_SIM_BUCKET, world_key_name(0u8), b2.view_of())
         if move nodes[nlid].raft.propose(move sanguine.codec.encode_s3_command(p2_cmd)) is .Ok((v2_idx, p2_out)) {
-            state.phase.stale_stage = 3u64
+            state.phase.stale_stage = STALE_PROBE_WAIT_V2_REAL_TIME_TICK
             state.tracker.pending_writes.push(WorldPendingWrite {
                 client_id: 2u16, invoke_t: now_t, leader_id: nlid, log_index: v2_idx,
                 term: nodes[nlid].raft.current_term, kind: .PutObject, key_id: 0u8, value_id: 2u8, wal_inline: false,
@@ -1126,22 +1101,19 @@ priv fn world_step_directed_stale_probe(
         }
         return .None
     }
-    if state.phase.stale_stage == 3u64 {
+    if state.phase.stale_stage == STALE_PROBE_WAIT_V2_REAL_TIME_TICK {
         let old_lid = state.phase.stale_old_lid
         if !state.tracker.pending_writes.is_empty() || step < state.phase.stale_iso_step + 8u64 {
-            nodes[old_lid].paused_until_tick = step + 2u64
+            keep_old_leader_paused_past_check_quorum(mut nodes[old_lid], step)
         } else {
-            // Advance one full tick after `PutObject(v2)` returned so `invoke_t(read) > return_t(write)`
-            // strictly in real time, keeping `stale_old_lid` paused through the top of the
-            // next tick so CheckQuorum cannot step it down before Stage 4 probes it!
-            nodes[old_lid].paused_until_tick = step + 2u64
-            state.phase.stale_stage = 4u64
+            keep_old_leader_paused_past_check_quorum(mut nodes[old_lid], step)
+            state.phase.stale_stage = STALE_PROBE_READ_FROM_DEPOSED_LEADER
         }
         return .None
     }
-    if state.phase.stale_stage == 4u64 {
+    if state.phase.stale_stage == STALE_PROBE_READ_FROM_DEPOSED_LEADER {
         let old_lid = state.phase.stale_old_lid
-        state.phase.stale_stage = 5u64
+        state.phase.stale_stage = STALE_PROBE_DONE
         nodes[old_lid].paused_until_tick = step
         if nodes[old_lid].lease.permit_at(0u64, state.clocks.now_ns(old_lid)).is_some() {
             if world_meta_get_object(sim.disks, old_lid, mut nodes[old_lid], ios[old_lid], world_key_name(0u8)) is .Some(.Ok(ent)) {
@@ -1196,8 +1168,6 @@ priv fn world_step_liveness_sentinel(
     if !state.phase.liveness_sentinel_proposed {
         let .Some(lid) = leader_opt else { return .None }
         state.tracker.current_tick_ns = state.clocks.now_ns(lid)
-        // Ensure `WORLD_SIM_BUCKET` exists so the liveness sentinel PUT is
-        // guaranteed to apply cleanly rather than failing with `NoSuchBucket`.
         let has_bkt = (nodes[lid].meta_eng.with_ready({ re => re.state.list_buckets() }) ?? []).contains(WORLD_SIM_BUCKET)
         if !has_bkt {
             let cb_cmd: sanguine.s3.Command = .CreateBucket { bucket: WORLD_SIM_BUCKET, owner: "sim" }
@@ -1261,8 +1231,6 @@ priv fn world_step_liveness_sentinel(
     if state.tracker.telemetry.liveness_progress_ok {
         return .None
     }
-    // Verify exact `(liveness_sentinel_index, liveness_sentinel_term)` committed
-    // AND the sentinel object value actually applied on every core node!
     let committed_on_core = 0u64
     let applied_on_core = 0u64
     let overwritten = for c_idx in 0u64..quorum_sz {
@@ -1882,7 +1850,7 @@ pub fn run_world_cluster_simulation(
             })
         }
 
-        if budget.directed_stale_read_probe && state.phase.stale_stage < 5u64 {
+        if budget.directed_stale_read_probe && state.phase.stale_stage < STALE_PROBE_DONE {
             return world_fail_outcome("directed_stale_read_incomplete", "stale-read probe only reached stage ${state.phase.stale_stage}", state.tracker, banner)
         }
 

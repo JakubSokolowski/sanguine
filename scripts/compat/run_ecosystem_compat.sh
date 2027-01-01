@@ -1,23 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible Third-Party Ecosystem Conformance Runner for Sanguine:
-#   - Core wire conformance (scripts/compat/s3_conformance.py)
-#   - boto3 SDK conformance (scripts/compat/ecosystem_boto3_suite.py)
-#   - Upstream Ceph s3-tests (pytest filtered to Sanguine's implemented S3 surface)
-#   - MinIO mint compatibility suite (via docker minio/mint if available)
-#   - Real-world workload smoke tests: restic, duckdb (Parquet over S3), litestream (SQLite WAL)
-#
-# Usage:
-#   ./scripts/compat/run_ecosystem_compat.sh [--suite all|conformance|boto3|ceph-s3-tests|mint|restic|duckdb|litestream]
-#
-# Environment variables:
-#   SANGUINE_ENDPOINT   Use an already-running cluster instead of spawning a local 3-node EC cluster.
-#   SANGUINE_BIN        Path to built sanguine binary (default: /tmp/sanguine).
-#   CEPH_S3_TESTS_DIR   Path to local checkout of ceph/s3-tests (optional).
-#   STRICT_ECOSYSTEM    Set to 1 to fail when a selected third-party tool is missing instead of skipping.
-
-ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 SANGUINE_BIN="${SANGUINE_BIN:-/tmp/sanguine}"
 AK="${SANGUINE_ACCESS_KEY:-sanguine-dev}"
 SK="${SANGUINE_SECRET_KEY:-sanguine-dev-secret}"
@@ -47,8 +32,7 @@ case "$SUITE" in
     ;;
 esac
 
-# shellcheck source=../lib/cluster_3node.sh
-source "$ROOT_DIR/scripts/lib/cluster_3node.sh"
+source "$SCRIPT_DIR/../lib/cluster_3node.sh"
 
 TMPDIR_WORK="$(mktemp -d /tmp/sanguine-ecosystem.XXXXXX)"
 
@@ -112,7 +96,6 @@ should_run() {
   [[ "$SUITE" == "all" || "$SUITE" == "$target" ]]
 }
 
-# 1. Core Python wire conformance suite (stdlib only, always runs)
 if should_run "conformance"; then
   echo "==> [ecosystem:conformance] Running scripts/compat/s3_conformance.py..."
   if SANGUINE_ENDPOINTS="$SANGUINE_ENDPOINTS" SANGUINE_ACCESS_KEY="$AK" SANGUINE_SECRET_KEY="$SK" \
@@ -123,7 +106,6 @@ if should_run "conformance"; then
   fi
 fi
 
-# 2. boto3 SDK conformance suite
 if should_run "boto3"; then
   if python3 -c "import boto3" >/dev/null 2>&1; then
     echo "==> [ecosystem:boto3] Running scripts/compat/ecosystem_boto3_suite.py..."
@@ -138,7 +120,6 @@ if should_run "boto3"; then
   fi
 fi
 
-# 3. Upstream Ceph s3-tests (pytest filtered to implemented S3 API surface)
 if should_run "ceph-s3-tests"; then
   S3_TESTS_DIR="${CEPH_S3_TESTS_DIR:-}"
   if [[ -n "$S3_TESTS_DIR" && -d "$S3_TESTS_DIR/s3tests_boto3" ]] && command -v pytest >/dev/null 2>&1; then
@@ -178,7 +159,6 @@ EOF
   fi
 fi
 
-# 4. MinIO mint compatibility checks
 if should_run "mint"; then
   if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
     echo "==> [ecosystem:mint] Running MinIO mint (aws-sdk-go / minio-go / awscli)..."
@@ -205,7 +185,6 @@ if should_run "mint"; then
   fi
 fi
 
-# 5. restic encrypted backup / check / restore smoke test
 if should_run "restic"; then
   if command -v restic >/dev/null 2>&1; then
     echo "==> [ecosystem:restic] Running encrypted backup/check/restore..."
@@ -234,7 +213,6 @@ if should_run "restic"; then
   fi
 fi
 
-# 6. DuckDB Parquet-over-S3 read/write query test
 if should_run "duckdb"; then
   if command -v duckdb >/dev/null 2>&1; then
     echo "==> [ecosystem:duckdb] Running DuckDB Parquet write/read over S3..."
@@ -270,7 +248,6 @@ SELECT COUNT(*), SUM(val) FROM read_parquet('s3://${DUCK_BKT}/analytics/metrics.
   fi
 fi
 
-# 7. Litestream SQLite WAL replication & restore smoke test
 if should_run "litestream"; then
   if command -v litestream >/dev/null 2>&1 && command -v sqlite3 >/dev/null 2>&1; then
     echo "==> [ecosystem:litestream] Running SQLite WAL replication & restore..."

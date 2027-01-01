@@ -6,8 +6,10 @@ namespace sanguine.sim
 // partitions, crash/reopen durability, and DeleteBucket non-resurrection).
 //
 // Exercises the EXACT production decision helpers in `sanguine.shard` (`decide_shard_config_sync`,
-// `classify_shard_config_apply`, `resolve_missing_shard_bucket`, `merge_authoritative_bucket_access`,
-// `extract_data_shard_object_acl`, `decide_lifecycle_bucket_sync`, `has_enabled_lifecycle_rule`)
+// `classify_shard_config_apply`, `decide_missing_shard_bucket`, `decide_post_repair_catalog_check`,
+// `decide_data_shard_reconcile`, `decide_catalog_bucket_reconcile`,
+// `merge_authoritative_bucket_access`, `extract_data_shard_object_acl`,
+// `decide_lifecycle_bucket_sync`, `has_enabled_lifecycle_rule`)
 // and `sanguine.auth` (`needs_object_acl_lookup`, `authorize_request`) over real
 // `sanguine.meta.Engine` + `DiskMetaStore` instances on `SimDisk`, with fail-first
 // `verify.breaks` mutation gates.
@@ -20,6 +22,8 @@ priv struct FanoutSimBugs {
     skip_lifecycle_config_sync: bool = false,
     resurrect_deleting_bucket: bool = false,
     orphan_blocks_lifecycle: bool = false,
+    skip_missing_bucket_repair: bool = false,
+    skip_orphan_reap_rev_guard: bool = false,
 }
 
 priv fn fanout_allow_policy(bucket: str) -> Option<sanguine.auth.StoredBucketPolicy> {
@@ -139,15 +143,23 @@ priv fn MultiShardConfigSim.sync_shard_for_op(
         return .Ok(())
     }
     let shard_rev = sim.shard_config_rev(group_id, bucket)
+    if sim.bugs.resurrect_deleting_bucket && catalog is .Present(del_cfg) && del_cfg.lifecycle_state == .Deleting {
+        let er: sanguine.s3.ExpectedRange = match sim.shard_map.find_range(group_id) {
+            .Some(sr) => .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash },
+            .None => .Unpinned,
+        }
+        let _ = sim.apply_on_group(group_id, .RestoreBucketConfig {
+            bucket: bucket.clone(),
+            config: del_cfg.clone(),
+            expected_range: er,
+            restore_mode: .CreateIfMissing,
+        })
+        return .Ok(())
+    }
     match sanguine.shard.decide_shard_config_sync(group_id, catalog, shard_rev) {
         .AlreadyAuthoritative | .Synced => .Ok(()),
         .FailClosed(err) => .Err(err),
         .SyncRequired(g0_cfg) => {
-            let mode: sanguine.s3.RestoreMode = if sim.bugs.resurrect_deleting_bucket {
-                .CreateIfMissing
-            } else {
-                .UpdateExisting
-            }
             let er: sanguine.s3.ExpectedRange = match sim.shard_map.find_range(group_id) {
                 .Some(sr) => .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash },
                 .None => .Unpinned,
@@ -156,7 +168,7 @@ priv fn MultiShardConfigSim.sync_shard_for_op(
                 bucket: bucket.clone(),
                 config: move g0_cfg,
                 expected_range: er,
-                restore_mode: mode,
+                restore_mode: .UpdateExisting,
             })
             let rep: sanguine.shard.CommandReply = match apply_res {
                 .Ok(_) => .AppliedOk,
@@ -167,8 +179,36 @@ priv fn MultiShardConfigSim.sync_shard_for_op(
                 .Synced => .Ok(()),
                 .RetryEpoch => .Err(.ServiceUnavailable),
                 .VerifyCatalogDeleted => {
+                    if sim.bugs.skip_missing_bucket_repair {
+                        return .Err(.ServiceUnavailable)
+                    }
                     let recheck = sim.catalog_lookup(bucket)
-                    .Err(sanguine.shard.resolve_missing_shard_bucket(recheck))
+                    match sanguine.shard.decide_missing_shard_bucket(recheck) {
+                        .RepairMissing(active_cfg) => {
+                            let repaired_rev = active_cfg.config_revision
+                            if sim.apply_on_group(group_id, .RestoreBucketConfig {
+                                bucket: bucket.clone(),
+                                config: active_cfg.clone(),
+                                expected_range: er,
+                                restore_mode: .CreateIfMissing,
+                            }) is .Err(err) {
+                                return .Err(err)
+                            }
+                            let post = sim.catalog_lookup(bucket)
+                            match sanguine.shard.decide_post_repair_catalog_check(post) {
+                                .Repaired(_) => .Ok(()),
+                                .CleanupOrphan(err) => {
+                                    let _ = sim.apply_on_group(group_id, .DeleteBucket {
+                                        bucket: bucket.clone(),
+                                        expected_range: er,
+                                        max_config_revision: .Some(repaired_rev),
+                                    })
+                                    .Err(err)
+                                },
+                            }
+                        },
+                        .FailClosed(err) => .Err(err),
+                    }
                 },
                 .FailClosed(err) => .Err(err),
             }
@@ -694,20 +734,21 @@ priv fn run_bucket_config_fanout_sim(
     rt.reachable("lifecycle_stale_config_prevented")
     rt.reachable("lifecycle_orphan_isolated")
 
-    // 7. Concurrent DeleteBucket non-resurrection check:
-    //    `del_bkt` is deleted on `target_gid` (step 3 of DeleteBucket) while Group 0 still has it
-    //    (before step 4 commits on Group 0). A concurrent PutObject on `target_gid` MUST NOT
-    //    resurrect `del_bkt` on `target_gid` (must fail closed with 503 instead!).
+    // 7. Concurrent two-phase DeleteBucket non-resurrection check:
+    //    Group 0 transitions `del_bkt` to `.Deleting`, then deletes `del_bkt` on `target_gid`
+    //    (step 3 of DeleteBucket) before final Group 0 `DeleteBucket`. A concurrent PutObject on
+    //    `target_gid` MUST NOT resurrect `del_bkt` on `target_gid` (must fail closed with 503!).
     let del_bkt = "del-race-$seed"
     if sim.create_bucket_all_shards(del_bkt).is_err() {
         return sim_fail("del_bkt_create_failed", "failed creating del_bkt")
     }
-    // Bump rev on Group 0 without syncing `target_gid` and delete `del_bkt` on `target_gid`.
-    let _ = sim.propose_config_with_partial_fanout(
-        del_bkt,
-        .PutBucketVersioning { bucket: del_bkt.clone(), status: .Enabled, expected_range: .Unpinned },
-        .Some(target_gid),
-    )
+    if sim.apply_on_group(0u64, .SetBucketDeleting {
+        bucket: del_bkt.clone(),
+        deleting: true,
+        expected_range: .Unpinned,
+    }).is_err() {
+        return sim_fail("del_bkt_mark_deleting_failed", "failed marking del_bkt .Deleting on Group 0")
+    }
     if sim.apply_on_group(target_gid, .DeleteBucket { bucket: del_bkt.clone(), expected_range: .Unpinned }).is_err() {
         return sim_fail("del_bkt_shard_del_failed", "failed deleting del_bkt on target_gid")
     }
@@ -717,16 +758,91 @@ priv fn run_bucket_config_fanout_sim(
     if resurrected || race_put.is_ok() {
         return sim_fail(
             "no_bucket_resurrection_during_delete",
-            "data-shard config sync resurrected a bucket deleted during DeleteBucket: put=$race_put",
+            "data-shard config sync resurrected a .Deleting bucket during DeleteBucket: put=$race_put",
         )
     }
     if race_put != .Err(.ServiceUnavailable) {
         return sim_fail(
             "delete_race_expected_503",
-            "expected fail-closed 503 when shard lacks bucket still on Group 0, got $race_put",
+            "expected fail-closed 503 when shard lacks .Deleting bucket on Group 0, got $race_put",
         )
     }
     rt.reachable("delete_race_no_resurrection")
+
+    // 7b. Partial CreateBucket 503 fan-out self-heal:
+    //     `heal_bkt` commits on Group 0 (`.Active`) while missing `target_gid` (503).
+    //     The next PutObject on `target_gid` MUST self-heal `heal_bkt` and succeed!
+    let heal_bkt = "heal-create-$seed"
+    if sim.apply_on_group(0u64, .CreateBucket { bucket: heal_bkt.clone(), owner: "sanguine" }).is_err() {
+        return sim_fail("heal_bkt_g0_create_failed", "failed creating heal_bkt on Group 0")
+    }
+    let k_heal = find_key_for_shard(sim.shard_map, heal_bkt, target_gid, "after-create-503")
+    if sim.put_object_synced(heal_bkt, k_heal, b"self-healed", 1_600u64).is_err() {
+        return sim_fail(
+            "partial_create_bucket_self_heal",
+            "PutObject failed instead of self-healing active bucket missed during CreateBucket 503",
+        )
+    }
+    if !sim.shard_has_bucket(target_gid, heal_bkt) {
+        return sim_fail("partial_create_bucket_self_heal", "target_gid still missing healed bucket")
+    }
+    rt.reachable("partial_create_bucket_self_heal")
+
+    // 7c. Orphan reaping + ABA revision safety:
+    //     - Empty orphan `lc_orphan` on `other_gid` (absent on Group 0) is safely reaped via
+    //       `decide_data_shard_reconcile` -> `.ReapOrphan { max_config_revision }`.
+    //     - A delayed reap carrying `max_config_revision: .Some(old_rev)` against a recreated
+    //       bucket (`aba_bkt` at `new_rev > old_rev`) MUST NOT delete the recreated bucket!
+    let .Some(orph_rev) = sim.shard_config_rev(other_gid, lc_orphan) else {
+        return sim_fail("orphan_rev_missing", "expected orphan rev on other_gid")
+    }
+    let expected_reap: sanguine.shard.DataShardReconcileDecision = .ReapOrphan { max_config_revision: orph_rev }
+    if sanguine.shard.decide_data_shard_reconcile(other_gid, sim.catalog_lookup(lc_orphan), orph_rev) != expected_reap {
+        return sim_fail("orphan_reap_decision_wrong", "expected ReapOrphan decision for missing catalog bucket")
+    }
+    if sim.apply_on_group(other_gid, .DeleteBucket {
+        bucket: lc_orphan.clone(),
+        expected_range: .Unpinned,
+        max_config_revision: .Some(orph_rev),
+    }).is_err() || sim.shard_has_bucket(other_gid, lc_orphan) {
+        return sim_fail("orphan_reap_failed", "failed reaping empty orphaned bucket")
+    }
+
+    let aba_bkt = "aba-recreate-$seed"
+    if sim.create_bucket_all_shards(aba_bkt).is_err() {
+        return sim_fail("aba_create1_failed", "failed first create of aba_bkt")
+    }
+    let .Some(aba_rev1) = sim.shard_config_rev(target_gid, aba_bkt) else {
+        return sim_fail("aba_rev1_missing", "missing aba_rev1")
+    }
+    if sim.apply_on_group(target_gid, .DeleteBucket { bucket: aba_bkt.clone(), expected_range: .Unpinned }).is_err()
+        || sim.apply_on_group(other_gid, .DeleteBucket { bucket: aba_bkt.clone(), expected_range: .Unpinned }).is_err()
+        || sim.apply_on_group(0u64, .DeleteBucket { bucket: aba_bkt.clone(), expected_range: .Unpinned }).is_err()
+    {
+        return sim_fail("aba_delete_failed", "failed deleting aba_bkt")
+    }
+    if sim.create_bucket_all_shards(aba_bkt).is_err() {
+        return sim_fail("aba_create2_failed", "failed recreating aba_bkt")
+    }
+    let .Some(aba_rev2) = sim.shard_config_rev(target_gid, aba_bkt) else {
+        return sim_fail("aba_rev2_missing", "missing aba_rev2")
+    }
+    if aba_rev2 <= aba_rev1 {
+        return sim_fail("aba_rev_not_monotonic", "recreated bucket rev did not advance")
+    }
+    let reap_guard: Option<u64> = if sim.bugs.skip_orphan_reap_rev_guard { .None } else { .Some(aba_rev1) }
+    let stale_reap = sim.apply_on_group(target_gid, .DeleteBucket {
+        bucket: aba_bkt.clone(),
+        expected_range: .Unpinned,
+        max_config_revision: reap_guard,
+    })
+    if stale_reap.is_ok() || !sim.shard_has_bucket(target_gid, aba_bkt) {
+        return sim_fail(
+            "orphan_reap_preserves_recreated_bucket",
+            "stale orphan reap deleted a recreated bucket with higher config_revision",
+        )
+    }
+    rt.reachable("orphan_reap_aba_safe")
 
     // 8. Concurrent SplitShard after partial fan-out:
     //    Enable Object Lock on a versioned bucket while dropping fan-out to `target_gid`,
@@ -807,6 +923,8 @@ test "DST: Multi-shard partial bucket-config fan-out (policy, versioning, notifi
     reach.expect(.Reachable, "lifecycle_stale_config_prevented")
     reach.expect(.Reachable, "lifecycle_orphan_isolated")
     reach.expect(.Reachable, "delete_race_no_resurrection")
+    reach.expect(.Reachable, "partial_create_bucket_self_heal")
+    reach.expect(.Reachable, "orphan_reap_aba_safe")
     reach.expect(.Reachable, "split_child_object_lock_enforced")
 
     let clean = verify.simulate_with(
@@ -849,6 +967,16 @@ test "DST: Multi-shard partial bucket-config fan-out (policy, versioning, notifi
         verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
         { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { orphan_blocks_lifecycle: true }, mut rt) },
     )
+    let mut_repair = verify.simulate(
+        "mut_skip_missing_bucket_repair",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { skip_missing_bucket_repair: true }, mut rt) },
+    )
+    let mut_reap_aba = verify.simulate(
+        "mut_skip_orphan_reap_rev_guard",
+        verify.CampaignOptions { seed: 710_000u64, trials: 4u64, max_steps: 20u64 },
+        { mut t, mut rt => run_bucket_config_fanout_sim(t.draw<u64>(), FanoutSimBugs { skip_orphan_reap_rev_guard: true }, mut rt) },
+    )
     verify.assert_all_break([
         verify.breaks("bypass_authoritative_auth_policy", mut_policy, verify.BreakOptions { op: .Some("policy_fanout_deny_enforced") }),
         verify.breaks("skip_data_shard_config_sync", mut_ver, verify.BreakOptions { op: .Some("versioning_fanout_enforced") }),
@@ -856,6 +984,8 @@ test "DST: Multi-shard partial bucket-config fan-out (policy, versioning, notifi
         verify.breaks("skip_lifecycle_config_sync", mut_lc, verify.BreakOptions { op: .Some("lifecycle_stale_config_prevented") }),
         verify.breaks("resurrect_deleting_bucket", mut_del, verify.BreakOptions { op: .Some("no_bucket_resurrection_during_delete") }),
         verify.breaks("orphan_blocks_lifecycle", mut_orphan, verify.BreakOptions { op: .Some("lifecycle_orphan_does_not_block_healthy") }),
+        verify.breaks("skip_missing_bucket_repair", mut_repair, verify.BreakOptions { op: .Some("partial_create_bucket_self_heal") }),
+        verify.breaks("skip_orphan_reap_rev_guard", mut_reap_aba, verify.BreakOptions { op: .Some("orphan_reap_preserves_recreated_bucket") }),
     ])
 }
 
@@ -958,6 +1088,71 @@ test "DST: Bucket ACL tightening + Object ACL preservation across partial fan-ou
             let .Some(.Ok(synced)) = eng1_re.with_ready({ re => re.state.get_bucket_config("acl-bkt") }) else { assert false; return }
             assert synced.config_revision == 5u64
             assert synced.acl == .Private
+        }
+
+        // Also verify `SetBucketDeleting` DiskMetaStore LRU emptiness check + cold reopen
+        // durability of `BucketLifecycleState.Deleting` + `max_config_revision` ABA fence!
+        let dir_del = "/sim-deleting-lru-g0"
+        {
+            let ds_del = sanguine.store.meta.DiskMetaStore.open(dir_del)?
+            let kv_del = Shared.new_mutex(move ds_del)
+            defer Shared.release_mutex_with(move kv_del, { move s => s.close_quiet() })
+            // Tiny 1-entry object LRU so `k1` is evicted to DiskMetaStore when `k2` is inserted!
+            let eng_del = sanguine.meta.Engine.new(1u64, 8u64)
+            provide { sanguine.store.meta.MetaKv(kv_del), sanguine.meta.KvAsRead } {
+                assert eng_del.apply(.CreateBucket { bucket: "lru-del", owner: "sanguine" }, 1u64)?.is_ok()
+                assert eng_del.apply(put_ref_command("lru-del", "k1", b"one"), 2u64)?.is_ok()
+                assert eng_del.apply(put_ref_command("lru-del", "k2", b"two"), 3u64)?.is_ok()
+                // Delete `k2` (the only key in RAM LRU); `k1` remains ONLY on disk!
+                assert eng_del.apply(.DeleteObject { bucket: "lru-del", key: "k2" }, 4u64)?.is_ok()
+                // `SetBucketDeleting(true)` MUST scan DiskMetaStore and reject with `BucketNotEmpty`!
+                assert eng_del.apply(.SetBucketDeleting { bucket: "lru-del", deleting: true }, 5u64)? == .Err(.BucketNotEmpty)
+                // Delete `k1` -> now bucket is truly empty -> `SetBucketDeleting(true)` succeeds at rev 7.
+                assert eng_del.apply(.DeleteObject { bucket: "lru-del", key: "k1" }, 6u64)?.is_ok()
+                assert eng_del.apply(.SetBucketDeleting { bucket: "lru-del", deleting: true }, 7u64)?.is_ok()
+                // `.Deleting` blocks PutObject, CreateBucket, and duplicate SetBucketDeleting(true).
+                assert eng_del.apply(put_ref_command("lru-del", "k3", b"blocked"), 8u64)? == .Err(.ServiceUnavailable)
+                assert eng_del.apply(.CreateBucket { bucket: "lru-del", owner: "sanguine" }, 9u64)? == .Err(.ServiceUnavailable)
+                assert eng_del.apply(.SetBucketDeleting { bucket: "lru-del", deleting: true }, 10u64)? == .Err(.ServiceUnavailable)
+            }
+        }
+        // Cold reopen DiskMetaStore: `lifecycle_state == .Deleting` MUST survive crash/reopen!
+        {
+            let ds_re = sanguine.store.meta.DiskMetaStore.open(dir_del)?
+            let kv_re = Shared.new_mutex(move ds_re)
+            defer Shared.release_mutex_with(move kv_re, { move s => s.close_quiet() })
+            let eng_re = provide { sanguine.store.meta.MetaKv(kv_re), sanguine.meta.KvAsRead } {
+                sanguine.meta.Engine.load_catalog_from_kv(1u64, 8u64)?
+            }
+            let .Some(.Ok(re_cfg)) = eng_re.with_ready({ re => re.state.get_bucket_config("lru-del") }) else { assert false; return }
+            assert re_cfg.lifecycle_state == .Deleting
+            assert re_cfg.config_revision == 7u64
+            provide { sanguine.store.meta.MetaKv(kv_re), sanguine.meta.KvAsRead } {
+                // Stale rollback (`max_config_revision < 7`) MUST fail closed without clearing `.Deleting`!
+                assert eng_re.apply(.SetBucketDeleting {
+                    bucket: "lru-del",
+                    deleting: false,
+                    max_config_revision: .Some(6u64),
+                }, 11u64)? == .Err(.ServiceUnavailable)
+                // Matching rollback (`max_config_revision == 7`) restores `.Active` at rev 12!
+                assert eng_re.apply(.SetBucketDeleting {
+                    bucket: "lru-del",
+                    deleting: false,
+                    max_config_revision: .Some(7u64),
+                }, 12u64)?.is_ok()
+                // Stale `DeleteBucket` (`max_config_revision == 7 < 12`) MUST fail closed!
+                assert eng_re.apply(.DeleteBucket {
+                    bucket: "lru-del",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(7u64),
+                }, 13u64)? == .Err(.ServiceUnavailable)
+                // Matching `DeleteBucket` (`max_config_revision == 12`) succeeds!
+                assert eng_re.apply(.DeleteBucket {
+                    bucket: "lru-del",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(12u64),
+                }, 14u64)?.is_ok()
+            }
         }
     }
 }

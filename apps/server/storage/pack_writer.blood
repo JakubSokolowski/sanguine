@@ -90,6 +90,7 @@ priv linear enum PackWriterMessage {
         reply: std.sync.Sink<PackReply>,
     },
     SyncAllSegments {
+        request: sanguine.store.blob.SyncBarrierRequest,
         reply: std.sync.Sink<SyncSegmentsReply>,
     },
     Delete { digest: str, cancel: CancelToken, reply: std.sync.Sink<PackReply> },
@@ -116,6 +117,11 @@ pub linear enum PackSyncOutcome {
     Failed,
 }
 
+priv linear struct SyncSegmentsWaiter {
+    request: sanguine.store.blob.SyncBarrierRequest,
+    reply: std.sync.Sink<SyncSegmentsReply>,
+}
+
 priv linear struct OrderedBatchRequest {
     ops: Vec<sanguine.store.blob.PackBatchOp>,
     reply: std.sync.Sink<PackReply>,
@@ -132,7 +138,8 @@ priv fn release_pack_writer_message(move message: PackWriterMessage) {
             let _ = reply.try_send(.Refused)
             std.sync.Sink.release(move reply)
         },
-        .SyncAllSegments { reply } => {
+        .SyncAllSegments { request, reply } => {
+            request.release()
             match reply.try_send(.Refused) {
                 .Ok(_) => (),
                 .Err(.Full { item }) => release_sync_segments_reply(move item),
@@ -642,7 +649,7 @@ priv linear struct PackBatchState {
     ops: Vec<sanguine.store.blob.PackBatchOp>,
     replies: Vec<std.sync.Sink<PackReply>>,
     ordered_batches: Vec<OrderedBatchRequest>,
-    sync_all_replies: Vec<std.sync.Sink<SyncSegmentsReply>>,
+    sync_all_replies: Vec<SyncSegmentsWaiter>,
     reopen_replies: Vec<std.sync.Sink<PackReply>>,
     reservations: Vec<Shared<Mutex<ByteReservation>>>,
 }
@@ -658,8 +665,8 @@ priv fn pack_writer_enqueue_message(
         .PutBatchOrdered { ops: b_ops, reply } => {
             batch.ordered_batches.push_linear(OrderedBatchRequest { ops: move b_ops, reply: move reply })
         },
-        .SyncAllSegments { reply } => {
-            batch.sync_all_replies.push_linear(move reply)
+        .SyncAllSegments { request, reply } => {
+            batch.sync_all_replies.push_linear(SyncSegmentsWaiter { request: move request, reply: move reply })
         },
         .Reopen { cancel, reply } => {
             if cancel.try_claim() {
@@ -723,7 +730,7 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
             ops: Vec.with_capacity<sanguine.store.blob.PackBatchOp>(8u64),
             replies: Vec.new_linear<std.sync.Sink<PackReply>>(),
             ordered_batches: Vec.new_linear<OrderedBatchRequest>(),
-            sync_all_replies: Vec.new_linear<std.sync.Sink<SyncSegmentsReply>>(),
+            sync_all_replies: Vec.new_linear<SyncSegmentsWaiter>(),
             reopen_replies: Vec.new_linear<std.sync.Sink<PackReply>>(),
             reservations: Vec.new_linear<Shared<Mutex<ByteReservation>>>(),
         }
@@ -866,9 +873,15 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
         }
 
         if !sync_all_replies.is_empty() {
-            let waiter_count = sync_all_replies.len()
+            let sync_requests = Vec.new_linear<sanguine.store.blob.SyncBarrierRequest>()
+            let waiters = Vec.new_linear<std.sync.Sink<SyncSegmentsReply>>()
+            sync_all_replies.drain_with { move waiter =>
+                let SyncSegmentsWaiter { request, reply } = move waiter
+                sync_requests.push_linear(move request)
+                waiters.push_linear(move reply)
+            }
             let sync_res: Result<Vec<sanguine.store.blob.SyncedOrderedSegments>, sanguine.store.Error> = try {
-                .Ok(writer.sync_all_ordered_segments_batch(waiter_count)?)
+                .Ok(writer.sync_all_ordered_segments_batch(move sync_requests)?)
             } catch {
                 err => {
                     let _ = fence_faulty_drive_direct(drives, drive0_healthy, drive_index, err)
@@ -878,7 +891,10 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
             }
             match move sync_res {
                 .Ok(receipts) => {
-                    sync_all_replies.drain_with { move sr =>
+                    while !waiters.is_empty() {
+                        let sr_opt: Option<std.sync.Sink<SyncSegmentsReply>> =
+                            try { .Some(waiters.pop_linear()?) } catch { NotFound { .. } => .None }
+                        let .Some(sr) = move sr_opt else { break }
                         let next_receipt: Option<sanguine.store.blob.SyncedOrderedSegments> =
                             try { .Some(receipts.pop_linear()?) } catch { NotFound { .. } => .None }
                         let reply_item: SyncSegmentsReply = match move next_receipt {
@@ -892,10 +908,11 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
                         }
                         std.sync.Sink.release(move sr)
                     }
+                    waiters.drain_with { move sr => std.sync.Sink.release(move sr) }
                     receipts.drain_with { move r => r.release() }
                 },
                 .Err(_) => {
-                    sync_all_replies.drain_with { move sr =>
+                    waiters.drain_with { move sr =>
                         match sr.try_send(.Failed) {
                             .Ok(_) => (),
                             .Err(.Full { item }) => release_sync_segments_reply(move item),
@@ -906,7 +923,9 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
                 },
             }
         } else {
-            sync_all_replies.drain_with { move sr =>
+            sync_all_replies.drain_with { move waiter =>
+                let SyncSegmentsWaiter { request, reply: sr } = move waiter
+                request.release()
                 match sr.try_send(.Refused) {
                     .Ok(_) => (),
                     .Err(.Full { item }) => release_sync_segments_reply(move item),
@@ -1537,11 +1556,16 @@ priv fn pack_wait_sync_timeout(
     receipt
 }
 
-pub fn pack_sync_all_ordered_segments(pack: PackHandle) -> PackSyncOutcome needs { std.sys.Clock } {
+pub fn pack_sync_all_ordered_segments(
+    pack: PackHandle,
+    move request: sanguine.store.blob.SyncBarrierRequest,
+) -> PackSyncOutcome needs { std.sys.Clock } {
     if pack.is_multi_drive() {
+        request.release()
         return .MultiDriveAlreadyStable
     }
     if !is_single_drive_healthy(pack) {
+        request.release()
         return .Failed
     }
     let epoch = pack_drive_generation(pack, 0u64)
@@ -1550,10 +1574,13 @@ pub fn pack_sync_all_ordered_segments(pack: PackHandle) -> PackSyncOutcome needs
         .SingleDrive { tx, .. } => .Some(tx.share()),
         .MultiDrive { .. } => .None,
     }
-    let .Some(tx) = move tx_opt else { return .Failed }
+    let .Some(tx) = move tx_opt else {
+        request.release()
+        return .Failed
+    }
     defer { std.sync.Sink.release(move tx) }
     let ch = std.sync.Channel.new<SyncSegmentsReply>(1u64)
-    if !pack_send_with_backoff(tx, .SyncAllSegments { reply: ch.sink() }, PACK_INLINE_MATERIALIZE_TIMEOUT_NS) {
+    if !pack_send_with_backoff(tx, .SyncAllSegments { request: move request, reply: ch.sink() }, PACK_INLINE_MATERIALIZE_TIMEOUT_NS) {
         std.sync.Channel.close_drain(move ch, { move item => release_sync_segments_reply(move item) })
         return .Failed
     }

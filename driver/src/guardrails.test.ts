@@ -318,8 +318,8 @@ describe("Wing-Gong register linearizability checker", () => {
         kind: "put",
         outcome: "indeterminate",
         value: `put-${i}`,
-        invokeNs: 100 + i * 10,
-        completeNs: 200 + i * 10,
+        invokeNs: 10 + i,
+        completeNs: 200 + i,
       });
     }
     ops.push({

@@ -49,7 +49,11 @@ priv fn world_persist_step_to_store(
         let snap_valid = sanguine.meta.is_kv_snapshot(snap.data.view_of())
             && sanguine.meta.validate_kv_snapshot(snap.data.view_of())
         let ss_ok = snap_valid
-            && try { store.save_snapshot_and_compact(snap, node.raft.log)?; true } catch { err => { let _ = err; false } }
+            && try {
+                let p_snap = store.prepare_snapshot_commit(snap.clone(), node.raft.log.clone())?
+                store.commit_prepared_snapshot(move p_snap)?
+                true
+            } catch { err => { let _ = err; false } }
         if !ss_ok {
             persisted_ok = false
         } else if io.meta_kv is .Some(kv_box) {
@@ -682,32 +686,42 @@ priv fn world_strip_durable_wal_inline(
     let .Some(proof) = move bres.into_proof() else {
         return false
     }
-    let outcome = sanguine.store.recovery.strip_applied_wal_inline_entries(
-        mut node.raft.log,
-        move proof,
-        id,
-    )
-    let stripped_n = match outcome {
-        .Stripped(n) => n,
-        _ => 0u64,
+    let st_rw_opt = std.mem.replace(mut io.store, .None)
+    let (rw_ok, stripped_n): (bool, u64) = match move st_rw_opt {
+        .Some(st_rw) => {
+            let strip_res: Result<Result<sanguine.store.recovery.StrippedInlineWal, sanguine.store.recovery.StaleStripProof>, sanguine.store.Error> = try {
+                .Ok(sanguine.store.recovery.strip_and_rewrite_applied_wal_inline(
+                    mut st_rw,
+                    mut node.raft.log,
+                    move proof,
+                    id,
+                )?)
+            } catch {
+                err => .Err(err),
+            }
+            let prev_rw = std.mem.replace(mut io.store, .Some(move st_rw))
+            if move prev_rw is .Some(old_rw) { old_rw.close_quiet() }
+            match move strip_res {
+                .Ok(.Ok(receipt)) => {
+                    let n = receipt.stripped_count()
+                    receipt.release()
+                    (true, n)
+                },
+                .Ok(.Err(_)) | .Err(_) => (false, 0u64),
+            }
+        },
+        .None => {
+            proof.release()
+            (false, 0u64)
+        },
+    }
+    if !rw_ok {
+        return true
     }
     if stripped_n == 0u64 {
         return false
     }
     telemetry.wal_inline_stripped_count += stripped_n
-    let st_rw_opt = std.mem.replace(mut io.store, .None)
-    let rw_ok = match move st_rw_opt {
-        .Some(st_rw) => {
-            let ok = try { st_rw.rewrite_wal_only(node.raft.log)?; true } catch { err => { let _ = err; false } }
-            let prev_rw = std.mem.replace(mut io.store, .Some(move st_rw))
-            if move prev_rw is .Some(old_rw) { old_rw.close_quiet() }
-            ok
-        },
-        .None => false,
-    }
-    if !rw_ok {
-        return true
-    }
     let rem_inline = 0u64
     for e in node.raft.log {
         if e.payload is .App(d) && sanguine.codec.is_wal_inline_command_bytes(d.view_of()) {
@@ -770,6 +784,34 @@ pub fn world_maybe_strip_and_compact(
         return false
     }
     let .Some(kv_box) = io.meta_kv else { return false }
+    let pack_barrier_id = sanguine.store.recovery.InlineGroupId {
+        group_id: 0u64,
+        incarnation: node.incarnation,
+    }
+    let pw_bar_opt = std.mem.replace(mut io.pack_writer, .None)
+    let pack_barrier_res: Result<(sanguine.store.recovery.InlineBarrierResult, sanguine.store.recovery.InlineBacklog), sanguine.store.recovery.InlineBarrierError> =
+        match io.store {
+            .Some(store) => try {
+                .Ok(sanguine.store.recovery.establish_durable_inline_prefix(
+                    pack_barrier_id,
+                    store,
+                    node.inline_backlog,
+                    applied,
+                    { move sync_request => sync_world_pack_writer(mut pw_bar_opt, move sync_request) },
+                )?)
+            } catch {
+                err => .Err(err),
+            },
+            .None => .Err(.PackSyncFailed),
+        }
+    let prev_pw_bar = std.mem.replace(mut io.pack_writer, move pw_bar_opt)
+    if move prev_pw_bar is .Some(old_pw) { old_pw.close() }
+    let (pack_barrier, next_backlog) = match move pack_barrier_res {
+        .Ok((b, nb)) => (move b, nb),
+        .Err(_) => return true,
+    }
+    node.inline_backlog = next_backlog
+
     let snap_bytes_opt: Option<Vec<u8>> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
         try {
             match sanguine.meta.export_full_snapshot_bounded(std.u64.MAX)? {
@@ -782,11 +824,30 @@ pub fn world_maybe_strip_and_compact(
             | sanguine.meta.Error.Poisoned => .None,
         }
     }
-    let .Some(snap_bytes) = move snap_bytes_opt else { return true }
+    let .Some(snap_bytes) = move snap_bytes_opt else {
+        pack_barrier.release()
+        return true
+    }
     if !sanguine.meta.validate_kv_snapshot(snap_bytes.view_of()) {
+        pack_barrier.release()
+        return true
+    }
+    let meta_flush_opt: Option<sanguine.store.meta.FlushedMeta> = Shared.with_mutex(kv_box, { mut ds =>
+        try {
+            .Some(ds.flush_for_checkpoint()?)
+        } catch {
+            sanguine.meta.Error.Io { .. }
+            | sanguine.meta.Error.Corrupt
+            | sanguine.meta.Error.Poisoned => .None,
+        }
+    })
+    let .Some(meta_flush) = move meta_flush_opt else {
+        pack_barrier.release()
         return true
     }
     let .At(snap_term) = node.raft.term_at(applied) else {
+        meta_flush.release()
+        pack_barrier.release()
         return false
     }
     let snap_cfg = node.raft.config_at(applied)
@@ -806,7 +867,8 @@ pub fn world_maybe_strip_and_compact(
     let saved_ok = match move st_opt {
         .Some(store) => {
             let ok = try {
-                store.save_snapshot_and_compact(cand_snap, suffix)?
+                let plan = store.prepare_snapshot_commit(move cand_snap, move suffix)?
+                store.commit_prepared_snapshot(move plan)?
                 true
             } catch {
                 err => {
@@ -820,6 +882,8 @@ pub fn world_maybe_strip_and_compact(
         },
         .None => false,
     }
+    meta_flush.release()
+    pack_barrier.release()
     if !saved_ok {
         return true
     }

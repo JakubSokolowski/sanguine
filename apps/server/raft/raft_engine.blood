@@ -333,7 +333,7 @@ pub fn RaftGroupRuntime.backlog(rt: RaftGroupRuntime) -> sanguine.store.recovery
     match rt.phase {
         .Some(.Serving(sg)) => sg.backlog,
         .Some(.Recovering { backlog, .. }) => backlog,
-        _ => .Clean,
+        _ => sanguine.store.recovery.InlineBacklog.clean(),
     }
 }
 
@@ -654,7 +654,7 @@ pub fn RaftGroupRuntime.reopen(
             data_dir: fresh_store.data_dir,
             group_id: rt.group_id,
             snapshot: rec.snapshot,
-            recovered_log: rec.log,
+            recovered_log: rec.log.clone(),
             default_groups: def_groups,
             shard_map: cur_sm,
             force_reset,
@@ -673,16 +673,22 @@ pub fn RaftGroupRuntime.reopen(
         if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
         return false
     }
-    let recovered_pack_dur = recover_wal_inline_blobs_for_group(
-        rt.group_id,
+    let next_incarnation = prev_incarnation + 1u64
+    let recovered_inline_opt = recover_wal_inline_blobs_for_group(
+        GroupInlineRecoveryInput {
+            id: sanguine.store.recovery.InlineGroupId {
+                group_id: rt.group_id,
+                incarnation: next_incarnation,
+            },
+            had_unsynced_in_process: prev_backlog.has_unsynced(),
+        },
         rt.pack,
         fresh_store,
         rec.log,
         next_kv,
         mut fresh_eng,
-        prev_backlog.has_unsynced(),
     )
-    let .Some(next_pack_dur) = recovered_pack_dur else {
+    let .Some(boot_recovery) = move recovered_inline_opt else {
         Shared.release_mutex_with(move next_kv, { move ds =>
             ds.close_quiet()
         })
@@ -721,6 +727,7 @@ pub fn RaftGroupRuntime.reopen(
     let recovered_raft = match move raft_res {
         .Ok(rn) => move rn,
         .Err(err) => {
+            boot_recovery.release()
             Shared.release_mutex_with(move next_kv, { move ds =>
                 ds.close_quiet()
             })
@@ -750,15 +757,18 @@ pub fn RaftGroupRuntime.reopen(
     rt.inv_prev_applied_index = recovered_raft.applied_index
     rt.inv_prev_meta_applied_index = reopened_meta_applied
     rt.oversize_compaction_retry_after_applied = 0u64
+    let next_pack_dur = boot_recovery.durable_index()
+    let next_backlog = boot_recovery.backlog(next_inline_bytes)
+    boot_recovery.release()
     let next_sg = ServingGroup {
         owned_range: resolved_rng,
         raft: move recovered_raft,
         lease: sanguine.raft.LeaderLease.new(),
         store: move fresh_store,
         meta_kv: move next_kv,
-        backlog: sanguine.store.recovery.InlineBacklog.from_boot(next_inline_bytes, next_pack_dur),
+        backlog: next_backlog,
         pack_durable_applied_index: next_pack_dur,
-        incarnation: prev_incarnation + 1u64,
+        incarnation: next_incarnation,
     }
     let old_none = std.mem.replace(mut rt.phase, .Some(.Serving(move next_sg)))
     if move old_none is .Some(prev) { close_group_phase(move prev, rt.wal_inline_bytes) }
@@ -936,7 +946,8 @@ priv fn RaftGroupRuntime.persist_pending_step(
                 write_ok = false
             } else {
                 let snap_ok = try {
-                    sg.store.save_snapshot_and_compact(snap, sg.raft.log)?
+                    let plan = sg.store.prepare_snapshot_commit(snap.clone(), sg.raft.log.clone())?
+                    sg.store.commit_prepared_snapshot(move plan)?
                     true
                 } catch {
                     err => {
@@ -1143,11 +1154,10 @@ pub fn RaftGroupRuntime.apply_shard_split_entry(
     set_wal_inline_ready(rt.wal_inline_ready, false)
 
     let barrier_opt = sg.flush_pack_durable_barrier(rt.group_id, rt.pack, entry_index)
-    let .Some(barrier) = move barrier_opt else {
+    let .Some(pack_token) = move barrier_opt else {
         rt.put_phase(.Some(.Serving(move sg)))
         return .Err(rt.fail_closed_meta_kv("split pack barrier", .FastPath))
     }
-    barrier.release()
 
     let max_snap_bytes = sg.raft.node_config.max_snapshot_bytes
     let kv_box = sg.meta_kv
@@ -1173,32 +1183,33 @@ pub fn RaftGroupRuntime.apply_shard_split_entry(
             }
         }
     })
-    let right_snap_bytes = match move sr {
-        .Some(.Exported(bytes)) => move bytes,
-        .Some(.TooLarge { bytes, limit }) => {
+    let .Some(split_export) = move sr else {
+        pack_token.abort()
+        rt.put_phase(.Some(.Serving(move sg)))
+        return .Err(rt.fail_closed_meta_kv("split meta_kv reopen"))
+    }
+    let exported_split = match pack_token.advance_split_export(valid, move split_export) {
+        .Ok(exp) => move exp,
+        .Err(over) => {
             std.sys.Stdio.eprintln(
-                "sanguine: rejecting shard split (group=${rt.group_id}): child seed snapshot exceeds max_snapshot_bytes ($bytes > $limit)"
+                "sanguine: rejecting shard split (group=${rt.group_id}): child seed snapshot exceeds max_snapshot_bytes (${over.bytes} > ${over.limit})"
             )
             rt.put_phase(.Some(.Serving(move sg)))
             return .Ok(.Applied(.Err(.InvalidRequest)))
         },
-        .None => {
-            rt.put_phase(.Some(.Serving(move sg)))
-            return .Err(rt.fail_closed_meta_kv("split meta_kv reopen"))
-        },
     }
-    let flushed_ok = Shared.with_mutex(kv_box, { mut ds =>
+    let meta_flush_opt: Option<sanguine.store.meta.FlushedMeta> = Shared.with_mutex(kv_box, { mut ds =>
         try {
-            ds.flush()?
-            true
+            .Some(ds.flush_for_checkpoint()?)
         } catch {
             err => {
                 std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore split flush error (group=${rt.group_id}): $err")
-                false
+                .None
             },
         }
     })
-    if !flushed_ok {
+    let .Some(meta_flush) = move meta_flush_opt else {
+        exported_split.abort()
         Shared.with_mutex(rt.meta_engine, { mut eng =>
             eng.mark_poisoned()
         })
@@ -1208,7 +1219,7 @@ pub fn RaftGroupRuntime.apply_shard_split_entry(
     }
     let data_dir = sg.store.data_dir.clone()
     let self_id = sg.raft.node_config.id
-    let flushed_split = sanguine.server.shard_map.FlushedSplit.from_flushed(valid, move right_snap_bytes)
+    let flushed_split = exported_split.advance_meta_flush(move meta_flush)
     let seeded_opt = spawn_split_child(
         GroupSpawnRef {
             data_dir,
@@ -1783,11 +1794,10 @@ pub fn RaftGroupRuntime.maybe_compact_snapshot(
     let snapshot_index = sg.raft.applied_index
     let max_snap_bytes = sg.raft.node_config.max_snapshot_bytes
     let barrier_opt = sg.flush_pack_durable_barrier(rt.group_id, rt.pack, snapshot_index)
-    let .Some(barrier) = move barrier_opt else {
+    let .Some(pack_token) = move barrier_opt else {
         rt.put_phase(.Some(.Serving(move sg)))
         return .Err(rt.fail_closed_meta_kv("compaction pack barrier", .FastPath))
     }
-    barrier.release()
 
     let kv_box = sg.meta_kv
     let exported: Option<sanguine.meta.BoundedSnapshotExport> = provide { sanguine.store.meta.MetaKvRead(kv_box) } {
@@ -1800,37 +1810,39 @@ pub fn RaftGroupRuntime.maybe_compact_snapshot(
             },
         }
     }
-    let snap_bytes = match move exported {
-        .Some(.Exported(bytes)) => move bytes,
-        .Some(.TooLarge { bytes, limit }) => {
+    let .Some(bounded_export) = move exported else {
+        pack_token.abort()
+        rt.put_phase(.Some(.Serving(move sg)))
+        return .Err(rt.fail_closed_meta_kv("compaction meta_kv reopen"))
+    }
+    let exported_compaction = match pack_token.advance_compaction_export(move bounded_export) {
+        .Ok(exp) => move exp,
+        .Err(over) => {
             let cooldown = std.num.max(rt.snapshot_threshold, 1u64)
             rt.oversize_compaction_retry_after_applied = snapshot_index.saturating_add(cooldown)
             std.sys.Stdio.eprintln(
-                "sanguine: skipping compaction snapshot exceeding max_snapshot_bytes (group=${rt.group_id}, bytes>=$bytes, limit=$limit); retaining WAL until applied_index>=${rt.oversize_compaction_retry_after_applied}"
+                "sanguine: skipping compaction snapshot exceeding max_snapshot_bytes (group=${rt.group_id}, bytes>=${over.bytes}, limit=${over.limit}); retaining WAL until applied_index>=${rt.oversize_compaction_retry_after_applied}"
             )
             rt.put_phase(.Some(.Serving(move sg)))
             return .Ok(())
         },
-        .None => {
-            rt.put_phase(.Some(.Serving(move sg)))
-            return .Err(rt.fail_closed_meta_kv("compaction meta_kv reopen"))
-        },
     }
-    let flush_ok = Shared.with_mutex(kv_box, { mut ds =>
+    let meta_flush_opt: Option<sanguine.store.meta.FlushedMeta> = Shared.with_mutex(kv_box, { mut ds =>
         try {
-            ds.flush()?
-            true
+            .Some(ds.flush_for_checkpoint()?)
         } catch {
             err => {
                 std.sys.Stdio.eprintln("sanguine: primary DiskMetaStore flush error (group=${rt.group_id}): $err")
-                false
+                .None
             },
         }
     })
-    if !flush_ok {
+    let .Some(meta_flush) = move meta_flush_opt else {
+        exported_compaction.abort()
         rt.put_phase(.Some(.Serving(move sg)))
         return .Err(rt.fail_closed_meta_kv("compaction meta_kv reopen"))
     }
+    let prepared_compaction = exported_compaction.advance_meta_flush(move meta_flush)
     let snap_term = match sg.raft.term_at(snapshot_index) {
         .At(t) => t,
         .Genesis | .Compacted | .BeyondLog => 0u64,
@@ -1842,22 +1854,15 @@ pub fn RaftGroupRuntime.maybe_compact_snapshot(
         []
     }
     let snap_cfg = sg.raft.config_at(snapshot_index)
-    let candidate_snap = sanguine.raft.Snapshot {
-        last_included_index: snapshot_index,
-        last_included_term: snap_term,
-        data: snap_bytes.clone(),
-        config: move snap_cfg,
-    }
-    let compact_persisted = try {
-        sg.store.save_snapshot_and_compact(candidate_snap, next_tail)?
-        true
+    let committed_bytes_opt: Option<Vec<u8>> = try {
+        .Some(prepared_compaction.commit(mut sg.store, snap_term, snap_cfg, move next_tail)?)
     } catch {
         err => {
             std.sys.Stdio.eprintln("sanguine: fail-closed compaction persist error: $err")
-            false
+            .None
         },
     }
-    if compact_persisted {
+    if move committed_bytes_opt is .Some(snap_bytes) {
         if sg.raft.compact_to(snapshot_index, move snap_bytes) is .None {
             std.sys.Stdio.eprintln("sanguine: fail-closed compaction memory mismatch at snapshot_index=$snapshot_index")
             rt.put_phase(.Some(.Serving(move sg)))
@@ -2212,7 +2217,8 @@ pub fn RaftGroupRuntime.apply_seed_snapshot(
     }
     let persisted_ok = try {
         sg.store.save_hard_state(init_hs)?
-        sg.store.save_snapshot_and_compact(snapshot, [])?
+        let plan = sg.store.prepare_snapshot_commit(snapshot.clone(), [])?
+        sg.store.commit_prepared_snapshot(move plan)?
         true
     } catch {
         err => {
@@ -2755,13 +2761,22 @@ pub fn RaftGroupRuntime.propose_batch_now(
     }
 }
 
+priv fn ServingGroup.propose_config_change_with_permit(
+    mut sg: ServingGroup,
+    new_voters: Vec<u64>,
+    move barrier: sanguine.server.shard_map.MembershipChangePermit,
+) -> Result<(u64, sanguine.raft.PendingStep), sanguine.raft.ConfigChangeError> {
+    barrier.consume()
+    sg.raft.propose_config_change(new_voters)
+}
+
 pub fn RaftGroupRuntime.handle_config_change(
     mut rt: RaftGroupRuntime,
     new_voters: Vec<u64>,
     move reply: std.sync.Sink<ConfigChangeOutcome>,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, savescum.Wire } {
     rt.invalidate_lease()
-    let (self_id, has_unapplied_inline, needs_strip): (u64, bool, bool) = match rt.phase {
+    let (self_id, has_unapplied_inline, cur_backlog): (u64, bool, sanguine.store.recovery.InlineBacklog) = match rt.phase {
         .Some(.Serving(sg)) => {
             let unapp = for e in sg.raft.log {
                 if e.index > sg.raft.applied_index {
@@ -2775,7 +2790,7 @@ pub fn RaftGroupRuntime.handle_config_change(
                 false
             }
             let self_node_id: u64 = sg.raft.node_config.id
-            (self_node_id, unapp, !sg.backlog.is_clean())
+            (self_node_id, unapp, sg.backlog)
         },
         _ => {
             let _ = reply.try_send(.Unavailable)
@@ -2783,27 +2798,41 @@ pub fn RaftGroupRuntime.handle_config_change(
             return true
         },
     }
-    let stays_single_self = new_voters.len() == 1u64 && new_voters[0u64] == self_id
-    if !stays_single_self {
-        if has_unapplied_inline {
-            let _ = reply.try_send(.Unavailable)
-            std.sync.Sink.release(move reply)
-            return false
+    let barrier_opt: Option<sanguine.server.shard_map.MembershipChangePermit> =
+        match sanguine.server.shard_map.MembershipChangePermit.single_self(self_id, new_voters) {
+            .Some(b) => .Some(move b),
+            .None => {
+                if has_unapplied_inline {
+                    let _ = reply.try_send(.Unavailable)
+                    std.sync.Sink.release(move reply)
+                    return false
+                }
+                match sanguine.server.shard_map.MembershipChangePermit.from_clean(cur_backlog, has_unapplied_inline) {
+                    .Some(b) => .Some(move b),
+                    .None => match rt.drop_inlined_payloads_with_barrier() {
+                        .Ok(.Some(receipt)) => sanguine.server.shard_map.MembershipChangePermit.from_stripped(move receipt, has_unapplied_inline),
+                        .Ok(.None) => sanguine.server.shard_map.MembershipChangePermit.from_clean(rt.backlog(), has_unapplied_inline),
+                        .Err(fault) => {
+                            let _ = reply.try_send(.Unavailable)
+                            std.sync.Sink.release(move reply)
+                            return fault.needs_reopen()
+                        },
+                    },
+                }
+            },
         }
-        if needs_strip {
-            if rt.drop_inlined_payloads() is .Err(fault) {
-                let _ = reply.try_send(.Unavailable)
-                std.sync.Sink.release(move reply)
-                return fault.needs_reopen()
-            }
-        }
+    let .Some(membership_barrier) = move barrier_opt else {
+        let _ = reply.try_send(.Unavailable)
+        std.sync.Sink.release(move reply)
+        return false
     }
     let .Some(sg_cfg) = rt.take_serving() else {
+        membership_barrier.consume()
         let _ = reply.try_send(.Unavailable)
         std.sync.Sink.release(move reply)
         return true
     }
-    let cfg_r = sg_cfg.raft.propose_config_change(new_voters)
+    let cfg_r = sg_cfg.propose_config_change_with_permit(new_voters, move membership_barrier)
     let cur_term = sg_cfg.raft.current_term
     rt.put_phase(.Some(.Serving(move sg_cfg)))
     let cfg_res: Result<(u64, sanguine.raft.PendingStep, u64), sanguine.raft.ConfigChangeError> =
@@ -3039,7 +3068,7 @@ priv fn init_boot_group_phase(
     boot: GroupBootRef,
     move store: sanguine.store.raft.LocalStore,
     move recovered: sanguine.store.raft.RecoveredRaftState,
-) -> (GroupPhase, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> (GroupPhase, Option<sanguine.store.recovery.RecoveredInlinePrefix>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let group_id = boot.group_id
     let init_inline_bytes = sum_log_wal_inline_bytes(recovered.log)
     if init_inline_bytes > boot.preseeded_inline_bytes {
@@ -3075,7 +3104,7 @@ priv fn init_boot_group_phase(
         .Err(err) => {
             std.sys.Stdio.eprintln("sanguine: group=$group_id Raft recovery failed ($err); fencing permanently")
             wal_inline_release_bytes(boot.wal_inline_bytes, init_inline_bytes)
-            return (.Fenced { store: move store, cause: .RecoveryFailed(err) }, 0u64)
+            return (.Fenced { store: move store, cause: .RecoveryFailed(err) }, .None)
         },
     }
     raft.group_id = group_id
@@ -3098,23 +3127,37 @@ priv fn init_boot_group_phase(
     )
     match move opened_meta {
         .Some((kv_box, init_eng, resolved_rng)) => {
-            let aidx = init_eng.applied_index() ?? 0u64
-            match recover_wal_inline_blobs_for_group(group_id, boot.pack, store, rec_log_clone, kv_box, mut init_eng, false) {
-                .Some(pack_dur) => {
+            match recover_wal_inline_blobs_for_group(
+                GroupInlineRecoveryInput {
+                    id: sanguine.store.recovery.InlineGroupId {
+                        group_id,
+                        incarnation: 1u64,
+                    },
+                    had_unsynced_in_process: false,
+                },
+                boot.pack,
+                store,
+                rec_log_clone,
+                kv_box,
+                mut init_eng,
+            ) {
+                .Some(boot_recovery) => {
                     Shared.with_mutex(boot.meta_engine, { mut eng_slot =>
                         eng_slot = move init_eng
                     })
+                    let pack_dur = boot_recovery.durable_index()
+                    let init_backlog = boot_recovery.backlog(init_inline_bytes)
                     let sg = ServingGroup {
                         owned_range: resolved_rng,
                         raft: move raft,
                         lease: sanguine.raft.LeaderLease.new(),
                         store: move store,
                         meta_kv: move kv_box,
-                        backlog: sanguine.store.recovery.InlineBacklog.from_boot(init_inline_bytes, pack_dur),
+                        backlog: init_backlog,
                         pack_durable_applied_index: pack_dur,
                         incarnation: 1u64,
                     }
-                    (.Serving(move sg), aidx)
+                    (.Serving(move sg), .Some(move boot_recovery))
                 },
                 .None => {
                     Shared.release_mutex_with(move kv_box, { move ds =>
@@ -3124,9 +3167,9 @@ priv fn init_boot_group_phase(
                         store: move store,
                         kv_mode: .FastPath,
                         incarnation: 1u64,
-                        backlog: sanguine.store.recovery.InlineBacklog.from_boot(init_inline_bytes, 0u64),
+                        backlog: sanguine.store.recovery.InlineBacklog.unverified(init_inline_bytes),
                     }
-                    (move rec_phase, 0u64)
+                    (move rec_phase, .None)
                 },
             }
         },
@@ -3135,29 +3178,36 @@ priv fn init_boot_group_phase(
                 store: move store,
                 kv_mode: .FastPath,
                 incarnation: 1u64,
-                backlog: sanguine.store.recovery.InlineBacklog.from_boot(init_inline_bytes, 0u64),
+                backlog: sanguine.store.recovery.InlineBacklog.unverified(init_inline_bytes),
             }
-            (move rec_phase, 0u64)
+            (move rec_phase, .None)
         },
     }
 }
 
 priv fn maybe_strip_boot_inline_wal(
     mut rt: RaftGroupRuntime,
-    boot_applied_index: u64,
+    move boot_recovery_opt: Option<sanguine.store.recovery.RecoveredInlinePrefix>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    if rt.wal_inline_enabled || rt.backlog().log_bytes() == 0u64 {
+    let .Some(boot_recovery) = move boot_recovery_opt else {
         return
     }
+    if rt.wal_inline_enabled || rt.backlog().log_bytes() == 0u64 {
+        boot_recovery.release()
+        return
+    }
+    let boot_applied_index = boot_recovery.applied_index()
     if rt.take_serving() is .Some(sg) {
         if boot_applied_index > sg.raft.snapshot_index() {
-            let proof_opt = sg.boot_durable_strip_proof(rt.group_id, boot_applied_index)
-            match move proof_opt {
+            match boot_recovery.into_strip_proof() {
                 .Some(proof) => {
-                    let ok = sg.rewrite_stripped_inline_wal(rt.group_id, rt.wal_inline_bytes, move proof, "boot WAL-inline strip")
+                    let receipt_opt = sg.rewrite_stripped_inline_wal(rt.group_id, rt.wal_inline_bytes, move proof, "boot WAL-inline strip")
                     rt.put_phase(.Some(.Serving(move sg)))
-                    if !ok {
-                        let _ = rt.fail_closed_meta_kv("boot strip reopen", .FastPath)
+                    match move receipt_opt {
+                        .Some(receipt) => receipt.release(),
+                        .None => {
+                            let _ = rt.fail_closed_meta_kv("boot strip reopen", .FastPath)
+                        },
                     }
                 },
                 .None => {
@@ -3166,8 +3216,11 @@ priv fn maybe_strip_boot_inline_wal(
                 },
             }
         } else {
+            boot_recovery.release()
             rt.put_phase(.Some(.Serving(move sg)))
         }
+    } else {
+        boot_recovery.release()
     }
 }
 
@@ -3328,7 +3381,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
     let rng_state = seed_rng(std.sys.Clock.now(), raft_id ^ ((group_id + 1u64) * 1000003u64))
     let init_rand = xorshift64(mut rng_state)
 
-    let (init_phase, boot_aidx): (GroupPhase, u64) = init_boot_group_phase(
+    let (init_phase, boot_recovery_opt): (GroupPhase, Option<sanguine.store.recovery.RecoveredInlinePrefix>) = init_boot_group_phase(
         GroupBootRef {
             group_id,
             raft_id,
@@ -3397,7 +3450,7 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
     let last_tick_ns = std.sys.Clock.now()
     let prev_loop_ns = last_tick_ns
 
-    maybe_strip_boot_inline_wal(mut rt, boot_aidx)
+    maybe_strip_boot_inline_wal(mut rt, move boot_recovery_opt)
     rt.update_status_snapshot()
     rt.sync_lease_read_until()
     if rt.is_serving() { rt.publish_gc_fence() }
@@ -3524,10 +3577,30 @@ priv fn run_raft_engine(move start: RaftEngineStart) needs { std.sys.Fs, std.sys
         rt.sync_lease_read_until()
     }
 
-    if rt.is_serving() && !rt.backlog().is_clean() {
-        if rt.drop_inlined_payloads() is .Err(_) {
+    match rt.acquire_shutdown_permit() {
+        .Ok(shutdown_barrier) => shutdown_barrier.complete(),
+        .Err(_) => {
             std.sys.Stdio.eprintln("sanguine: warning: shutdown WAL-inline strip failed (group=${rt.group_id})")
-        }
+        },
+    }
+}
+
+pub fn RaftGroupRuntime.acquire_shutdown_permit(
+    mut rt: RaftGroupRuntime,
+) -> Result<sanguine.server.shard_map.ShutdownPermit, GroupStepFault> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !rt.is_serving() {
+        return .Ok(sanguine.server.shard_map.ShutdownPermit.not_serving())
+    }
+    if sanguine.server.shard_map.ShutdownPermit.from_clean(rt.backlog()) is .Some(clean) {
+        return .Ok(move clean)
+    }
+    match rt.drop_inlined_payloads_with_barrier() {
+        .Ok(.Some(receipt)) => .Ok(sanguine.server.shard_map.ShutdownPermit.from_stripped(move receipt)),
+        .Ok(.None) => match sanguine.server.shard_map.ShutdownPermit.from_clean(rt.backlog()) {
+            .Some(clean) => .Ok(move clean),
+            .None => .Err(.NeedsReopen),
+        },
+        .Err(fault) => .Err(fault),
     }
 }
 

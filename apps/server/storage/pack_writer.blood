@@ -85,9 +85,10 @@ priv linear enum PackWriterMessage {
         reply: std.sync.Sink<PackReply>,
         reservation: Option<Shared<Mutex<ByteReservation>>>,
     },
-    PutBatchOrdered {
+    PutBatchInline {
         ops: Vec<sanguine.store.blob.PackBatchOp>,
-        reply: std.sync.Sink<PackReply>,
+        sync_mode: std.os.SyncMode,
+        reply: std.sync.Sink<InlineBatchReply>,
     },
     SyncAllSegments {
         request: sanguine.store.blob.SyncBarrierRequest,
@@ -144,9 +145,23 @@ priv linear struct SyncSegmentsWaiter {
     reply: std.sync.Sink<SyncSegmentsReply>,
 }
 
+priv linear enum InlineBatchReply {
+    Materialized(sanguine.store.blob.MaterializedPackBatch),
+    Failed,
+    Refused,
+}
+
+priv fn release_inline_batch_reply(move reply: InlineBatchReply) {
+    match move reply {
+        .Materialized(mat) => mat.release(),
+        .Failed | .Refused => (),
+    }
+}
+
 priv linear struct OrderedBatchRequest {
     ops: Vec<sanguine.store.blob.PackBatchOp>,
-    reply: std.sync.Sink<PackReply>,
+    sync_mode: std.os.SyncMode,
+    reply: std.sync.Sink<InlineBatchReply>,
 }
 
 priv fn release_pack_writer_message(move message: PackWriterMessage) {
@@ -156,8 +171,12 @@ priv fn release_pack_writer_message(move message: PackWriterMessage) {
             let _ = reply.try_send(.Refused)
             std.sync.Sink.release(move reply)
         },
-        .PutBatchOrdered { ops: _, reply } => {
-            let _ = reply.try_send(.Refused)
+        .PutBatchInline { ops: _, sync_mode: _, reply } => {
+            match reply.try_send(.Refused) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => release_inline_batch_reply(move item),
+                .Err(.Closed { item }) => release_inline_batch_reply(move item),
+            }
             std.sync.Sink.release(move reply)
         },
         .SyncAllSegments { request, reply } => {
@@ -729,8 +748,12 @@ priv fn pack_writer_enqueue_message(
         .Shutdown => {
             batch.running = false
         },
-        .PutBatchOrdered { ops: b_ops, reply } => {
-            batch.ordered_batches.push_linear(OrderedBatchRequest { ops: move b_ops, reply: move reply })
+        .PutBatchInline { ops: b_ops, sync_mode: b_sync_mode, reply } => {
+            batch.ordered_batches.push_linear(OrderedBatchRequest {
+                ops: move b_ops,
+                sync_mode: b_sync_mode,
+                reply: move reply,
+            })
         },
         .SyncAllSegments { request, reply } => {
             batch.sync_all_replies.push_linear(SyncSegmentsWaiter { request: move request, reply: move reply })
@@ -910,10 +933,9 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
 
         if !ordered_batches.is_empty() {
             for request in move ordered_batches {
-                let OrderedBatchRequest { ops: b_ops, reply: brep } = move request
-                let b_len = b_ops.len()
-                let rep: PackReply = try {
-                    let flags: Vec<bool> = writer.commit_batch_with_sync(index, move b_ops, std.os.SyncMode.Ordered)?
+                let OrderedBatchRequest { ops: b_ops, sync_mode: b_sync_mode, reply: brep } = move request
+                let rep: InlineBatchReply = try {
+                    let (_, mat) = writer.commit_inline_batch(index, move b_ops, b_sync_mode)?
                     enforce_pack_writer_invariants(
                         index,
                         writer.active_segment_id(),
@@ -921,28 +943,29 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
                         writer.compaction_lifecycle_bits(),
                         false,
                     )
-                    let ok: bool = flags.len() == b_len
-                    for f in flags {
-                        if !f {
-                            ok = false
-                            break
-                        }
-                    }
-                    if ok { .Stored } else { .Refused }
+                    .Materialized(move mat)
                 } catch {
                     err => {
                         let _ = fence_faulty_drive_direct(drives, drive0_healthy, drive_index, err)
-                        std.sys.Stdio.eprintln("sanguine: pack writer ordered commit error: $err")
+                        std.sys.Stdio.eprintln("sanguine: pack writer inline commit error: $err")
                         .Failed
                     },
                 }
-                let _ = brep.try_send(rep)
+                match brep.try_send(move rep) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) => release_inline_batch_reply(move item),
+                    .Err(.Closed { item }) => release_inline_batch_reply(move item),
+                }
                 std.sync.Sink.release(move brep)
             }
         } else {
             ordered_batches.drain_with { move request =>
-                let OrderedBatchRequest { ops: _, reply: brep } = move request
-                let _ = brep.try_send(.Refused)
+                let OrderedBatchRequest { ops: _, sync_mode: _, reply: brep } = move request
+                match brep.try_send(.Refused) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) => release_inline_batch_reply(move item),
+                    .Err(.Closed { item }) => release_inline_batch_reply(move item),
+                }
                 std.sync.Sink.release(move brep)
             }
         }
@@ -1576,11 +1599,112 @@ priv fn pack_put_blob_verified(
     pack_put_blob_prehashed(pack, blobs_dir, sanguine.store.blob.PrehashedBlobWrite { digest: expected_digest, data })?
 }
 
-@derive(Copy, Eq, Show)
-pub enum OrderedMaterializeOutcome {
-    OrderedPending,
-    AlreadyStable,
+pub linear enum OrderedMaterializeOutcome {
+    Materialized(sanguine.store.blob.MaterializedPackBatch),
+    NoInlineItems,
     Failed,
+}
+
+priv fn pack_wait_inline_batch_timeout(
+    move ch: std.sync.Channel<InlineBatchReply>,
+    timeout_ns: u64,
+) -> Option<sanguine.store.blob.MaterializedPackBatch> {
+    let mat: Option<sanguine.store.blob.MaterializedPackBatch> = match ch.recv_timeout(timeout_ns) {
+        .Ok(.Materialized(m)) => .Some(move m),
+        .Ok(.Failed) | .Ok(.Refused) | .Err(.Timeout) | .Err(.Closed) => .None,
+    }
+    std.sync.Channel.close_drain(move ch, { move item => release_inline_batch_reply(move item) })
+    move mat
+}
+
+priv fn drives_put_blob_inline(
+    pack: PackHandle,
+    blobs_dir: view str,
+    write: sanguine.store.blob.PrehashedBlobWrite,
+) -> Option<sanguine.store.blob.MaterializedPackBatch> needs { std.sys.Fs, std.sys.Clock } {
+    let drives_opt: Option<Shared<Mutex<sanguine.store.blob.Drives>>> = match pack.topology {
+        .Standalone { .. } => .None,
+        .SingleDrive { drives, .. } => .Some(drives.share()),
+        .MultiDrive { pool, .. } => .Some(pool.share()),
+    }
+    let .Some(j) = move drives_opt else {
+        return match (try sanguine.store.blob.put_blob_prehashed_inline(blobs_dir, write)) {
+            .Ok((_, mat)) => .Some(move mat),
+            .Err(_) => .None,
+        }
+    }
+    defer { Shared.release_mutex(move j) }
+    let candidates = pack_ranked_healthy_drives_or_recover(pack, j, write.digest)
+    for (idx, bdir) in candidates {
+        let epoch = pack_drive_generation(pack, idx)
+        let res: Result<sanguine.store.blob.MaterializedPackBatch, sanguine.store.Error> = try {
+            let (_, mat) = sanguine.store.blob.put_blob_prehashed_inline(bdir, write)?
+            .Ok(move mat)
+        } catch {
+            err => .Err(err),
+        }
+        match move res {
+            .Ok(mat) => {
+                if confirm_drive_ack(pack, idx, epoch).is_ok() {
+                    return .Some(move mat)
+                }
+                mat.release()
+            },
+            .Err(err) => {
+                let _ = take_drive_offline(pack, idx, err)
+            },
+        }
+    }
+    .None
+}
+
+priv fn pack_materialize_stable_on_multidrive(
+    pack: PackHandle,
+    blobs_dir: str,
+    digest: str,
+    body: [u8],
+) -> Option<sanguine.store.blob.MaterializedPackBatch> needs { std.sys.Fs, std.sys.Clock } {
+    if body.len() <= sanguine.store.blob.PACK_MAX_BLOB_BYTES {
+        let targets = pack_write_targets(pack, digest)
+        for t in targets {
+            let mode: sanguine.store.blob.PutMode = match pack_check_indexed(pack, t.drive_index, digest, body.len()) {
+                .Corrupt => .ReplaceCorrupt,
+                .Unreadable(_) => continue,
+                .Verified | .Absent => .Deduplicate,
+            }
+            let tx_opt: Option<std.sync.Sink<PackWriterMessage>> = match pack.topology {
+                .MultiDrive { writers, .. } => match find_drive_pack_pos(writers, t.drive_index) {
+                    .Some(pos) => .Some(writers[pos].tx.share()),
+                    .None => .None,
+                },
+                .SingleDrive { .. } | .Standalone { .. } => .None,
+            }
+            let .Some(tx) = move tx_opt else { continue }
+            defer { std.sync.Sink.release(move tx) }
+            let frame = sanguine.store.blob.encode_pack_put_frame(digest, body)
+            let ch = std.sync.Channel.new<InlineBatchReply>(1u64)
+            let queued = pack_send_with_backoff(
+                tx,
+                .PutBatchInline {
+                    ops: [.PutFrame { frame: move frame, mode }],
+                    sync_mode: std.os.SyncMode.Stable,
+                    reply: ch.sink(),
+                },
+                PACK_INLINE_MATERIALIZE_TIMEOUT_NS,
+            )
+            if !queued {
+                std.sync.Channel.close_drain(move ch, { move item => release_inline_batch_reply(move item) })
+                continue
+            }
+            if pack_wait_inline_batch_timeout(move ch, PACK_INLINE_MATERIALIZE_TIMEOUT_NS) is .Some(mat) {
+                if confirm_drive_ack(pack, t.drive_index, t.health_generation).is_ok() {
+                    return .Some(move mat)
+                }
+                mat.release()
+            }
+        }
+    }
+    drives_put_blob_inline(pack, blobs_dir, sanguine.store.blob.PrehashedBlobWrite { digest, data: body })
 }
 
 pub fn pack_materialize_ordered_batch(
@@ -1589,39 +1713,39 @@ pub fn pack_materialize_ordered_batch(
     items: Vec<(str, Vec<u8>)>,
 ) -> OrderedMaterializeOutcome needs { std.sys.Fs, std.sys.Clock } {
     if items.is_empty() {
-        return .AlreadyStable
+        return .NoInlineItems
     }
     let seen: Set<str> = Set.new()
     if pack.is_multi_drive() {
+        let last_evidence: Option<sanguine.store.blob.MaterializedPackBatch> = .None
         for (digest, body) in items {
             if !sanguine.checksum.is_valid_digest(digest)
                 || !sanguine.checksum.sha256_matches_hex(body.view_of(), digest)
             {
+                if move last_evidence is .Some(m) { m.release() }
                 return .Failed
             }
             if !seen.insert(digest.clone()) {
                 continue
             }
-            let ok = try {
-                let _ = pack_put_blob_tracked(pack, blobs_dir, sanguine.store.blob.PrehashedBlobWrite { digest, data: body.view_of() })?
-                true
-            } catch {
-                err => {
-                    let _ = err
-                    false
-                },
-            }
-            if !ok {
+            let .Some(mat) = pack_materialize_stable_on_multidrive(pack, blobs_dir, digest, body.view_of()) else {
+                if move last_evidence is .Some(m) { m.release() }
                 return .Failed
             }
+            let prev = std.mem.replace(mut last_evidence, .Some(move mat))
+            if move prev is .Some(old) { old.release() }
         }
-        return .AlreadyStable
+        return match move last_evidence {
+            .Some(mat) => .Materialized(move mat),
+            .None => .Failed,
+        }
     }
     if !is_single_drive_healthy(pack) {
         return .Failed
     }
     let epoch = pack_drive_generation(pack, 0u64)
     let ops = Vec.with_capacity<sanguine.store.blob.PackBatchOp>(items.len())
+    let verified_ref: Option<(str, u64)> = .None
     for (digest, body) in items {
         if !sanguine.checksum.is_valid_digest(digest)
             || body.len() > sanguine.store.blob.PACK_MAX_BLOB_BYTES
@@ -1633,7 +1757,7 @@ pub fn pack_materialize_ordered_batch(
             continue
         }
         match pack_check_indexed(pack, 0u64, digest, body.len()) {
-            .Verified => continue,
+            .Verified => { verified_ref = .Some((digest.clone(), body.len())) },
             .Unreadable(_) => return .Failed,
             .Absent => {
                 let frame = sanguine.store.blob.encode_pack_put_frame(digest, body.view_of())
@@ -1653,17 +1777,36 @@ pub fn pack_materialize_ordered_batch(
     let .Some(tx) = move tx_opt else { return .Failed }
     defer { std.sync.Sink.release(move tx) }
     if ops.is_empty() {
-        return if confirm_drive_ack(pack, 0u64, epoch).is_ok() { .OrderedPending } else { .Failed }
+        let .Some((v_digest, v_len)) = verified_ref else { return .Failed }
+        let .Some(handle) = pack_read_handle(pack, 0u64, v_digest) else { return .Failed }
+        let .Some(mat) = sanguine.store.blob.MaterializedPackBatch.from_verified_handle(move handle, v_len) else {
+            return .Failed
+        }
+        return if confirm_drive_ack(pack, 0u64, epoch).is_ok() {
+            .Materialized(move mat)
+        } else {
+            mat.release()
+            .Failed
+        }
     }
-    let ch = std.sync.Channel.new<PackReply>(1u64)
-    if !pack_send_with_backoff(tx, .PutBatchOrdered { ops: move ops, reply: ch.sink() }, PACK_INLINE_MATERIALIZE_TIMEOUT_NS) {
-        std.sync.Channel.release(move ch)
+    let ch = std.sync.Channel.new<InlineBatchReply>(1u64)
+    if !pack_send_with_backoff(
+        tx,
+        .PutBatchInline { ops: move ops, sync_mode: std.os.SyncMode.Ordered, reply: ch.sink() },
+        PACK_INLINE_MATERIALIZE_TIMEOUT_NS,
+    ) {
+        std.sync.Channel.close_drain(move ch, { move item => release_inline_batch_reply(move item) })
         return .Failed
     }
-    if pack_wait_put_timeout(move ch, PACK_INLINE_MATERIALIZE_TIMEOUT_NS) != .Answered(.Stored) {
+    let .Some(mat) = pack_wait_inline_batch_timeout(move ch, PACK_INLINE_MATERIALIZE_TIMEOUT_NS) else {
         return .Failed
     }
-    if confirm_drive_ack(pack, 0u64, epoch).is_ok() { .OrderedPending } else { .Failed }
+    if confirm_drive_ack(pack, 0u64, epoch).is_ok() {
+        .Materialized(move mat)
+    } else {
+        mat.release()
+        .Failed
+    }
 }
 
 priv fn pack_wait_sync_timeout(

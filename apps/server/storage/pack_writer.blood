@@ -94,8 +94,30 @@ priv linear enum PackWriterMessage {
         reply: std.sync.Sink<SyncSegmentsReply>,
     },
     Delete { digest: str, cancel: CancelToken, reply: std.sync.Sink<PackReply> },
-    Reopen { cancel: CancelToken, reply: std.sync.Sink<PackReply> },
+    Reopen {
+        request: sanguine.store.blob.PackReopenRequest,
+        cancel: CancelToken,
+        reply: std.sync.Sink<ReopenPackReply>,
+    },
     Shutdown,
+}
+
+priv linear enum ReopenPackReply {
+    Reopened(sanguine.store.blob.ReopenedPack),
+    Failed,
+    Refused,
+}
+
+priv fn release_reopen_pack_reply(move reply: ReopenPackReply) {
+    match move reply {
+        .Reopened(receipt) => receipt.release(),
+        .Failed | .Refused => (),
+    }
+}
+
+priv linear struct ReopenPackWaiter {
+    request: sanguine.store.blob.PackReopenRequest,
+    reply: std.sync.Sink<ReopenPackReply>,
 }
 
 priv linear enum SyncSegmentsReply {
@@ -152,9 +174,14 @@ priv fn release_pack_writer_message(move message: PackWriterMessage) {
             let _ = reply.try_send(.Refused)
             std.sync.Sink.release(move reply)
         },
-        .Reopen { cancel, reply } => {
+        .Reopen { request, cancel, reply } => {
+            request.release()
             cancel.release()
-            let _ = reply.try_send(.Refused)
+            match reply.try_send(.Refused) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => release_reopen_pack_reply(move item),
+                .Err(.Closed { item }) => release_reopen_pack_reply(move item),
+            }
             std.sync.Sink.release(move reply)
         },
         .Shutdown => (),
@@ -402,13 +429,23 @@ priv fn pack_probe_and_reopen_offline_drives(
             .Some(bdir) => (try sanguine.store.blob.verify_blobs_dir_listable(bdir)).is_ok(),
             .None => false,
         }
-        let reopened = listable && reopen_drive_pack(pack, didx)
-        let ok = Shared.with_mutex(j, { mut pool =>
-            if !reopened {
+        if !listable {
+            Shared.with_mutex(j, { mut pool =>
                 pool.abort_recovery(move guard)
-                return false
-            }
-            let done = pool.complete_recovery_healthy_persisted(move guard)
+            })
+            continue
+        }
+        let reopened = match reopen_drive_pack(pack, move guard) {
+            .Ok(r) => move r,
+            .Err(g) => {
+                Shared.with_mutex(j, { mut pool =>
+                    pool.abort_recovery(move g)
+                })
+                continue
+            },
+        }
+        let ok = Shared.with_mutex(j, { mut pool =>
+            let done = pool.complete_pack_recovery_healthy_persisted(move reopened)
             pack.sync_drive0_health(pool)
             done
         })
@@ -643,6 +680,36 @@ priv fn wait_cancellable_pack_reply(
     }
 }
 
+priv fn wait_cancellable_reopen_reply(
+    move ch: std.sync.Channel<ReopenPackReply>,
+    move waiter: CancelWaiter,
+    timeout_ns: u64 = PACK_OP_TIMEOUT_NS,
+) -> Option<sanguine.store.blob.ReopenedPack> {
+    defer {
+        std.sync.Channel.close_drain(move ch, { move item => release_reopen_pack_reply(move item) })
+        waiter.release()
+    }
+    let reply_opt: Option<ReopenPackReply> = match ch.recv_timeout(timeout_ns) {
+        .Ok(r) => .Some(move r),
+        .Err(.Closed) => .None,
+        .Err(.Timeout) => {
+            if waiter.try_cancel() {
+                .None
+            } else {
+                try {
+                    .Some(ch.recv()?)
+                } catch {
+                    std.sync.ChannelClosed { .. } => .None,
+                }
+            }
+        },
+    }
+    match move reply_opt {
+        .Some(.Reopened(receipt)) => .Some(move receipt),
+        .Some(.Failed) | .Some(.Refused) | .None => .None,
+    }
+}
+
 priv linear struct PackBatchState {
     running: bool,
     batch_bytes: u64,
@@ -650,7 +717,7 @@ priv linear struct PackBatchState {
     replies: Vec<std.sync.Sink<PackReply>>,
     ordered_batches: Vec<OrderedBatchRequest>,
     sync_all_replies: Vec<SyncSegmentsWaiter>,
-    reopen_replies: Vec<std.sync.Sink<PackReply>>,
+    reopen_replies: Vec<ReopenPackWaiter>,
     reservations: Vec<Shared<Mutex<ByteReservation>>>,
 }
 
@@ -668,11 +735,19 @@ priv fn pack_writer_enqueue_message(
         .SyncAllSegments { request, reply } => {
             batch.sync_all_replies.push_linear(SyncSegmentsWaiter { request: move request, reply: move reply })
         },
-        .Reopen { cancel, reply } => {
+        .Reopen { request, cancel, reply } => {
             if cancel.try_claim() {
-                batch.reopen_replies.push_linear(move reply)
+                batch.reopen_replies.push_linear(ReopenPackWaiter {
+                    request: move request,
+                    reply: move reply,
+                })
             } else {
-                let _ = reply.try_send(.Refused)
+                request.release()
+                match reply.try_send(.Refused) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) => release_reopen_pack_reply(move item),
+                    .Err(.Closed { item }) => release_reopen_pack_reply(move item),
+                }
                 std.sync.Sink.release(move reply)
             }
         },
@@ -731,7 +806,7 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
             replies: Vec.new_linear<std.sync.Sink<PackReply>>(),
             ordered_batches: Vec.new_linear<OrderedBatchRequest>(),
             sync_all_replies: Vec.new_linear<SyncSegmentsWaiter>(),
-            reopen_replies: Vec.new_linear<std.sync.Sink<PackReply>>(),
+            reopen_replies: Vec.new_linear<ReopenPackWaiter>(),
             reservations: Vec.new_linear<Shared<Mutex<ByteReservation>>>(),
         }
 
@@ -936,14 +1011,44 @@ priv fn run_pack_writer(move start: PackWriterStart) needs { std.sys.Fs, std.sys
         }
 
         if !reopen_replies.is_empty() {
-            let reopen_rep: PackReply = if writer.reopen_from_disk(index) { .Stored } else { .Failed }
-            reopen_replies.drain_with { move rr =>
-                let _ = rr.try_send(reopen_rep)
+            let requests = Vec.new_linear<sanguine.store.blob.PackReopenRequest>()
+            let waiters = Vec.new_linear<std.sync.Sink<ReopenPackReply>>()
+            reopen_replies.drain_with { move waiter =>
+                let ReopenPackWaiter { request, reply } = move waiter
+                requests.push_linear(move request)
+                waiters.push_linear(move reply)
+            }
+            let receipts = writer.reopen_from_disk_batch(index, move requests)
+            while !waiters.is_empty() {
+                let .Ok(rr) = (try waiters.pop_linear()) else { break }
+                let next_receipt: Option<sanguine.store.blob.ReopenedPack> = match (try receipts.pop_linear()) {
+                    .Ok(r_opt) => move r_opt,
+                    .Err(_) => .None,
+                }
+                let reply_item: ReopenPackReply = match move next_receipt {
+                    .Some(r) => .Reopened(move r),
+                    .None => .Failed,
+                }
+                match rr.try_send(move reply_item) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) => release_reopen_pack_reply(move item),
+                    .Err(.Closed { item }) => release_reopen_pack_reply(move item),
+                }
                 std.sync.Sink.release(move rr)
             }
+            waiters.drain_with { move rr => std.sync.Sink.release(move rr) }
+            receipts.drain_with { move r_opt =>
+                if move r_opt is .Some(r) { r.release() }
+            }
         } else {
-            reopen_replies.drain_with { move rr =>
-                let _ = rr.try_send(.Refused)
+            reopen_replies.drain_with { move waiter =>
+                let ReopenPackWaiter { request, reply: rr } = move waiter
+                request.release()
+                match rr.try_send(.Refused) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) => release_reopen_pack_reply(move item),
+                    .Err(.Closed { item }) => release_reopen_pack_reply(move item),
+                }
                 std.sync.Sink.release(move rr)
             }
         }
@@ -958,48 +1063,65 @@ priv fn free_batch_frames_and_release_reservations(
     reservations.drain_with { move reservation => release_reservation(move reservation) }
 }
 
-priv fn send_reopen_pack(tx: std.sync.Sink<PackWriterMessage>) -> bool {
-    let ch = std.sync.Channel.new<PackReply>(1u64)
+priv fn send_reopen_pack(
+    tx: std.sync.Sink<PackWriterMessage>,
+    move request: sanguine.store.blob.PackReopenRequest,
+) -> Option<sanguine.store.blob.ReopenedPack> {
+    let ch = std.sync.Channel.new<ReopenPackReply>(1u64)
     let (token, waiter) = new_cancel_pair()
-    match tx.try_send(.Reopen { cancel: move token, reply: ch.sink() }) {
-        .Ok(_) => wait_cancellable_pack_reply(move ch, move waiter) == .Answered(.Stored),
+    match tx.try_send(.Reopen { request: move request, cancel: move token, reply: ch.sink() }) {
+        .Ok(_) => wait_cancellable_reopen_reply(move ch, move waiter),
         .Err(.Full { item }) => {
             release_pack_writer_message(move item)
-            std.sync.Channel.release(move ch)
+            std.sync.Channel.close_drain(move ch, { move rep => release_reopen_pack_reply(move rep) })
             waiter.release()
-            false
+            .None
         },
         .Err(.Closed { item }) => {
             release_pack_writer_message(move item)
-            std.sync.Channel.release(move ch)
+            std.sync.Channel.close_drain(move ch, { move rep => release_reopen_pack_reply(move rep) })
             waiter.release()
-            false
+            .None
         },
     }
 }
 
-priv fn reopen_drive_pack(pack: PackHandle, drive_index: u64) -> bool {
-    match pack.topology {
+priv fn reopen_drive_pack(
+    pack: PackHandle,
+    move guard: sanguine.store.blob.DriveRecoveryGuard,
+) -> Result<sanguine.store.blob.ReopenedDriveGuard, sanguine.store.blob.DriveRecoveryGuard> {
+    let drive_index = guard.drive_index()
+    let (pending, req) = guard.begin_pack_reopen()
+    let receipt_opt: Option<sanguine.store.blob.ReopenedPack> = match pack.topology {
         .MultiDrive { writers, .. } => {
-            let .Some(pos) = find_drive_pack_pos(writers, drive_index) else {
-                return false
+            match find_drive_pack_pos(writers, drive_index) {
+                .Some(pos) => send_reopen_pack(writers[pos].tx, move req),
+                .None => {
+                    req.release()
+                    .None
+                },
             }
-            send_reopen_pack(writers[pos].tx)
         },
         .SingleDrive { tx, .. } => {
             if drive_index == 0u64 {
-                send_reopen_pack(tx)
+                send_reopen_pack(tx, move req)
             } else {
-                false
+                req.release()
+                .None
             }
         },
         .Standalone { tx, .. } => {
             if drive_index == 0u64 {
-                send_reopen_pack(tx)
+                send_reopen_pack(tx, move req)
             } else {
-                false
+                req.release()
+                .None
             }
         },
+    }
+    match move receipt_opt {
+        .Some(receipt) => pending.finish(move receipt),
+        .None => .Err(pending.abort()),
     }
 }
 

@@ -877,20 +877,12 @@ priv enum SlotRecoverOutcome {
 }
 
 priv fn open_group_slot_with_io_retries(
-    data_dir: str,
-    group_id: u64,
-    mirror_slot: sanguine.store.raft.MirrorSlot,
-    policy: sanguine.store.TruncationPolicy,
+    open_slot: () -> Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error>,
     shutdown: Shared<Atomic<bool>>,
-) -> SlotRecoverOutcome needs { std.sys.Fs, SigtermGuard } {
+) -> SlotRecoverOutcome needs { SigtermGuard } {
     let last_err = "unknown"
     for attempt in 0u64..RAFT_RECOVERY_IO_MAX_ATTEMPTS_COUNT {
-        let res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
-            .Ok(sanguine.store.raft.LocalStore.open_group_slot_with_repair(data_dir, group_id, mirror_slot, policy)?)
-        } catch {
-            err => .Err(err),
-        }
-        match move res {
+        match open_slot() {
             .Ok((store, recovered)) => return .Ready { store: move store, recovered: move recovered },
             .Err(.CorruptLog) => return .TryNextSlot("StoreError.CorruptLog"),
             .Err(.CorruptHardState) => return .TryNextSlot("StoreError.CorruptHardState"),
@@ -908,33 +900,69 @@ priv fn open_group_slot_with_io_retries(
     .TryNextSlot(last_err)
 }
 
+priv enum GroupPassError {
+    Sigterm,
+    Fatal(str),
+    Retryable(str),
+}
+
+priv fn run_group_slots_pass(
+    open_slot: (sanguine.store.raft.MirrorSlot) -> Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error>,
+    shutdown: Shared<Atomic<bool>>,
+) -> sanguine.store.BootRecoveryStep<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), GroupPassError> needs { SigtermGuard } {
+    let last_err = "unknown"
+    let mirror_slots: Vec<sanguine.store.raft.MirrorSlot> = [.Primary, .Backup, .SecondBackup]
+    for slot_index in 0u64..mirror_slots.len() {
+        if shutdown_requested(shutdown) {
+            return .Abort(.Sigterm)
+        }
+        let slot = mirror_slots[slot_index]
+        match open_group_slot_with_io_retries({ => open_slot(slot) }, shutdown) {
+            .Ready { store, recovered } => return .Ready((move store, move recovered)),
+            .Sigterm => return .Abort(.Sigterm),
+            .Fatal(err) => return .Abort(.Fatal(err)),
+            .TryNextSlot(err) => { last_err = err },
+        }
+        if slot_index + 1u64 < mirror_slots.len()
+            && !sleep_ms_or_shutdown(shutdown, RAFT_RECOVERY_SLOT_BACKOFF_MS)
+        {
+            return .Abort(.Sigterm)
+        }
+    }
+    .Retryable(.Retryable(last_err))
+}
+
 priv fn open_group_with_recovery(
     data_dir: str,
     group_id: u64,
     shutdown: Shared<Atomic<bool>>,
 ) -> GroupRecoverOutcome needs { std.sys.Fs, SigtermGuard } {
-    let last_err = "unknown"
-    let passes: Vec<sanguine.store.TruncationPolicy> = [.Never, .BootConfirmed]
-    let mirror_slots: Vec<sanguine.store.raft.MirrorSlot> = [.Primary, .Backup, .SecondBackup]
-    for pass_index in 0u64..passes.len() {
-        let policy = passes[pass_index]
-        for slot_index in 0u64..mirror_slots.len() {
-            if shutdown_requested(shutdown) {
-                return .Sigterm
-            }
-            match open_group_slot_with_io_retries(data_dir, group_id, mirror_slots[slot_index], policy, shutdown) {
-                .Ready { store, recovered } => return .Ready { store: move store, recovered: move recovered },
-                .Sigterm => return .Sigterm,
-                .Fatal(err) => return .Fatal(err),
-                .TryNextSlot(err) => { last_err = err },
-            }
-            let has_more_attempts = slot_index + 1u64 < mirror_slots.len() || pass_index + 1u64 < passes.len()
-            if has_more_attempts && !sleep_ms_or_shutdown(shutdown, RAFT_RECOVERY_SLOT_BACKOFF_MS) {
-                return .Sigterm
-            }
-        }
+    let schedule = sanguine.store.BootRecoverySchedule {
+        strict_attempts: 1u64,
+        repair_attempts: 1u64,
     }
-    .Fatal(last_err)
+    let res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), GroupPassError> =
+        sanguine.store.run_boot_recovery(
+            schedule,
+            { _attempt =>
+                run_group_slots_pass(
+                    { slot => try { .Ok(sanguine.store.raft.LocalStore.open_group_slot(data_dir, group_id, slot)?) } catch { err => .Err(err) } },
+                    shutdown,
+                )
+            },
+            { _attempt, permit =>
+                run_group_slots_pass(
+                    { slot => try { .Ok(sanguine.store.raft.LocalStore.open_group_slot_boot(data_dir, group_id, slot, permit)?) } catch { err => .Err(err) } },
+                    shutdown,
+                )
+            },
+            { _, _ => sleep_ms_or_shutdown(shutdown, RAFT_RECOVERY_SLOT_BACKOFF_MS) },
+        )
+    match move res {
+        .Ok((store, recovered)) => .Ready { store: move store, recovered: move recovered },
+        .Err(.Sigterm) => .Sigterm,
+        .Err(.Fatal(err)) | .Err(.Retryable(err)) => if shutdown_requested(shutdown) { .Sigterm } else { .Fatal(err) },
+    }
 }
 
 priv fn open_pack_store_with_recovery(
@@ -942,33 +970,48 @@ priv fn open_pack_store_with_recovery(
     shutdown: Shared<Atomic<bool>>,
     mut got_sigterm: bool,
 ) -> Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), str> needs { std.sys.Fs, SigtermGuard } {
-    let last_err = "unknown"
-    for attempt in 0u64..PACK_RECOVERY_MAX_ATTEMPTS_COUNT {
-        if shutdown_requested(shutdown) {
-            got_sigterm = true
-            return .Err("sigterm")
-        }
-        let policy: sanguine.store.TruncationPolicy =
-            if attempt >= PACK_RECOVERY_STRICT_ATTEMPTS_COUNT { .BootConfirmed } else { .Never }
-        let res: Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), sanguine.store.Error> = try {
-            .Ok(sanguine.store.blob.open_pack_store(blobs_dir, sanguine.store.blob.PACK_SEGMENT_MAX_BYTES, policy)?)
-        } catch {
-            err => .Err(err),
-        }
-        match move res {
-            .Ok((idx, pw)) => return .Ok((move idx, move pw)),
-            .Err(err) => {
-                last_err = "$err"
-                if attempt + 1u64 < PACK_RECOVERY_MAX_ATTEMPTS_COUNT
-                    && !sleep_ms_or_shutdown(shutdown, PACK_RECOVERY_BACKOFF_MS)
-                {
-                    got_sigterm = true
-                    return .Err("sigterm")
-                }
-            },
-        }
+    let repair_attempts = if PACK_RECOVERY_MAX_ATTEMPTS_COUNT > PACK_RECOVERY_STRICT_ATTEMPTS_COUNT {
+        PACK_RECOVERY_MAX_ATTEMPTS_COUNT - PACK_RECOVERY_STRICT_ATTEMPTS_COUNT
+    } else {
+        0u64
     }
-    .Err(last_err)
+    let schedule = sanguine.store.BootRecoverySchedule {
+        strict_attempts: PACK_RECOVERY_STRICT_ATTEMPTS_COUNT,
+        repair_attempts,
+    }
+    let res = sanguine.store.blob.open_pack_store_with_boot_recovery(
+        blobs_dir,
+        sanguine.store.blob.PACK_SEGMENT_MAX_BYTES,
+        schedule,
+        { => shutdown_requested(shutdown) },
+        { _attempt, _is_repair => sleep_ms_or_shutdown(shutdown, PACK_RECOVERY_BACKOFF_MS) },
+    )
+    match move res {
+        .Ok(pair) => .Ok(move pair),
+        .Err(.Aborted) => {
+            got_sigterm = true
+            .Err("sigterm")
+        },
+        .Err(.Store(err)) => {
+            if shutdown_requested(shutdown) {
+                got_sigterm = true
+                .Err("sigterm")
+            } else {
+                .Err("$err")
+            }
+        },
+    }
+}
+
+priv fn resolve_primary_blobs_dir(
+    store_blobs_dir: str,
+    drive_pool: sanguine.store.blob.Drives,
+) -> str {
+    if !drive_pool.is_multi_drive() {
+        drive_pool.drive_blobs_dir(0u64) ?? store_blobs_dir.clone()
+    } else {
+        store_blobs_dir.clone()
+    }
 }
 
 priv fn wait_for_cgroup_startup_budget_shutdown(
@@ -1951,7 +1994,6 @@ priv fn run_server_body(
         .Exit(code) => return code,
     }
 
-    let blobs_dir = store.blobs_dir.clone()
     let drive_pool = match open_drives_with_recovery(
         config.effective_data_dirs(),
         config.data_dir,
@@ -1967,6 +2009,7 @@ priv fn run_server_body(
     let _ = drive_pool.sweep_orphans()
     let init_drive_health = drive_pool.health()
     let drives_is_multi = drive_pool.is_multi_drive()
+    let blobs_dir = resolve_primary_blobs_dir(store.blobs_dir, drive_pool)
     let drive_dirs: Vec<(u64, str, bool)> = []
     for ji in 0u64..drive_pool.len() {
         if drive_pool.drive_blobs_dir(ji) is .Some(bdir) {

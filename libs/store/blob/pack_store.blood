@@ -1104,12 +1104,18 @@ priv fn allows_confirmed_skips(
         && (replay is .CleanWithSkips { .. })
 }
 
+@derive(Copy, Eq, Show)
+priv enum PackOpenMode {
+    Strict,
+    BootRepair,
+}
+
 priv fn confirm_pack_segment_read(
     path: str,
     sid: u64,
     is_active_segment: bool,
     allow_torn_tail: bool,
-    policy: sanguine.store.TruncationPolicy,
+    mode: PackOpenMode,
     skip_mode: ConfirmedSkipMode = .RejectSkippedRecords,
 ) -> (Vec<u8>, bool, bool, bool) needs { std.sys.Fs } fails { sanguine.store.Error } {
     let prev_raw: Option<Vec<u8>> = .None
@@ -1147,7 +1153,7 @@ priv fn confirm_pack_segment_read(
             header_ok,
             replay,
         )
-        if policy != .BootConfirmed && !skips_allowed {
+        if mode != .BootRepair && !skips_allowed {
             continue
         }
         if prev_raw is .Some(prev) {
@@ -1170,7 +1176,7 @@ priv fn confirm_pack_segment_read(
         last_header_ok,
         last_replay,
     )
-    let repair_disallowed = policy != .BootConfirmed && !final_skips_allowed
+    let repair_disallowed = mode != .BootRepair && !final_skips_allowed
     let has_corrupt_frame = last_replay is .CorruptFrame { .. }
     if repair_disallowed || !confirmed_identical || has_corrupt_frame {
         fail .CorruptLog
@@ -1178,19 +1184,187 @@ priv fn confirm_pack_segment_read(
     (move last_raw, last_header_ok, last_replay is .TornTail { .. }, last_replay is .CleanWithSkips { .. })
 }
 
+priv struct PackTornRepairInput {
+    path: str,
+    raw: Vec<u8>,
+    sid: u64,
+    is_active_segment: bool,
+    allow_torn_tail: bool,
+    expected_valid_end: u64,
+}
+
+priv fn confirm_and_repair_pack_tail_boot(
+    move input: PackTornRepairInput,
+    permit: sanguine.store.BootRepairPermit,
+) -> u64 needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let PackTornRepairInput {
+        path,
+        raw,
+        sid,
+        is_active_segment,
+        allow_torn_tail,
+        expected_valid_end,
+    } = move input
+    let ct = sanguine.store.ConfirmedTail.confirm_against(
+        path,
+        move raw,
+        { confirmed_bytes =>
+            let tmp_entries: Map<str, PackLocation> = Map.new()
+            let tmp_live: Map<u64, u64> = Map.new()
+            let tmp_live_bytes: Map<u64, u64> = Map.new()
+            match replay_pack_segment(
+                confirmed_bytes,
+                sid,
+                is_active_segment,
+                allow_torn_tail,
+                mut tmp_entries,
+                mut tmp_live,
+                mut tmp_live_bytes,
+            ) {
+                .Clean { valid_end }
+                | .CleanWithSkips { valid_end, .. }
+                | .TornTail { valid_end } => .Ok((valid_end, 0u64)),
+                .CorruptFrame { .. } => .Err(.CorruptLog),
+            }
+        },
+    )?
+    if ct.valid_end() != expected_valid_end {
+        fail .CorruptLog
+    }
+    let authority = sanguine.store.RepairAuthority.boot(move ct, permit)
+    let (_, repaired_end): (bool, u64) =
+        sanguine.store.repair_torn_segment(path, authority, MAGIC_PACK_HEADER, sid)?
+    repaired_end
+}
+
 pub fn open_pack_store(
     blobs_dir: str,
     max_segment_bytes: u64 = PACK_SEGMENT_MAX_BYTES,
-    policy: sanguine.store.TruncationPolicy = .Never,
 ) -> (PackIndex, PackWriterState) needs { std.sys.Fs } fails { sanguine.store.Error } {
-    open_pack_store_internal(blobs_dir, max_segment_bytes, policy, .RejectSkippedRecords)?
+    open_pack_store_internal(
+        blobs_dir,
+        max_segment_bytes,
+        .Strict,
+        .RejectSkippedRecords,
+        { move _input => .Err(.CorruptLog) },
+    )?
+}
+
+pub fn open_pack_store_for_boot(
+    blobs_dir: str,
+    max_segment_bytes: u64,
+    permit: sanguine.store.BootRepairPermit,
+) -> (PackIndex, PackWriterState) needs { std.sys.Fs } fails { sanguine.store.Error } {
+    open_pack_store_internal(
+        blobs_dir,
+        max_segment_bytes,
+        .BootRepair,
+        .RejectSkippedRecords,
+        { move input => try { .Ok(confirm_and_repair_pack_tail_boot(move input, permit)?) } catch { err => .Err(err) } },
+    )?
+}
+
+@derive(Eq, Show)
+pub enum PackBootRecoveryError {
+    Aborted,
+    Store(sanguine.store.Error),
+}
+
+pub fn open_pack_store_with_boot_recovery(
+    blobs_dir: str,
+    max_segment_bytes: u64,
+    schedule: sanguine.store.BootRecoverySchedule,
+    should_abort: () -> bool,
+    on_backoff: (u64, bool) -> bool,
+) -> Result<(PackIndex, PackWriterState), PackBootRecoveryError> needs { std.sys.Fs } {
+    if should_abort() {
+        return .Err(.Aborted)
+    }
+    sanguine.store.run_boot_recovery(
+        schedule,
+        { attempt =>
+            try {
+                let (index, writer) = open_pack_store(blobs_dir, max_segment_bytes)?
+                let active_id = writer.active_segment_id()
+                match (try reclaim_zero_live_closed_segments(mut index, active_id)) {
+                    .Ok(()) => .Ready((move index, move writer)),
+                    .Err(err) => {
+                        writer.close()
+                        index.close()
+                        if attempt + 1u64 < schedule.strict_attempts {
+                            .Retryable(.Store(err))
+                        } else {
+                            .Abort(.Store(err))
+                        }
+                    },
+                }
+            } catch {
+                sanguine.store.Error.CorruptLog => .Retryable(.Store(.CorruptLog)),
+                err => if attempt + 1u64 < schedule.strict_attempts {
+                    .Retryable(.Store(err))
+                } else {
+                    .Abort(.Store(err))
+                },
+            }
+        },
+        { _attempt, permit =>
+            try {
+                .Ready(open_pack_store_for_boot(blobs_dir, max_segment_bytes, permit)?)
+            } catch {
+                err => .Retryable(.Store(err)),
+            }
+        },
+        on_backoff,
+    )
+}
+
+pub fn open_pack_store_boot_recovery(
+    blobs_dir: str,
+    max_segment_bytes: u64 = PACK_SEGMENT_MAX_BYTES,
+) -> (PackIndex, PackWriterState) needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let schedule = sanguine.store.BootRecoverySchedule {
+        strict_attempts: 1u64,
+        repair_attempts: 1u64,
+    }
+    match open_pack_store_with_boot_recovery(
+        blobs_dir,
+        max_segment_bytes,
+        schedule,
+        { => false },
+        { _attempt, _is_repair => true },
+    ) {
+        .Ok(pair) => move pair,
+        .Err(.Store(err)) => fail err,
+        .Err(.Aborted) => fail .CorruptLog,
+    }
+}
+
+priv fn reclaim_zero_live_closed_segments(
+    mut index: PackIndex,
+    active_segment_id: u64,
+) needs { std.sys.Fs } fails { sanguine.store.Error } {
+    let active_id_opt: Option<u64> = if active_segment_id > 0u64 { .Some(active_segment_id) } else { .None }
+    let seg_ids: Vec<u64> = []
+    for sid in index.segment_total_bytes.keys_view() {
+        seg_ids.push(sid)
+    }
+    for sid in seg_ids {
+        let live_cnt = index.segment_live.lookup(sid) ?? 0u64
+        if ReclaimableSegment.try_issue(sid, active_id_opt, index.quarantined, live_cnt) is .Some(recl) {
+            index.remove_reader(sid)
+            reclaim_segment(index.packs_dir, recl)?
+            let _ = index.segment_total_bytes.remove(sid)
+            let _ = index.segment_live_bytes.remove(sid)
+        }
+    }
 }
 
 priv fn open_pack_store_internal(
     blobs_dir: str,
     max_segment_bytes: u64,
-    policy: sanguine.store.TruncationPolicy,
+    mode: PackOpenMode,
     skip_mode: ConfirmedSkipMode,
+    repair_torn: (move PackTornRepairInput) -> Result<u64, sanguine.store.Error>,
 ) -> (PackIndex, PackWriterState) needs { std.sys.Fs } fails { sanguine.store.Error } {
     let packs_dir = pack_dir_path(blobs_dir)
     sanguine.store.make_dir_durable(packs_dir)?
@@ -1234,7 +1408,6 @@ priv fn open_pack_store_internal(
     let max_clean_closed_sid = 0u64
     let active_segment_id = 0u64
     let active_offset = 0u64
-    let surviving_segs: Vec<u64> = []
 
     let n_segs = seg_ids.len()
     for si in 0u64..n_segs {
@@ -1244,7 +1417,7 @@ priv fn open_pack_store_internal(
         let allow_torn_tail = is_active_segment || is_unsealed_segment
         let path = pack_segment_path(packs_dir, sid)
         let (raw, header_ok, _confirmed_torn, confirmed_skips) =
-            confirm_pack_segment_read(path, sid, is_active_segment, allow_torn_tail, policy, skip_mode)?
+            confirm_pack_segment_read(path, sid, is_active_segment, allow_torn_tail, mode, skip_mode)?
         if !header_ok && !is_active_segment {
             let _ = index.quarantined.insert(sid)
             let rfd_q = try {
@@ -1254,7 +1427,6 @@ priv fn open_pack_store_internal(
             }
             index.segment_total_bytes.insert(sid, raw.len())
             index.add_reader(sid, move rfd_q)
-            surviving_segs.push(sid)
             active_segment_id = sid
             active_offset = raw.len()
             continue
@@ -1280,28 +1452,37 @@ priv fn open_pack_store_internal(
             },
             .CorruptFrame { .. } => fail .CorruptLog,
         }
-        let skip_readonly_quarantine = confirmed_skips && policy != .BootConfirmed
+        let skip_readonly_quarantine = confirmed_skips && mode != .BootRepair
         if skip_readonly_quarantine {
             if is_unsealed_segment {
                 fail .CorruptLog
             }
             let _ = index.quarantined.insert(sid)
         }
+        let raw_len = raw.len()
         let needs_durable_reseal = !skip_readonly_quarantine && allow_torn_tail
         if had_torn && allow_torn_tail {
-            let (_, repaired_end): (bool, u64) =
-                sanguine.store.repair_torn_segment(path, raw.view_of(), valid_end, MAGIC_PACK_HEADER, sid, policy)?
-            valid_end = repaired_end
+            valid_end = match repair_torn(PackTornRepairInput {
+                path: path.clone(),
+                raw: move raw,
+                sid,
+                is_active_segment,
+                allow_torn_tail,
+                expected_valid_end: valid_end,
+            }) {
+                .Ok(repaired_end) => repaired_end,
+                .Err(err) => fail err,
+            }
         } else if needs_durable_reseal {
-            let seal_len = if allow_torn_tail { valid_end } else { raw.len() }
-            if seal_len >= sanguine.store.SEGMENT_HEADER_LEN && seal_len <= raw.len() {
+            let seal_len = if allow_torn_tail { valid_end } else { raw_len }
+            if seal_len >= sanguine.store.SEGMENT_HEADER_LEN && seal_len <= raw_len {
                 sanguine.store.write_durable_stable(path, raw.view_of()[0u64..seal_len])?
             }
         }
         if !is_active_segment && index.quarantined.is_empty() && sid > max_clean_closed_sid {
             max_clean_closed_sid = sid
         }
-        let final_seg_bytes = if allow_torn_tail { valid_end } else { raw.len() }
+        let final_seg_bytes = if allow_torn_tail { valid_end } else { raw_len }
         index.segment_total_bytes.insert(sid, final_seg_bytes)
         let rfd = try {
             std.sys.Fs.open(path, .Read)?
@@ -1309,22 +1490,12 @@ priv fn open_pack_store_internal(
             err => fail .Io(err),
         }
         index.add_reader(sid, move rfd)
-        surviving_segs.push(sid)
         active_segment_id = sid
         active_offset = valid_end
     }
 
-    if policy == .BootConfirmed {
-        let active_id_opt: Option<u64> = if active_segment_id > 0u64 { .Some(active_segment_id) } else { .None }
-        for sid in surviving_segs {
-            let live_cnt = index.segment_live.lookup(sid) ?? 0u64
-            if ReclaimableSegment.try_issue(sid, active_id_opt, index.quarantined, live_cnt) is .Some(recl) {
-                index.remove_reader(sid)
-                reclaim_segment(packs_dir, recl)?
-                let _ = index.segment_total_bytes.remove(sid)
-                let _ = index.segment_live_bytes.remove(sid)
-            }
-        }
+    if mode == .BootRepair {
+        reclaim_zero_live_closed_segments(mut index, active_segment_id)?
     }
 
     let eff_max = if max_segment_bytes < PACK_SEGMENT_MIN_BYTES { PACK_SEGMENT_MIN_BYTES } else { max_segment_bytes }
@@ -1386,6 +1557,60 @@ pub fn open_offline_pack_store(
     (move index, move writer)
 }
 
+pub linear struct PackReopenRequest {
+    priv marker: Shared<Mutex<bool>>,
+    priv expected_canon_blobs_dir: str,
+}
+
+pub linear struct ReopenedPack {
+    priv marker: Shared<Mutex<bool>>,
+}
+
+pub fn PackReopenRequest.release(move r: PackReopenRequest) {
+    let PackReopenRequest { marker, expected_canon_blobs_dir: _ } = move r
+    Shared.release_mutex(move marker)
+}
+
+pub fn ReopenedPack.release(move r: ReopenedPack) {
+    let ReopenedPack { marker } = move r
+    Shared.release_mutex(move marker)
+}
+
+pub fn PackWriterState.reopen_from_disk_batch(
+    mut w: PackWriterState,
+    index_shared: Shared<Mutex<PackIndex>>,
+    move requests: Vec<PackReopenRequest>,
+) -> Vec<Option<ReopenedPack>> needs { std.sys.Fs } {
+    let canon_opt: Option<str> = try {
+        let blobs_dir = std.path.parent(w.packs_dir)?
+        .Some(std.path.resolve(blobs_dir)?)
+    } catch {
+        NotFound { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    let reopened = canon_opt.is_some() && w.reopen_from_disk(index_shared)
+    let out = Vec.new_linear<Option<ReopenedPack>>()
+    requests.drain_with { move req =>
+        let PackReopenRequest { marker, expected_canon_blobs_dir } = move req
+        let matched = if reopened {
+            match canon_opt {
+                .Some(canon_b) => canon_b == expected_canon_blobs_dir,
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if matched {
+            Shared.with_mutex(marker, { mut done => done = true })
+            out.push_linear(.Some(ReopenedPack { marker: move marker }))
+        } else {
+            Shared.release_mutex(move marker)
+            out.push_linear(.None)
+        }
+    }
+    move out
+}
+
 pub fn PackWriterState.reopen_from_disk(
     mut w: PackWriterState,
     index_shared: Shared<Mutex<PackIndex>>,
@@ -1398,7 +1623,13 @@ pub fn PackWriterState.reopen_from_disk(
     let prev_c = std.mem.replace(mut w.cursor, .Offline)
     prev_c.close()
     let reopen_res: Result<(PackIndex, PackWriterState), sanguine.store.Error> = try {
-        .Ok(open_pack_store_internal(blobs_dir, w.max_segment_bytes, .Never, .QuarantineSealedClosedSkips)?)
+        .Ok(open_pack_store_internal(
+            blobs_dir,
+            w.max_segment_bytes,
+            .Strict,
+            .QuarantineSealedClosedSkips,
+            { move _input => .Err(.CorruptLog) },
+        )?)
     } catch {
         err => .Err(err),
     }
@@ -2001,34 +2232,34 @@ pub fn PackWriterState.compact_underutilized(
 }
 
 pub linear struct SyncBarrierExpectation {
-    priv marker: Shared<Atomic<bool>>,
+    priv marker: Shared<Mutex<bool>>,
 }
 
 pub linear struct SyncBarrierRequest {
-    priv marker: Shared<Atomic<bool>>,
+    priv marker: Shared<Mutex<bool>>,
 }
 
 pub linear struct SyncedOrderedSegments {
-    priv marker: Shared<Atomic<bool>>,
+    priv marker: Shared<Mutex<bool>>,
 }
 
 pub fn SyncBarrierRequest.new_pair() -> (SyncBarrierRequest, SyncBarrierExpectation) {
-    let marker = Shared.new_atomic(false)
+    let marker = Shared.new_mutex(false)
     (SyncBarrierRequest { marker: marker.share() }, SyncBarrierExpectation { marker: move marker })
 }
 
 pub fn SyncBarrierRequest.unscoped() -> SyncBarrierRequest {
-    SyncBarrierRequest { marker: Shared.new_atomic(false) }
+    SyncBarrierRequest { marker: Shared.new_mutex(false) }
 }
 
 pub fn SyncBarrierRequest.release(move r: SyncBarrierRequest) {
     let SyncBarrierRequest { marker } = move r
-    Shared.release_atomic(move marker)
+    Shared.release_mutex(move marker)
 }
 
 pub fn SyncBarrierExpectation.release(move e: SyncBarrierExpectation) {
     let SyncBarrierExpectation { marker } = move e
-    Shared.release_atomic(move marker)
+    Shared.release_mutex(move marker)
 }
 
 pub fn SyncBarrierExpectation.verify_and_release(
@@ -2037,15 +2268,12 @@ pub fn SyncBarrierExpectation.verify_and_release(
 ) -> bool {
     let SyncBarrierExpectation { marker: expected_marker } = move expected
     let SyncedOrderedSegments { marker: receipt_marker } = move receipt
-    let synced = Shared.with(expected_marker, { a => a.load(std.sync.Ordering.Acquire) })
-    Shared.release_atomic(move expected_marker)
-    Shared.release_atomic(move receipt_marker)
-    synced
+    sanguine.store.verify_paired_completion(move expected_marker, move receipt_marker)
 }
 
 pub fn SyncedOrderedSegments.release(move s: SyncedOrderedSegments) {
     let SyncedOrderedSegments { marker } = move s
-    Shared.release_atomic(move marker)
+    Shared.release_mutex(move marker)
 }
 
 pub fn PackWriterState.sync_all_ordered_segments_batch(
@@ -2063,7 +2291,7 @@ pub fn PackWriterState.sync_all_ordered_segments_batch(
             let out = Vec.new_linear<SyncedOrderedSegments>()
             requests.drain_with { move req =>
                 let SyncBarrierRequest { marker } = move req
-                Shared.with(marker, { a => a.store(true, std.sync.Ordering.Release) })
+                Shared.with_mutex(marker, { mut done => done = true })
                 out.push_linear(SyncedOrderedSegments { marker: move marker })
             }
             move out
@@ -2088,7 +2316,7 @@ pub fn PackWriterState.sync_all_ordered_segments(
     match sync_res {
         .Ok(_) => {
             let SyncBarrierRequest { marker } = move request
-            Shared.with(marker, { a => a.store(true, std.sync.Ordering.Release) })
+            Shared.with_mutex(marker, { mut done => done = true })
             SyncedOrderedSegments { marker: move marker }
         },
         .Err(err) => {

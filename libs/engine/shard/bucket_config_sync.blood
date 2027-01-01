@@ -1,5 +1,74 @@
 namespace sanguine.shard
 
+// Production-code fault injection flags for `apps/sim` `verify.breaks` mutation gates.
+// Production callers always use the default `ConfigSyncBugs {}` (all `false`).
+@derive(Copy, Default, Eq, Show)
+pub struct ConfigSyncBugs {
+    pub bypass_authoritative_auth_policy: bool = false,
+    pub skip_data_shard_config_sync: bool = false,
+    pub fallback_on_group0_unavailable: bool = false,
+    pub skip_lifecycle_config_sync: bool = false,
+    pub resurrect_deleting_bucket: bool = false,
+    pub orphan_blocks_lifecycle: bool = false,
+    pub skip_missing_bucket_repair: bool = false,
+    pub cleanup_orphan_on_unavailable: bool = false,
+    pub skip_pre_delete_shard_fence: bool = false,
+    pub delete_data_shards_before_catalog: bool = false,
+}
+
+// Compact bucket config identity on a shard for fast-path sync checks without cloning
+// full policies/rules. A data shard satisfies Group 0's active config only when its
+// `config_revision >= authoritative`, it is `.Active` (never `.Deleting`), and its
+// `created_revision` matches (when both are populated).
+@derive(Copy, Eq, Show)
+pub struct BucketSyncState {
+    pub config_revision: u64,
+    pub created_revision: u64 = 0u64,
+    pub lifecycle_state: sanguine.s3.BucketLifecycleState = .Active,
+}
+
+pub fn BucketSyncState.from_config(config: sanguine.s3.BucketConfig) -> BucketSyncState {
+    BucketSyncState {
+        config_revision: config.config_revision,
+        created_revision: config.created_revision,
+        lifecycle_state: config.lifecycle_state,
+    }
+}
+
+// Single source of truth for whether a data shard's committed bucket `config_revision`
+// satisfies Group 0's authoritative positive revision.
+pub fn is_shard_config_revision_synced(
+    authoritative_rev: u64,
+    shard_rev: Option<u64>,
+) -> bool {
+    authoritative_rev > 0u64 && (shard_rev is .Some(srev) && srev >= authoritative_rev)
+}
+
+// Single source of truth for whether a data shard has applied Group 0's active bucket
+// incarnation and is not currently fenced `.Deleting` (shared across on-demand sync,
+// scatter reads, background reconciliation, and simulation).
+pub fn is_shard_bucket_state_synced(
+    authoritative: BucketSyncState,
+    shard_state: Option<BucketSyncState>,
+) -> bool {
+    let .Some(sh) = shard_state else {
+        return false
+    }
+    if !is_shard_config_revision_synced(authoritative.config_revision, .Some(sh.config_revision)) {
+        return false
+    }
+    if sh.lifecycle_state != .Active {
+        return false
+    }
+    if sh.created_revision != 0u64
+        && authoritative.created_revision != 0u64
+        && sh.created_revision != authoritative.created_revision
+    {
+        return false
+    }
+    true
+}
+
 // Authoritative Group 0 lookup result for a bucket's versioned configuration.
 @derive(Eq, Show)
 pub enum CatalogBucketLookup {
@@ -33,6 +102,37 @@ pub fn CatalogBucketLookup.from_read_reply(reply: ReadReply) -> CatalogBucketLoo
     }
 }
 
+// Fail-closed decision for multi-shard bucket authorization source: always use Group 0's
+// authoritative `BucketConfig` for bucket owner/policy/ACL rather than a data shard's copy.
+@derive(Eq, Show)
+pub enum AuthoritativeBucketAccessDecision {
+    UseCatalog(sanguine.s3.BucketConfig),
+    BucketMissing,
+    FailClosed(sanguine.protocol.Error),
+    UseDataShardFallback,
+}
+
+pub fn decide_authoritative_bucket_access(
+    catalog: CatalogBucketLookup,
+    bugs: ConfigSyncBugs = ConfigSyncBugs {},
+) -> AuthoritativeBucketAccessDecision {
+    if bugs.bypass_authoritative_auth_policy {
+        return .UseDataShardFallback
+    }
+    match catalog {
+        .Present(cfg) => .UseCatalog(cfg.clone()),
+        .Missing => .BucketMissing,
+        .S3Error(err) => .FailClosed(err),
+        .Unavailable => {
+            if bugs.fallback_on_group0_unavailable {
+                .UseDataShardFallback
+            } else {
+                .FailClosed(.ServiceUnavailable)
+            }
+        },
+    }
+}
+
 // Fail-closed decision for whether a shard executing a bucket/object operation has applied
 // at least Group 0's authoritative `BucketConfig.config_revision`.
 @derive(Eq, Show)
@@ -46,26 +146,115 @@ pub enum BucketConfigSyncDecision {
 pub fn decide_shard_config_sync(
     group_id: u64,
     catalog: CatalogBucketLookup,
-    shard_revision: Option<u64>,
+    shard_state: Option<BucketSyncState>,
+    bugs: ConfigSyncBugs = ConfigSyncBugs {},
+    expected_created_revision: Option<u64> = .None,
 ) -> BucketConfigSyncDecision {
     if group_id == 0u64 {
+        if expected_created_revision is .Some(exp) {
+            match catalog {
+                .Present(config) => {
+                    if config.lifecycle_state == .Deleting
+                        || (config.created_revision != 0u64 && config.created_revision != exp)
+                    {
+                        return .FailClosed(.ServiceUnavailable)
+                    }
+                },
+                .Missing => return .FailClosed(.NoSuchBucket),
+                .S3Error(err) => return .FailClosed(err),
+                .Unavailable => return .FailClosed(.ServiceUnavailable),
+            }
+        }
         return .AlreadyAuthoritative
+    }
+    if bugs.skip_data_shard_config_sync {
+        return .Synced
     }
     match catalog {
         .Present(config) => {
             if config.lifecycle_state == .Deleting {
+                if bugs.resurrect_deleting_bucket {
+                    return .SyncRequired(config.clone())
+                }
                 return .FailClosed(.ServiceUnavailable)
             }
-            if config.config_revision > 0u64 {
-                if shard_revision is .Some(srev) && srev >= config.config_revision {
-                    return .Synced
-                }
+            if expected_created_revision is .Some(exp)
+                && config.created_revision != 0u64
+                && config.created_revision != exp
+            {
+                return .FailClosed(.ServiceUnavailable)
+            }
+            if is_shard_bucket_state_synced(BucketSyncState.from_config(config), shard_state) {
+                return .Synced
             }
             .SyncRequired(config.clone())
         },
         .Missing => .FailClosed(.NoSuchBucket),
         .S3Error(err) => .FailClosed(err),
+        .Unavailable => {
+            if bugs.fallback_on_group0_unavailable {
+                .Synced
+            } else {
+                .FailClosed(.ServiceUnavailable)
+            }
+        },
+    }
+}
+
+// Fail-closed pre-cut decision for multi-shard bucket scatter reads (`ListObjectsV2`,
+// `ListObjectVersions`, `ListMultipartUploads`). Locks `expected_created_revision` across
+// any epoch retry so a retry can never cross into a recreated bucket under stale authorization.
+@derive(Eq, Show)
+pub enum ScatterReadPreCheck {
+    SyncShards(sanguine.s3.BucketConfig),
+    FailClosed(sanguine.protocol.Error),
+}
+
+pub fn decide_scatter_read_pre_check(
+    catalog: CatalogBucketLookup,
+    expected_created_revision: Option<u64> = .None,
+) -> ScatterReadPreCheck {
+    match catalog {
+        .Present(cfg) => {
+            if cfg.lifecycle_state == .Deleting {
+                return .FailClosed(.ServiceUnavailable)
+            }
+            if expected_created_revision is .Some(exp) && cfg.created_revision != exp {
+                return .FailClosed(.ServiceUnavailable)
+            }
+            .SyncShards(cfg.clone())
+        },
+        .Missing => .FailClosed(.NoSuchBucket),
         .Unavailable => .FailClosed(.ServiceUnavailable),
+        .S3Error(err) => .FailClosed(err),
+    }
+}
+
+// Fail-closed post-cut incarnation check for multi-shard bucket scatter reads.
+// Never retries across a changed `created_revision` because HTTP authorization was evaluated
+// against the original bucket incarnation.
+@derive(Copy, Eq, Show)
+pub enum ScatterReadPostCheck {
+    Accept,
+    FailClosed(sanguine.protocol.Error),
+}
+
+pub fn decide_scatter_read_post_check(
+    expected_created_revision: u64,
+    catalog: CatalogBucketLookup,
+) -> ScatterReadPostCheck {
+    match catalog {
+        .Present(after_cfg) => {
+            if after_cfg.lifecycle_state == .Deleting
+                || after_cfg.created_revision != expected_created_revision
+            {
+                return .FailClosed(.ServiceUnavailable)
+            }
+            .Accept
+        },
+        .Missing => .FailClosed(.NoSuchBucket),
+        .Unavailable => .FailClosed(.ServiceUnavailable),
+        .S3Error(err) => .FailClosed(err),
     }
 }
 
@@ -104,10 +293,16 @@ pub enum MissingShardBucketDecision {
     FailClosed(sanguine.protocol.Error),
 }
 
-pub fn decide_missing_shard_bucket(recheck: CatalogBucketLookup) -> MissingShardBucketDecision {
+pub fn decide_missing_shard_bucket(
+    recheck: CatalogBucketLookup,
+    bugs: ConfigSyncBugs = ConfigSyncBugs {},
+) -> MissingShardBucketDecision {
+    if bugs.skip_missing_bucket_repair {
+        return .FailClosed(.ServiceUnavailable)
+    }
     match recheck {
         .Present(cfg) => {
-            if cfg.lifecycle_state == .Active {
+            if cfg.lifecycle_state == .Active || bugs.resurrect_deleting_bucket {
                 .RepairMissing(cfg.clone())
             } else {
                 .FailClosed(.ServiceUnavailable)
@@ -133,7 +328,10 @@ pub enum PostRepairVerifyDecision {
     FailClosed(sanguine.protocol.Error),
 }
 
-pub fn decide_post_repair_catalog_check(recheck: CatalogBucketLookup) -> PostRepairVerifyDecision {
+pub fn decide_post_repair_catalog_check(
+    recheck: CatalogBucketLookup,
+    bugs: ConfigSyncBugs = ConfigSyncBugs {},
+) -> PostRepairVerifyDecision {
     match recheck {
         .Present(cfg) => {
             if cfg.lifecycle_state == .Active {
@@ -144,7 +342,91 @@ pub fn decide_post_repair_catalog_check(recheck: CatalogBucketLookup) -> PostRep
         },
         .Missing => .CleanupOrphan(.NoSuchBucket),
         .S3Error(err) => .FailClosed(err),
-        .Unavailable => .FailClosed(.ServiceUnavailable),
+        .Unavailable => {
+            if bugs.cleanup_orphan_on_unavailable {
+                .CleanupOrphan(.ServiceUnavailable)
+            } else {
+                .FailClosed(.ServiceUnavailable)
+            }
+        },
+    }
+}
+
+// Pure multi-step orchestration for repairing a missing bucket on a data shard, shared
+// between `apps/server` (`shard_client.blood`) and `apps/sim` (`bucket_config_fanout_tests.blood`).
+@derive(Eq, Show)
+pub enum RepairStep {
+    ProposeCreate(sanguine.s3.BucketConfig),
+    CheckCatalogAfterCreate { repaired_rev: u64 },
+    ProposeUpgrade(sanguine.s3.BucketConfig),
+    CleanupOrphan { max_config_revision: u64, err: sanguine.protocol.Error },
+    Ready(sanguine.s3.BucketConfig),
+    RetryEpoch,
+    FailClosed(sanguine.protocol.Error),
+}
+
+pub fn repair_step_on_catalog_recheck(
+    recheck: CatalogBucketLookup,
+    bugs: ConfigSyncBugs = ConfigSyncBugs {},
+) -> RepairStep {
+    match decide_missing_shard_bucket(recheck, bugs) {
+        .RepairMissing(cfg) => .ProposeCreate(move cfg),
+        .FailClosed(err) => .FailClosed(err),
+    }
+}
+
+pub fn repair_step_on_create_reply(
+    repaired_rev: u64,
+    reply: CommandReply,
+    epoch_changed: bool,
+) -> RepairStep {
+    match reply {
+        .AppliedOk | .S3Error(.BucketAlreadyOwnedByYou) =>
+            .CheckCatalogAfterCreate { repaired_rev },
+        .ShardOwnershipMismatch { .. } => .RetryEpoch,
+        .S3Error(err) => .FailClosed(err),
+        .AppliedPut { .. }
+        | .AppliedUploadPart { .. }
+        | .DeleteBatch(_)
+        | .GcFence(_)
+        | .NotLeader { .. }
+        | .Unavailable => {
+            if epoch_changed {
+                .RetryEpoch
+            } else {
+                .FailClosed(.ServiceUnavailable)
+            }
+        },
+    }
+}
+
+pub fn repair_step_on_post_create_check(
+    repaired_rev: u64,
+    post: CatalogBucketLookup,
+    bugs: ConfigSyncBugs = ConfigSyncBugs {},
+) -> RepairStep {
+    match decide_post_repair_catalog_check(post, bugs) {
+        .Repaired(fresh_cfg) => {
+            if fresh_cfg.config_revision > repaired_rev {
+                .ProposeUpgrade(move fresh_cfg)
+            } else {
+                .Ready(move fresh_cfg)
+            }
+        },
+        .CleanupOrphan(err) => .CleanupOrphan { max_config_revision: repaired_rev, err },
+        .FailClosed(err) => .FailClosed(err),
+    }
+}
+
+pub fn repair_step_on_upgrade_reply(
+    fresh_config: sanguine.s3.BucketConfig,
+    reply: CommandReply,
+) -> RepairStep {
+    match classify_shard_config_apply(reply) {
+        .Synced => .Ready(fresh_config.clone()),
+        .RetryEpoch => .RetryEpoch,
+        .VerifyCatalogDeleted => .FailClosed(.ServiceUnavailable),
+        .FailClosed(err) => .FailClosed(err),
     }
 }
 
@@ -167,7 +449,7 @@ pub enum DataShardReconcileDecision {
 pub fn decide_data_shard_reconcile(
     group_id: u64,
     catalog: CatalogBucketLookup,
-    local_revision: u64,
+    local_state: BucketSyncState,
 ) -> DataShardReconcileDecision {
     if group_id == 0u64 {
         return .AlreadyAuthoritative
@@ -177,13 +459,13 @@ pub fn decide_data_shard_reconcile(
             if config.lifecycle_state == .Deleting {
                 return .Skip
             }
-            if config.config_revision > 0u64 && local_revision >= config.config_revision {
+            if is_shard_bucket_state_synced(BucketSyncState.from_config(config), .Some(local_state)) {
                 .Synced
             } else {
                 .SyncRequired(config.clone())
             }
         },
-        .Missing => .ReapOrphan { max_config_revision: local_revision },
+        .Missing => .ReapOrphan { max_config_revision: local_state.config_revision },
         .S3Error(_) => .Skip,
         .Unavailable => .AbortUnavailable,
     }
@@ -209,45 +491,74 @@ pub fn decide_catalog_bucket_reconcile(
     }
 }
 
-// Fail-closed decision across all data shards' `IsBucketEmpty` replies BEFORE issuing any
-// `DeleteBucket` during Group 0's `.Deleting` reconciliation:
-// - Every shard empty / `NoSuchBucket` -> `.ProceedDelete`.
-// - Any shard non-empty -> `.RollbackNonEmpty` (never deletes any empty shard's uploads!).
-// - Any shard unavailable / epoch mismatch / error -> `.DeferUnavailable`.
+// Production decision governing Phase 1 pre-delete data-shard fencing (shared across
+// HTTP `DeleteBucket`, Group 0 catalog reconciliation, and `apps/sim` `verify.breaks`).
 @derive(Copy, Eq, Show)
-pub enum CatalogDeleteEmptinessDecision {
-    ProceedDelete,
-    RollbackNonEmpty,
-    DeferUnavailable,
+pub enum PreDeleteShardFencePlan {
+    FenceAllDataShardsFirst,
+    SkipPreDeleteFence,
 }
 
-pub fn decide_catalog_delete_emptiness(
-    replies: [ReadReply],
-) -> CatalogDeleteEmptinessDecision {
-    for rep in replies {
-        match rep {
-            .BucketEmpty(true) | .S3Error(.NoSuchBucket) => (),
-            .BucketEmpty(false) => return .RollbackNonEmpty,
-            .S3Error(_)
-            | .ListV2(_)
-            | .ListVersions(_)
-            | .ListMultipartUploads(_)
-            | .ObjectVersionEntry { .. }
-            | .DeleteMarkerCurrent { .. }
-            | .DeleteMarkerVersion { .. }
-            | .Credential(_)
-            | .BucketAccess(_)
-            | .Cors(_)
-            | .BucketConfig(_)
-            | .ShardAppliedIndex(_)
-            | .UploadChecksumAlgorithm(_)
-            | .MaintenanceDigest(_)
-            | .NotLeader { .. }
-            | .ShardOwnershipMismatch { .. }
-            | .Unavailable => return .DeferUnavailable,
-        }
+pub fn decide_pre_delete_shard_fence(
+    bugs: ConfigSyncBugs = ConfigSyncBugs {},
+) -> PreDeleteShardFencePlan {
+    if bugs.skip_pre_delete_shard_fence {
+        .SkipPreDeleteFence
+    } else {
+        .FenceAllDataShardsFirst
     }
-    .ProceedDelete
+}
+
+// Production decision governing True 2PC commit order for multi-shard `DeleteBucket`
+// (shared across HTTP `DeleteBucket`, Group 0 catalog reconciliation, and `apps/sim` `verify.breaks`).
+// Group 0 MUST commit `DeleteBucket` BEFORE destructive data-shard cleanup so any Group 0
+// failure rolls back with 100% of data-shard multipart uploads preserved and every data shard
+// keeps its non-evictable `.Deleting` entry in `buckets` through Group 0 commit.
+@derive(Copy, Eq, Show)
+pub enum BucketDeleteCommitOrder {
+    CommitCatalogBeforeDataCleanup,
+    DeleteDataBeforeCatalogCommit,
+}
+
+pub fn decide_bucket_delete_commit_order(
+    bugs: ConfigSyncBugs = ConfigSyncBugs {},
+) -> BucketDeleteCommitOrder {
+    if bugs.delete_data_shards_before_catalog {
+        .DeleteDataBeforeCatalogCommit
+    } else {
+        .CommitCatalogBeforeDataCleanup
+    }
+}
+
+// Classification of a data shard's reply to `SetBucketDeleting(.Begin)` during Phase 1
+// fencing of two-phase multi-shard `DeleteBucket`.
+// Every data shard (including absent shards, which atomically install a durable `.Deleting`
+// placeholder and reply `.AppliedOk`) MUST reply `.AppliedOk` BEFORE Group 0 commits final
+// `DeleteBucket`; `.S3Error(.NoSuchBucket)` is unreachable on compliant data shards and
+// fails closed rather than treating an unfenced shard as fenced.
+@derive(Copy, Eq, Show)
+pub enum DataShardFenceReply {
+    Fenced,
+    RollbackNonEmpty,
+    RetryEpoch,
+    SupersededRevision,
+    FailClosed(sanguine.protocol.Error),
+}
+
+pub fn classify_data_shard_delete_fence(reply: CommandReply) -> DataShardFenceReply {
+    match reply {
+        .AppliedOk => .Fenced,
+        .S3Error(.BucketNotEmpty) => .RollbackNonEmpty,
+        .S3Error(.ServiceUnavailable) => .SupersededRevision,
+        .S3Error(err) => .FailClosed(err),
+        .ShardOwnershipMismatch { .. } => .RetryEpoch,
+        .AppliedPut { .. }
+        | .AppliedUploadPart { .. }
+        | .DeleteBatch(_)
+        | .GcFence(_)
+        | .NotLeader { .. }
+        | .Unavailable => .FailClosed(.ServiceUnavailable),
+    }
 }
 
 // Combines Group 0's authoritative bucket-level access control (`owner`, `policy`, `acl`)
@@ -306,16 +617,18 @@ pub enum LifecycleBucketSyncDecision {
 pub fn decide_lifecycle_bucket_sync(
     catalog: CatalogBucketLookup,
     shard_revision: Option<u64>,
+    bugs: ConfigSyncBugs = ConfigSyncBugs {},
 ) -> LifecycleBucketSyncDecision {
+    if bugs.skip_lifecycle_config_sync {
+        return .SweepNow { min_config_revision: 0u64 }
+    }
     match catalog {
         .Present(config) => {
             if config.lifecycle_state == .Deleting {
                 return .SkipBucket
             }
             let still_has_lifecycle = has_enabled_lifecycle_rule(config.lifecycle.view_of())
-            let synced = config.config_revision > 0u64
-                && (shard_revision is .Some(srev) && srev >= config.config_revision)
-            if synced {
+            if is_shard_config_revision_synced(config.config_revision, shard_revision) {
                 if still_has_lifecycle {
                     .SweepNow { min_config_revision: config.config_revision }
                 } else {
@@ -327,7 +640,14 @@ pub fn decide_lifecycle_bucket_sync(
                 .SyncWithoutSweep(config.clone())
             }
         },
-        .Missing | .S3Error(_) => .SkipBucket,
+        .Missing => {
+            if bugs.orphan_blocks_lifecycle {
+                .AbortSweepUnavailable
+            } else {
+                .SkipBucket
+            }
+        },
+        .S3Error(_) => .SkipBucket,
         .Unavailable => .AbortSweepUnavailable,
     }
 }

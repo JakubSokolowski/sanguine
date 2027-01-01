@@ -272,9 +272,19 @@ priv fn with_shard_expected_range(
     }
 }
 
+priv fn scatter_read_bucket_name(request: sanguine.shard.ReadRequest) -> Option<str> {
+    match request {
+        .ListObjectsV2 { bucket, .. }
+        | .ListObjectVersions { bucket, .. }
+        | .ListMultipartUploads { bucket, .. } => .Some(bucket.clone()),
+        _ => .None,
+    }
+}
+
 priv fn scatter_read_once(
     server: RuntimeRef,
     request: sanguine.shard.ReadRequest,
+    mut locked_created_rev: Option<u64>,
 ) -> MultiShardAttempt<Vec<sanguine.shard.ReadReply>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let sm = server.handle.shard_map()
     let ep_before = sm.epoch()
@@ -304,6 +314,52 @@ priv fn scatter_read_once(
         }
         return .Done(move replies)
     }
+
+    // Before reading across shards, bind bucket scatter reads to Group 0's authoritative
+    // active incarnation (and lock `locked_created_rev` across any epoch retry so a retry never
+    // crosses into a recreated bucket under stale authorization) and ensure every data shard
+    // has caught up.
+    let scatter_bucket = scatter_read_bucket_name(request)
+    let expected_created_rev = 0u64
+    if scatter_bucket is .Some(bkt) {
+        let g0_cfg = match sanguine.shard.decide_scatter_read_pre_check(
+            read_catalog_bucket_config(server, bkt),
+            locked_created_rev,
+        ) {
+            .SyncShards(cfg) => move cfg,
+            .FailClosed(err) => return .Err(err),
+        }
+        expected_created_rev = g0_cfg.created_revision
+        locked_created_rev = .Some(expected_created_rev)
+        for sr in sm_shards {
+            if sr.group_id == 0u64 {
+                continue
+            }
+            match ensure_shard_bucket_config_synced(
+                server,
+                sr.group_id,
+                bkt,
+                CatalogSyncHint.from_config(.Some(g0_cfg.clone())),
+            ) {
+                .Ready(_) => (),
+                .RetryEpoch => return .RetryEpoch,
+                .Err(err) => return .Err(err),
+            }
+        }
+    }
+    scatter_read_cut_and_validate(server, sm, request, scatter_bucket, expected_created_rev)
+}
+
+priv fn scatter_read_cut_and_validate(
+    server: RuntimeRef,
+    sm: sanguine.raft.ShardMap,
+    request: sanguine.shard.ReadRequest,
+    scatter_bucket: Option<str>,
+    expected_created_rev: u64,
+) -> MultiShardAttempt<Vec<sanguine.shard.ReadReply>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let ep_before = sm.epoch()
+    let n_shards = sm.shard_count()
+    let sm_shards: [sanguine.raft.ShardRange] = sm.shards_view()
 
     // Multi-shard linearizable Read-Validate consistent cut (prevents causal inversions across shards):
     // 1. Read each shard's monotonic `applied_index` before reading its slice.
@@ -407,6 +463,15 @@ priv fn scatter_read_once(
     if server.handle.shard_map_epoch() != ep_before {
         return .RetryEpoch
     }
+    if scatter_bucket is .Some(bkt) {
+        match sanguine.shard.decide_scatter_read_post_check(
+            expected_created_rev,
+            read_catalog_bucket_config(server, bkt),
+        ) {
+            .Accept => (),
+            .FailClosed(err) => return .Err(err),
+        }
+    }
     let replies: Vec<sanguine.shard.ReadReply> = []
     for slot in move per_shard {
         if move slot is .Some(rep) {
@@ -419,9 +484,11 @@ priv fn scatter_read_once(
 priv fn scatter_read_all_shards(
     server: RuntimeRef,
     request: sanguine.shard.ReadRequest,
+    authorized_created_rev: Option<u64>,
 ) -> Result<Vec<sanguine.shard.ReadReply>, sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let locked_created_rev = authorized_created_rev
     for _ in 0u64..3u64 {
-        match scatter_read_once(server, request) {
+        match scatter_read_once(server, request, mut locked_created_rev) {
             .Done(replies) => return .Ok(move replies),
             .RetryEpoch => continue,
             .Err(err) => return .Err(err),
@@ -671,9 +738,16 @@ priv enum RollbackCatalogCheck {
 
 priv fn classify_rollback_catalog_check(
     reply: sanguine.shard.ReadReply,
+    expected_created_rev: u64 = 0u64,
 ) -> RollbackCatalogCheck {
     match reply {
         .BucketConfig(current_config) => {
+            if expected_created_rev > 0u64
+                && current_config.created_revision != 0u64
+                && current_config.created_revision != expected_created_rev
+            {
+                return .Superseded
+            }
             if current_config.lifecycle_state == .Active {
                 .Restore(current_config.clone())
             } else {
@@ -685,90 +759,122 @@ priv fn classify_rollback_catalog_check(
     }
 }
 
-// Linear obligation tracking `.Deleting` state on Group 0 and any data-shard bucket
-// deletions before Group 0 commits final `DeleteBucket`.
-// Every exit path MUST consume it via `complete()` (after Group 0 commits) or `rollback()`.
+// Linear obligation tracking `.Deleting` state on Group 0 and fenced data shards
+// (`.Deleting` with multipart uploads preserved) before Group 0 commits final `DeleteBucket`.
+// Every exit path MUST consume it via `complete()` (after Group 0 commits), `rollback()`, or
+// `defer_to_reconciler()` (background reconciler retry/abort paths).
 priv linear struct PartialBucketDelete {
     priv bucket: str,
     priv ep_before: u64,
     priv del_rev: u64,
-    priv deleted_shards: Vec<u64>,
+    priv created_rev: u64,
+    priv fenced_shards: Vec<u64>,
 }
 
 priv fn partial_bucket_delete_begin(
     bucket: str,
     ep_before: u64,
     del_rev: u64,
+    created_rev: u64 = 0u64,
 ) -> PartialBucketDelete {
-    PartialBucketDelete { bucket: bucket.clone(), ep_before, del_rev, deleted_shards: [] }
+    PartialBucketDelete {
+        bucket: bucket.clone(),
+        ep_before,
+        del_rev,
+        created_rev,
+        fenced_shards: [],
+    }
 }
 
-priv fn partial_bucket_delete_record_deleted(mut p: PartialBucketDelete, group_id: u64) {
-    if !p.deleted_shards.contains(group_id) {
-        p.deleted_shards.push(group_id)
+priv fn partial_bucket_delete_record_fenced(mut p: PartialBucketDelete, group_id: u64) {
+    if !p.fenced_shards.contains(group_id) {
+        p.fenced_shards.push(group_id)
     }
 }
 
 priv fn partial_bucket_delete_complete(move p: PartialBucketDelete) {
-    let PartialBucketDelete { bucket: _, ep_before: _, del_rev: _, deleted_shards: _ } = move p
+    let PartialBucketDelete {
+        bucket: _,
+        ep_before: _,
+        del_rev: _,
+        created_rev: _,
+        fenced_shards: _,
+    } = move p
 }
 
-priv fn partial_bucket_delete_rollback(
-    move p: PartialBucketDelete,
+// Releases a `PartialBucketDelete` obligation inside the background catalog reconciler when
+// leaving Group 0 `.Deleting` for a later cycle to retry (or after observing another owner
+// superseded `del_rev`). Kept distinct from `partial_bucket_delete_complete` so HTTP handlers
+// still only consume via `complete` (after Group 0 commits) or `rollback`.
+priv fn partial_bucket_delete_defer_to_reconciler(move p: PartialBucketDelete) {
+    let PartialBucketDelete {
+        bucket: _,
+        ep_before: _,
+        del_rev: _,
+        created_rev: _,
+        fenced_shards: _,
+    } = move p
+}
+
+@derive(Copy, Eq, Show)
+priv enum DataShardFencePhaseOutcome {
+    AllFenced,
+    RollbackNonEmpty,
+    RetryEpoch,
+    SupersededRevision,
+    FailClosed(sanguine.protocol.Error),
+}
+
+// Shared Phase 1 pre-delete data-shard fencing loop used by BOTH HTTP `DeleteBucket` and
+// Group 0 catalog reconciliation. Fences every data shard to `.Deleting` at `>= partial.del_rev`
+// (preserving multipart uploads and keeping a non-evictable `.Deleting` entry in `buckets` on
+// absent shards) BEFORE Group 0 commits final `DeleteBucket`.
+priv fn fence_data_shards_for_bucket_delete(
     server: RuntimeRef,
-) -> RestoreResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
-    let PartialBucketDelete { bucket, ep_before, del_rev, deleted_shards } = move p
-    let clear_cmd: sanguine.s3.Command = .SetBucketDeleting {
-        bucket: bucket.clone(),
-        deleting: false,
-        expected_range: .Unpinned,
-        max_config_revision: .Some(del_rev),
+    sm: sanguine.raft.ShardMap,
+    mut partial: PartialBucketDelete,
+) -> DataShardFencePhaseOutcome needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    if sanguine.shard.decide_pre_delete_shard_fence() == .SkipPreDeleteFence {
+        return .AllFenced
     }
-    match shard_propose_command(server, 0u64, clear_cmd) {
-        .AppliedOk => (),
-        .S3Error(.NoSuchBucket) => return .Superseded,
-        .S3Error(.ServiceUnavailable) => (),
-        _ => return .Uncertain,
+    for sr in sm.shards_view() {
+        let group_id = sr.group_id
+        if group_id == 0u64 {
+            continue
+        }
+        let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
+        // Record BEFORE proposing so an ambiguous timeout that commits later still triggers
+        // `.UpdateExisting` restoration on rollback.
+        partial_bucket_delete_record_fenced(mut partial, group_id)
+        let fence_rep = shard_propose_command(server, group_id, .SetBucketDeleting {
+            bucket: partial.bucket.clone(),
+            transition: .Begin { max_config_revision: .Some(partial.del_rev) },
+            expected_range: er,
+        })
+        match sanguine.shard.classify_data_shard_delete_fence(fence_rep) {
+            .Fenced => (),
+            .RollbackNonEmpty => return .RollbackNonEmpty,
+            .RetryEpoch => return .RetryEpoch,
+            .SupersededRevision => return .SupersededRevision,
+            .FailClosed(err) => return .FailClosed(err),
+        }
     }
-    let cat_check = classify_rollback_catalog_check(
-        shard_read_op(server, 0u64, .GetBucketConfig { bucket: bucket.clone() }),
-    )
-    match move cat_check {
-        .Restore(current_config) => {
-            if deleted_shards.is_empty() {
-                .Restored
-            } else {
-                restore_deleted_bucket_shards(server, bucket, deleted_shards, current_config, ep_before)
-            }
-        },
-        .Superseded => .Superseded,
-        .Uncertain => .Uncertain,
-    }
+    .AllFenced
 }
 
-priv fn rollback_partial_delete(
-    move partial: PartialBucketDelete,
-    server: RuntimeRef,
-    move fallback: BucketDeleteAttempt,
-    context: S3RequestContext,
-) -> BucketDeleteAttempt needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
-    match partial_bucket_delete_rollback(move partial, server) {
-        .Restored | .Superseded => move fallback,
-        .Uncertain | .Incomplete(_) => .Done(context.error_response(.ServiceUnavailable)),
-    }
-}
-
-priv fn restore_deleted_bucket_shards(
+// Clears `.Deleting` back to `.Active` on fenced data shards (plus any split children created
+// since `ep_before`) via `.UpdateExisting`, preserving all existing multipart uploads on those shards.
+priv fn restore_fenced_bucket_shards(
     server: RuntimeRef,
     bucket: str,
-    deleted_shards: Vec<u64>,
+    fenced_shards: Vec<u64>,
     config: sanguine.s3.BucketConfig,
     ep_before: u64,
 ) -> RestoreResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
-    if deleted_shards.is_empty() {
+    if fenced_shards.is_empty() {
         return .Restored
     }
-    let targets = deleted_shards.clone()
+    let targets = fenced_shards.clone()
     if server.handle.shard_map_epoch() != ep_before {
         for group_id in server.handle.group_ids() {
             if group_id != 0u64 && !targets.contains(group_id) {
@@ -793,23 +899,23 @@ priv fn restore_deleted_bucket_shards(
             }
         }
         let saw_split = false
-        for prev_gid in targets {
-            if restored_set.contains(prev_gid) {
+        for gid in targets {
+            if restored_set.contains(gid) {
                 continue
             }
-            let pin = shard_range_pin(cur_sm, prev_gid)
-            let restore_cmd: sanguine.s3.Command = .RestoreBucketConfig {
+            let pin = shard_range_pin(cur_sm, gid)
+            let upd_cmd: sanguine.s3.Command = .RestoreBucketConfig {
                 bucket: bucket.clone(),
                 config: config.clone(),
                 expected_range: pin,
-                restore_mode: .CreateIfMissing,
+                restore_mode: .UpdateExisting,
             }
-            let restored = for attempt in 0u64..15u64 {
+            let ok = for attempt in 0u64..15u64 {
                 if is_shutdown(server.handle.shutdown) {
                     break false
                 }
-                match shard_propose_command(server, prev_gid, restore_cmd) {
-                    .AppliedOk => break true,
+                match shard_propose_command(server, gid, upd_cmd) {
+                    .AppliedOk | .S3Error(.NoSuchBucket) => break true,
                     .ShardOwnershipMismatch { .. } => {
                         saw_split = true
                         break false
@@ -823,8 +929,8 @@ priv fn restore_deleted_bucket_shards(
             } else {
                 false
             }
-            if restored {
-                let _ = restored_set.insert(prev_gid)
+            if ok {
+                let _ = restored_set.insert(gid)
             } else if saw_split {
                 break
             }
@@ -837,23 +943,59 @@ priv fn restore_deleted_bucket_shards(
         }
     }
     let missing: Vec<u64> = []
-    for target_gid in targets {
-        if !restored_set.contains(target_gid) {
-            missing.push(target_gid)
+    for gid in targets {
+        if !restored_set.contains(gid) {
+            missing.push(gid)
         }
     }
     if !missing.is_empty() {
         return .Incomplete(move missing)
     }
-    // Re-verify Group 0 linearly after `.CreateIfMissing` restoration so a concurrent
-    // DeleteBucket that completed during rollback cannot leave an orphaned shard bucket.
-    match sanguine.shard.decide_post_repair_catalog_check(read_catalog_bucket_config(server, bucket)) {
-        .Repaired(_) => .Restored,
-        .CleanupOrphan(_) => {
-            cleanup_bucket_on_data_shards(server, bucket, config.config_revision)
-            .Superseded
+    .Restored
+}
+
+priv fn partial_bucket_delete_rollback(
+    move p: PartialBucketDelete,
+    server: RuntimeRef,
+) -> RestoreResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let PartialBucketDelete { bucket, ep_before, del_rev, created_rev, fenced_shards } = move p
+    let clear_cmd: sanguine.s3.Command = .SetBucketDeleting {
+        bucket: bucket.clone(),
+        transition: .Rollback { del_rev },
+        expected_range: .Unpinned,
+    }
+    match shard_propose_command(server, 0u64, clear_cmd) {
+        .AppliedOk => (),
+        .S3Error(.NoSuchBucket) => return .Superseded,
+        .S3Error(.ServiceUnavailable) => (),
+        _ => return .Uncertain,
+    }
+    let cat_check = classify_rollback_catalog_check(
+        shard_read_op(server, 0u64, .GetBucketConfig { bucket: bucket.clone() }),
+        created_rev,
+    )
+    match move cat_check {
+        .Restore(current_config) =>
+            restore_fenced_bucket_shards(server, bucket, fenced_shards, current_config, ep_before),
+        .Superseded => .Superseded,
+        .Uncertain => .Uncertain,
+    }
+}
+
+priv fn rollback_partial_delete(
+    move partial: PartialBucketDelete,
+    server: RuntimeRef,
+    move fallback: BucketDeleteAttempt,
+    context: S3RequestContext,
+) -> BucketDeleteAttempt needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    match partial_bucket_delete_rollback(move partial, server) {
+        .Restored => move fallback,
+        // Never allow a superseded delete attempt to retry against a potentially recreated bucket!
+        .Superseded => match move fallback {
+            .RetryEpoch(_) => .Done(context.error_response(.ServiceUnavailable)),
+            .Done(resp) => .Done(move resp),
         },
-        .FailClosed(_) => .Uncertain,
+        .Uncertain | .Incomplete(_) => .Done(context.error_response(.ServiceUnavailable)),
     }
 }
 
@@ -861,13 +1003,29 @@ priv fn attempt_bucket_delete_once(
     server: RuntimeRef,
     request: http.Request,
     context: S3RequestContext,
+    mut locked_created_rev: Option<u64>,
 ) -> BucketDeleteAttempt needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let sm = server.handle.shard_map()
     let ep_before = sm.epoch()
     let g0_range = shard_range_pin(sm, 0u64)
 
     if sm.shard_count() <= 1u64 {
-        return match server.handle.propose(.DeleteBucket { bucket: context.bucket.clone(), expected_range: g0_range }) {
+        let single_max_rev: Option<u64> = if locked_created_rev.is_some() {
+            match sanguine.shard.decide_scatter_read_pre_check(
+                read_catalog_bucket_config(server, context.bucket),
+                locked_created_rev,
+            ) {
+                .SyncShards(g0_cfg) => .Some(g0_cfg.config_revision),
+                .FailClosed(err) => return .Done(context.error_response(err)),
+            }
+        } else {
+            .None
+        }
+        return match server.handle.propose(.DeleteBucket {
+            bucket: context.bucket.clone(),
+            expected_range: g0_range,
+            max_config_revision: single_max_rev,
+        }) {
             .Applied(.Ok(_)) => .Done(http.Response.no_content().with_header("x-amz-request-id", context.request_id)),
             .ShardOwnershipMismatch { .. } => .RetryEpoch(ep_before),
             .Applied(.Err(err)) => .Done(context.error_response(err)),
@@ -875,6 +1033,20 @@ priv fn attempt_bucket_delete_once(
                 .Done(maybe_forward_to_leader(server.handle, request, context, request.body_bytes(), leader_hint, 0u64)),
             _ => .Done(context.error_response(.ServiceUnavailable)),
         }
+    }
+
+    // Bind delete retries AND Group 0 `.Begin` atomically to the authorized/initial bucket
+    // incarnation (`max_config_revision: .Some(target_config_rev)`) so a delete+recreate
+    // between Step 0 emptiness checks and Step 1 `.Begin` can never fence or delete a new bucket.
+    let (target_created_rev, target_config_rev) = match sanguine.shard.decide_scatter_read_pre_check(
+        read_catalog_bucket_config(server, context.bucket),
+        locked_created_rev,
+    ) {
+        .SyncShards(g0_cfg) => {
+            locked_created_rev = .Some(g0_cfg.created_revision)
+            (g0_cfg.created_revision, g0_cfg.config_revision)
+        },
+        .FailClosed(err) => return .Done(context.error_response(err)),
     }
 
     // 0. Fast read-only emptiness pre-check across Group 0 and all Data Groups BEFORE
@@ -914,88 +1086,66 @@ priv fn attempt_bucket_delete_once(
     }
 
     // 1. Mark bucket `.Deleting` on Group 0 FIRST (atomically checks existence, Group 0
-    //    emptiness including DiskMetaStore LRU-evicted keys, range pin, and fences concurrent
-    //    writes, config updates, CreateBucket repair, and on-demand repairs).
-    match server.handle.propose(.SetBucketDeleting {
+    //    emptiness including DiskMetaStore LRU-evicted keys, range pin, and returns `del_rev`
+    //    directly so `PartialBucketDelete` is bound immediately with zero read gap).
+    let del_rev = match server.handle.propose(.SetBucketDeleting {
         bucket: context.bucket.clone(),
-        deleting: true,
+        transition: .Begin { max_config_revision: .Some(target_config_rev) },
         expected_range: g0_range,
     }) {
-        .Applied(.Ok(_)) => (),
+        .Applied(.Ok(.BucketConfigRevision(rev))) => rev,
         .ShardOwnershipMismatch { .. } => return .RetryEpoch(ep_before),
         .Applied(.Err(err)) => return .Done(context.error_response(err)),
         .NotLeader { leader_hint } =>
             return .Done(maybe_forward_to_leader(server.handle, request, context, request.body_bytes(), leader_hint, 0u64)),
         _ => return .Done(context.error_response(.ServiceUnavailable)),
     }
-    let del_rev = match read_catalog_bucket_config(server, context.bucket) {
-        .Present(cfg) if cfg.lifecycle_state == .Deleting => cfg.config_revision,
-        .Missing => return .Done(context.error_response(.NoSuchBucket)),
-        .S3Error(err) => return .Done(context.error_response(err)),
-        _ => return .Done(context.error_response(.ServiceUnavailable)),
-    }
 
-    let partial = partial_bucket_delete_begin(context.bucket, ep_before, del_rev)
+    let partial = partial_bucket_delete_begin(context.bucket, ep_before, del_rev, target_created_rev)
+    complete_fenced_bucket_delete(server, request, context, sm, move partial)
+}
+
+priv fn complete_fenced_bucket_delete(
+    server: RuntimeRef,
+    request: http.Request,
+    context: S3RequestContext,
+    sm: sanguine.raft.ShardMap,
+    move partial: PartialBucketDelete,
+) -> BucketDeleteAttempt needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+    let g0_range = shard_range_pin(sm, 0u64)
+    let ep_before = partial.ep_before
+    let del_rev = partial.del_rev
     if server.handle.shard_map_epoch() != ep_before {
         return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context)
     }
 
-    // 2. Verify bucket is empty across all active Data Groups at this exact ShardMap epoch.
-    for sr in sm.shards_view() {
-        let group_id = sr.group_id
-        if group_id == 0u64 {
-            continue
-        }
-        let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
-        match shard_read_op(server, group_id, .IsBucketEmpty { bucket: context.bucket.clone(), expected_range: er }) {
-            .BucketEmpty(true) => (),
-            .BucketEmpty(false) =>
-                return rollback_partial_delete(move partial, server, .Done(context.error_response(.BucketNotEmpty)), context),
-            .ShardOwnershipMismatch { .. } =>
-                return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context),
-            .S3Error(.NoSuchBucket) => (),
-            .S3Error(err) =>
-                return rollback_partial_delete(move partial, server, .Done(context.error_response(err)), context),
-            _ =>
-                return rollback_partial_delete(move partial, server, .Done(context.error_response(.ServiceUnavailable)), context),
-        }
-    }
-    if server.handle.shard_map_epoch() != ep_before {
-        return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context)
-    }
-
-    // 3. Delete bucket on all Data Groups pinned to each shard's expected_range and fenced
-    //    to `max_config_revision: .Some(del_rev)`; record each shard BEFORE proposing so an
-    //    ambiguous `.Unavailable` result still triggers restoration on rollback.
-    for sr in sm.shards_view() {
-        let group_id = sr.group_id
-        if group_id == 0u64 {
-            continue
-        }
-        let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
-        partial_bucket_delete_record_deleted(mut partial, group_id)
-        match shard_propose_command(server, group_id, .DeleteBucket {
-            bucket: context.bucket.clone(),
-            expected_range: er,
-            max_config_revision: .Some(del_rev),
-        }) {
-            .AppliedOk => (),
-            .S3Error(.NoSuchBucket) => (),
-            .ShardOwnershipMismatch { .. } =>
-                return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context),
-            .S3Error(err) =>
-                return rollback_partial_delete(move partial, server, .Done(context.error_response(err)), context),
-            _ =>
-                return rollback_partial_delete(move partial, server, .Done(context.error_response(.ServiceUnavailable)), context),
-        }
+    // 2. Prepare: fence EVERY data shard to `.Deleting` at `>= del_rev` (atomically verifying
+    //    object emptiness while preserving all multipart uploads, and keeping a non-evictable
+    //    `.Deleting` entry on every shard) BEFORE committing destructive `DeleteBucket`.
+    match fence_data_shards_for_bucket_delete(server, sm, mut partial) {
+        .AllFenced => (),
+        .RollbackNonEmpty =>
+            return rollback_partial_delete(move partial, server, .Done(context.error_response(.BucketNotEmpty)), context),
+        .RetryEpoch =>
+            return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context),
+        .SupersededRevision =>
+            return rollback_partial_delete(move partial, server, .Done(context.error_response(.ServiceUnavailable)), context),
+        .FailClosed(err) =>
+            return rollback_partial_delete(move partial, server, .Done(context.error_response(err)), context),
     }
     if server.handle.shard_map_epoch() != ep_before {
         return rollback_partial_delete(move partial, server, .RetryEpoch(ep_before), context)
     }
 
-    // 4. Commit final `DeleteBucket` on Group 0 fenced to `max_config_revision: .Some(del_rev)`.
-    //    If Group 0 returns `.NoSuchBucket`, this handler owned `del_rev` exclusively and deleted
-    //    every data shard, so the background reconciler finished our exact delete -> return 204.
+    // 3. Commit point: commit final `DeleteBucket` on Group 0 FIRST (fenced to `del_rev`).
+    //    Because ZERO data shards have been destructively deleted yet:
+    //    - Any Group 0 failure rolls back cleanly with 100% of data-shard uploads preserved.
+    //    - Every data shard keeps its non-evictable `.Deleting` fence all the way through
+    //      Group 0 commit, so unrelated delete-fence churn can never reopen a shard pre-commit.
+    let commit_order = sanguine.shard.decide_bucket_delete_commit_order()
+    if commit_order == .DeleteDataBeforeCatalogCommit {
+        cleanup_bucket_on_data_shards(server, context.bucket, del_rev)
+    }
     match server.handle.propose(.DeleteBucket {
         bucket: context.bucket.clone(),
         expected_range: g0_range,
@@ -1003,6 +1153,13 @@ priv fn attempt_bucket_delete_once(
     }) {
         .Applied(.Ok(_)) | .Applied(.Err(.NoSuchBucket)) => {
             partial_bucket_delete_complete(move partial)
+            // 4. Post-commit cleanup: delete the now-committed bucket on all data shards
+            //    (any momentarily unreachable shard remains `.Deleting` at `del_rev` and is
+            //    reaped automatically by `reconcile_data_shard_bucket_configs`, or purged on
+            //    incarnation change if the bucket is recreated first).
+            if commit_order == .CommitCatalogBeforeDataCleanup {
+                cleanup_bucket_on_data_shards(server, context.bucket, del_rev)
+            }
             .Done(http.Response.no_content().with_header("x-amz-request-id", context.request_id))
         },
         .ShardOwnershipMismatch { .. } =>
@@ -1011,7 +1168,7 @@ priv fn attempt_bucket_delete_once(
             rollback_partial_delete(move partial, server, .Done(context.error_response(err)), context),
         .NotLeader { leader_hint } => {
             // Resolve rollback BEFORE forwarding to the new leader so a concurrently completed
-            // delete can never cause a blind `.CreateIfMissing` restoration afterward.
+            // delete settles `.Superseded` before redirecting.
             match partial_bucket_delete_rollback(move partial, server) {
                 .Restored | .Superseded =>
                     .Done(maybe_forward_to_leader(server.handle, request, context, request.body_bytes(), leader_hint, 0u64)),
@@ -1050,8 +1207,9 @@ priv fn handle_bucket_delete(
         .Bucket => {
             let wf = std.sync.WaitFlag.new()
             defer { wf.close() }
+            let locked_created_rev = context.authorized_created_revision()
             for _ in 0u64..5u64 {
-                match attempt_bucket_delete_once(server, request, context) {
+                match attempt_bucket_delete_once(server, request, context, mut locked_created_rev) {
                     .Done(response) => return move response,
                     .RetryEpoch(ep_before) => {
                         for _ in 0u64..6u64 {
@@ -1074,6 +1232,7 @@ priv fn attempt_multi_shard_delete_objects_once(
     delete_request: sanguine.protocol.DeleteObjectsRequest,
     now_s: u64,
     grants: Vec<sanguine.server.authz.GovernanceGrant>,
+    mut locked_created_rev: Option<u64>,
 ) -> MultiShardAttempt<sanguine.protocol.DeleteObjectsResult> needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let group_ids = server.handle.group_ids()
     let per_items: Map<u64, Vec<sanguine.protocol.DeleteObjectItem>> = Map.new()
@@ -1089,14 +1248,17 @@ priv fn attempt_multi_shard_delete_objects_once(
         }
     }
     let partials: Vec<sanguine.protocol.DeleteObjectsResult> = []
-    let cached_cfg: Option<sanguine.s3.BucketConfig> = .None
+    let cur_hint = CatalogSyncHint.fresh_with_incarnation(locked_created_rev)
     for group_id in group_ids {
         let its = per_items.remove(group_id) ?? []
         if its.is_empty() {
             continue
         }
-        match ensure_shard_bucket_config_synced(server, group_id, bucket, cached_cfg) {
-            .Ready(next_cfg) => { cached_cfg = move next_cfg },
+        match ensure_shard_bucket_config_synced(server, group_id, bucket, cur_hint) {
+            .Ready(next_cfg) => {
+                cur_hint = cur_hint.with_refreshed(move next_cfg)
+                locked_created_rev = cur_hint.expected_created_revision
+            },
             .RetryEpoch => return .RetryEpoch,
             .Err(err) => return .Err(err),
         }
@@ -1142,6 +1304,7 @@ priv fn handle_bucket_post(
     let allowed_items: Vec<sanguine.protocol.DeleteObjectItem> = []
     let bypass_grants: Vec<sanguine.server.authz.GovernanceGrant> = []
     let denied_errors: Vec<(str, str, str)> = []
+    let batch_created_rev = context.authorized_created_revision()
     for item in delete_request.items {
         let item_action: sanguine.auth.S3Action = if item.version_id.is_some() { .DeleteObjectVersion } else { .DeleteObject }
         let item_gid = server.handle.route_key(context.bucket, item.key)
@@ -1158,7 +1321,13 @@ priv fn handle_bucket_post(
             },
             item_gid,
         ) {
-            .Ok(_) => {
+            .Ok(item_cfg_opt) => {
+                if item_cfg_opt is .Some(item_cfg) && item_cfg.created_revision > 0u64 {
+                    if batch_created_rev is .Some(prev_rev) && prev_rev != item_cfg.created_revision {
+                        return context.error_response(.ServiceUnavailable)
+                    }
+                    batch_created_rev = .Some(item_cfg.created_revision)
+                }
                 if bypass_gov && item.version_id.is_some() {
                     let bypass_res = authorize_governance_bypass(
                         server,
@@ -1201,6 +1370,14 @@ priv fn handle_bucket_post(
     }
     let now_s = wall_unix_s()
     if n_groups <= 1u64 {
+        if batch_created_rev is .Some(exp) {
+            if sanguine.shard.decide_scatter_read_pre_check(
+                read_catalog_bucket_config(server, context.bucket),
+                .Some(exp),
+            ) is .FailClosed(err) {
+                return context.error_response(err)
+            }
+        }
         let single_cmd = sanguine.server.authz.build_delete_objects_command(
             context.bucket,
             filtered_req.items,
@@ -1222,9 +1399,17 @@ priv fn handle_bucket_post(
         }
     }
 
-    // Multi-shard DeleteObjects: partition keys/items by owning Raft group (retrying on split epoch change).
+    // Multi-shard DeleteObjects: partition keys/items by owning Raft group (retrying on split
+    // epoch change while keeping the batch's authorized incarnation pinned).
     for _ in 0u64..3u64 {
-        match attempt_multi_shard_delete_objects_once(server, context.bucket, filtered_req, now_s, bypass_grants) {
+        match attempt_multi_shard_delete_objects_once(
+            server,
+            context.bucket,
+            filtered_req,
+            now_s,
+            bypass_grants,
+            mut batch_created_rev,
+        ) {
             .Done(merged) => {
                 for de in denied_errors {
                     merged.errors.push(de.clone())
@@ -1389,6 +1574,7 @@ priv fn handle_bucket_get(
             let replies = match scatter_read_all_shards(
                 server,
                 .ListObjectVersions { bucket: context.bucket.clone(), options: options.clone(), expected_range: .Unpinned },
+                context.authorized_created_revision(),
             ) {
                 .Ok(rs) => move rs,
                 .Err(err) => return context.error_response(err),
@@ -1429,6 +1615,7 @@ priv fn handle_bucket_get(
             let replies = match scatter_read_all_shards(
                 server,
                 .ListMultipartUploads { bucket: context.bucket.clone(), options: options.clone(), expected_range: .Unpinned },
+                context.authorized_created_revision(),
             ) {
                 .Ok(rs) => move rs,
                 .Err(err) => return context.error_response(err),
@@ -1472,6 +1659,7 @@ priv fn handle_bucket_get(
                     let replies = match scatter_read_all_shards(
                         server,
                         .ListObjectsV2 { bucket: context.bucket.clone(), options: options.clone(), expected_range: .Unpinned },
+                        context.authorized_created_revision(),
                     ) {
                         .Ok(rs) => move rs,
                         .Err(err) => return context.error_response(err),

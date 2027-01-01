@@ -56,18 +56,22 @@ export type LinearizabilityResult =
       order: number[];
       steps: number;
       checkedOps: number;
+      /** Count of non-indeterminate operations in `active` that were constrained by the check. */
+      completedOps: number;
     }
   | {
       kind: "violation";
       reason: string;
       steps: number;
       checkedOps: number;
+      completedOps: number;
     }
   | {
       kind: "budget_exceeded";
       reason: string;
       steps: number;
       checkedOps: number;
+      completedOps: number;
     };
 
 const MAX_BITMASK_OPS = 24;
@@ -134,8 +138,15 @@ export function checkRegisterLinearizability(
     active.push(op);
   }
 
+  let completedOps = 0;
+  for (const op of active) {
+    if (op.outcome !== "indeterminate") {
+      completedOps += 1;
+    }
+  }
+
   if (active.length === 0) {
-    return { kind: "ok", order: [], steps: 0, checkedOps: 0 };
+    return { kind: "ok", order: [], steps: 0, checkedOps: 0, completedOps: 0 };
   }
   if (active.length > MAX_BITMASK_OPS) {
     return {
@@ -143,6 +154,7 @@ export function checkRegisterLinearizability(
       reason: `history has ${active.length} active ops (cap=${MAX_BITMASK_OPS})`,
       steps: 0,
       checkedOps: active.length,
+      completedOps,
     };
   }
 
@@ -168,6 +180,7 @@ export function checkRegisterLinearizability(
           reason: `GET op ${op.id} observed phantom value '${obs}' never written in history`,
           steps: 1,
           checkedOps: active.length,
+          completedOps,
         };
       }
     }
@@ -257,7 +270,7 @@ export function checkRegisterLinearizability(
   }
 
   if (dfs(0, initialValue)) {
-    return { kind: "ok", order, steps, checkedOps: n };
+    return { kind: "ok", order, steps, checkedOps: n, completedOps };
   }
   if (budgetHit) {
     return {
@@ -265,6 +278,7 @@ export function checkRegisterLinearizability(
       reason: `linearizability search exceeded ${maxSteps} steps on ${n} active ops`,
       steps,
       checkedOps: n,
+      completedOps,
     };
   }
   return {
@@ -272,5 +286,13 @@ export function checkRegisterLinearizability(
     reason: `no valid linearization exists for ${n} active ops (possible stale read, read-inversion, or CAS conflict)`,
     steps,
     checkedOps: n,
+    completedOps,
   };
+}
+
+export function isLinearizabilityCoverageVerified(
+  result: LinearizabilityResult,
+  minCompletedOps = 6
+): boolean {
+  return result.kind === "ok" && result.completedOps >= minCompletedOps;
 }

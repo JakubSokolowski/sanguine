@@ -1676,15 +1676,12 @@ pub fn RaftHandle.is_lease_read_ready_for(h: RaftHandle, group_id: u64) -> bool 
     false
 }
 
-// Fast-path RAM lookup of a bucket's committed `config_revision` on `group_id`.
-// Because `meta_engine` only applies committed Raft entries and `config_revision` is
-// strictly monotonic, seeing `rev >= g0_rev` (with `g0_rev > 0`) proves `group_id` has
-// committed at least Group 0's `g0_rev` configuration without an extra RPC or proposal.
-pub fn RaftHandle.local_bucket_config_revision(
+// Fast-path RAM lookup of a bucket's committed `BucketSyncState` on `group_id`.
+pub fn RaftHandle.local_bucket_shard_state(
     h: RaftHandle,
     group_id: u64,
     bucket: str,
-) -> Option<u64> {
+) -> Option<sanguine.shard.BucketSyncState> {
     let .Some(g) = find_group(h, group_id) else {
         return .None
     }
@@ -1694,7 +1691,11 @@ pub fn RaftHandle.local_bucket_config_revision(
         { mut eng =>
             eng.with_ready({ re =>
                 match re.state.buckets.get_view(bucket) {
-                    .Some(b) => Option.Some(b.config_revision),
+                    .Some(b) => Option.Some(sanguine.shard.BucketSyncState {
+                        config_revision: b.config_revision,
+                        created_revision: b.created_revision,
+                        lifecycle_state: b.lifecycle_state,
+                    }),
                     .None => Option.None,
                 }
             }) ?? Option.None
@@ -1705,8 +1706,121 @@ pub fn RaftHandle.local_bucket_config_revision(
 pub struct LocalBucketConfigHeader {
     pub name: str,
     pub config_revision: u64,
+    pub created_revision: u64 = 0u64,
     pub has_enabled_lifecycle: bool,
     pub lifecycle_state: sanguine.s3.BucketLifecycleState = .Active,
+}
+
+pub fn LocalBucketConfigHeader.shard_state(header: LocalBucketConfigHeader) -> sanguine.shard.BucketSyncState {
+    sanguine.shard.BucketSyncState {
+        config_revision: header.config_revision,
+        created_revision: header.created_revision,
+        lifecycle_state: header.lifecycle_state,
+    }
+}
+
+// Fast-path RAM check of whether `bucket` on `group_id` is currently `.Deleting`.
+pub fn RaftHandle.local_bucket_is_deleting(
+    h: RaftHandle,
+    group_id: u64,
+    bucket: str,
+) -> bool {
+    let .Some(g) = find_group(h, group_id) else {
+        return false
+    }
+    defer { g.release() }
+    Shared.with_mutex(
+        g.meta_engine,
+        { mut eng =>
+            eng.with_ready({ re =>
+                match re.state.buckets.get_view(bucket) {
+                    .Some(b) => b.lifecycle_state == .Deleting,
+                    .None => false,
+                }
+            }) ?? false
+        },
+    )
+}
+
+// Bounded RAM snapshot of up to `max_buckets` local bucket config headers on `group_id`
+// (starting at `start_cursor % total`; `max_buckets == 0` returns all sorted deterministically).
+// Returns `(headers, total_bucket_count)` so callers advance cursors without materializing
+// or sorting the entire bucket catalog under the metadata mutex.
+pub fn RaftHandle.local_bucket_revisions_window(
+    h: RaftHandle,
+    group_id: u64,
+    start_cursor: u64,
+    max_buckets: u64,
+) -> (Vec<LocalBucketConfigHeader>, u64) {
+    let .Some(g) = find_group(h, group_id) else {
+        return ([], 0u64)
+    }
+    defer { g.release() }
+    Shared.with_mutex(
+        g.meta_engine,
+        { mut eng =>
+            eng.with_ready({ re =>
+                let total = re.state.buckets.len()
+                if total == 0u64 {
+                    let empty: Vec<LocalBucketConfigHeader> = []
+                    return (move empty, 0u64)
+                }
+                if max_buckets == 0u64 {
+                    let out = Vec.with_capacity<LocalBucketConfigHeader>(total)
+                    for bname in re.state.list_buckets() {
+                        if re.state.buckets.get_view(bname) is .Some(b) {
+                            out.push(LocalBucketConfigHeader {
+                                name: bname.clone(),
+                                config_revision: b.config_revision,
+                                created_revision: b.created_revision,
+                                has_enabled_lifecycle: sanguine.shard.has_enabled_lifecycle_rule(b.lifecycle.view_of()),
+                                lifecycle_state: b.lifecycle_state,
+                            })
+                        }
+                    }
+                    return (move out, total)
+                }
+                let count = if total <= max_buckets { total } else { max_buckets }
+                let start = start_cursor % total
+                let wraps = start + count > total
+                let wrapped_end = if wraps { (start + count) - total } else { 0u64 }
+                // Preserve cursor rotation order `[start .. total)` followed by `[0 .. wrapped_end)`
+                // so an abort on bucket 0 never starves subsequent buckets on later cycles.
+                let tail = Vec.with_capacity<LocalBucketConfigHeader>(count)
+                let head = Vec.with_capacity<LocalBucketConfigHeader>(wrapped_end)
+                let idx = 0u64
+                for bname in re.state.buckets.keys_view() {
+                    let in_tail = if wraps {
+                        idx >= start
+                    } else {
+                        idx >= start && idx < start + count
+                    }
+                    let in_head = wraps && idx < wrapped_end
+                    if in_tail || in_head {
+                        if re.state.buckets.get_view(bname) is .Some(b) {
+                            let hdr = LocalBucketConfigHeader {
+                                name: bname.clone(),
+                                config_revision: b.config_revision,
+                                created_revision: b.created_revision,
+                                has_enabled_lifecycle: sanguine.shard.has_enabled_lifecycle_rule(b.lifecycle.view_of()),
+                                lifecycle_state: b.lifecycle_state,
+                            }
+                            if in_tail {
+                                tail.push(move hdr)
+                            } else {
+                                head.push(move hdr)
+                            }
+                        }
+                    }
+                    idx += 1u64
+                }
+                for hdr in move head {
+                    tail.push(move hdr)
+                }
+                (move tail, total)
+            }) ?? ([], 0u64)
+        },
+    )
 }
 
 // Snapshot of all local bucket config headers currently in RAM on `group_id`,
@@ -1715,29 +1829,8 @@ pub fn RaftHandle.local_bucket_revisions(
     h: RaftHandle,
     group_id: u64,
 ) -> Vec<LocalBucketConfigHeader> {
-    let .Some(g) = find_group(h, group_id) else {
-        return []
-    }
-    defer { g.release() }
-    Shared.with_mutex(
-        g.meta_engine,
-        { mut eng =>
-            eng.with_ready({ re =>
-                let out: Vec<LocalBucketConfigHeader> = []
-                for bname in re.state.list_buckets() {
-                    if re.state.buckets.get_view(bname) is .Some(b) {
-                        out.push(LocalBucketConfigHeader {
-                            name: bname.clone(),
-                            config_revision: b.config_revision,
-                            has_enabled_lifecycle: sanguine.shard.has_enabled_lifecycle_rule(b.lifecycle.view_of()),
-                            lifecycle_state: b.lifecycle_state,
-                        })
-                    }
-                }
-                out
-            }) ?? []
-        },
-    )
+    let (out, _) = h.local_bucket_revisions_window(group_id, 0u64, 0u64)
+    move out
 }
 
 pub fn RaftHandle.next_seq(h: RaftHandle) -> u64 {

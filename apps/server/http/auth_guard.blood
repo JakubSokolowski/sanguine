@@ -261,27 +261,85 @@ priv fn authenticate_http_request(
     }
 }
 
-priv fn read_bucket_access_info(
+priv struct AuthzOutcome {
+    authorized: sanguine.server.authz.Authorized,
+    catalog_config: Option<sanguine.s3.BucketConfig> = .None,
+}
+
+priv fn read_data_shard_object_acl(
     server: RuntimeRef,
     target: sanguine.protocol.ObjectVersionRef,
-    route_group_id: u64,
-) -> Result<sanguine.auth.BucketAccess, sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    if target.bucket.is_empty() {
-        return .Ok(.Missing)
-    }
-    let group_id = if target.key.is_empty() { 0u64 } else { route_group_id }
+    initial_group_id: u64,
+) -> Result<Option<sanguine.protocol.CannedAcl>, sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let version_id: Option<str> = match target.version_id {
         .Some(v) => .Some(v.to_owned()),
         .None => .None,
     }
-    match shard_read_op(server, group_id, .GetBucketAccessControl {
-        bucket: target.bucket.to_owned(),
-        key: target.key.to_owned(),
-        version_id,
-    }) {
-        .BucketAccess(info) => .Ok(move info),
+    let cur_gid = initial_group_id
+    for attempt in 0u64..4u64 {
+        if attempt > 0u64 {
+            cur_gid = server.handle.route_key(target.bucket, target.key)
+        }
+        match shard_read_op(server, cur_gid, .GetBucketAccessControl {
+            bucket: target.bucket.to_owned(),
+            key: target.key.to_owned(),
+            version_id: version_id.clone(),
+        }) {
+            .BucketAccess(shard_access) =>
+                return .Ok(sanguine.shard.extract_data_shard_object_acl(shard_access)),
+            .ShardOwnershipMismatch { .. } => continue,
+            .S3Error(err) => return .Err(err),
+            _ => return .Err(.ServiceUnavailable),
+        }
+    }
+    .Err(.ServiceUnavailable)
+}
+
+priv fn read_bucket_access_info(
+    server: RuntimeRef,
+    principal: sanguine.auth.Principal,
+    request_context: sanguine.auth.RequestContext,
+    target: sanguine.protocol.ObjectVersionRef,
+    route_group_id: u64,
+) -> Result<(sanguine.auth.BucketAccess, Option<sanguine.s3.BucketConfig>), sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if target.bucket.is_empty() {
+        return .Ok((.Missing, .None))
+    }
+    if route_group_id == 0u64 || target.key.is_empty() {
+        let version_id: Option<str> = match target.version_id {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+        return match shard_read_op(server, 0u64, .GetBucketAccessControl {
+            bucket: target.bucket.to_owned(),
+            key: target.key.to_owned(),
+            version_id,
+        }) {
+            .BucketAccess(info) => .Ok((move info, .None)),
+            .S3Error(err) => .Err(err),
+            _ => .Err(.ServiceUnavailable),
+        }
+    }
+    // Multi-shard object request: ALWAYS read bucket-level owner/policy/ACL linearly
+    // from Group 0 (the catalog authority) so a lagging data shard can NEVER enforce a
+    // stale permissive policy or ACL after Group 0 commits a tighter config.
+    match read_catalog_bucket_config(server, target.bucket.to_owned()) {
+        .Missing => .Ok((.Missing, .None)),
         .S3Error(err) => .Err(err),
-        _ => .Err(.ServiceUnavailable),
+        .Unavailable => .Err(.ServiceUnavailable),
+        .Present(g0_cfg) => {
+            let obj_acl: Option<sanguine.protocol.CannedAcl> =
+                if sanguine.auth.needs_object_acl_lookup(principal, request_context, g0_cfg.policy) {
+                    match read_data_shard_object_acl(server, target, route_group_id) {
+                        .Ok(acl_opt) => acl_opt,
+                        .Err(err) => return .Err(err),
+                    }
+                } else {
+                    .None
+                }
+            let access = sanguine.shard.merge_authoritative_bucket_access(g0_cfg, obj_acl)
+            .Ok((move access, .Some(move g0_cfg)))
+        },
     }
 }
 
@@ -334,20 +392,23 @@ priv fn authorize_s3_op(
     request: http.Request,
     op: sanguine.server.authz.S3Op,
     input: AuthOpInputRef,
-) -> Result<sanguine.server.authz.Authorized, sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+) -> Result<AuthzOutcome, sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     let principal = auth_mode_principal(input.auth, server.static_info.credentials.access_key)
     let auth_enabled = match input.auth {
         .Disabled => false,
         .Principal(_) => server.static_info.auth_enabled,
     }
     if !auth_enabled {
-        return sanguine.server.authz.authorize(
+        return match sanguine.server.authz.authorize(
             op,
             principal,
             false,
             sanguine.auth.RequestContext { action: op.action(), bucket: "", key: "" },
             .Missing,
-        )
+        ) {
+            .Ok(a) => .Ok(AuthzOutcome { authorized: move a }),
+            .Err(err) => .Err(err),
+        }
     }
     let bucket = op.bucket() ?? ""
     let key = op.key() ?? ""
@@ -364,17 +425,25 @@ priv fn authorize_s3_op(
         },
     )
     if bucket.is_empty() {
-        return sanguine.server.authz.authorize(op, principal, auth_enabled, req_ctx, .Missing)
+        return match sanguine.server.authz.authorize(op, principal, auth_enabled, req_ctx, .Missing) {
+            .Ok(a) => .Ok(AuthzOutcome { authorized: move a }),
+            .Err(err) => .Err(err),
+        }
     }
-    let access = match read_bucket_access_info(
+    let (access, catalog_config) = match read_bucket_access_info(
         server,
+        principal,
+        req_ctx,
         sanguine.protocol.ObjectVersionRef.from_owned(bucket, key, version_id),
         input.route_group_id,
     ) {
-        .Ok(info) => move info,
+        .Ok(pair) => move pair,
         .Err(err) => return .Err(err),
     }
-    sanguine.server.authz.authorize(op, principal, auth_enabled, req_ctx, access)
+    match sanguine.server.authz.authorize(op, principal, auth_enabled, req_ctx, access) {
+        .Ok(a) => .Ok(AuthzOutcome { authorized: move a, catalog_config: move catalog_config }),
+        .Err(err) => .Err(err),
+    }
 }
 
 priv fn authorize_s3_operation(
@@ -394,12 +463,14 @@ priv fn authorize_s3_operation(
     if target.bucket.is_empty() {
         return sanguine.auth.authorize_request(context.principal, req_ctx, .Missing)
     }
-    let access = match read_bucket_access_info(
+    let (access, _) = match read_bucket_access_info(
         server,
+        context.principal,
+        req_ctx,
         sanguine.protocol.ObjectVersionRef.from_owned(target.bucket, target.key, target.version_id),
         route_group_id,
     ) {
-        .Ok(info) => move info,
+        .Ok(pair) => move pair,
         .Err(err) => return .Err(err),
     }
     sanguine.auth.authorize_request(context.principal, req_ctx, access)
@@ -430,8 +501,8 @@ priv fn authorize_governance_bypass(
     if !server.static_info.auth_enabled {
         return sanguine.server.authz.authorize_bypass(context.principal, false, req_ctx, .Missing)
     }
-    let access = match read_bucket_access_info(server, target, route_group_id) {
-        .Ok(info) => move info,
+    let (access, _) = match read_bucket_access_info(server, context.principal, req_ctx, target, route_group_id) {
+        .Ok(pair) => move pair,
         .Err(err) => return .Err(err),
     }
     sanguine.server.authz.authorize_bypass(context.principal, true, req_ctx, access)

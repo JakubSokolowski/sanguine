@@ -992,3 +992,154 @@ priv fn sync_bucket_command_to_data_shards(
     }
     .Err(.ServiceUnavailable)
 }
+
+pub enum ShardConfigSyncOutcome {
+    Ready(Option<sanguine.s3.BucketConfig>),
+    RetryEpoch,
+    Err(sanguine.protocol.Error),
+}
+
+pub fn read_catalog_bucket_config(
+    server: RuntimeRef,
+    bucket: str,
+) -> sanguine.shard.CatalogBucketLookup needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let reply = shard_read_op(server, 0u64, .GetBucketConfig { bucket: bucket.clone() })
+    sanguine.shard.CatalogBucketLookup.from_read_reply(reply)
+}
+
+// Ensures data shard `group_id` has applied at least Group 0's authoritative `BucketConfig`
+// revision before executing any bucket/object operation on `group_id`.
+// - On Group 0 (`group_id == 0`), returns immediately with zero extra work.
+// - On a synced data shard leader when `catalog_hint` is supplied (`local_rev >= g0_rev`),
+//   finishes in one local RAM lookup with zero extra RPCs and zero Raft writes; without a hint,
+//   performs one linearizable Group 0 read, and on a lagging follower or non-voter also probes
+//   the shard leader before proposing.
+// - On a stale data shard (e.g. after a 503 partial fan-out, mid-fan-out, or post-split),
+//   synchronously commits `RestoreBucketConfig(.UpdateExisting)` to `group_id`, or fails closed.
+pub fn ensure_shard_bucket_config_synced(
+    server: RuntimeRef,
+    group_id: u64,
+    bucket: str,
+    catalog_hint: Option<sanguine.s3.BucketConfig> = .None,
+) -> ShardConfigSyncOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    if group_id == 0u64 {
+        return .Ready(catalog_hint.clone())
+    }
+    let catalog: sanguine.shard.CatalogBucketLookup = match catalog_hint {
+        .Some(cfg) => .Present(cfg.clone()),
+        .None => read_catalog_bucket_config(server, bucket),
+    }
+    let local_rev = server.handle.local_bucket_config_revision(group_id, bucket)
+    match sanguine.shard.decide_shard_config_sync(group_id, catalog, local_rev) {
+        .AlreadyAuthoritative | .Synced => {
+            let cfg_opt: Option<sanguine.s3.BucketConfig> = match catalog {
+                .Present(cfg) => .Some(cfg.clone()),
+                _ => .None,
+            }
+            .Ready(move cfg_opt)
+        },
+        .FailClosed(err) => .Err(err),
+        .SyncRequired(g0_cfg) => {
+            // If this node is not `group_id`'s leader (e.g. lagging follower or non-voter),
+            // probe `group_id`'s leader first so we avoid proposing a redundant no-op Raft entry
+            // when the shard leader is already at `>= g0_cfg.config_revision`.
+            if server.handle.status_for(group_id).role != .Leader {
+                match shard_read_op(server, group_id, .GetBucketConfig { bucket: bucket.clone() }) {
+                    .BucketConfig(remote_cfg) => {
+                        if sanguine.shard.decide_shard_config_sync(
+                            group_id,
+                            .Present(g0_cfg.clone()),
+                            .Some(remote_cfg.config_revision),
+                        ) is .Synced {
+                            return .Ready(.Some(move g0_cfg))
+                        }
+                    },
+                    .ShardOwnershipMismatch { .. } => return .RetryEpoch,
+                    _ => (),
+                }
+            }
+            let sm = server.handle.shard_map()
+            let ep_before = sm.epoch()
+            let restore_cmd: sanguine.s3.Command = .RestoreBucketConfig {
+                bucket: bucket.clone(),
+                config: g0_cfg.clone(),
+                expected_range: shard_range_pin(sm, group_id),
+                restore_mode: .UpdateExisting,
+            }
+            let apply_rep = shard_propose_command(server, group_id, restore_cmd)
+            match sanguine.shard.classify_shard_config_apply(apply_rep) {
+                .Synced => .Ready(.Some(move g0_cfg)),
+                .RetryEpoch => .RetryEpoch,
+                .VerifyCatalogDeleted => {
+                    let recheck = read_catalog_bucket_config(server, bucket)
+                    .Err(sanguine.shard.resolve_missing_shard_bucket(recheck))
+                },
+                .FailClosed(err) => {
+                    if err == .ServiceUnavailable && server.handle.shard_map_epoch() != ep_before {
+                        .RetryEpoch
+                    } else {
+                        .Err(err)
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn propose_for_key_synced(
+    server: RuntimeRef,
+    target: sanguine.protocol.ObjectRef,
+    initial_group_id: u64,
+    catalog_hint: Option<sanguine.s3.BucketConfig>,
+    move command: sanguine.s3.Command,
+) -> (u64, ProposeOutcome) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let cur_gid = initial_group_id
+    let cached_cfg = catalog_hint.clone()
+    for attempt in 0u64..4u64 {
+        if attempt > 0u64 {
+            cur_gid = server.handle.route_key(target.bucket, target.key)
+        }
+        match ensure_shard_bucket_config_synced(server, cur_gid, target.bucket.to_owned(), cached_cfg) {
+            .Ready(next_cfg) => { cached_cfg = move next_cfg },
+            .RetryEpoch => {
+                cached_cfg = .None
+                continue
+            },
+            .Err(err) => return (cur_gid, .Applied(.Err(err))),
+        }
+        match server.handle.propose_for(cur_gid, command.clone()) {
+            .ShardOwnershipMismatch { .. } => continue,
+            other => return (cur_gid, move other),
+        }
+    }
+    (cur_gid, .Unavailable)
+}
+
+priv fn read_linearizable_for_key_synced(
+    server: RuntimeRef,
+    target: sanguine.protocol.ObjectRef,
+    initial_group_id: u64,
+    catalog_hint: Option<sanguine.s3.BucketConfig>,
+    move op: S3ReadOp,
+) -> (u64, S3ReadOutcome) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    let cur_gid = initial_group_id
+    let cached_cfg = catalog_hint.clone()
+    for attempt in 0u64..4u64 {
+        if attempt > 0u64 {
+            cur_gid = server.handle.route_key(target.bucket, target.key)
+        }
+        match ensure_shard_bucket_config_synced(server, cur_gid, target.bucket.to_owned(), cached_cfg) {
+            .Ready(next_cfg) => { cached_cfg = move next_cfg },
+            .RetryEpoch => {
+                cached_cfg = .None
+                continue
+            },
+            .Err(err) => return (cur_gid, .S3Error(err)),
+        }
+        match server.handle.read_linearizable_for(cur_gid, op.clone()) {
+            .ShardOwnershipMismatch { .. } => continue,
+            other => return (cur_gid, move other),
+        }
+    }
+    (cur_gid, .Unavailable)
+}

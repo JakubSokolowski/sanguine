@@ -1748,3 +1748,161 @@ test "preseed_wal_inline_bytes: prevents false-zero before boot, avoids double-c
         }
     }
 }
+
+test "recover_wal_inline_blobs_for_group fails closed when check_live_digests errors even if retained blob verifies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-wal-inline-poison-")?
+        let dir = tmp.path()
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let (lstore, _) = sanguine.store.raft.LocalStore.open(dir)?
+        defer { lstore.close_quiet() }
+        let bdir = lstore.blobs_dir.clone()
+        let kv_dir = sanguine.store.meta.meta_kv_dir_for_group(dir, 0u64)
+
+        let (pidx, pwriter) = sanguine.store.blob.open_pack_store(bdir, 4096u64)?
+        let sh_pidx = Shared.new_mutex(move pidx)
+        defer { Shared.release_mutex_with(move sh_pidx, { move i => i.close() }) }
+        let pack_ch = std.sync.Channel.new<PackWriterMessage>(64u64)
+        let pack_tx = pack_ch.sink()
+        defer { std.sync.Sink.release(move pack_tx) }
+        let shutdown = Shared.new_atomic(false)
+        defer { Shared.release_atomic(move shutdown) }
+        let d0_healthy = Shared.new_atomic(true)
+        defer { Shared.release_atomic(move d0_healthy) }
+        let pw_start = PackWriterStart {
+            writer: move pwriter,
+            index: sh_pidx.share(),
+            rx: move pack_ch,
+            shutdown: shutdown.share(),
+            drives: .None,
+            drive_index: 0u64,
+            drive0_healthy: .Some(d0_healthy.share()),
+        }
+        let pw_box: Shared<Mutex<Option<PackWriterStart>>> = Shared.new_mutex(.Some(move pw_start))
+        defer {
+            Shared.release_mutex_with(move pw_box, { move o =>
+                if move o is .Some(ps) { release_pack_writer_start(move ps) }
+            })
+        }
+        scope {
+            let pw_t = fork {
+                let b = pw_box.share()
+                defer {
+                    Shared.release_mutex_with(move b, { move o =>
+                        if move o is .Some(ps) { release_pack_writer_start(move ps) }
+                    })
+                }
+                let ps_opt = Shared.with_mutex(b, { mut sl => std.mem.replace(mut sl, .None) })
+                if move ps_opt is .Some(ps) { run_pack_writer(move ps) }
+            }
+            defer {
+                Shared.with(shutdown, { a => a.store(true, std.sync.Ordering.Release) })
+                match pack_tx.try_send(.Shutdown) {
+                    .Ok(_) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => release_pack_writer_message(move item),
+                }
+                std.sync.Sink.close(pack_tx)
+                std.tasks.Task.join_ok(move pw_t)
+            }
+            let pack = PackHandle { topology: .Standalone { index: sh_pidx.share(), tx: pack_tx.share() } }
+            let pack_opt: Option<PackHandle> = .Some(move pack)
+            defer {
+                if move pack_opt is .Some(p) {
+                    p.release()
+                }
+            }
+
+            let body = b"wal-inline-payload-still-intact-on-pack"
+            let digest = sanguine.checksum.sha256_hex(body)
+            // Materialize and sync the blob so pack verification would succeed.
+            if pack_opt is .Some(p) {
+                assert pack_materialize_stable_item(p, bdir, digest, body)
+                assert pack_sync_all_ordered_segments(p)
+            }
+            lstore.save_pack_durable_index(2u64)?
+
+            let ds = sanguine.store.meta.DiskMetaStore.open(kv_dir)?
+            let kv_box = Shared.new_mutex(move ds)
+            defer { Shared.release_mutex_with(move kv_box, { move d => d.close_quiet() }) }
+
+            let eng = provide { sanguine.store.meta.MetaKv(kv_box), sanguine.meta.KvAsRead } {
+                let e = sanguine.meta.Engine.load_catalog_from_kv()?
+                let _ = e.apply(.CreateBucket { bucket: "bkt", owner: "root" }, 1u64)?
+                let _ = e.apply(.PutObjectRef {
+                    bucket: "bkt",
+                    key: "k1",
+                    digest: digest.clone(),
+                    size: body.len(),
+                    etag: "etag1",
+                    write: sanguine.protocol.ObjectWrite {
+                        attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                        last_modified_s: 1u64,
+                    },
+                }, 2u64)?
+                e
+            }
+            // Corrupt the persisted object record so `check_live_digests` fails with `Corrupt`
+            // even though the retained WAL-inline blob verifies in PackStore.
+            Shared.with_mutex(kv_box, { mut d =>
+                d.put(sanguine.meta.kv_key_object("bkt", "k1").view_of(), b"\xff\xfe\xfd")?
+            })
+
+            let inline_cmd: sanguine.s3.Command = .PutObjectWalInline {
+                bucket: "bkt",
+                key: "k1",
+                digest: digest.clone(),
+                etag: "etag1",
+                body: body.to_vec(),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1u64,
+                },
+            }
+            let log: Vec<sanguine.raft.LogEntry> = [
+                sanguine.raft.LogEntry {
+                    term: 1u64,
+                    index: 2u64,
+                    payload: .App(sanguine.codec.encode_s3_command(inline_cmd)),
+                },
+            ]
+            // Confirm the retained blob itself IS present and SHA-256 verified in PackStore so
+            // only the fail-closed `check_live_digests` error causes recovery to return `.None`.
+            if pack_opt is .Some(p) {
+                assert pack_verify_blob_on_node_tracked(p, bdir, digest).is_some()
+            }
+            let rec_out = recover_wal_inline_blobs_for_group(
+                0u64,
+                pack_opt,
+                lstore,
+                log,
+                kv_box,
+                mut eng,
+                false,
+            )
+            assert rec_out.is_none()
+
+            // Also verify `recover_wal_inline_blobs_for_group` fails closed on a real disk I/O
+            // error reading `pack_durable_idx.bin` (matching `world_cluster.blood` via shared
+            // `classify_pack_durable_index_load`): replacing the watermark file with a directory
+            // causes `load_pack_durable_index()` to return `.Unreadable(.Io(_))` -> `.None`!
+            assert sanguine.store.recovery.classify_pack_durable_index_load(.Present(7u64)) == .Present(7u64)
+            assert sanguine.store.recovery.classify_pack_durable_index_load(.Absent) == .Absent
+            assert sanguine.store.recovery.classify_pack_durable_index_load(.Unreadable(.CorruptLog)) == .CorruptRescan
+            let wm_path = std.path.join(lstore.raft_dir, "pack_durable_idx.bin")
+            std.sys.Fs.remove(wm_path)?
+            std.sys.Fs.make_dir_all(wm_path)?
+            assert sanguine.store.recovery.classify_pack_durable_index_load(lstore.load_pack_durable_index()) is .IoError(_)
+            let wm_io_out = recover_wal_inline_blobs_for_group(
+                0u64,
+                pack_opt,
+                lstore,
+                [],
+                kv_box,
+                mut eng,
+                false,
+            )
+            assert wm_io_out.is_none()
+        }
+    }
+}

@@ -1158,12 +1158,10 @@ priv fn engine_apply_lifecycle(
     for bname in bnames {
         let rules_opt: Option<Vec<sanguine.protocol.LifecycleRule>> = match eng.state.buckets.get_view(bname) {
             .Some(b) => {
-                let is_deleting = b.lifecycle_state == .Deleting
-                let rev_stale = min_config_revision > 0u64 && b.config_revision < min_config_revision
-                if b.lifecycle.is_empty() || is_deleting || rev_stale {
-                    .None
-                } else {
+                if b.is_lifecycle_eligible(min_config_revision) {
                     .Some(b.lifecycle.clone())
+                } else {
+                    .None
                 }
             },
             .None => .None,
@@ -1950,12 +1948,10 @@ priv fn apply_ready(
                 eng.state.applied_index = applied_index
                 return .Err(.NoSuchBucket)
             }
-            if !eng.state.bugs.skip_bucket_delete_rev_guard {
-                if max_config_revision is .Some(max_rev) && existing_rev > max_rev {
-                    set_applied_index(applied_index)?
-                    eng.state.applied_index = applied_index
-                    return .Err(.ServiceUnavailable)
-                }
+            if eng.state.check_delete_bucket_revision_fence(existing_rev, max_config_revision) is .Err(e) {
+                set_applied_index(applied_index)?
+                eng.state.applied_index = applied_index
+                return .Err(e)
             }
             let dirty_marked = false
             if !eng.state.bugs.allow_non_empty_bucket_delete {
@@ -2004,13 +2000,16 @@ priv fn apply_ready(
             eng.state.applied_index = applied_index
             return .Ok(.Unit)
         },
-        .SetBucketDeleting { bucket, deleting, max_config_revision, .. } => {
-            if eng.state.check_set_bucket_deleting_preconditions(bucket, deleting, max_config_revision) is .Err(e) {
-                set_applied_index(applied_index)?
-                eng.state.applied_index = applied_index
-                return .Err(e)
+        .SetBucketDeleting { bucket, transition, .. } => {
+            let current_state_opt = match eng.state.check_set_bucket_deleting_preconditions(bucket, transition) {
+                .Ok(st_opt) => st_opt,
+                .Err(e) => {
+                    set_applied_index(applied_index)?
+                    eng.state.applied_index = applied_index
+                    return .Err(e)
+                },
             }
-            if deleting && !eng.state.bugs.allow_non_empty_bucket_delete {
+            if current_state_opt.is_some() && transition is .Begin { .. } && !eng.state.bugs.allow_non_empty_bucket_delete {
                 let empty = match provide { KvAsRead } { is_bucket_empty_ready(eng, bucket)? } {
                     .Ok(e) => e,
                     .Err(e) => {
@@ -2025,18 +2024,57 @@ priv fn apply_ready(
                     return .Err(.BucketNotEmpty)
                 }
             }
-            let res = eng.state.set_bucket_deleting(bucket, deleting, applied_index, max_config_revision)
+            let next_rev = eng.state.apply_set_bucket_deleting_checked(
+                bucket,
+                transition,
+                current_state_opt,
+                applied_index,
+            )
             let ops: Vec<Op> = []
+            push_engine_bucket_header_op(mut ops, eng.state, bucket)
+            ops.push(.Put { key: kv_key_meta_applied_index(), value: encode_u64_le_value(applied_index) })
+            Kv.apply_batch(ops)?
+            eng.state.applied_index = applied_index
+            return .Ok(.BucketConfigRevision(next_rev))
+        },
+        .RestoreBucketConfig { bucket, config, expected_range, restore_mode } => {
+            let purge_uploads = match eng.state.buckets.get_view(bucket) {
+                .Some(existing) => existing.should_purge_uploads_on_restore(config, eng.state.bugs),
+                .None => false,
+            }
+            let res = eng.state.apply(.RestoreBucketConfig {
+                bucket: bucket.clone(),
+                config: config.clone(),
+                expected_range,
+                restore_mode,
+            }, applied_index)
+            let ops: Vec<Op> = []
+            let dirty_marked = false
             if res.is_ok() {
+                if purge_uploads {
+                    // Bucket was deleted on Group 0 and recreated before post-commit data-shard
+                    // cleanup: purge all residual persisted multipart uploads from the old incarnation.
+                    delete_prefix_keys(kv_prefix_uploads(bucket).view_of(), mut dirty_marked)?
+                    delete_prefix_keys(kv_prefix_upload_index(bucket).view_of(), mut dirty_marked)?
+                    eng.upload_cache.remove_bucket(bucket)
+                }
                 push_engine_bucket_header_op(mut ops, eng.state, bucket)
+                if eng.state.buckets.get_view(bucket) is .Some(b) {
+                    let lb = std.bytes.Bytes.with_capacity(64u64)
+                    sanguine.codec.push_lifecycle_rules(mut lb, b.lifecycle)
+                    ops.push(.Put { key: kv_key_lifecycle(bucket), value: std.bytes.Bytes.into_vec(move lb) })
+                    let nb = std.bytes.Bytes.with_capacity(64u64)
+                    sanguine.codec.push_notification_rules(mut nb, b.notification_rules)
+                    ops.push(.Put { key: kv_key_notification(bucket), value: std.bytes.Bytes.into_vec(move nb) })
+                }
+                if dirty_marked {
+                    ops.push(.Delete { key: kv_key_meta_dirty() })
+                }
             }
             ops.push(.Put { key: kv_key_meta_applied_index(), value: encode_u64_le_value(applied_index) })
             Kv.apply_batch(ops)?
             eng.state.applied_index = applied_index
-            return match res {
-                .Ok(_) => .Ok(.Unit),
-                .Err(e) => .Err(e),
-            }
+            return res
         },
         .ApplyLifecycleExpiration { now_ms, day_ms, target_bucket, min_config_revision } => {
             let lres = engine_apply_lifecycle(mut eng, now_ms, day_ms, applied_index, target_bucket, min_config_revision)?
@@ -2084,8 +2122,7 @@ priv fn apply_ready(
         | .AckNotificationEvents { .. }
         | .PutBucketCors { .. }
         | .DeleteBucketCors { .. }
-        | .AdvanceGcFence { .. }
-        | .RestoreBucketConfig { .. } => (),
+        | .AdvanceGcFence { .. } => (),
     }
 
     let ops: Vec<Op> = []
@@ -2105,6 +2142,7 @@ pub fn is_batchable_s3_command(command: sanguine.s3.Command) -> bool {
     match command {
         .DeleteBucket { .. }
         | .SetBucketDeleting { .. }
+        | .RestoreBucketConfig { .. }
         | .ApplyLifecycleExpiration { .. }
         | .SplitShard { .. }
         | .AckNotificationEvents { .. } => false,
@@ -2158,7 +2196,7 @@ priv fn apply_one_into_ops(
 ) -> Result<sanguine.s3.ApplyResult, sanguine.protocol.Error> needs { KvRead } fails { Error } {
     // Hydrate only the key(s) touched by this command and capture lightweight delta target.
     let target: DeltaTarget = match command {
-        .CreateBucket { bucket, .. } | .RestoreBucketConfig { bucket, .. } => .CreateBucket(bucket.clone()),
+        .CreateBucket { bucket, .. } => .CreateBucket(bucket.clone()),
         .PutObjectRef { bucket, key, .. } => {
             hydrate_object_batch(mut eng, bucket, key, deleted_objs)?
             .ObjectKey { bucket: bucket.clone(), key: key.clone(), may_emit_events: true }

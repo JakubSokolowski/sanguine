@@ -14,7 +14,11 @@ import { activeNodes, nodes, pickNode } from "../cluster";
 import { md5Etag } from "../crypto";
 import { probeHealthz } from "../health";
 import { abortSignal, assertAllowedHttpStatus, httpStatusOf, isClockSkewError } from "../http-raw";
-import { checkRegisterLinearizability, type RegisterHistoryOp } from "../linearizability";
+import {
+  checkRegisterLinearizability,
+  isLinearizabilityCoverageVerified,
+  type RegisterHistoryOp,
+} from "../linearizability";
 import { buildPayload, verifyPayloadFraming } from "../payload";
 
 let casSeq = 0;
@@ -1151,11 +1155,12 @@ export async function doWingGongLinearizabilityCheck(): Promise<void> {
   assertAlways("s3_wg_register_linearizable", ok, undefined, oracleOpts(ok, () => ({ details: {
     key,
     checkedOps: result.checkedOps,
+    completedOps: result.completedOps,
     steps: result.steps,
     reason: ok ? "ok" : result.reason,
     ops: ok ? undefined : ops,
   } })));
-  if (ok && result.checkedOps >= 6) {
+  if (isLinearizabilityCoverageVerified(result)) {
     markReachable("s3_wg_register_lin_verified");
   }
 }

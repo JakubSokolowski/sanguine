@@ -30,7 +30,11 @@ import {
 import { GOLDEN_ENTRY_IDS } from "./golden-ids";
 import { milestoneBucket, parseClusterHealthHeader } from "./health";
 import { rawKeepAliveSequence, tryConsumeHttpResponseFrame } from "./http-raw";
-import { checkRegisterLinearizability, type RegisterHistoryOp } from "./linearizability";
+import {
+  checkRegisterLinearizability,
+  isLinearizabilityCoverageVerified,
+  type RegisterHistoryOp,
+} from "./linearizability";
 import {
   evaluateDurableGet,
   evaluateNoDeleteResurrection,
@@ -343,6 +347,23 @@ describe("Wing-Gong register linearizability checker", () => {
       { id: 1, clientId: "n1", kind: "get", outcome: "ok", observedValue: "ghost", invokeNs: 1, completeNs: 10 },
     ];
     expect(checkRegisterLinearizability(phantom).kind).toBe("violation");
+  });
+
+  test("reports completedOps=0 for all-indeterminate histories so coverage witness is never vacuous", () => {
+    const allIndeterminate: RegisterHistoryOp[] = Array.from({ length: 7 }, (_, i) => ({
+      id: i + 1,
+      clientId: `n${(i % 3) + 1}`,
+      kind: "put" as const,
+      outcome: "indeterminate" as const,
+      value: `v${i + 1}`,
+      invokeNs: i * 10 + 1,
+      completeNs: i * 10 + 5,
+    }));
+    const res = checkRegisterLinearizability(allIndeterminate);
+    expect(res.kind).toBe("ok");
+    expect(res.checkedOps).toBe(7);
+    expect(res.completedOps).toBe(0);
+    expect(isLinearizabilityCoverageVerified(res)).toBe(false);
   });
 });
 

@@ -18,9 +18,17 @@ Run a fresh-context adversarial review against [REVIEW.md](../../../REVIEW.md).
      Do not edit files and do not run `--verify` (run at most targeted tests needed to confirm a specific suspected bug).
      For every finding, cite severity (`Critical` / `High` / `Medium` / `Low`), `file:line`, the concrete reachable failure path, and a Find -> Verify confirmation against actual source. End with `APPROVE` or `REQUEST CHANGES`.
      ```
-   - For re-checks after fixes, pass only the updated `<base>..HEAD` (or `<prev-reviewed-sha>..HEAD`), the prior finding IDs/locations to re-verify, and `REVIEW.md`.
+   - For **re-checks (Round 2+)**, checkpoint the fix commit and diff only `<prev-reviewed-sha>..HEAD` (never re-open the full `<base>..HEAD` diff):
+     ```text
+     Read REVIEW.md and perform a read-only re-check of `git diff <prev-reviewed-sha>..HEAD` against the prior findings below.
+     Prior findings to verify: <IDs/locations>
+     Do not edit files and do not run `--verify`.
+     Verify each prior finding is fixed and report only new regressions introduced in `<prev-reviewed-sha>..HEAD` (record any pre-existing issue already on `<base>` as a non-blocking follow-up note rather than blocking). End with `APPROVE` or `REQUEST CHANGES`.
+     ```
 3. **Verify before fixing:**
    - Re-check every reported finding against actual source (and run targeted repros/tests for performance or behavioral claims) before applying fixes.
    - If a finding is a recurring mechanical pattern, graduate it to `apps/lint` or a test rather than expanding `REVIEW.md`.
-4. **Close on the final `HEAD`:**
-   - Before opening or updating a PR, the latest `APPROVE` verdict must cover the exact `HEAD` diff (any post-review edit to production, lint, or `apps/sim` code requires a re-check before pushing/opening the PR).
+4. **Bound the loop and close on final `HEAD`:**
+   - Cap autonomous review-fix cycles at **2 rounds** (Round 1 full review → fix → Round 2 fix-only re-check; allow a single Round 3 re-check only if Round 2 catches a genuine regression introduced by the Round 1 fix).
+   - If `REQUEST CHANGES` remains after the cap, stop looping and report the remaining items (separating regressions from pre-existing follow-ups) to the user for a decision.
+   - Before opening or updating a PR, the latest `APPROVE` verdict must cover the exact `HEAD` diff (any post-review edit to production, lint, or `apps/sim` code requires a re-check within the cap above before pushing/opening the PR).

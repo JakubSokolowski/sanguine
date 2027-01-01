@@ -998,7 +998,7 @@ export const BOOLEAN_ASSERTION_CATALOG = {
   },
   jbod_metrics_exposed: {
     title: "/metrics exposes JBOD drive health gauges",
-    description: "When JBOD drives are configured, /metrics must expose sanguine_jbod_drives_configured, sanguine_jbod_drives_healthy, and sanguine_jbod_drives_offline series.",
+    description: "When JBOD drives are configured, /metrics must expose sanguine_jbod_drives_total, sanguine_jbod_drives_healthy, and sanguine_jbod_drives_offline series.",
     tags: ["observability", "jbod", "metrics"],
   },
   jbod_drive_marked_offline: {

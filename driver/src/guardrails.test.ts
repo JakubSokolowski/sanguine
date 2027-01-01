@@ -308,6 +308,44 @@ describe("Wing-Gong register linearizability checker", () => {
     expect(checkRegisterLinearizability(inversionOps).kind).toBe("violation");
   });
 
+  test("preserves invocation-time tie-breaker across reversed indeterminate writes", () => {
+    const ops: RegisterHistoryOp[] = [];
+    let nextId = 1;
+    for (let i = 12; i >= 1; i--) {
+      ops.push({
+        id: nextId++,
+        clientId: "w-put",
+        kind: "put",
+        outcome: "indeterminate",
+        value: `put-${i}`,
+        invokeNs: 100 + i * 10,
+        completeNs: 200 + i * 10,
+      });
+    }
+    ops.push({
+      id: nextId++,
+      clientId: "w-cas",
+      kind: "cas_create",
+      outcome: "indeterminate",
+      value: "cas-win",
+      invokeNs: 10,
+      completeNs: 20,
+    });
+    for (let i = 0; i < 6; i++) {
+      ops.push({
+        id: nextId++,
+        clientId: "r",
+        kind: "get",
+        outcome: "ok",
+        observedValue: "cas-win",
+        invokeNs: 30 + i * 10,
+        completeNs: 35 + i * 10,
+      });
+    }
+    const res = checkRegisterLinearizability(ops);
+    expect(res.kind).toBe("ok");
+  });
+
   test("rejects resurrection after confirmed DELETE", () => {
     const resOps: RegisterHistoryOp[] = [
       { id: 1, clientId: "n1", kind: "put", outcome: "ok", value: "v1", invokeNs: 1, completeNs: 10 },

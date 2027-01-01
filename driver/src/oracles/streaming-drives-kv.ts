@@ -451,7 +451,7 @@ export async function checkDriveFaultIsolation(): Promise<void> {
   if (mRes !== null && mRes.status === 200) {
     const mText = mRes.body.toString("utf8");
     const mOk =
-      mText.includes("sanguine_jbod_drives_configured") &&
+      mText.includes("sanguine_jbod_drives_total") &&
       mText.includes("sanguine_jbod_drives_healthy") &&
       mText.includes("sanguine_jbod_drives_offline");
     assertAlways("jbod_metrics_exposed", mOk, undefined, oracleOpts(mOk, () => ({ details: { node: target.nodeId } })));

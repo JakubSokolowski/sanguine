@@ -149,8 +149,9 @@ function effectiveCompletionNs(op: RegisterHistoryOp): number {
 }
 
 function compareByCompletionThenInvoke(a: RegisterHistoryOp, b: RegisterHistoryOp): number {
-  const completionDiff = effectiveCompletionNs(a) - effectiveCompletionNs(b);
-  if (completionDiff !== 0) return completionDiff;
+  const aEnd = effectiveCompletionNs(a);
+  const bEnd = effectiveCompletionNs(b);
+  if (aEnd !== bEnd) return aEnd < bEnd ? -1 : 1;
   return a.invokeNs - b.invokeNs;
 }
 

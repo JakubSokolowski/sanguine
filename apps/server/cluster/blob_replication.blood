@@ -203,9 +203,9 @@ pub fn renew_placements_batch(
     placements = move next
 }
 
-@derive(Copy)
 pub struct BlobNodeRef {
     pub pack: view PackHandle,
+    pub pins: view sanguine.server.pins.PinStripes,
     pub self_id: u64,
     pub blobs_dir: view str,
     pub transport: PeerTransport,
@@ -257,12 +257,20 @@ priv fn replicate_blob_quorum_shared(
             )
         }),
     }
-    match place_blob_on_quorum(node, voter_peers, payload_shared, digest, leases.lease()) {
+    let .Some(pinned) = leases.pin_local_single(node.pins, digest, std.sys.Clock.now()) else {
+        return .Err(.ServiceUnavailable)
+    }
+    match place_blob_on_quorum(node, voter_peers, payload_shared, pinned) {
         .Ok(placement) => {
-            leases.add_placement(move placement)
+            if !leases.record_placement(move pinned, move placement, std.sys.Clock.now()) {
+                return .Err(.ServiceUnavailable)
+            }
             .Ok(sanguine.store.blob.Info { digest, size, etag })
         },
-        .Err(err) => .Err(err),
+        .Err(err) => {
+            pinned.release(std.sys.Clock.now())
+            .Err(err)
+        },
     }
 }
 
@@ -270,9 +278,15 @@ pub fn place_blob_on_quorum(
     node: BlobNodeRef,
     voter_peers: VoterPeers,
     payload_shared: Shared<Vec<u8>>,
-    digest: str,
-    lease: Option<sanguine.s3.BlobLease> = .None,
+    pinned: sanguine.server.lease.PinnedPlacement,
 ) -> Result<PlacementProof, sanguine.protocol.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    let .Some(digest) = pinned.single_digest() else {
+        return .Err(.ServiceUnavailable)
+    }
+    let .Some(local_pin) = pinned.pin_for(digest) else {
+        return .Err(.ServiceUnavailable)
+    }
+    let lease = pinned.lease()
     let need_acks = sanguine.raft.quorum_size(voter_peers.len() + 1u64)
     let local_acks: Vec<sanguine.store.blob.DriveAck> = []
     let remote_acks: Vec<RemoteAck> = []
@@ -295,7 +309,7 @@ pub fn place_blob_on_quorum(
     let peer_pool = node.transport.peer_pool
 
     scope {
-        let peer_tasks = Vec.new_linear<std.tasks.Task<Option<(u64, Option<u64>)>, std.tasks.NoError>>()
+        let peer_tasks = Vec.new_linear<std.tasks.Task<Option<(u64, u64)>, std.tasks.NoError>>()
         for _ in 0..job_count {
             let t = fork {
                 let h = jobs_shared.share()
@@ -310,23 +324,13 @@ pub fn place_blob_on_quorum(
                     Shared.with_mutex(h, { mut q =>
                         try { .Some(q.pop()?) } catch { NotFound { .. } => .None }
                     })
-                let acked: Option<(u64, Option<u64>)> = match move taken {
+                let acked: Option<(u64, u64)> = match move taken {
                     .Some(BlobPutJob { peer, secret_key: sk, digest: d }) => {
                         let transport = PeerTransport { secret_key: sk, shutdown: sd, peer_pool: pp }
-                        match lease {
-                            .Some(l) => {
-                                let stored = Shared.with(ps, { bytes =>
-                                    put_blob_leased(peer, d, bytes.view_of(), transport, l)
-                                })
-                                if stored is .Some(fence) { .Some((peer.id, .Some(fence))) } else { .None }
-                            },
-                            .None => {
-                                let ok = Shared.with(ps, { bytes =>
-                                    put_blob_unleased(peer, d, bytes.view_of(), transport)
-                                })
-                                if ok { .Some((peer.id, .None)) } else { .None }
-                            },
-                        }
+                        let stored = Shared.with(ps, { bytes =>
+                            put_blob_leased(peer, d, bytes.view_of(), transport, lease)
+                        })
+                        if stored is .Some(fence) { .Some((peer.id, fence)) } else { .None }
                     },
                     .None => .None,
                 }
@@ -342,6 +346,7 @@ pub fn place_blob_on_quorum(
                         node.pack,
                         node.blobs_dir,
                         sanguine.store.blob.PrehashedBlobWrite { digest, data: bytes.view_of() },
+                        local_pin,
                     )?
                     .Ok(ack)
                 } catch {
@@ -357,11 +362,9 @@ pub fn place_blob_on_quorum(
         }
 
         for t in move peer_tasks {
-            if std.tasks.Task.join_ok(move t) is .Some((pid, fence_opt)) {
+            if std.tasks.Task.join_ok(move t) is .Some((pid, fence)) {
                 acks += 1u64
-                if fence_opt is .Some(fence) {
-                    remote_acks.push(RemoteAck { peer_id: pid, digest: digest.clone(), fence, since_ns })
-                }
+                remote_acks.push(RemoteAck { peer_id: pid, digest: digest.clone(), fence, since_ns })
             }
         }
     }
@@ -376,12 +379,7 @@ pub fn place_blob_on_quorum(
         need_acks
     }
     let single_local_untracked = standalone_untracked && need_acks == 1u64 && remote_acks.is_empty()
-    if lease.is_none() || single_local_untracked {
-        if !local_acks.is_empty() || !remote_acks.is_empty() {
-            if PlacementProof.replicated(move local_acks, move remote_acks, 1u64) is .Some(proof) {
-                return .Ok(move proof)
-            }
-        }
+    if single_local_untracked {
         return .Ok(.Replicated { local: .AllDrives([]), remote: [] })
     }
     match PlacementProof.replicated(move local_acks, move remote_acks, min_tracked) {
@@ -760,7 +758,13 @@ priv fn fetch_blob_with_read_repair_status(
             return .Err(.ServiceUnavailable)
         }
         if fetch_verified_blob_from_peer(p, digest, .None, timeouts, node.transport) is .Some(body) {
-            let repaired = (try pack_put_blob_verified(node.pack, node.blobs_dir, digest, body.view_of())).is_ok()
+            let repaired = match sanguine.server.pins.WritePin.try_acquire(node.pins, digest, std.sys.Clock.now()) {
+                .Some(wp) => {
+                    defer { wp.release(std.sys.Clock.now()) }
+                    (try pack_put_blob_verified(node.pack, node.blobs_dir, digest, body.view_of(), wp)).is_ok()
+                },
+                .None => false,
+            }
             if repaired {
                 return .Ok(.Repaired(move body))
             }
@@ -789,14 +793,16 @@ priv fn store_shard_on_node(
     digest: str,
     data: [u8],
     mut acks: PlacementAcks,
-    lease: Option<sanguine.s3.BlobLease>,
+    pinned: sanguine.server.lease.PinnedPlacement,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     if target_id == node.self_id {
+        let .Some(local_pin) = pinned.pin_for(digest) else { return false }
         let stored: Result<Option<sanguine.store.blob.DriveAck>, sanguine.store.Error> = try {
             let (_, ack) = pack_put_blob_tracked(
                 node.pack,
                 node.blobs_dir,
                 sanguine.store.blob.PrehashedBlobWrite { digest, data },
+                local_pin,
             )?
             .Ok(ack)
         } catch {
@@ -807,16 +813,11 @@ priv fn store_shard_on_node(
         true
     } else if find_peer_info(voter_peers.peers_view(), target_id) is .Some(p) {
         let since_ns = std.sys.Clock.now()
-        match lease {
-            .Some(l) => {
-                let stored = put_blob_leased(p, digest, data, node.transport, l)
-                if stored is .Some(fence) {
-                    acks.remote.push(RemoteAck { peer_id: target_id, digest: digest.clone(), fence, since_ns })
-                }
-                stored.is_some()
-            },
-            .None => put_blob_unleased(p, digest, data, node.transport),
+        let stored = put_blob_leased(p, digest, data, node.transport, pinned.lease())
+        if stored is .Some(fence) {
+            acks.remote.push(RemoteAck { peer_id: target_id, digest: digest.clone(), fence, since_ns })
         }
+        stored.is_some()
     } else {
         false
     }
@@ -836,18 +837,23 @@ priv linear struct LocalEcShardPutJob {
     blobs_dir: str,
     digest: str,
     framed: std.bytes.Bytes,
+    pin: sanguine.server.pins.WritePin,
 }
 
-priv fn release_local_ec_shard_put_job(move j: LocalEcShardPutJob) needs { std.sys.Fs } {
-    let LocalEcShardPutJob { drive_index: _, shard_index: _, pack, blobs_dir: _, digest: _, framed: _ } = move j
+priv fn release_local_ec_shard_put_job(move j: LocalEcShardPutJob, now_ns: u64) needs { std.sys.Fs } {
+    let LocalEcShardPutJob { drive_index: _, shard_index: _, pack, blobs_dir: _, digest: _, framed: _, pin } = move j
+    pin.release(now_ns)
     pack.release()
 }
 
 priv fn run_local_ec_shard_put(move j: LocalEcShardPutJob) -> Option<(u64, sanguine.store.blob.DriveAck)> needs { std.sys.Fs, std.sys.Clock } {
-    let LocalEcShardPutJob { drive_index, shard_index, pack, blobs_dir, digest, framed } = move j
-    defer { pack.release() }
+    let LocalEcShardPutJob { drive_index, shard_index, pack, blobs_dir, digest, framed, pin } = move j
+    defer {
+        pin.release(std.sys.Clock.now())
+        pack.release()
+    }
     let res: Result<(u64, sanguine.store.blob.DriveAck), sanguine.store.Error> = try {
-        .Ok((shard_index, pack_put_framed_on_drive(pack, blobs_dir, drive_index, digest, move framed)?))
+        .Ok((shard_index, pack_put_framed_on_drive(pack, blobs_dir, drive_index, digest, move framed, pin)?))
     } catch {
         err => .Err(err),
     }
@@ -863,6 +869,7 @@ priv fn replicate_ec_local_drives(
     data_shards: u8,
     move stripe: sanguine.erasure.EcStripe,
     shutdown: Shared<Atomic<bool>>,
+    pinned: sanguine.server.lease.PinnedPlacement,
 ) -> Result<(sanguine.erasure.EcManifest, PlacementProof), sanguine.protocol.Error> from {} needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let k = data_shards.to_u64()
     if k == 0u64 {
@@ -888,24 +895,32 @@ priv fn replicate_ec_local_drives(
     }
     let write_count = std.num.min(buffers.len(), n_healthy)
     let jobs = Vec.new_linear<LocalEcShardPutJob>()
+    let now_ns = std.sys.Clock.now()
     let shard_index = 0u64
     for framed in move buffers {
         if shard_index < write_count {
+            let shard_digest = manifest.shard_digests()[shard_index].clone()
+            let .Some(shard_pin) = pinned.fork_pin_for(shard_digest, now_ns) else {
+                jobs.drain_with { move j => release_local_ec_shard_put_job(move j, now_ns) }
+                return .Err(.ServiceUnavailable)
+            }
             jobs.push_linear(LocalEcShardPutJob {
                 drive_index: healthy_drives[(base + shard_index) % n_healthy].0,
                 shard_index,
                 pack: pack.share(),
                 blobs_dir: blobs_dir.clone(),
-                digest: manifest.shard_digests()[shard_index].clone(),
+                digest: shard_digest,
                 framed: move framed,
+                pin: move shard_pin,
             })
         }
         shard_index += 1u64
     }
     let jobs_shared = Shared.new_mutex(move jobs)
     defer {
+        let rel_ns = std.sys.Clock.now()
         Shared.release_mutex_with(move jobs_shared, { move v =>
-            v.drain_with { move j => release_local_ec_shard_put_job(move j) }
+            v.drain_with { move j => release_local_ec_shard_put_job(move j, rel_ns) }
         })
     }
 
@@ -918,8 +933,9 @@ priv fn replicate_ec_local_drives(
             let t = fork {
                 let js = jobs_shared.share()
                 defer {
+                    let rel_ns = std.sys.Clock.now()
                     Shared.release_mutex_with(move js, { move v =>
-                        v.drain_with { move j => release_local_ec_shard_put_job(move j) }
+                        v.drain_with { move j => release_local_ec_shard_put_job(move j, rel_ns) }
                     })
                 }
                 take_and_run_local_ec_shard(js)
@@ -975,7 +991,6 @@ pub fn replicate_ec_quorum_shared(
     voter_peers: VoterPeers,
     layout: sanguine.erasure.Layout,
     payload_shared: Shared<Vec<u8>>,
-    pins: sanguine.server.pins.PinStripes,
     mut leases: sanguine.server.lease.WriteLeases,
 ) -> Result<(sanguine.erasure.EcManifest, str), sanguine.protocol.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let (stripe, etag) =
@@ -986,7 +1001,7 @@ pub fn replicate_ec_quorum_shared(
             )
         })
 
-    if !leases.pin_local(pins, stripe.manifest.shard_digests(), std.sys.Clock.now()) {
+    let .Some(pinned) = leases.pin_local(node.pins, stripe.manifest.shard_digests(), std.sys.Clock.now()) else {
         return .Err(.ServiceUnavailable)
     }
     match place_ec_stripe(
@@ -994,13 +1009,18 @@ pub fn replicate_ec_quorum_shared(
         voter_peers,
         layout.data_shards(),
         move stripe,
-        leases.lease(),
+        pinned,
     ) {
         .Ok((manifest, placement)) => {
-            leases.add_placement(move placement)
+            if !leases.record_placement(move pinned, move placement, std.sys.Clock.now()) {
+                return .Err(.ServiceUnavailable)
+            }
             .Ok((move manifest, etag))
         },
-        .Err(err) => .Err(err),
+        .Err(err) => {
+            pinned.release(std.sys.Clock.now())
+            .Err(err)
+        },
     }
 }
 
@@ -1057,7 +1077,7 @@ priv fn run_ec_spillover_pass(
     node_ids: Vec<u64>,
     stripe: Shared<sanguine.erasure.EcStripe>,
     mut state: EcSpilloverState,
-    lease: Option<sanguine.s3.BlobLease>,
+    pinned: sanguine.server.lease.PinnedPlacement,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     let (total_shards, k) = Shared.with(stripe, { e =>
         (e.buffers.len(), e.manifest.data_shards().to_u64())
@@ -1079,7 +1099,7 @@ priv fn run_ec_spillover_pass(
                     e.manifest.shard_digests()[i],
                     e.shard(i),
                     mut state.acks,
-                    lease,
+                    pinned,
                 )
             })
             if ok {
@@ -1093,14 +1113,13 @@ priv fn run_ec_spillover_pass(
 
 priv fn build_ec_placement_proof(
     pack: PackHandle,
-    lease: Option<sanguine.s3.BlobLease>,
     all_primary_ok: bool,
     total_shards: u64,
     k: u64,
     move acks: PlacementAcks,
 ) -> Option<PlacementProof> {
     let PlacementAcks { local: local_acks, remote: remote_acks } = move acks
-    let relaxed_quorum = pack.is_standalone() || lease.is_none()
+    let relaxed_quorum = pack.is_standalone()
     let untracked_relaxed = relaxed_quorum && local_acks.is_empty() && remote_acks.is_empty()
     if all_primary_ok {
         let min_p = if relaxed_quorum { 1u64 } else { total_shards }
@@ -1124,12 +1143,16 @@ pub fn place_ec_stripe(
     voter_peers: VoterPeers,
     data_shards: u8,
     move encoded: sanguine.erasure.EcStripe,
-    lease: Option<sanguine.s3.BlobLease> = .None,
+    pinned: sanguine.server.lease.PinnedPlacement,
 ) -> Result<(sanguine.erasure.EcManifest, PlacementProof), sanguine.protocol.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
+    if !pinned.covers_all(encoded.manifest.shard_digests()) {
+        return .Err(.ServiceUnavailable)
+    }
+    let lease = pinned.lease()
     let k = data_shards.to_u64()
     let total_shards = encoded.buffers.len()
     if voter_peers.is_empty() && node.pack.is_multi_drive() {
-        return replicate_ec_local_drives(node.pack, node.blobs_dir, data_shards, move encoded, node.transport.shutdown)
+        return replicate_ec_local_drives(node.pack, node.blobs_dir, data_shards, move encoded, node.transport.shutdown, pinned)
     }
     let node_ids = sorted_cluster_ids(node.self_id, voter_peers.peers_view())
     let n_nodes = node_ids.len()
@@ -1162,7 +1185,7 @@ pub fn place_ec_stripe(
 
     scope {
         let peer_tasks =
-            Vec.new_linear<std.tasks.Task<Option<(u64, u64, Option<u64>)>, std.tasks.NoError>>()
+            Vec.new_linear<std.tasks.Task<Option<(u64, u64, u64)>, std.tasks.NoError>>()
         for _ in 0u64..remote_count {
             let t = fork {
                 let jb = jobs_shared.share()
@@ -1177,37 +1200,22 @@ pub fn place_ec_stripe(
                     Shared.with_mutex(jb, { mut q =>
                         try { .Some(q.pop()?) } catch { NotFound { .. } => .None }
                     })
-                let res: Option<(u64, u64, Option<u64>)> = match move taken {
+                let res: Option<(u64, u64, u64)> = match move taken {
                     .Some(EcShardPutJob { target_index, shard_index, peer, secret_key: sk }) => {
                         if is_shutdown(sd) {
                             .None
                         } else {
                             let transport = PeerTransport { secret_key: sk, shutdown: sd, peer_pool: pp }
-                            match lease {
-                                .Some(l) => {
-                                    let stored = Shared.with(st, { e =>
-                                        put_blob_leased(
-                                            peer,
-                                            e.manifest.shard_digests()[shard_index],
-                                            e.shard(shard_index),
-                                            transport,
-                                            l,
-                                        )
-                                    })
-                                    if stored is .Some(fence) { .Some((target_index, shard_index, .Some(fence))) } else { .None }
-                                },
-                                .None => {
-                                    let ok = Shared.with(st, { e =>
-                                        put_blob_unleased(
-                                            peer,
-                                            e.manifest.shard_digests()[shard_index],
-                                            e.shard(shard_index),
-                                            transport,
-                                        )
-                                    })
-                                    if ok { .Some((target_index, shard_index, .None)) } else { .None }
-                                },
-                            }
+                            let stored = Shared.with(st, { e =>
+                                put_blob_leased(
+                                    peer,
+                                    e.manifest.shard_digests()[shard_index],
+                                    e.shard(shard_index),
+                                    transport,
+                                    lease,
+                                )
+                            })
+                            if stored is .Some(fence) { .Some((target_index, shard_index, fence)) } else { .None }
                         }
                     },
                     .None => .None,
@@ -1229,7 +1237,7 @@ pub fn place_ec_stripe(
                     e.manifest.shard_digests()[shard_index],
                     e.shard(shard_index),
                     mut spillover.acks,
-                    lease,
+                    pinned,
                 )
             })
             if ok {
@@ -1239,15 +1247,13 @@ pub fn place_ec_stripe(
         }
 
         for t in move peer_tasks {
-            if std.tasks.Task.join_ok(move t) is .Some((target_index, shard_index, fence_opt)) {
+            if std.tasks.Task.join_ok(move t) is .Some((target_index, shard_index, fence)) {
                 let _ = spillover.node_shards[target_index].insert(shard_index)
                 spillover.shard_stored_anywhere[shard_index] = true
-                if fence_opt is .Some(fence) {
-                    let digest = Shared.with(stripe, { e =>
-                        e.manifest.shard_digests()[shard_index].clone()
-                    })
-                    spillover.acks.remote.push(RemoteAck { peer_id: node_ids[target_index], digest, fence, since_ns })
-                }
+                let digest = Shared.with(stripe, { e =>
+                    e.manifest.shard_digests()[shard_index].clone()
+                })
+                spillover.acks.remote.push(RemoteAck { peer_id: node_ids[target_index], digest, fence, since_ns })
             }
         }
     }
@@ -1272,7 +1278,7 @@ pub fn place_ec_stripe(
             node_ids,
             stripe,
             mut spillover,
-            lease,
+            pinned,
         ) {
             return .Err(.ServiceUnavailable)
         }
@@ -1288,7 +1294,7 @@ pub fn place_ec_stripe(
         return .Err(.ServiceUnavailable)
     }
     let manifest = Shared.with(stripe, { e => e.manifest.clone() })
-    let .Some(proof) = build_ec_placement_proof(node.pack, lease, all_primary_ok, total_shards, k, move spillover.acks) else {
+    let .Some(proof) = build_ec_placement_proof(node.pack, all_primary_ok, total_shards, k, move spillover.acks) else {
         return .Err(.ServiceUnavailable)
     }
     .Ok((move manifest, move proof))
@@ -1340,6 +1346,7 @@ priv linear struct EcShardFetchJob {
     digest: str,
     pref_peer: Option<u64>,
     pack: PackHandle,
+    pins: sanguine.server.pins.PinStripes,
     self_id: u64,
     blobs_dir: str,
     peers: Vec<PeerInfo>,
@@ -1348,7 +1355,8 @@ priv linear struct EcShardFetchJob {
 }
 
 priv fn release_ec_shard_fetch_job(move j: EcShardFetchJob) needs { std.sys.Fs } {
-    let EcShardFetchJob { shard_index: _, digest: _, pref_peer: _, pack, self_id: _, blobs_dir: _, peers: _, secret_key: _, shard_bytes: _ } = move j
+    let EcShardFetchJob { shard_index: _, digest: _, pref_peer: _, pack, pins, self_id: _, blobs_dir: _, peers: _, secret_key: _, shard_bytes: _ } = move j
+    pins.release()
     pack.release()
 }
 
@@ -1479,6 +1487,7 @@ priv fn fetch_ec_bytes_with_repair(
                     digest: manifest.shard_digests()[i].clone(),
                     pref_peer,
                     pack: node.pack.share(),
+                    pins: node.pins.share(),
                     self_id: node.self_id,
                     blobs_dir: node.blobs_dir.to_owned(),
                     peers: read_peers.clone(),
@@ -1490,7 +1499,8 @@ priv fn fetch_ec_bytes_with_repair(
         if local_job_opt.is_none() && !remote_jobs.is_empty() {
             let popped: Option<EcShardFetchJob> = try { .Some(remote_jobs.pop_linear()?) } catch { NotFound { .. } => .None }
             if move popped is .Some(pj) {
-                let EcShardFetchJob { shard_index, digest, pref_peer, pack: p_rel, self_id: _, blobs_dir: _, peers: _, secret_key: _, shard_bytes: _ } = move pj
+                let EcShardFetchJob { shard_index, digest, pref_peer, pack: p_rel, pins: pins_rel, self_id: _, blobs_dir: _, peers: _, secret_key: _, shard_bytes: _ } = move pj
+                pins_rel.release()
                 p_rel.release()
                 local_job_opt = .Some((shard_index, move digest, pref_peer))
             }
@@ -1524,10 +1534,14 @@ priv fn fetch_ec_bytes_with_repair(
                             try { .Some(q.pop_linear()?) } catch { NotFound { .. } => .None }
                         })
                     let out: Option<(u64, Vec<u8>)> = match move taken {
-                        .Some(EcShardFetchJob { shard_index, digest, pref_peer, pack: ph, self_id: sid_c, blobs_dir: bdir_c, peers: peers_c, secret_key: sk_c, shard_bytes }) => {
-                            defer { ph.release() }
+                        .Some(EcShardFetchJob { shard_index, digest, pref_peer, pack: ph, pins: pins_h, self_id: sid_c, blobs_dir: bdir_c, peers: peers_c, secret_key: sk_c, shard_bytes }) => {
+                            defer {
+                                pins_h.release()
+                                ph.release()
+                            }
                             let task_node = BlobNodeRef {
                                 pack: ph,
+                                pins: pins_h,
                                 self_id: sid_c,
                                 blobs_dir: bdir_c,
                                 transport: PeerTransport { secret_key: sk_c, shutdown: sd, peer_pool: pp },
@@ -1608,15 +1622,19 @@ priv fn repair_ec_shard_local(
     read_peers: Vec<PeerInfo>,
     manifest: sanguine.erasure.EcManifest,
     target_shard_index: u64,
+    pin: sanguine.server.pins.WritePin,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
     if target_shard_index >= manifest.total_shards() {
         return false
     }
     let target_digest = manifest.shard_digests()[target_shard_index]
+    if !pin.matches_digest(target_digest) {
+        return false
+    }
 
     if fetch_verified_shard_readonly(node, read_peers, .None, target_digest, manifest.shard_size()) is .Some(direct) {
         return try {
-            let _ = pack_put_blob_verified(node.pack, node.blobs_dir, target_digest, direct.view_of())?
+            let _ = pack_put_blob_verified(node.pack, node.blobs_dir, target_digest, direct.view_of(), pin)?
             true
         } catch {
             err => {
@@ -1650,7 +1668,7 @@ priv fn repair_ec_shard_local(
     }
     match sanguine.erasure.reconstruct_all(manifest, present) {
         .Ok(all_shards) => try {
-            let _ = pack_put_blob_verified(node.pack, node.blobs_dir, target_digest, all_shards[target_shard_index].view_of())?
+            let _ = pack_put_blob_verified(node.pack, node.blobs_dir, target_digest, all_shards[target_shard_index].view_of(), pin)?
             true
         } catch {
             err => {
@@ -1758,12 +1776,12 @@ priv fn repair_ec_manifest_local_drives(
         let shard_index = missing_shards[i]
         let dst_drive = free_drives[i]
         let dig = manifest.shard_digests()[shard_index]
-        if !sanguine.server.pins.pin_write_digest(pins, dig, std.sys.Clock.now()) {
+        let .Some(wp) = sanguine.server.pins.WritePin.try_acquire(pins, dig, std.sys.Clock.now()) else {
             continue
         }
-        defer { sanguine.server.pins.unpin_write_digest(pins, dig, std.sys.Clock.now()) }
+        defer { wp.release(std.sys.Clock.now()) }
         let ok = try {
-            let _ = pack_put_blob_on_drive(pack, blobs_dir, dst_drive, dig, all_shards[shard_index].view_of())?
+            let _ = pack_put_blob_on_drive(pack, blobs_dir, dst_drive, dig, all_shards[shard_index].view_of(), wp)?
             true
         } catch {
             err => {

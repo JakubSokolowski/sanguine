@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_VERSION=0.0.30
 ARG SAVESCUM_COV_MODE=off
 
 FROM ubuntu:24.04 AS builder
@@ -21,7 +21,7 @@ ENV BLOOD_CC=clang-18
 ENV BLOOD_CPU=generic
 
 RUN set -eu; \
-    if [ "${BLOOD_VERSION}" != "0.0.26" ]; then \
+    if [ "${BLOOD_VERSION}" != "0.0.30" ]; then \
         echo "update pinned Blood SHA-256 digests in Dockerfile for ${BLOOD_VERSION}" >&2; \
         exit 1; \
     fi; \
@@ -29,10 +29,10 @@ RUN set -eu; \
     case "$arch" in \
         x86_64) \
             host="linux-x86_64"; \
-            expected_sha="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6" ;; \
+            expected_sha="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab" ;; \
         aarch64|arm64) \
             host="linux-arm64"; \
-            expected_sha="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870" ;; \
+            expected_sha="db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387" ;; \
         *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
     esac; \
     archive="blood-${BLOOD_VERSION}-${host}.tar.gz"; \

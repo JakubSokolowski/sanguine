@@ -3,7 +3,7 @@
 ARG BLOOD_VERSION=0.0.30
 ARG SAVESCUM_COV_MODE=off
 
-FROM ubuntu:24.04 AS builder
+FROM ubuntu:26.04 AS builder
 
 ARG BLOOD_VERSION
 
@@ -92,7 +92,7 @@ RUN clang-18 -O2 -fPIC -c /opt/savescum-cov/libsavescum_cov.c -o /opt/savescum-c
 
 FROM build-${SAVESCUM_COV_MODE} AS built
 
-FROM ubuntu:24.04 AS runtime
+FROM ubuntu:26.04 AS runtime
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

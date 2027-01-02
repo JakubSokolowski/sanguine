@@ -76,7 +76,7 @@ priv fn look_at_connection(sent: str, split: bool, close_client: bool) -> (str, 
         idle_workers: idle_sh,
     }
     loop {
-        match take_ready_request(turn, mut pol_opt, mut fd_reg, sd_sh, false, turn_end_ns, move conn) {
+        match take_ready_request(turn, mut pol_opt, mut fd_reg, sd_sh, turn_end_ns, move conn) {
             .Request(j) => {
                 let StreamConnJob { fd, peer_ip, head: _, head_end: _, rx } = move j
                 assert peer_ip == .Some("198.51.100.77")
@@ -570,4 +570,613 @@ test "should_stream_upload honors virtual-hosted bucket domains" {
     }
     assert should_stream_upload(request, meta_vhost, rid, 4_194_304u64) is .Stream(_)
     assert should_stream_upload(request, meta_no_vhost, rid, 4_194_304u64) is .NotStreaming
+}
+
+priv fn make_dummy_direct_job() -> Option<StreamConnJob> needs { std.sys.Net } {
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /q HTTP/1.1\r\nHost: h\r\n\r\n")
+    let scan = 0u64
+    let limits = http.ConnLimits { max_head: http.MAX_HEAD, max_body: 0u64, max_headers: 64u64 }
+    match http.next_head(rx.view_of(), mut scan, limits) {
+        .Whole { head, end } => .Some(StreamConnJob { fd: move listener, peer_ip: .None, head, head_end: end, rx: move rx }),
+        _ => {
+            std.sys.Net.close_quiet(move listener)
+            .None
+        },
+    }
+}
+
+priv linear struct PendingWireSend {
+    fd: std.os.Fd,
+    wire: str,
+}
+
+priv fn release_pending_wire_send(move p: PendingWireSend) needs { std.sys.Net } {
+    let PendingWireSend { fd, wire: _ } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+@derive(Copy, Eq)
+priv enum LingerFault {
+    None,
+    TriggerShutdownOnFirstWait,
+    ExpireDeadlineOnFirstWait,
+}
+
+priv struct LingerProbeSpec {
+    tier: WorkerTier,
+    split_tiers: bool,
+    idle_workers: u64,
+    prequeue_one: bool,
+    wire_on_linger: str,
+    fault: LingerFault,
+}
+
+priv struct LingerProbeOutcome {
+    kind: str,
+    rx: str,
+    requested_timeouts: Vec<Option<u64>>,
+    fd_registered_after: bool,
+}
+
+priv layer AdvancingClock(extra_ns: Shared<Atomic<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 {
+        std.sys.Clock.now() + Shared.with(extra_ns, { a => a.load(std.sync.Ordering.Acquire) })
+    }
+
+    ..
+}
+
+priv layer CountingPoll(
+    requested_timeouts: Shared<Mutex<Vec<Option<u64>>>>,
+    pending_send: Shared<Mutex<Option<PendingWireSend>>>,
+    shutdown_on_wait: Option<Shared<Atomic<bool>>>,
+    clock_extra_on_wait: Option<Shared<Atomic<u64>>>,
+): std.sys.Poll needs { std.sys.Poll, std.sys.Net } {
+    fn wait(
+        mut poller: std.sys.Poller,
+        mut events: Vec<std.sys.PollEvent>,
+        timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        Shared.with_mutex(requested_timeouts, { mut v => v.push(timeout_ns) })
+        if shutdown_on_wait is .Some(sd) {
+            Shared.with(sd, { a => a.store(true, std.sync.Ordering.Release) })
+        }
+        if clock_extra_on_wait is .Some(ex) {
+            Shared.with(ex, { a => a.store(1_000_000_000u64, std.sync.Ordering.Release) })
+        }
+        let taken = Shared.with_mutex(pending_send, { mut slot =>
+            std.mem.replace(mut slot, .None)
+        })
+        let eff_timeout: Option<u64> = match move taken {
+            .Some(PendingWireSend { fd, wire }) => {
+                let sent_data = !wire.is_empty()
+                if sent_data {
+                    let _ = try { std.sys.Net.send(fd, wire)?; true } catch { std.sys.IoError { .. } => false }
+                }
+                Shared.with_mutex(pending_send, { mut slot =>
+                    let old = std.mem.replace(mut slot, .Some(PendingWireSend { fd: move fd, wire: "" }))
+                    if move old is .Some(prev) { release_pending_wire_send(move prev) }
+                })
+                if sent_data { .Some(250_000_000u64) } else { .Some(1_000_000u64) }
+            },
+            .None => .Some(1_000_000u64),
+        }
+        std.sys.Poll.wait(mut poller, mut events, eff_timeout)?
+    }
+
+    ..
+}
+
+priv fn probe_linger_once(spec: LingerProbeSpec) -> LingerProbeOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+    defer { std.sys.Net.close_quiet(move listener) }
+    let port = std.sys.Net.local_port(listener)?
+    let client = std.sys.Net.connect(
+        std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port),
+        .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }),
+    )?
+    let pending_send: Shared<Mutex<Option<PendingWireSend>>> = Shared.new_mutex(
+        if spec.wire_on_linger.is_empty() {
+            .Some(PendingWireSend { fd: move client, wire: "" })
+        } else {
+            .Some(PendingWireSend { fd: move client, wire: spec.wire_on_linger.clone() })
+        },
+    )
+    defer {
+        Shared.release_mutex_with(move pending_send, { move opt =>
+            if move opt is .Some(p) { release_pending_wire_send(move p) }
+        })
+    }
+    let server_fd = std.sys.Net.accept(listener)?
+    errdefer { std.sys.Net.close_quiet(move server_fd) }
+    std.sys.Net.set_nonblocking(server_fd, true)?
+
+    let pol_opt = open_tier_linger_poller(spec.split_tiers, spec.tier)
+    let fd_reg = false
+    let q_ch = std.sync.Channel.new<StreamConnJob>(4u64)
+    if spec.prequeue_one {
+        if make_dummy_direct_job() is .Some(dj) {
+            match q_ch.try_send(move dj) {
+                .Ok(_) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => release_stream_conn_job(move item),
+            }
+        }
+    }
+    let q_sh = Shared.new(move q_ch)
+    let idle_sh = Shared.new_atomic(spec.idle_workers)
+    let sd_sh = Shared.new_atomic(false)
+    let clock_extra = Shared.new_atomic(0u64)
+    let req_timeouts: Shared<Mutex<Vec<Option<u64>>>> = Shared.new_mutex([])
+    defer {
+        close_opt_poller(mut pol_opt)
+        Shared.release_mutex(move req_timeouts)
+        Shared.release_atomic(move clock_extra)
+        Shared.release_atomic(move sd_sh)
+        Shared.release_atomic(move idle_sh)
+        Shared.release_with(move q_sh, { move ch =>
+            std.sync.Channel.close_drain(move ch, { move j => release_stream_conn_job(move j) })
+        })
+    }
+
+    let turn = WorkerTurnRef {
+        tier: spec.tier,
+        split_tiers: spec.split_tiers,
+        queue: q_sh,
+        idle_workers: idle_sh,
+    }
+    let conn = ReturnedConn { fd: move server_fd, peer_ip: .Some("127.0.0.1"), rx: std.bytes.Bytes.new() }
+    let turn_end_ns = std.sys.Clock.now() + 500_000_000u64
+    let sd_hook: Option<Shared<Atomic<bool>>> = if spec.fault == .TriggerShutdownOnFirstWait { .Some(sd_sh.share()) } else { .None }
+    let clk_hook: Option<Shared<Atomic<u64>>> = if spec.fault == .ExpireDeadlineOnFirstWait { .Some(clock_extra.share()) } else { .None }
+    defer {
+        if move sd_hook is .Some(a) { Shared.release_atomic(move a) }
+        if move clk_hook is .Some(a) { Shared.release_atomic(move a) }
+    }
+
+    let outcome = LingerProbeOutcome { kind: "", rx: "", requested_timeouts: [], fd_registered_after: false }
+    provide { AdvancingClock(clock_extra), CountingPoll(req_timeouts, pending_send, sd_hook, clk_hook) } {
+        match take_ready_request(turn, mut pol_opt, mut fd_reg, sd_sh, turn_end_ns, move conn) {
+            .Request(j) => {
+                let reg_at_return = fd_reg
+                let StreamConnJob { fd, peer_ip: _, head: _, head_end: _, rx } = move j
+                deregister_opt_poller(mut pol_opt, mut fd_reg, fd)
+                std.sys.Net.close_quiet(move fd)
+                let recorded = Shared.with_mutex(req_timeouts, { v => v.clone() })
+                outcome = LingerProbeOutcome {
+                    kind: "request",
+                    rx: std.bytes.to_str(rx.view_of()) ?? "",
+                    requested_timeouts: recorded,
+                    fd_registered_after: reg_at_return,
+                }
+            },
+            .HandBack(c) => {
+                let ReturnedConn { fd, peer_ip: _, rx } = move c
+                std.sys.Net.close_quiet(move fd)
+                let recorded = Shared.with_mutex(req_timeouts, { v => v.clone() })
+                outcome = LingerProbeOutcome {
+                    kind: "hand back",
+                    rx: std.bytes.to_str(rx.view_of()) ?? "",
+                    requested_timeouts: recorded,
+                    fd_registered_after: fd_reg,
+                }
+            },
+            .Closed => {
+                let recorded = Shared.with_mutex(req_timeouts, { v => v.clone() })
+                outcome = LingerProbeOutcome {
+                    kind: "closed",
+                    rx: "",
+                    requested_timeouts: recorded,
+                    fd_registered_after: fd_reg,
+                }
+            },
+        }
+    }
+    outcome
+}
+
+test "split-tier Direct linger serves fast keep-alive, yields on saturation/slowloris, and hands back on tier reclassification" {
+    assert allow_keep_alive_linger(false, .Direct)
+    assert allow_keep_alive_linger(false, .Forwarded)
+    assert allow_keep_alive_linger(false, .Internal)
+    assert !allow_keep_alive_linger(false, .RaftRpc)
+    assert allow_keep_alive_linger(true, .Direct)
+    assert !allow_keep_alive_linger(true, .Forwarded)
+    assert !allow_keep_alive_linger(true, .Internal)
+    assert !allow_keep_alive_linger(true, .RaftRpc)
+
+    provide { std.sys.Host } {
+        let slice_opt: Option<u64> = .Some(KEEP_ALIVE_LINGER_SLICE_NS)
+        let fast_get = "GET /b/k HTTP/1.1\r\nHost: h\r\n\r\n"
+        let r_hit = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: fast_get.clone(), fault: .None,
+        })?
+        assert r_hit.kind == "request"
+        assert r_hit.rx == fast_get
+        assert r_hit.requested_timeouts == [slice_opt]
+        assert r_hit.fd_registered_after
+
+        let r_idle = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: "", fault: .None,
+        })?
+        assert r_idle.kind == "hand back"
+        assert r_idle.rx.is_empty()
+        assert r_idle.requested_timeouts == [slice_opt, slice_opt]
+        assert !r_idle.fd_registered_after
+
+        let partial_hdr = "GET /b/k HTTP/1.1\r\nHo"
+        let r_partial = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: partial_hdr.clone(), fault: .None,
+        })?
+        assert r_partial.kind == "hand back"
+        assert r_partial.rx == partial_hdr
+        assert r_partial.requested_timeouts == [slice_opt, slice_opt]
+        assert !r_partial.fd_registered_after
+
+        let r_sd = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: "", fault: .TriggerShutdownOnFirstWait,
+        })?
+        assert r_sd.kind == "hand back"
+        assert r_sd.requested_timeouts == [slice_opt]
+        assert !r_sd.fd_registered_after
+
+        let r_dead = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: "", fault: .ExpireDeadlineOnFirstWait,
+        })?
+        assert r_dead.kind == "hand back"
+        assert r_dead.requested_timeouts == [slice_opt]
+        assert !r_dead.fd_registered_after
+
+        let r_no_idle = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 0u64, prequeue_one: false,
+            wire_on_linger: fast_get.clone(), fault: .None,
+        })?
+        assert r_no_idle.kind == "hand back"
+        assert r_no_idle.requested_timeouts.is_empty()
+        assert !r_no_idle.fd_registered_after
+
+        let r_queued = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 2u64, prequeue_one: true,
+            wire_on_linger: fast_get, fault: .None,
+        })?
+        assert r_queued.kind == "hand back"
+        assert r_queued.requested_timeouts.is_empty()
+        assert !r_queued.fd_registered_after
+
+        let internal_req = "GET /_internal/blob/abc HTTP/1.1\r\nHost: h\r\n\r\n"
+        let r_int = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: internal_req.clone(), fault: .None,
+        })?
+        assert r_int.kind == "hand back"
+        assert r_int.rx == internal_req
+        assert r_int.requested_timeouts == [slice_opt]
+        assert !r_int.fd_registered_after
+
+        let fwd_req = "GET /b/k HTTP/1.1\r\nHost: h\r\nx-sanguine-forwarded: 1\r\n\r\n"
+        let r_fwd = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: fwd_req.clone(), fault: .None,
+        })?
+        assert r_fwd.kind == "hand back"
+        assert r_fwd.rx == fwd_req
+        assert r_fwd.requested_timeouts == [slice_opt]
+        assert !r_fwd.fd_registered_after
+
+        let raft_req = "POST /_internal/raft HTTP/1.1\r\nHost: h\r\n\r\n"
+        let r_raft = probe_linger_once(LingerProbeSpec {
+            tier: .Direct, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: raft_req.clone(), fault: .None,
+        })?
+        assert r_raft.kind == "hand back"
+        assert r_raft.rx == raft_req
+        assert r_raft.requested_timeouts == [slice_opt]
+        assert !r_raft.fd_registered_after
+
+        let r_non_dir_int = probe_linger_once(LingerProbeSpec {
+            tier: .Internal, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: internal_req, fault: .None,
+        })?
+        assert r_non_dir_int.kind == "hand back"
+        assert r_non_dir_int.requested_timeouts.is_empty()
+        assert !r_non_dir_int.fd_registered_after
+
+        let r_non_dir_fwd = probe_linger_once(LingerProbeSpec {
+            tier: .Forwarded, split_tiers: true, idle_workers: 1u64, prequeue_one: false,
+            wire_on_linger: fwd_req, fault: .None,
+        })?
+        assert r_non_dir_fwd.kind == "hand back"
+        assert r_non_dir_fwd.requested_timeouts.is_empty()
+        assert !r_non_dir_fwd.fd_registered_after
+    }
+}
+
+priv fn parse_response_content_length(head_txt: str) -> u64 {
+    let low = std.text.ascii_lower_str(head_txt)
+    for line in low.split("\r\n") {
+        if line.starts_with("content-length:") {
+            let val = line[15u64..line.len()].trim()
+            return std.text.parse_u64(val) ?? 0u64
+        }
+    }
+    0u64
+}
+
+priv fn exchange_one_on_fd(
+    fd: std.os.Fd,
+    wire: [u8],
+    is_head: bool,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, wire)?
+    let got = std.bytes.Bytes.new()
+    let give_up_ns = std.sys.Clock.now() + 5_000_000_000u64
+    let head_end: Option<u64> = .None
+    let need_total = 0u64
+    while std.sys.Clock.now() < give_up_ns {
+        let n: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut got, 16_384u64)?)
+        } catch {
+            err => {
+                if err.kind != .WouldBlock { fail err }
+                .None
+            },
+        }
+        if head_end.is_none() {
+            let txt = std.bytes.to_str(got.view_of()) ?? ""
+            let found: Option<u64> = try { .Some(txt.find("\r\n\r\n")?) } catch { std.NotFound { .. } => .None }
+            if found is .Some(pos) {
+                let he = pos + 4u64
+                head_end = .Some(he)
+                need_total = if is_head { he } else { he + parse_response_content_length(txt[0u64..he]) }
+            }
+        }
+        if head_end.is_some() && got.len() >= need_total {
+            break
+        }
+        if n == .Some(0u64) {
+            break
+        }
+        if n.is_none() {
+            std.sys.Clock.sleep(std.time.Duration { ns: 500_000i64 })
+        }
+    }
+    std.bytes.to_str(got.view_of()) ?? ""
+}
+
+priv fn start_stuck_forwarded_upload(port: u16, host_hdr: str, now_s: u64, n: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let body = pattern_bytes(200_000u64)
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("PUT /e2e-bucket/stuck-fwd-$n HTTP/1.1\r\nContent-Length: ${body.len()}\r\nx-sanguine-forwarded: 1\r\n")
+    wire.push_str(build_signed_extra_headers(http.Method.Put, "/e2e-bucket/stuck-fwd-$n", "", host_hdr, "", body.view_of(), now_s))
+    wire.push_str("\r\n")
+    wire.push_bytes(body.view_of()[0u64..1_000u64])
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let sent = if opened is .Some(fd) {
+        try { std.sys.Net.send(fd, wire.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        false
+    }
+    if sent {
+        return move opened
+    }
+    if move opened is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    .None
+}
+
+priv fn open_slowloris_partial(port: u16, host_hdr: str) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let sent = if opened is .Some(fd) {
+        try { std.sys.Net.send(fd, "GET /e2e-bucket/obj.bin HTTP/1.1\r\nHost: $host_hdr")?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        false
+    }
+    if sent {
+        return move opened
+    }
+    if move opened is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    .None
+}
+
+priv fn open_slowloris_followup(port: u16, head_wire: [u8], host_hdr: str) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let ok = if opened is .Some(fd) {
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            let resp = exchange_one_on_fd(fd, head_wire, true)?
+            if !resp.starts_with("HTTP/1.1 200") {
+                false
+            } else {
+                std.sys.Net.send(fd, "GET /e2e-bucket/obj.bin HTTP/1.1\r\nHost: $host_hdr")?
+                true
+            }
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        false
+    }
+    if ok {
+        return move opened
+    }
+    if move opened is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    .None
+}
+
+priv fn open_idle_keep_alive(port: u16, head_wire: [u8]) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Clock } {
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let ok = if opened is .Some(fd) {
+        try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            let resp = exchange_one_on_fd(fd, head_wire, true)?
+            resp.starts_with("HTTP/1.1 200")
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    } else {
+        false
+    }
+    if ok {
+        return move opened
+    }
+    if move opened is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    .None
+}
+
+priv fn run_keep_alive_head_burst(port: u16, head_wire: [u8], count: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let nb_ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nb_ok { return false }
+    for _ in 0u64..count {
+        let resp = try { exchange_one_on_fd(fd, head_wire, true)? } catch { std.sys.IoError { .. } => return false }
+        if !resp.starts_with("HTTP/1.1 200") {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_reclassify_on_one_keep_alive(
+    port: u16,
+    host_hdr: str,
+    head_wire: [u8],
+    raft_wire: [u8],
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, port), .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let nb_ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nb_ok { return false }
+
+    let r1 = try { exchange_one_on_fd(fd, head_wire, true)? } catch { std.sys.IoError { .. } => return false }
+    if !r1.starts_with("HTTP/1.1 200") { return false }
+
+    let r2 = try { exchange_one_on_fd(fd, head_wire, true)? } catch { std.sys.IoError { .. } => return false }
+    if !r2.starts_with("HTTP/1.1 200") { return false }
+
+    let healthz_wire = std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: $host_hdr\r\n\r\n")
+    let r3 = try { exchange_one_on_fd(fd, healthz_wire.view_of(), false)? } catch { std.sys.IoError { .. } => return false }
+    if !r3.starts_with("HTTP/1.1 200") { return false }
+
+    let int_wire = std.bytes.of_str("GET /_internal/blob/0000000000000000000000000000000000000000000000000000000000000000 HTTP/1.1\r\nHost: $host_hdr\r\n\r\n")
+    let r4 = try { exchange_one_on_fd(fd, int_wire.view_of(), false)? } catch { std.sys.IoError { .. } => return false }
+    if !(r4.starts_with("HTTP/1.1 401") || r4.starts_with("HTTP/1.1 403")) { return false }
+
+    let r5 = try { exchange_one_on_fd(fd, raft_wire, false)? } catch { std.sys.IoError { .. } => return false }
+    if !r5.starts_with("HTTP/1.1 400") { return false }
+
+    let r6 = try { exchange_one_on_fd(fd, head_wire, true)? } catch { std.sys.IoError { .. } => return false }
+    r6.starts_with("HTTP/1.1 200")
+}
+
+priv fn check_split_tier_direct_linger_stress(
+    port: u16,
+    host_hdr: str,
+    now_s: u64,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let head_hdrs = build_signed_extra_headers(http.Method.Head, "/e2e-bucket/obj.bin", "", host_hdr, "", [], now_s)
+    let head_wire = std.bytes.Bytes.new()
+    head_wire.push_str("HEAD /e2e-bucket/obj.bin HTTP/1.1\r\n")
+    head_wire.push_str(head_hdrs)
+    head_wire.push_str("\r\n")
+
+    let not_an_envelope = std.bytes.of_str("no raft message")
+    let raft_wire = std.bytes.Bytes.new()
+    raft_wire.push_str("POST /_internal/raft HTTP/1.1\r\nHost: $host_hdr\r\nContent-Length: ${not_an_envelope.len()}\r\n")
+    raft_wire.push_str(sign_internal_rpc_headers(DEFAULT_SECRET_KEY, http.Method.Post, "/_internal/raft", not_an_envelope.view_of(), ""))
+    raft_wire.push_str("\r\n")
+    raft_wire.push_bytes(not_an_envelope.view_of())
+
+    let held = Vec.new_linear<std.os.Fd>()
+    defer { held.drain_with { move fd => std.sys.Net.close_quiet(move fd) } }
+    for _ in 0u64..3u64 {
+        let idle_fd = open_idle_keep_alive(port, head_wire.view_of())
+        assert idle_fd.is_some()
+        if move idle_fd is .Some(fd) { held.push_linear(move fd) }
+    }
+    for _ in 0u64..2u64 {
+        let slow_fd = open_slowloris_partial(port, host_hdr)
+        assert slow_fd.is_some()
+        if move slow_fd is .Some(fd) { held.push_linear(move fd) }
+    }
+    for _ in 0u64..2u64 {
+        let follow_fd = open_slowloris_followup(port, head_wire.view_of(), host_hdr)
+        assert follow_fd.is_some()
+        if move follow_fd is .Some(fd) { held.push_linear(move fd) }
+    }
+    for i in 1u64..3u64 {
+        let fwd_fd = start_stuck_forwarded_upload(port, host_hdr, now_s, i)
+        assert fwd_fd.is_some()
+        if move fwd_fd is .Some(fd) { held.push_linear(move fd) }
+    }
+    std.sys.Clock.sleep(std.time.Duration { ns: 40_000_000i64 })
+
+    let ok_a = Shared.new_atomic(false)
+    let ok_b = Shared.new_atomic(false)
+    defer {
+        Shared.release_atomic(move ok_a)
+        Shared.release_atomic(move ok_b)
+    }
+    let hw_a = head_wire.clone()
+    let hw_b = head_wire.clone()
+    scope {
+        let ta = fork {
+            let out = ok_a.share()
+            defer { Shared.release_atomic(move out) }
+            let res = run_keep_alive_head_burst(port, hw_a.view_of(), 25u64)
+            Shared.with(out, { a => a.store(res, std.sync.Ordering.Release) })
+        }
+        let tb = fork {
+            let out = ok_b.share()
+            defer { Shared.release_atomic(move out) }
+            let res = run_keep_alive_head_burst(port, hw_b.view_of(), 25u64)
+            Shared.with(out, { a => a.store(res, std.sync.Ordering.Release) })
+        }
+        let reclass_ok = check_reclassify_on_one_keep_alive(port, host_hdr, head_wire.view_of(), raft_wire.view_of())
+        let started_ns = std.sys.Clock.now()
+        let raft_ans: Result<str, std.sys.IoError> = try { .Ok(exchange_pipelined(port, raft_wire.view_of(), 1u64)?) } catch { err => .Err(err) }
+        let took_ns = std.sys.Clock.now() - started_ns
+        std.tasks.Task.join_ok(move ta)
+        std.tasks.Task.join_ok(move tb)
+
+        assert reclass_ok
+        assert (raft_ans.ok() ?? "").starts_with("HTTP/1.1 400")
+        assert took_ns < STREAM_IO_TIMEOUT_NS / 2u64
+    }
+    assert Shared.with(ok_a, { a => a.load(std.sync.Ordering.Acquire) })
+    assert Shared.with(ok_b, { a => a.load(std.sync.Ordering.Acquire) })
+    check_raft_rpc_beside_stuck_uploads(port, host_hdr, now_s)
 }

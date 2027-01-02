@@ -240,6 +240,8 @@ priv fn with_shard_expected_range(
         .GetBucketConfig { bucket } =>
             .GetBucketConfig { bucket: bucket.clone() },
         .GetShardAppliedIndex => .GetShardAppliedIndex,
+        .GetScatterCatalogState { bucket } =>
+            .GetScatterCatalogState { bucket: bucket.clone() },
         .GetUploadChecksumAlgorithm { bucket, key, upload_id } =>
             .GetUploadChecksumAlgorithm { bucket: bucket.clone(), key: key.clone(), upload_id: upload_id.clone() },
         .GetMaintenanceDigestState { candidates } =>
@@ -256,11 +258,275 @@ priv fn scatter_read_bucket_name(request: sanguine.shard.ReadRequest) -> Option<
     }
 }
 
+priv fn classify_scatter_scan_reply(
+    group_id: u64,
+    move reply: sanguine.shard.ReadReply,
+) -> sanguine.shard.ScatterScanOutcome {
+    match move reply {
+        .ShardOwnershipMismatch { .. } => .RetryEpoch,
+        .S3Error(err) => {
+            if err == .NoSuchBucket && group_id > 0u64 {
+                .Err(.ServiceUnavailable)
+            } else {
+                .Err(err)
+            }
+        },
+        .NotLeader { .. } | .Unavailable => .Err(.ServiceUnavailable),
+        ok_rep => match ok_rep.fused_applied_index() {
+            .Some(applied_index) => .Ok { reply: move ok_rep, applied_index },
+            .None => .Err(.ServiceUnavailable),
+        },
+    }
+}
+
+priv fn classify_scatter_validate_reply(
+    group_id: u64,
+    expect_catalog: bool,
+    move reply: sanguine.shard.ReadReply,
+) -> sanguine.shard.ScatterValidateOutcome {
+    match move reply {
+        .ShardAppliedIndex(v) => {
+            if expect_catalog {
+                .Err(.ServiceUnavailable)
+            } else {
+                .Index { applied_index: v, catalog: .None }
+            }
+        },
+        .ScatterCatalogState { applied_index, config } => {
+            if !expect_catalog || group_id != 0u64 {
+                return .Err(.ServiceUnavailable)
+            }
+            let lookup: sanguine.shard.CatalogBucketLookup = match move config {
+                .Some(cfg) => .Present(move cfg),
+                .None => .Missing,
+            }
+            .Index { applied_index, catalog: .Some(move lookup) }
+        },
+        .ShardOwnershipMismatch { .. } => .RetryEpoch,
+        .S3Error(err) => {
+            if err == .NoSuchBucket && group_id > 0u64 {
+                .Err(.ServiceUnavailable)
+            } else {
+                .Err(err)
+            }
+        },
+        _ => .Err(.ServiceUnavailable),
+    }
+}
+
+priv fn pick_local_shard_position(
+    server: RuntimeRef,
+    sm_shards: [sanguine.raft.ShardRange],
+    shard_indices: [u64],
+) -> u64 needs { std.sys.Clock } {
+    let count = shard_indices.len()
+    for pos in 0u64..count {
+        let gid = sm_shards[shard_indices[pos]].group_id
+        if server.handle.is_lease_read_ready_for(gid) {
+            return pos
+        }
+    }
+    0u64
+}
+
+priv fn scatter_scan_shards_parallel(
+    server: RuntimeRef,
+    handle_box: Shared<Mutex<RaftHandle>>,
+    sm_shards: [sanguine.raft.ShardRange],
+    shard_indices: [u64],
+    request: sanguine.shard.ReadRequest,
+) -> Vec<sanguine.shard.ScatterScanOutcome> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+    let count = shard_indices.len()
+    let out = Vec.with_capacity<sanguine.shard.ScatterScanOutcome>(count)
+    if count == 0u64 {
+        return move out
+    }
+    if count == 1u64 {
+        let sr = sm_shards[shard_indices[0u64]]
+        let rep = shard_read_op(server, sr.group_id, with_shard_expected_range(request, sr))
+        out.push(classify_scatter_scan_reply(sr.group_id, move rep))
+        return move out
+    }
+    let local_pos = pick_local_shard_position(server, sm_shards, shard_indices)
+    let smeta = server.static_info.clone()
+    let results: Vec<Option<sanguine.shard.ScatterScanOutcome>> = Vec.with_capacity<Option<sanguine.shard.ScatterScanOutcome>>(count)
+    for _ in 0u64..count {
+        results.push(.None)
+    }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(u64, sanguine.shard.ScatterScanOutcome), std.tasks.NoError>>()
+        for pos in 0u64..count {
+            if pos == local_pos {
+                continue
+            }
+            let sr = sm_shards[shard_indices[pos]]
+            let gid = sr.group_id
+            let start_hash = sr.start_hash
+            let end_hash = sr.end_hash
+            let t = fork {
+                let hb = handle_box.share()
+                defer { Shared.release_mutex_with(move hb, { move h => h.release() }) }
+                let hh = Shared.with_mutex(hb, { mut h => h.share() })
+                defer { hh.release() }
+                let mm = smeta.clone()
+                let shard_req = with_shard_expected_range(
+                    request,
+                    sanguine.raft.ShardRange { group_id: gid, start_hash, end_hash },
+                )
+                let rep = shard_read_op(RuntimeRef { handle: hh, static_info: mm }, gid, shard_req)
+                (pos, classify_scatter_scan_reply(gid, move rep))
+            }
+            tasks.push_linear(move t)
+        }
+        let local_sr = sm_shards[shard_indices[local_pos]]
+        let local_rep = shard_read_op(server, local_sr.group_id, with_shard_expected_range(request, local_sr))
+        results[local_pos] = .Some(classify_scatter_scan_reply(local_sr.group_id, move local_rep))
+        for t in move tasks {
+            let (pos, outcome) = std.tasks.Task.join_ok(move t)
+            results[pos] = .Some(move outcome)
+        }
+    }
+    for slot in move results {
+        if move slot is .Some(outcome) {
+            out.push(move outcome)
+        }
+    }
+    move out
+}
+
+priv fn scatter_validate_shards_parallel(
+    server: RuntimeRef,
+    handle_box: Shared<Mutex<RaftHandle>>,
+    sm_shards: [sanguine.raft.ShardRange],
+    shard_indices: [u64],
+    scatter_bucket: Option<str>,
+) -> Vec<sanguine.shard.ScatterValidateOutcome> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+    let count = shard_indices.len()
+    let out = Vec.with_capacity<sanguine.shard.ScatterValidateOutcome>(count)
+    if count == 0u64 {
+        return move out
+    }
+    let fork_bkt: str = match scatter_bucket {
+        .Some(bkt) => bkt.clone(),
+        .None => "",
+    }
+    let has_bucket = scatter_bucket.is_some()
+    if count == 1u64 {
+        let gid = sm_shards[shard_indices[0u64]].group_id
+        let want_catalog = gid == 0u64 && has_bucket
+        let req: sanguine.shard.ReadRequest = if want_catalog {
+            .GetScatterCatalogState { bucket: fork_bkt.clone() }
+        } else {
+            .GetShardAppliedIndex
+        }
+        let rep = shard_read_op(server, gid, req)
+        out.push(classify_scatter_validate_reply(gid, want_catalog, move rep))
+        return move out
+    }
+    let local_pos = pick_local_shard_position(server, sm_shards, shard_indices)
+    let smeta = server.static_info.clone()
+    let results: Vec<Option<sanguine.shard.ScatterValidateOutcome>> = Vec.with_capacity<Option<sanguine.shard.ScatterValidateOutcome>>(count)
+    for _ in 0u64..count {
+        results.push(.None)
+    }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(u64, sanguine.shard.ScatterValidateOutcome), std.tasks.NoError>>()
+        for pos in 0u64..count {
+            if pos == local_pos {
+                continue
+            }
+            let gid = sm_shards[shard_indices[pos]].group_id
+            let want_catalog = gid == 0u64 && has_bucket
+            let t = fork {
+                let hb = handle_box.share()
+                defer { Shared.release_mutex_with(move hb, { move h => h.release() }) }
+                let hh = Shared.with_mutex(hb, { mut h => h.share() })
+                defer { hh.release() }
+                let mm = smeta.clone()
+                let req: sanguine.shard.ReadRequest = if want_catalog {
+                    .GetScatterCatalogState { bucket: fork_bkt.clone() }
+                } else {
+                    .GetShardAppliedIndex
+                }
+                let rep = shard_read_op(RuntimeRef { handle: hh, static_info: mm }, gid, req)
+                (pos, classify_scatter_validate_reply(gid, want_catalog, move rep))
+            }
+            tasks.push_linear(move t)
+        }
+        let local_gid = sm_shards[shard_indices[local_pos]].group_id
+        let local_want_catalog = local_gid == 0u64 && has_bucket
+        let local_req: sanguine.shard.ReadRequest = if local_want_catalog {
+            .GetScatterCatalogState { bucket: fork_bkt.clone() }
+        } else {
+            .GetShardAppliedIndex
+        }
+        let local_rep = shard_read_op(server, local_gid, local_req)
+        results[local_pos] = .Some(classify_scatter_validate_reply(local_gid, local_want_catalog, move local_rep))
+        for t in move tasks {
+            let (pos, outcome) = std.tasks.Task.join_ok(move t)
+            results[pos] = .Some(move outcome)
+        }
+    }
+    for slot in move results {
+        if move slot is .Some(outcome) {
+            out.push(move outcome)
+        }
+    }
+    move out
+}
+
+priv layer ServerScatterCutBackend(
+    handle_box: Shared<Mutex<RaftHandle>>,
+    static_info: StaticNodeInfo,
+    sm: sanguine.raft.ShardMap,
+    request: sanguine.shard.ReadRequest,
+    scatter_bucket: Option<str>,
+): sanguine.shard.ScatterCutBackend needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+    fn shard_count() -> u64 {
+        sm.shard_count()
+    }
+    fn epoch_unchanged() -> bool {
+        Shared.with_mutex(handle_box, { h => h.shard_map_epoch() == sm.epoch() })
+    }
+    fn scan_shards(shard_indices: [u64]) -> Vec<sanguine.shard.ScatterScanOutcome> {
+        let hh = Shared.with_mutex(handle_box, { mut h => h.share() })
+        defer { hh.release() }
+        let server = RuntimeRef { handle: hh, static_info }
+        scatter_scan_shards_parallel(server, handle_box, sm.shards_view(), shard_indices, request)
+    }
+    fn validate_shards(shard_indices: [u64]) -> Vec<sanguine.shard.ScatterValidateOutcome> {
+        let hh = Shared.with_mutex(handle_box, { mut h => h.share() })
+        defer { hh.release() }
+        let server = RuntimeRef { handle: hh, static_info }
+        scatter_validate_shards_parallel(server, handle_box, sm.shards_view(), shard_indices, scatter_bucket)
+    }
+}
+
+priv fn all_data_shards_locally_synced(
+    server: RuntimeRef,
+    sm_shards: [sanguine.raft.ShardRange],
+    bucket: str,
+    config: sanguine.s3.BucketConfig,
+) -> bool {
+    let auth_state = sanguine.shard.BucketSyncState.from_config(config)
+    for sr in sm_shards {
+        if sr.group_id == 0u64 {
+            continue
+        }
+        let local_state = server.handle.local_bucket_shard_state(sr.group_id, bucket)
+        if !sanguine.shard.is_shard_bucket_state_synced(auth_state, local_state) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn scatter_read_once(
     server: RuntimeRef,
     request: sanguine.shard.ReadRequest,
     mut locked_incarnation: Option<sanguine.shard.BucketIncarnation>,
-) -> MultiShardAttempt<Vec<sanguine.shard.ReadReply>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    authorized_catalog_config: Option<sanguine.s3.BucketConfig> = .None,
+) -> MultiShardAttempt<Vec<sanguine.shard.ReadReply>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
     let sm = server.handle.shard_map()
     let ep_before = sm.epoch()
     let n_shards = sm.shard_count()
@@ -293,28 +559,47 @@ priv fn scatter_read_once(
     let scatter_bucket = scatter_read_bucket_name(request)
     let expected_incarnation: Option<sanguine.shard.BucketIncarnation> = .None
     if scatter_bucket is .Some(bkt) {
-        let (g0_cfg, resolved_inc) = match sanguine.shard.decide_scatter_read_pre_check(
-            read_catalog_bucket_config(server, bkt),
-            locked_incarnation,
-        ) {
-            .SyncShards { config, incarnation } => (move config, incarnation),
-            .FailClosed(err) => return .Err(err),
+        let reused_authorized = match authorized_catalog_config {
+            .Some(auth_cfg)
+                if auth_cfg.lifecycle_state == .Active
+                    && auth_cfg.created_revision > 0u64
+                    && all_data_shards_locally_synced(server, sm_shards, bkt, auth_cfg) =>
+            {
+                match sanguine.shard.decide_scatter_read_pre_check(.Present(auth_cfg.clone()), locked_incarnation) {
+                    .SyncShards { config: _, incarnation } => {
+                        expected_incarnation = incarnation
+                        locked_incarnation = incarnation
+                        true
+                    },
+                    .FailClosed(err) => return .Err(err),
+                }
+            },
+            _ => false,
         }
-        expected_incarnation = resolved_inc
-        locked_incarnation = resolved_inc
-        for sr in sm_shards {
-            if sr.group_id == 0u64 {
-                continue
-            }
-            match ensure_shard_bucket_config_synced(
-                server,
-                sr.group_id,
-                bkt,
-                sanguine.shard.CatalogSyncState.from_authorized_config(.Some(g0_cfg.clone())),
+        if !reused_authorized {
+            let (g0_cfg, resolved_inc) = match sanguine.shard.decide_scatter_read_pre_check(
+                read_catalog_bucket_config(server, bkt),
+                locked_incarnation,
             ) {
-                .Ready(_) => (),
-                .RetryEpoch => return .RetryEpoch,
-                .Err(err) => return .Err(err),
+                .SyncShards { config, incarnation } => (move config, incarnation),
+                .FailClosed(err) => return .Err(err),
+            }
+            expected_incarnation = resolved_inc
+            locked_incarnation = resolved_inc
+            for sr in sm_shards {
+                if sr.group_id == 0u64 {
+                    continue
+                }
+                match ensure_shard_bucket_config_synced(
+                    server,
+                    sr.group_id,
+                    bkt,
+                    sanguine.shard.CatalogSyncState.from_authorized_config(.Some(g0_cfg.clone())),
+                ) {
+                    .Ready(_) => (),
+                    .RetryEpoch => return .RetryEpoch,
+                    .Err(err) => return .Err(err),
+                }
             }
         }
     }
@@ -327,134 +612,37 @@ priv fn scatter_read_cut_and_validate(
     request: sanguine.shard.ReadRequest,
     scatter_bucket: Option<str>,
     expected_incarnation: Option<sanguine.shard.BucketIncarnation>,
-) -> MultiShardAttempt<Vec<sanguine.shard.ReadReply>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
-    let ep_before = sm.epoch()
-    let n_shards = sm.shard_count()
-    let sm_shards: [sanguine.raft.ShardRange] = sm.shards_view()
-
-    let before_idx = Vec.with_capacity<u64>(n_shards)
-    let per_shard = Vec.with_capacity<Option<sanguine.shard.ReadReply>>(n_shards)
-    for _ in 0u64..n_shards {
-        before_idx.push(0u64)
-        per_shard.push(.None)
+) -> MultiShardAttempt<Vec<sanguine.shard.ReadReply>> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
+    let handle_box = Shared.new_mutex(server.handle.share())
+    defer { Shared.release_mutex_with(move handle_box, { move h => h.release() }) }
+    let static_info = server.static_info.to_owned()
+    let has_bucket = scatter_bucket.is_some()
+    let outcome = provide {
+        ServerScatterCutBackend(handle_box, static_info, sm, request, scatter_bucket)
+    } {
+        sanguine.shard.execute_scatter_cut(expected_incarnation, has_bucket)
     }
-
-    for si in 0u64..n_shards {
-        let sr = sm_shards[si]
-        let group_id = sr.group_id
-        match shard_read_op(server, group_id, .GetShardAppliedIndex) {
-            .ShardAppliedIndex(v) => { before_idx[si] = v },
-            .ShardOwnershipMismatch { .. } => return .RetryEpoch,
-            .S3Error(err) => {
-                if err == .NoSuchBucket && group_id > 0u64 {
-                    return .Err(.ServiceUnavailable)
-                }
-                return .Err(err)
-            },
-            .NotLeader { .. } => return .Err(.ServiceUnavailable),
-            .Unavailable => return .Err(.ServiceUnavailable),
-            _ => return .Err(.ServiceUnavailable),
-        }
-        let shard_req = with_shard_expected_range(request, sr)
-        let srep = shard_read_op(server, group_id, shard_req)
-        match move srep {
-            .ShardOwnershipMismatch { .. } => return .RetryEpoch,
-            .S3Error(err) => {
-                if err == .NoSuchBucket && group_id > 0u64 {
-                    return .Err(.ServiceUnavailable)
-                }
-                return .Err(err)
-            },
-            .NotLeader { .. } => return .Err(.ServiceUnavailable),
-            .Unavailable => return .Err(.ServiceUnavailable),
-            ok_rep => { per_shard[si] = .Some(move ok_rep) },
-        }
+    match move outcome {
+        .Done(replies) => .Done(move replies),
+        .RetryEpoch => .RetryEpoch,
+        .Err(err) => .Err(err),
     }
-
-    let consistent = for _ in 0u64..6u64 {
-        if server.handle.shard_map_epoch() != ep_before {
-            return .RetryEpoch
-        }
-        let stale: Vec<u64> = []
-        let next_idx = Vec.with_capacity<u64>(n_shards)
-        for si in 0u64..n_shards {
-            let group_id = sm_shards[si].group_id
-            let cur_v = match shard_read_op(server, group_id, .GetShardAppliedIndex) {
-                .ShardAppliedIndex(v) => v,
-                .ShardOwnershipMismatch { .. } => return .RetryEpoch,
-                .NotLeader { .. } => return .Err(.ServiceUnavailable),
-                .Unavailable => return .Err(.ServiceUnavailable),
-                .S3Error(err) => {
-                    if err == .NoSuchBucket && group_id > 0u64 {
-                        return .Err(.ServiceUnavailable)
-                    }
-                    return .Err(err)
-                },
-                _ => return .Err(.ServiceUnavailable),
-            }
-            next_idx.push(cur_v)
-            if cur_v != before_idx[si] {
-                stale.push(si)
-            }
-        }
-        if stale.is_empty() {
-            break true
-        }
-        for si in stale {
-            let sr = sm_shards[si]
-            let group_id = sr.group_id
-            before_idx[si] = next_idx[si]
-            let shard_req = with_shard_expected_range(request, sr)
-            let srep = shard_read_op(server, group_id, shard_req)
-            match move srep {
-                .ShardOwnershipMismatch { .. } => return .RetryEpoch,
-                .S3Error(err) => {
-                    if err == .NoSuchBucket && group_id > 0u64 {
-                        return .Err(.ServiceUnavailable)
-                    }
-                    return .Err(err)
-                },
-                .NotLeader { .. } => return .Err(.ServiceUnavailable),
-                .Unavailable => return .Err(.ServiceUnavailable),
-                ok_rep => { per_shard[si] = .Some(move ok_rep) },
-            }
-        }
-    } else {
-        false
-    }
-
-    if !consistent {
-        return .Err(.ServiceUnavailable)
-    }
-    if server.handle.shard_map_epoch() != ep_before {
-        return .RetryEpoch
-    }
-    if scatter_bucket is .Some(bkt) {
-        match sanguine.shard.decide_scatter_read_post_check(
-            expected_incarnation,
-            read_catalog_bucket_config(server, bkt),
-        ) {
-            .Accept => (),
-            .FailClosed(err) => return .Err(err),
-        }
-    }
-    let replies: Vec<sanguine.shard.ReadReply> = []
-    for slot in move per_shard {
-        if move slot is .Some(rep) {
-            replies.push(move rep)
-        }
-    }
-    .Done(move replies)
 }
 
 priv fn scatter_read_all_shards(
     server: RuntimeRef,
     request: sanguine.shard.ReadRequest,
     authorized_incarnation: Option<sanguine.shard.BucketIncarnation>,
-) -> Result<Vec<sanguine.shard.ReadReply>, sanguine.protocol.Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    authorized_catalog_config: Option<sanguine.s3.BucketConfig> = .None,
+) -> Result<Vec<sanguine.shard.ReadReply>, sanguine.protocol.Error> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.tasks.Tasks } {
     let locked_incarnation = authorized_incarnation
-    for _ in 0u64..3u64 {
-        match scatter_read_once(server, request, mut locked_incarnation) {
+    for attempt in 0u64..3u64 {
+        let attempt_cfg: Option<sanguine.s3.BucketConfig> = if attempt == 0u64 {
+            authorized_catalog_config
+        } else {
+            .None
+        }
+        match scatter_read_once(server, request, mut locked_incarnation, attempt_cfg) {
             .Done(replies) => return .Ok(move replies),
             .RetryEpoch => continue,
             .Err(err) => return .Err(err),
@@ -880,7 +1068,7 @@ priv fn precheck_bucket_empty_readonly(
     let g0_range = shard_range_pin(shard_map, 0u64)
     let pre_empty_out = server.handle.read_linearizable(.IsBucketEmpty { bucket: context.bucket.clone(), expected_range: g0_range })
     let pre_empty_err: Option<BucketDeleteAttempt> = match move pre_empty_out {
-        .BucketEmpty(b) => if b { .None } else { .Some(.Done(context.error_response(.BucketNotEmpty))) },
+        .BucketEmpty { empty: b, .. } => if b { .None } else { .Some(.Done(context.error_response(.BucketNotEmpty))) },
         .ShardOwnershipMismatch { current_epoch: _ } => .Some(.RetryEpoch(ep_before)),
         .S3Error(err) => .Some(.Done(context.error_response(err))),
         .NotLeader { leader_hint } =>
@@ -900,8 +1088,8 @@ priv fn precheck_bucket_empty_readonly(
         }
         let er: sanguine.s3.ExpectedRange = .Pinned { start_hash: sr.start_hash, end_hash: sr.end_hash }
         match shard_read_op(server, group_id, .IsBucketEmpty { bucket: context.bucket.clone(), expected_range: er }) {
-            .BucketEmpty(true) | .S3Error(.NoSuchBucket) => (),
-            .BucketEmpty(false) => return .Some(.Done(context.error_response(.BucketNotEmpty))),
+            .BucketEmpty { empty: true, .. } | .S3Error(.NoSuchBucket) => (),
+            .BucketEmpty { empty: false, .. } => return .Some(.Done(context.error_response(.BucketNotEmpty))),
             .ShardOwnershipMismatch { .. } => return .Some(.RetryEpoch(ep_before)),
             .S3Error(err) => return .Some(.Done(context.error_response(err))),
             _ => return .Some(.Done(context.error_response(.ServiceUnavailable))),
@@ -1101,7 +1289,7 @@ priv fn attempt_multi_shard_delete_objects_once(
     }
     if delete_request.items.is_empty() {
         return match shard_read_op(server, 0u64, .IsBucketEmpty { bucket: bucket.clone(), expected_range: .Unpinned }) {
-            .BucketEmpty(_) => .Done(sanguine.protocol.DeleteObjectsResult {}),
+            .BucketEmpty { .. } => .Done(sanguine.protocol.DeleteObjectsResult {}),
             .S3Error(err) => .Err(err),
             _ => .Err(.ServiceUnavailable),
         }
@@ -1287,7 +1475,7 @@ priv fn handle_bucket_get(
     get_op: BucketGetOp,
     context: S3RequestContext,
     n_groups: u64,
-) -> http.Response needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     match get_op {
         .Versioning => match server.handle.read_linearizable(.GetBucketVersioning { bucket: context.bucket.clone() }) {
             .Versioning(st) => {
@@ -1414,7 +1602,7 @@ priv fn handle_bucket_get(
             if n_groups <= 1u64 {
                 let g0_pin: sanguine.s3.ExpectedRange = .Pinned { start_hash: 0u64, end_hash: std.u64.MAX }
                 match server.handle.read_linearizable(.ListObjectVersions { bucket: context.bucket.clone(), options: options.clone(), expected_range: g0_pin }) {
-                    .ListVersions(res) => {
+                    .ListVersions { result: res, .. } => {
                         let xml = sanguine.protocol.list_object_versions_xml(res)
                         return xml_response(200u16, move xml, context.request_id)
                     },
@@ -1432,6 +1620,7 @@ priv fn handle_bucket_get(
                 server,
                 .ListObjectVersions { bucket: context.bucket.clone(), options: options.clone(), expected_range: .Unpinned },
                 context.authorized_incarnation(),
+                context.catalog_config,
             ) {
                 .Ok(rs) => move rs,
                 .Err(err) => return context.error_response(err),
@@ -1439,7 +1628,7 @@ priv fn handle_bucket_get(
             let partials: Vec<sanguine.protocol.ListObjectVersionsResult> = []
             for rep in move replies {
                 match move rep {
-                    .ListVersions(res) => partials.push(move res),
+                    .ListVersions { result: res, .. } => partials.push(move res),
                     _ => return context.error_response(.ServiceUnavailable),
                 }
             }
@@ -1455,7 +1644,7 @@ priv fn handle_bucket_get(
             if n_groups <= 1u64 {
                 let g0_pin: sanguine.s3.ExpectedRange = .Pinned { start_hash: 0u64, end_hash: std.u64.MAX }
                 match server.handle.read_linearizable(.ListMultipartUploads { bucket: context.bucket.clone(), options: options.clone(), expected_range: g0_pin }) {
-                    .ListMultipartUploads(res) => {
+                    .ListMultipartUploads { result: res, .. } => {
                         let xml = sanguine.protocol.list_multipart_uploads_xml(res)
                         return xml_response(200u16, move xml, context.request_id)
                     },
@@ -1473,6 +1662,7 @@ priv fn handle_bucket_get(
                 server,
                 .ListMultipartUploads { bucket: context.bucket.clone(), options: options.clone(), expected_range: .Unpinned },
                 context.authorized_incarnation(),
+                context.catalog_config,
             ) {
                 .Ok(rs) => move rs,
                 .Err(err) => return context.error_response(err),
@@ -1480,7 +1670,7 @@ priv fn handle_bucket_get(
             let partials: Vec<sanguine.protocol.ListMultipartUploadsResult> = []
             for rep in move replies {
                 match move rep {
-                    .ListMultipartUploads(res) => partials.push(move res),
+                    .ListMultipartUploads { result: res, .. } => partials.push(move res),
                     _ => return context.error_response(.ServiceUnavailable),
                 }
             }
@@ -1497,7 +1687,7 @@ priv fn handle_bucket_get(
             let fast_list_opt: Option<sanguine.protocol.ListObjectsV2Result> = if n_groups <= 1u64 {
                 let g0_pin: sanguine.s3.ExpectedRange = .Pinned { start_hash: 0u64, end_hash: std.u64.MAX }
                 match server.handle.read_linearizable(.ListObjectsV2 { bucket: context.bucket.clone(), options: options.clone(), expected_range: g0_pin }) {
-                    .ListV2(res) => .Some(move res),
+                    .ListV2 { result: res, .. } => .Some(move res),
                     .ShardOwnershipMismatch { .. } => .None,
                     .S3Error(err) => return context.error_response(err),
                     .NotLeader { leader_hint } =>
@@ -1517,6 +1707,7 @@ priv fn handle_bucket_get(
                         server,
                         .ListObjectsV2 { bucket: context.bucket.clone(), options: options.clone(), expected_range: .Unpinned },
                         context.authorized_incarnation(),
+                        context.catalog_config,
                     ) {
                         .Ok(rs) => move rs,
                         .Err(err) => return context.error_response(err),
@@ -1524,7 +1715,7 @@ priv fn handle_bucket_get(
                     let partials: Vec<sanguine.protocol.ListObjectsV2Result> = []
                     for rep in move replies {
                         match move rep {
-                            .ListV2(res) => partials.push(move res),
+                            .ListV2 { result: res, .. } => partials.push(move res),
                             _ => return context.error_response(.ServiceUnavailable),
                         }
                     }
@@ -1591,7 +1782,7 @@ priv fn handle_bucket_s3_request(
     bucket_op: sanguine.server.authz.BucketOp,
     context: S3RequestContext,
     move decoded_opt: Option<Vec<u8>>,
-) -> http.Response needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks } {
     let n_groups = server.handle.group_count()
     match classify_bucket_dispatch(bucket_op) {
         .Put(put_op) => handle_bucket_put(server, request, put_op, context, move decoded_opt),

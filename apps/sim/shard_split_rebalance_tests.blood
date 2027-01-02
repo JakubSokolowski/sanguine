@@ -1584,3 +1584,392 @@ test "Bucket delete rollback restores latest Group 0 config across data shards e
     assert d1.with_state({ st => st.get_bucket_config("rb-bkt") }) is .Ok(c1) && c1.policy == .Some(stored_pol.clone())
     assert d2.with_state({ st => st.get_bucket_config("rb-bkt") }) is .Ok(c2) && c2.policy == .Some(stored_pol)
 }
+
+priv fn find_scatter_key_for_shard(
+    sm: sanguine.raft.ShardMap,
+    bucket: str,
+    prefix: str,
+    target_gid: u64,
+    start_seq: u64,
+) -> (str, u64) {
+    let seq = start_seq
+    loop {
+        let cand = "${prefix}k-${seq}"
+        if sm.route_key(bucket, cand) == target_gid {
+            return (cand, seq + 1u64)
+        }
+        seq += 1u64
+    }
+}
+
+priv fn sim_apply_put_on_shard(
+    sm: sanguine.raft.ShardMap,
+    mut shards: Vec<sanguine.meta.MemEngine>,
+    mut oracle: sanguine.s3.State,
+    bucket: str,
+    key: str,
+    seq: u64,
+) {
+    let gid = sm.route_key(bucket, key)
+    let cmd = put_ref_command(bucket, key, std.bytes.of_str("val-$seq"), content_type: "text/plain")
+    let _ = shards[gid].apply(cmd.clone())
+    let _ = oracle.apply(cmd)
+}
+
+priv fn sim_apply_delete_on_shard(
+    sm: sanguine.raft.ShardMap,
+    mut shards: Vec<sanguine.meta.MemEngine>,
+    mut oracle: sanguine.s3.State,
+    bucket: str,
+    key: str,
+) {
+    let gid = sm.route_key(bucket, key)
+    let cmd: sanguine.s3.Command = .DeleteObject {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        intent: .Current,
+        last_modified_s: 100u64,
+        preconditions: sanguine.protocol.WritePreconditions {},
+    }
+    let _ = shards[gid].apply(cmd.clone())
+    let _ = oracle.apply(cmd)
+}
+
+priv fn sim_scan_shard_list_v2_reply(
+    mut shard: sanguine.meta.MemEngine,
+    bucket: str,
+    options: sanguine.protocol.ListObjectsV2Options,
+) -> Option<(sanguine.shard.ReadReply, u64)> {
+    let aidx = shard.eng.applied_index() ?? 0u64
+    let .Ok(res) = shard.list_objects(bucket, options) else {
+        return .None
+    }
+    let wire = sanguine.shard.encode_shard_read_reply(.ListV2 { result: move res, applied_index: aidx })
+    let decoded = match try sanguine.shard.decode_shard_read_reply(wire.view_of()) {
+        .Ok(rep) => move rep,
+        .Err(_) => return .None,
+    }
+    let .Some(fused_idx) = decoded.fused_applied_index() else {
+        return .None
+    }
+    .Some((move decoded, fused_idx))
+}
+
+priv fn sim_record_oracle_snapshot(
+    oracle: sanguine.s3.State,
+    bucket: str,
+    options: sanguine.protocol.ListObjectsV2Options,
+    mut snapshots: Vec<sanguine.protocol.ListObjectsV2Result>,
+) {
+    if oracle.list_objects(bucket, options) is .Ok(snap) {
+        snapshots.push(move snap)
+    }
+}
+
+priv struct SimScatterClusterState {
+    sm: sanguine.raft.ShardMap,
+    shards: Vec<sanguine.meta.MemEngine>,
+    oracle: sanguine.s3.State,
+    bucket: str,
+    options: sanguine.protocol.ListObjectsV2Options,
+    snapshots: Vec<sanguine.protocol.ListObjectsV2Result>,
+    causal_key_a: str,
+    causal_key_b: str,
+    causal_seq: u64,
+    causal_injected: bool,
+    pending_delete_key: Option<str>,
+    delete_injected: bool,
+    recreate_on_first_validate: bool,
+    recreate_injected: bool,
+}
+
+priv layer SimScatterCutBackend(
+    state: Shared<Mutex<SimScatterClusterState>>,
+): sanguine.shard.ScatterCutBackend {
+    fn shard_count() -> u64 {
+        Shared.with_mutex(state, { s => s.shards.len() })
+    }
+    fn epoch_unchanged() -> bool {
+        true
+    }
+    fn scan_shards(shard_indices: [u64]) -> Vec<sanguine.shard.ScatterScanOutcome> {
+        Shared.with_mutex(state, { mut s =>
+            let out: Vec<sanguine.shard.ScatterScanOutcome> = []
+            for si in shard_indices {
+                if si == 1u64 && !s.causal_injected && !s.causal_key_a.is_empty() {
+                    s.causal_injected = true
+                    sim_apply_put_on_shard(s.sm, mut s.shards, mut s.oracle, s.bucket, s.causal_key_a, s.causal_seq)
+                    sim_record_oracle_snapshot(s.oracle, s.bucket, s.options, mut s.snapshots)
+                    sim_apply_put_on_shard(s.sm, mut s.shards, mut s.oracle, s.bucket, s.causal_key_b, s.causal_seq + 1u64)
+                    sim_record_oracle_snapshot(s.oracle, s.bucket, s.options, mut s.snapshots)
+                }
+                match sim_scan_shard_list_v2_reply(mut s.shards[si], s.bucket, s.options) {
+                    .Some((reply, applied_index)) => out.push(.Ok { reply: move reply, applied_index }),
+                    .None => out.push(.Err(.ServiceUnavailable)),
+                }
+            }
+            move out
+        })
+    }
+    fn validate_shards(shard_indices: [u64]) -> Vec<sanguine.shard.ScatterValidateOutcome> {
+        Shared.with_mutex(state, { mut s =>
+            if s.recreate_on_first_validate && !s.recreate_injected {
+                s.recreate_injected = true
+                let _ = s.shards[0u64].apply(.DeleteBucket { bucket: s.bucket.clone(), expected_range: .Unpinned })
+                let _ = s.shards[0u64].apply(.CreateBucket { bucket: s.bucket.clone(), owner: "bob" })
+            }
+            if !s.delete_injected {
+                if s.pending_delete_key is .Some(del_key) {
+                    s.delete_injected = true
+                    sim_apply_delete_on_shard(s.sm, mut s.shards, mut s.oracle, s.bucket, del_key)
+                    sim_record_oracle_snapshot(s.oracle, s.bucket, s.options, mut s.snapshots)
+                }
+            }
+            let out: Vec<sanguine.shard.ScatterValidateOutcome> = []
+            for si in shard_indices {
+                let aidx = s.shards[si].eng.applied_index() ?? 0u64
+                if si == 0u64 {
+                    let bkt_name = s.bucket.clone()
+                    let lookup: sanguine.shard.CatalogBucketLookup = match s.shards[0u64].with_state({ st => st.get_bucket_config(bkt_name) }) {
+                        .Ok(c) => .Present(c.clone()),
+                        .Err(.NoSuchBucket) => .Missing,
+                        .Err(e) => .S3Error(e),
+                    }
+                    out.push(.Index { applied_index: aidx, catalog: .Some(move lookup) })
+                } else {
+                    out.push(.Index { applied_index: aidx, catalog: .None })
+                }
+            }
+            move out
+        })
+    }
+}
+
+priv fn run_scatter_cut_linearizability_sim(
+    mut t: std.Tape,
+    bugs: sanguine.shard.ScatterCutBugs,
+) -> verify.Check {
+    let sm = sanguine.raft.ShardMap.uniform(3u64)
+    let bucket = "cut-bkt"
+    let shards: Vec<sanguine.meta.MemEngine> = []
+    for sr in sm.shards_view() {
+        let eng = sanguine.meta.MemEngine.new()
+        let rng_own = sanguine.s3.OwnedRange { start_hash: sr.start_hash, end_hash: sr.end_hash }
+        let auth: sanguine.s3.ShardAuthority = if sr.group_id == 0u64 { .Catalog(rng_own) } else { .Data(rng_own) }
+        let _ = eng.eng.set_authority(auth)
+        let _ = eng.apply(.CreateBucket { bucket: bucket.clone(), owner: "sanguine" })
+        shards.push(move eng)
+    }
+    let oracle = sanguine.s3.State.new()
+    let _ = oracle.apply(.CreateBucket { bucket: bucket.clone(), owner: "sanguine" })
+
+    let expected_incarnation = match shards[0u64].with_state({ st => st.get_bucket_config(bucket) }) {
+        .Ok(c) => sanguine.shard.BucketIncarnation.from_config(c),
+        .Err(_) => return verify.Check.fail("scatter_setup", move verify.FailureKind.Custom("scatter_setup"), "missing bucket config on group 0"),
+    }
+    if expected_incarnation.is_none() {
+        return verify.Check.fail("scatter_setup", move verify.FailureKind.Custom("scatter_setup"), "group 0 created_revision must be positive")
+    }
+
+    let seq = 1u64
+    let seeded_keys: Vec<str> = []
+    for gid in 0u64..3u64 {
+        for pfx in ["dir-a/", "dir-b/", "root-"] {
+            let (k, next_seq) = find_scatter_key_for_shard(sm, bucket, pfx, gid, seq)
+            seq = next_seq
+            sim_apply_put_on_shard(sm, mut shards, mut oracle, bucket, k, seq)
+            seeded_keys.push(k)
+        }
+    }
+
+    let state = Shared.new_mutex(SimScatterClusterState {
+        sm: sm.clone(),
+        shards: move shards,
+        oracle: move oracle,
+        bucket: bucket.clone(),
+        options: sanguine.protocol.ListObjectsV2Options {},
+        snapshots: [],
+        causal_key_a: "",
+        causal_key_b: "",
+        causal_seq: 0u64,
+        causal_injected: false,
+        pending_delete_key: .None,
+        delete_injected: false,
+        recreate_on_first_validate: false,
+        recreate_injected: false,
+    })
+    defer { Shared.release_mutex(move state) }
+
+    for trial in 0u64..18u64 {
+        let mode = trial % 3u64
+        let opts = if mode == 0u64 {
+            sanguine.protocol.ListObjectsV2Options { max_keys: 100u64 }
+        } else if mode == 1u64 {
+            sanguine.protocol.ListObjectsV2Options { delimiter: "/", max_keys: 4u64 }
+        } else {
+            sanguine.protocol.ListObjectsV2Options { delimiter: "/", max_keys: 5u64, continuation_token: "dir-a/" }
+        }
+
+        let (key_a, seq2) = find_scatter_key_for_shard(sm, bucket, "causal-", 0u64, seq)
+        let (key_b, seq3) = find_scatter_key_for_shard(sm, bucket, "causal-", 1u64, seq2)
+        seq = seq3
+        let del_opt: Option<str> = if !seeded_keys.is_empty() && (t.draw<u64>() % 3u64 == 0u64) {
+            let del_idx = t.draw<u64>() % seeded_keys.len()
+            .Some(seeded_keys[del_idx].clone())
+        } else {
+            .None
+        }
+        seeded_keys.push(key_a.clone())
+        seeded_keys.push(key_b.clone())
+
+        Shared.with_mutex(state, { mut s =>
+            s.options = opts.clone()
+            s.snapshots = []
+            sim_record_oracle_snapshot(s.oracle, s.bucket, s.options, mut s.snapshots)
+            s.causal_key_a = key_a
+            s.causal_key_b = key_b
+            s.causal_seq = seq
+            s.causal_injected = false
+            s.pending_delete_key = del_opt
+            s.delete_injected = false
+        })
+
+        let cut_outcome = provide { SimScatterCutBackend(state) } {
+            sanguine.shard.execute_scatter_cut(expected_incarnation, true, bugs)
+        }
+        match move cut_outcome {
+            .Done(replies) => {
+                let partials: Vec<sanguine.protocol.ListObjectsV2Result> = []
+                for rep in move replies {
+                    match move rep {
+                        .ListV2 { result, .. } => partials.push(move result),
+                        _ => return verify.Check.fail("scatter_scan_failed", move verify.FailureKind.Custom("scatter_scan_failed"), "unexpected reply variant"),
+                    }
+                }
+                let merged = sanguine.shard.merge_list_objects(bucket, opts, partials)
+                let matched_any = Shared.with_mutex(state, { s =>
+                    let hit = false
+                    for snap in s.snapshots {
+                        if merged == snap {
+                            hit = true
+                            break
+                        }
+                    }
+                    hit
+                })
+                if !matched_any {
+                    return verify.Check.fail(
+                        "scatter_cut_linearizability",
+                        move verify.FailureKind.Custom("scatter_cut_linearizability"),
+                        "trial $trial merged ListObjectsV2Result matched no global snapshot",
+                    )
+                }
+            },
+            .RetryEpoch | .Err(_) => {
+                return verify.Check.fail(
+                    "scatter_spurious_503",
+                    move verify.FailureKind.Custom("scatter_spurious_503"),
+                    "scatter failed to converge on trial $trial",
+                )
+            },
+        }
+    }
+    verify.Check.Pass
+}
+
+priv fn run_scatter_incarnation_post_check_sim(bugs: sanguine.shard.ScatterCutBugs) -> verify.Check {
+    let sm = sanguine.raft.ShardMap.uniform(3u64)
+    let bucket = "incarn-sim-bkt"
+    let shards: Vec<sanguine.meta.MemEngine> = []
+    for sr in sm.shards_view() {
+        let eng = sanguine.meta.MemEngine.new()
+        let rng_own = sanguine.s3.OwnedRange { start_hash: sr.start_hash, end_hash: sr.end_hash }
+        let auth: sanguine.s3.ShardAuthority = if sr.group_id == 0u64 { .Catalog(rng_own) } else { .Data(rng_own) }
+        let _ = eng.eng.set_authority(auth)
+        let _ = eng.apply(.CreateBucket { bucket: bucket.clone(), owner: "alice" })
+        shards.push(move eng)
+    }
+    let expected_incarnation_1 = match shards[0u64].with_state({ st => st.get_bucket_config(bucket) }) {
+        .Ok(c) => sanguine.shard.BucketIncarnation.from_config(c),
+        .Err(_) => return verify.Check.fail("scatter_incarn_setup", move verify.FailureKind.Custom("scatter_incarn_setup"), "missing initial bucket"),
+    }
+    if expected_incarnation_1.is_none() {
+        return verify.Check.fail("scatter_incarn_setup", move verify.FailureKind.Custom("scatter_incarn_setup"), "group 0 created_revision must be positive")
+    }
+    let state = Shared.new_mutex(SimScatterClusterState {
+        sm: sm.clone(),
+        shards: move shards,
+        oracle: sanguine.s3.State.new(),
+        bucket: bucket.clone(),
+        options: sanguine.protocol.ListObjectsV2Options { max_keys: 10u64 },
+        snapshots: [],
+        causal_key_a: "",
+        causal_key_b: "",
+        causal_seq: 0u64,
+        causal_injected: true,
+        pending_delete_key: .None,
+        delete_injected: true,
+        recreate_on_first_validate: true,
+        recreate_injected: false,
+    })
+    defer { Shared.release_mutex(move state) }
+
+    let cut_outcome = provide { SimScatterCutBackend(state) } {
+        sanguine.shard.execute_scatter_cut(expected_incarnation_1, true, bugs)
+    }
+    match move cut_outcome {
+        .Err(.ServiceUnavailable) => verify.Check.Pass,
+        .Done(_) => verify.Check.fail("scatter_catalog_incarnation_check", move verify.FailureKind.Custom("scatter_catalog_incarnation_check"), "accepted recreated bucket incarnation"),
+        .RetryEpoch | .Err(_) => verify.Check.fail("scatter_catalog_incarnation_check", move verify.FailureKind.Custom("scatter_catalog_incarnation_check"), "wrong error on recreated bucket"),
+    }
+}
+
+test "DST: fused 2-round ListObjectsV2 scatter cut linearizability and verify.breaks mutation gates" {
+    let healthy = verify.simulate(
+        "scatter_cut_linearizability_healthy",
+        verify.CampaignOptions { seed: 1352u64, trials: 5u64, max_steps: 1u64 },
+        { mut t, mut _rt =>
+            let c1 = run_scatter_cut_linearizability_sim(mut t, sanguine.shard.ScatterCutBugs {})
+            if c1 is .Fail { .. } {
+                return move c1
+            }
+            run_scatter_incarnation_post_check_sim(sanguine.shard.ScatterCutBugs {})
+        },
+    )
+    healthy.assert_ok()
+
+    let mut_skip_r2 = verify.simulate(
+        "mut_scatter_skip_round2_validation",
+        verify.CampaignOptions { seed: 1352u64, trials: 1u64, max_steps: 1u64 },
+        { mut t, mut _rt =>
+            run_scatter_cut_linearizability_sim(
+                mut t,
+                sanguine.shard.ScatterCutBugs { skip_round2_validation: true },
+            )
+        },
+    )
+    let mut_early_val = verify.simulate(
+        "mut_scatter_validate_before_round1_join",
+        verify.CampaignOptions { seed: 1352u64, trials: 1u64, max_steps: 1u64 },
+        { mut t, mut _rt =>
+            run_scatter_cut_linearizability_sim(
+                mut t,
+                sanguine.shard.ScatterCutBugs { validate_before_round1_join: true },
+            )
+        },
+    )
+    let mut_skip_post = verify.simulate(
+        "mut_scatter_skip_catalog_post_check",
+        verify.CampaignOptions { seed: 1352u64, trials: 1u64, max_steps: 1u64 },
+        { mut _t, mut _rt =>
+            run_scatter_incarnation_post_check_sim(
+                sanguine.shard.ScatterCutBugs { skip_catalog_post_check: true },
+            )
+        },
+    )
+    verify.assert_all_break([
+        verify.breaks("scatter_skip_round2_validation", mut_skip_r2, verify.BreakOptions { op: .Some("scatter_cut_linearizability") }),
+        verify.breaks("scatter_validate_before_round1_join", mut_early_val, verify.BreakOptions { op: .Some("scatter_cut_linearizability") }),
+        verify.breaks("scatter_skip_catalog_post_check", mut_skip_post, verify.BreakOptions { op: .Some("scatter_catalog_incarnation_check") }),
+    ])
+}

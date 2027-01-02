@@ -1994,3 +1994,320 @@ test "resolve_ready_reads fails closed on primary DiskMetaStore EIO, suppresses 
     }
 }
 
+test "handle_read_batch serves KV scan under valid quorum lease and falls back to ReadIndex when unapplied or expired" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, savescum.Wire.Noop } {
+        let extra_ns = Shared.new_atomic(1_000_000_000u64)
+        defer { Shared.release_atomic(move extra_ns) }
+        provide { AdvancingClock(extra_ns) } {
+            let dir = "/data-lease-kv-scan"
+            std.sys.Fs.make_dir_all(dir)?
+            let (store, _rec) = sanguine.store.raft.LocalStore.open(dir)?
+            let metrics_res: Result<Metrics, metrics.Error> = try { .Ok(Metrics.new(1u64)?) } catch { err => .Err(err) }
+            let metrics = match move metrics_res {
+                .Ok(m) => move m,
+                .Err(err) => { store.close_quiet(); fail err },
+            }
+            let kv_dir = std.path.join(store.raft_dir, "meta_kv")
+            let meta_kv_res: Result<sanguine.store.meta.DiskMetaStore, sanguine.meta.Error> =
+                try { .Ok(sanguine.store.meta.DiskMetaStore.open(kv_dir)?) } catch { err => .Err(err) }
+            let meta_kv_raw = match move meta_kv_res {
+                .Ok(ds) => move ds,
+                .Err(err) => { metrics.release(); store.close_quiet(); fail err },
+            }
+            let initial_config = sanguine.raft.Membership.single([1u64, 2u64, 3u64])
+            let raft_node = sanguine.raft.Node.new_with_config(
+                sanguine.raft.Config { id: sanguine.raft.NodeId(1u64) },
+                initial_config,
+                1u64,
+            )
+            let p_el = raft_node.trigger_election(1u64)
+            let (ea, ed, _) = p_el.confirm(mut raft_node, sanguine.raft.DurableWalProof.from_durable_sync(raft_node.persist_point())).into_parts()
+            if move ea is .Some(p) { p.abandon() }
+            if move ed is .Some(ds) { ds.abandon() }
+
+            let (lease_pub, lease_rd) = sanguine.raft.LeasePublisher.new_pair(0u64)
+            lease_rd.release()
+            let lease = sanguine.raft.LeaderLease.new(0u64)
+            let vote_step = raft_node.step(sanguine.raft.Envelope {
+                from: 2u64,
+                to: 1u64,
+                message: .RequestVoteResponse { term: 1u64, vote_granted: true },
+            })
+            let early_msgs = vote_step.early_appends(mut lease, lease_pub, raft_node, std.sys.Clock.now())
+            let init_seq = 0u64
+            for env in early_msgs {
+                if env.message is .AppendEntries { read_seq, .. } && read_seq > init_seq {
+                    init_seq = read_seq
+                }
+            }
+            let (va, vd, _) = vote_step.confirm(mut raft_node, sanguine.raft.DurableWalProof.from_durable_sync(raft_node.persist_point())).into_parts()
+            if move va is .Some(p) { p.abandon() }
+            if move vd is .Some(ds) {
+                for env in ds.dispatch(mut lease, lease_pub, raft_node, std.sys.Clock.now()).messages {
+                    if env.message is .AppendEntries { read_seq, .. } && read_seq > init_seq {
+                        init_seq = read_seq
+                    }
+                }
+            }
+            let noop_index = raft_node.leader_noop_index()
+            assert raft_node.is_leader()
+            assert noop_index > 0u64
+            for tk in 0u64..6u64 {
+                if init_seq > 0u64 {
+                    break
+                }
+                let hb_step = raft_node.tick(tk + 1u64)
+                let (ha, hd, _) = hb_step.confirm(mut raft_node, sanguine.raft.DurableWalProof.from_durable_sync(raft_node.persist_point())).into_parts()
+                if move ha is .Some(p) { p.abandon() }
+                if move hd is .Some(ds) {
+                    for env in ds.dispatch(mut lease, lease_pub, raft_node, std.sys.Clock.now()).messages {
+                        if env.message is .AppendEntries { read_seq, .. } && read_seq > init_seq {
+                            init_seq = read_seq
+                        }
+                    }
+                }
+            }
+            assert init_seq > 0u64
+
+            let ack_env = sanguine.raft.Envelope {
+                from: 2u64,
+                to: 1u64,
+                message: .AppendEntriesResponse {
+                    term: 1u64,
+                    outcome: .Accepted { match_index: noop_index },
+                    read_seq: init_seq,
+                    ack_term: .Some(1u64),
+                },
+            }
+            let lease_ack_opt = ack_env.lease_ack()
+            let ack_step = raft_node.step(move ack_env)
+            if lease_ack_opt is .Some(ack) {
+                lease.record_ack(raft_node, ack, LEADER_LEASE_NS)
+            }
+            let (aa, ad, _) = ack_step.confirm(mut raft_node, sanguine.raft.DurableWalProof.from_durable_sync(raft_node.persist_point())).into_parts()
+            if move aa is .Some(p) { p.abandon() }
+            if move ad is .Some(ds) { ds.abandon() }
+            let _ = raft_node.mark_applied(noop_index)
+            assert raft_node.applied_index == raft_node.commit_index
+            let persist_res: Result<(), sanguine.store.Error> = try {
+                store.save_hard_state(raft_node.hard_state())?
+                store.persist_log(raft_node.log, 1u64)?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            assert persist_res.is_ok()
+
+            let meta_kv = Shared.new_mutex(move meta_kv_raw)
+            let meta_engine = Shared.new_mutex(sanguine.meta.Engine.new())
+            Shared.with_mutex(meta_engine, { mut eng =>
+                provide { sanguine.store.meta.MetaKv(meta_kv), sanguine.meta.KvAsRead } {
+                    let _ = try eng.apply(.CreateBucket { bucket: "lease-bkt", owner: "sanguine" }, noop_index)
+                    let _ = try eng.apply(
+                        .PutObjectRef {
+                            bucket: "lease-bkt",
+                            key: "k1",
+                            digest: sanguine.checksum.sha256_hex(b"hello"),
+                            size: 5u64,
+                            etag: sanguine.checksum.etag_from_bytes(b"hello"),
+                            write: sanguine.protocol.ObjectWrite {
+                                attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                                last_modified_s: 10u64,
+                            },
+                        },
+                        noop_index,
+                    )
+                }
+            })
+
+            let shard_maps = sanguine.server.shard_map.ShardMapCoordinator.new(sanguine.raft.ShardMap.single())
+            let shutdown = Shared.new_atomic(false)
+            let dyn_shards = test_empty_dynamic_registry(2u64)
+            let dyn_ch = std.sync.Channel.new<DynamicEnvelope>(8u64)
+            let meta = Shared.new_mutex(NodeInfo {
+                raft_id: 1u64,
+                config: sanguine.config.NodeConfig { node_id: "n1", port: 9001u16, peers: [], data_dir: dir.clone() },
+                blobs_dir: store.blobs_dir.clone(),
+                peers: [],
+                storage_mode: .Replicated,
+                credentials: sanguine.protocol.SigV4Credentials { access_key: "a", secret_key: "s" },
+                auth_enabled: false,
+                vhost_domains: [],
+            })
+            let status = Shared.new_mutex(RaftStatus {
+                raft_id: 1u64,
+                role: .Leader,
+                term: 1u64,
+                leader_id: .Some(1u64),
+                commit_index: noop_index,
+                applied_index: noop_index,
+                log_len: noop_index,
+                snapshot_index: 0u64,
+                snapshots_taken: 0u64,
+                snapshots_installed: 0u64,
+                is_joint: false,
+            })
+            let voters_box: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64, 2u64, 3u64])
+            let pins = sanguine.server.pins.PinStripes.new()
+
+            let rt = RaftGroupRuntime {
+                group_id: 0u64,
+                phase: .Some(.Serving(ServingGroup {
+                    owned_range: .None,
+                    raft: move raft_node,
+                    lease,
+                    store: move store,
+                    meta_kv: move meta_kv,
+                    backlog: sanguine.store.recovery.InlineBacklog.clean(),
+                    pack_durable_applied_index: 0u64,
+                    incarnation: 1u64,
+                })),
+                meta_engine: meta_engine.share(),
+                lease_publisher: move lease_pub,
+                shard_maps: move shard_maps,
+                dynamic_shards: move dyn_shards,
+                shutdown: move shutdown,
+                propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
+                initial_config,
+                peers_out: Vec.new_linear<PeerOutbound>(),
+                meta: move meta,
+                dynamic_out: dyn_ch.sink(),
+                status: move status,
+                active_voters_box: move voters_box,
+                pins: move pins,
+                metrics: move metrics,
+                snapshot_threshold: 1000u64,
+                snapshots_taken: 0u64,
+                snapshots_installed: 0u64,
+                prev_joint_committed: 0u64,
+                pending_writes: Vec.new_linear<PendingWrite>(),
+                pending_configs: Vec.new_linear<PendingConfigChange>(),
+                pending_reads: Vec.new_linear<PendingRead>(),
+                rng_state: 1u64,
+                last_published_status: .None,
+                last_published_voters: [],
+                inv_prev_term: 1u64,
+                inv_prev_commit_index: noop_index,
+                inv_prev_applied_index: noop_index,
+                inv_prev_meta_applied_index: noop_index,
+            }
+
+            let inbox = std.sync.Channel.new<RaftEvent>(4u64)
+            let deferred = Vec.new_linear<RaftEvent>()
+            let next_rid = 1u64
+
+            let ch_fast = std.sync.Channel.new<S3ReadOutcome>(1u64)
+            let need_reopen = rt.handle_read_batch(
+                inbox,
+                mut deferred,
+                mut next_rid,
+                .ListObjectsV2 {
+                    bucket: "lease-bkt",
+                    options: sanguine.protocol.ListObjectsV2Options {},
+                    expected_range: .Unpinned,
+                },
+                ch_fast.sink(),
+            )
+            assert !need_reopen
+            assert rt.pending_reads.is_empty()
+            match ch_fast.try_recv() {
+                .Ok(out) => match move out {
+                    .ListV2 { result, applied_index } => {
+                        assert applied_index == noop_index
+                        assert result.contents.len() == 1u64
+                        assert result.contents[0u64].key == "k1"
+                    },
+                    other => { S3ReadOutcome.release(move other); assert false },
+                },
+                .Err(_) => assert false,
+            }
+
+            if rt.take_serving() is .Some(sg) {
+                if sg.raft.propose(sanguine.codec.encode_s3_command(.CreateBucket { bucket: "b2", owner: "sanguine" })) is .Ok((prop_idx, pstep)) {
+                    let p_res: Result<(), sanguine.store.Error> = try {
+                        sg.store.persist_log(sg.raft.log, prop_idx)?
+                        .Ok(())
+                    } catch {
+                        err => .Err(err),
+                    }
+                    assert p_res.is_ok()
+                    let (pa, pd, _) = pstep.confirm(mut sg.raft, sg.store.durable_wal_proof(0u64)).into_parts()
+                    if move pa is .Some(p) { p.abandon() }
+                    if move pd is .Some(ds) { ds.abandon() }
+                    let astep = sg.raft.step(sanguine.raft.Envelope {
+                        from: 2u64,
+                        to: 1u64,
+                        message: .AppendEntriesResponse {
+                            term: 1u64,
+                            outcome: .Accepted { match_index: prop_idx },
+                            read_seq: init_seq,
+                            ack_term: .Some(1u64),
+                        },
+                    })
+                    let (aa2, ad2, _) = astep.confirm(mut sg.raft, sg.store.durable_wal_proof(0u64)).into_parts()
+                    if move aa2 is .Some(p) { p.abandon() }
+                    if move ad2 is .Some(ds) { ds.abandon() }
+                    assert sg.raft.commit_index == prop_idx
+                    assert sg.raft.applied_index < sg.raft.commit_index
+                }
+                rt.put_phase(.Some(.Serving(move sg)))
+            }
+            let ch_unapplied = std.sync.Channel.new<S3ReadOutcome>(1u64)
+            let _ = rt.handle_read_batch(
+                inbox,
+                mut deferred,
+                mut next_rid,
+                .ListObjectsV2 {
+                    bucket: "lease-bkt",
+                    options: sanguine.protocol.ListObjectsV2Options {},
+                    expected_range: .Unpinned,
+                },
+                ch_unapplied.sink(),
+            )
+            assert rt.pending_reads.len() == 1u64
+            match ch_unapplied.try_recv() {
+                .Ok(o) => { S3ReadOutcome.release(move o); assert false },
+                .Err(_) => (),
+            }
+            abort_all_pending_reads(mut rt.pending_reads)
+
+            if rt.take_serving() is .Some(sg) {
+                let target_ci = sg.raft.commit_index
+                let _ = sg.raft.mark_applied(target_ci)
+                rt.inv_prev_commit_index = target_ci
+                rt.inv_prev_applied_index = target_ci
+                rt.put_phase(.Some(.Serving(move sg)))
+            }
+            Shared.with(extra_ns, { a => let _ = a.fetch_add(500_000_000u64, std.sync.Ordering.AcqRel) })
+            let ch_expired = std.sync.Channel.new<S3ReadOutcome>(1u64)
+            let _ = rt.handle_read_batch(
+                inbox,
+                mut deferred,
+                mut next_rid,
+                .ListObjectsV2 {
+                    bucket: "lease-bkt",
+                    options: sanguine.protocol.ListObjectsV2Options {},
+                    expected_range: .Unpinned,
+                },
+                ch_expired.sink(),
+            )
+            assert rt.pending_reads.len() == 1u64
+            match ch_expired.try_recv() {
+                .Ok(o) => { S3ReadOutcome.release(move o); assert false },
+                .Err(_) => (),
+            }
+
+            rt.release()
+            deferred.drain_with { move ev => release_raft_event(move ev) }
+            std.sync.Channel.close_drain(move inbox, { move ev => release_raft_event(move ev) })
+            std.sync.Channel.close_drain(move ch_fast, { move o => S3ReadOutcome.release(move o) })
+            std.sync.Channel.close_drain(move ch_unapplied, { move o => S3ReadOutcome.release(move o) })
+            std.sync.Channel.close_drain(move ch_expired, { move o => S3ReadOutcome.release(move o) })
+            Shared.release_mutex(move meta_engine)
+            std.sync.Channel.release(move dyn_ch)
+        }
+    }
+    }
+}
+

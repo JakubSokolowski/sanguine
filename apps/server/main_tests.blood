@@ -432,9 +432,19 @@ test "single-node distributed engine handles S3 CRUD, blobs, ReadIndex, and reco
     }
 }
 
-test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics, and joint reconfig" {
-    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
-        let tmp = std.r#test.TempDir.with_prefix("sanguine-e2e-")?
+@derive(Copy, Eq)
+priv enum E2eServerMode {
+    UnifiedFull,
+    SplitTierLingerStress,
+}
+
+priv fn run_http_e2e_server(mode: E2eServerMode) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, savescum.Wire, sanguine.server.trust.PeerAddr } fails { std.sys.IoError, sanguine.config.Error, sanguine.store.Error, metrics.Error } {
+    let tiers = match mode {
+        .UnifiedFull => WorkerLayout.Unified { n_direct: 2u64, n_raft_rpc: 1u64 },
+        .SplitTierLingerStress => WorkerLayout.Split { n_direct: 2u64, n_forward: 1u64, n_internal: 1u64, n_raft_rpc: 1u64 },
+    }
+    let split_tiers = worker_layout_is_split(tiers)
+    let tmp = std.r#test.TempDir.with_prefix("sanguine-e2e-")?
         defer {
             let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false }
         }
@@ -738,7 +748,7 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                             wr.release()
                         }
                         run_stream_worker_pool(
-                            WorkerLayout.Unified { n_direct: 2u64, n_raft_rpc: 1u64 },
+                            tiers,
                             wh,
                             wr,
                             move chans,
@@ -772,18 +782,16 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 let srv_task = fork {
                     let fl = server_failed.share()
                     defer { Shared.release_atomic(move fl) }
-                    provide { sanguine.server.trust.LivePeerAddr } {
-                        run_server_reactor_task(ServerReactorTaskStart {
-                            listener_box: listener_box.share(),
-                            reactor_box: reactor_box.share(),
-                            return_rx_box: return_box.share(),
-                            sinks_box: sinks_box.share(),
-                            split_tiers: false,
-                            reactor_waker_box: waker_box.share(),
-                            shutdown: shared_shutdown.share(),
-                            server_failed: fl.share(),
-                        })
-                    }
+                    run_server_reactor_task(ServerReactorTaskStart {
+                        listener_box: listener_box.share(),
+                        reactor_box: reactor_box.share(),
+                        return_rx_box: return_box.share(),
+                        sinks_box: sinks_box.share(),
+                        split_tiers,
+                        reactor_waker_box: waker_box.share(),
+                        shutdown: shared_shutdown.share(),
+                        server_failed: fl.share(),
+                    })
                 }
 
                 let wf = std.sync.WaitFlag.new()
@@ -844,6 +852,30 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 )
                 let r_put = peer_http_exchange(local_peer, PeerHttpRequest { method: http.Method.Put, target: "/e2e-bucket/obj.bin", extra_headers: put_hdrs, body: payload.view_of() }, timeouts, shared_shutdown, shared_peer_pool)
                 assert r_put is .Some(PeerHttpResponse { status: 200u16, .. })
+
+                if mode == .SplitTierLingerStress {
+                    check_split_tier_direct_linger_stress(bound_port, host_hdr, now_s)
+                    Shared.with(shared_shutdown, { a =>
+                        a.store(true, std.sync.Ordering.Release)
+                    })
+                    match tx.try_send(.Shutdown) {
+                        .Ok(_) => (),
+                        .Err(.Full { item }) => release_raft_event(move item),
+                        .Err(.Closed { item }) => release_raft_event(move item),
+                    }
+                    std.sync.Sink.close(tx)
+                    match pack_tx.try_send(.Shutdown) {
+                        .Ok(_) => (),
+                        .Err(.Full { item }) => release_pack_writer_message(move item),
+                        .Err(.Closed { item }) => release_pack_writer_message(move item),
+                    }
+                    std.sync.Sink.close(pack_tx)
+                    std.tasks.Task.join_ok(move srv_task)
+                    std.tasks.Task.join_ok(move raft_task)
+                    std.tasks.Task.join_ok(move pack_task)
+                    std.tasks.Task.join_ok(move worker_task)
+                    return
+                }
 
                 let put_dup_hdrs = build_signed_extra_headers(
                     http.Method.Put,
@@ -1136,6 +1168,39 @@ test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics,
                 std.tasks.Task.join_ok(move worker_task)
             }
         }
+}
+
+test "http server e2e: SigV4, HEAD Content-Length, ranges, vhost, copy, metrics, and joint reconfig" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop, sanguine.server.trust.LivePeerAddr } {
+        run_http_e2e_server(.UnifiedFull)?
+    }
+}
+
+priv layer LingerSliceCounterPoll(linger_waits: Shared<Atomic<u64>>): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(
+        mut poller: std.sys.Poller,
+        mut events: Vec<std.sys.PollEvent>,
+        timeout_ns: Option<u64>,
+    ) -> u64 fails { std.sys.IoError } {
+        if timeout_ns == .Some(KEEP_ALIVE_LINGER_SLICE_NS) {
+            Shared.with(linger_waits, { a =>
+                let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+            })
+        }
+        std.sys.Poll.wait(mut poller, mut events, timeout_ns)?
+    }
+
+    ..
+}
+
+test "split-tier Direct linger stress: slowloris, tier reclassification, saturated forwarding, zero 503s or Raft RPC starvation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop, sanguine.server.trust.LivePeerAddr } {
+        let linger_waits = Shared.new_atomic(0u64)
+        defer { Shared.release_atomic(move linger_waits) }
+        provide { LingerSliceCounterPoll(linger_waits) } {
+            run_http_e2e_server(.SplitTierLingerStress)?
+        }
+        assert Shared.with(linger_waits, { a => a.load(std.sync.Ordering.Acquire) }) > 0u64
     }
 }
 

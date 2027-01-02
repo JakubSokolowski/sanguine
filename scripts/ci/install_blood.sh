@@ -57,15 +57,15 @@ if ! installed_matches; then
   case "${os}:${arch}" in
     Linux:x86_64)
       host="linux-x86_64"
-      pinned_sha256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+      pinned_sha256="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
       ;;
     Linux:aarch64|Linux:arm64)
       host="linux-arm64"
-      pinned_sha256="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+      pinned_sha256="db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387"
       ;;
     Darwin:arm64)
       host="macos-arm64"
-      pinned_sha256="d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+      pinned_sha256="302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
       ;;
     *)
       echo "ERROR: unsupported platform: ${os}:${arch}" >&2
@@ -73,7 +73,7 @@ if ! installed_matches; then
       ;;
   esac
 
-  if [ "$BLOOD_VERSION" != "0.0.26" ]; then
+  if [ "$BLOOD_VERSION" != "0.0.30" ]; then
     echo "ERROR: update pinned Blood SHA-256 digests in scripts/ci/install_blood.sh for version ${BLOOD_VERSION}" >&2
     exit 1
   fi

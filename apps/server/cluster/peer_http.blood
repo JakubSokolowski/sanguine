@@ -2,7 +2,8 @@ namespace sanguine.server
 
 priv const POLL_SLICE_NS: u64 = 2_000_000u64
 priv const MAX_PEER_RX_BYTES: u64 = 67_108_864u64
-priv const PEER_POOL_MAX_PER_KEY: u64 = 32u64
+priv const PEER_POOL_MAX_SIZE: u64 = 1024u64
+priv const PEER_POOL_MAX_PER_KEY: u64 = 256u64
 priv const PEER_POOL_IDLE_TTL_NS: u64 = 8_000_000_000u64
 
 pub linear struct PooledPeerConn {
@@ -75,98 +76,112 @@ pub fn PeerExchange.into_parts(
 }
 
 pub linear struct PeerConnPool {
-    conns: Vec<PooledPeerConn>,
+    inner: pool.KeyedPool<str, std.os.Fd>,
     rpc_metrics: Option<PeerRpcMetrics> = .None,
 }
 
 pub fn PeerConnPool.new() -> PeerConnPool {
+    let .Ok(inner) = (try pool.KeyedPool.new<str, std.os.Fd>(
+        pool.Config {
+            max_size: PEER_POOL_MAX_SIZE,
+            idle_ttl_ns: PEER_POOL_IDLE_TTL_NS,
+        },
+        PEER_POOL_MAX_PER_KEY,
+    )) else {
+        assert false
+    }
     PeerConnPool {
-        conns: Vec.new_linear<PooledPeerConn>(),
+        inner: move inner,
         rpc_metrics: .None,
     }
 }
 
-pub fn PeerConnPool.attach_rpc_metrics(mut pool: PeerConnPool, move m: PeerRpcMetrics) {
-    let prev = std.mem.replace(mut pool.rpc_metrics, .Some(move m))
+pub fn PeerConnPool.attach_rpc_metrics(mut pool_state: PeerConnPool, move m: PeerRpcMetrics) {
+    let prev = std.mem.replace(mut pool_state.rpc_metrics, .Some(move m))
     if move prev is .Some(old) {
         old.release()
     }
 }
 
-pub fn PeerConnPool.close(move pool: PeerConnPool) needs { std.sys.Net } {
-    let PeerConnPool { conns, rpc_metrics } = move pool
-    conns.drain_with { move c => c.close() }
+pub fn PeerConnPool.close(move pool_state: PeerConnPool) needs { std.sys.Net } {
+    let PeerConnPool { inner, rpc_metrics } = move pool_state
+    let fds = inner.into_idle()
+    fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
     if move rpc_metrics is .Some(m) {
         m.release()
     }
 }
 
-priv fn peer_pool_take(
+priv linear enum PeerPoolAcquire {
+    Reused { conn: PooledPeerConn, ticket: pool.KeyedTicket },
+    Fresh { ticket: Option<pool.KeyedTicket> },
+}
+
+priv fn peer_pool_acquire(
     shared_pool: Shared<Mutex<PeerConnPool>>,
     key: str,
     target: view str,
     now_ns: u64,
-) -> Option<PooledPeerConn> needs { std.sys.Net } {
-    let (picked, to_close): (Option<PooledPeerConn>, Vec<std.os.Fd>) =
+) -> PeerPoolAcquire needs { std.sys.Net } {
+    let (outcome, to_close): (PeerPoolAcquire, Vec<std.os.Fd>) =
         Shared.with_mutex(shared_pool, { mut p =>
             if p.rpc_metrics is .Some(m) {
                 m.observe_target(target)
             }
-            let old = std.mem.replace(mut p.conns, Vec.new_linear<PooledPeerConn>())
-            let kept = Vec.new_linear<PooledPeerConn>()
-            let expired_fds = Vec.new_linear<std.os.Fd>()
-            let picked_conn: Option<PooledPeerConn> = .None
-            for c in move old {
-                let PooledPeerConn { key: ck, fd, last_used_ns } = move c
-                let expired = now_ns >= last_used_ns && (now_ns - last_used_ns) >= PEER_POOL_IDLE_TTL_NS
-                if expired {
-                    expired_fds.push_linear(move fd)
-                } else if ck == key && picked_conn.is_none() {
-                    let prev_opt =
-                        std.mem.replace(mut picked_conn, .Some(PooledPeerConn { key: ck, fd: move fd, last_used_ns }))
-                    if move prev_opt is .Some(prev) {
-                        kept.push_linear(move prev)
-                    }
-                } else {
-                    kept.push_linear(PooledPeerConn { key: ck, fd: move fd, last_used_ns })
+            let expired = p.inner.evict_expired(now_ns)
+            let acq: PeerPoolAcquire = try {
+                match p.inner.acquire(key.clone(), now_ns)? {
+                    .Reused { value: fd, ticket } => .Reused {
+                        conn: PooledPeerConn { key: key.clone(), fd: move fd, last_used_ns: now_ns },
+                        ticket: move ticket,
+                    },
+                    .Create { ticket } => .Fresh { ticket: .Some(move ticket) },
                 }
+            } catch {
+                err => {
+                    let _ = err
+                    .Fresh { ticket: .None }
+                },
             }
-            let drop_empty = std.mem.replace(mut p.conns, move kept)
-            drop_empty.drain_with { move c =>
-                let PooledPeerConn { key: _, fd, last_used_ns: _ } = move c
-                expired_fds.push_linear(move fd)
+            let retired = p.inner.drain_retired()
+            for fd in move retired {
+                expired.push_linear(move fd)
             }
-            (move picked_conn, move expired_fds)
+            (move acq, move expired)
         })
     to_close.drain_with { move fd =>
         std.sys.Net.close_quiet(move fd)
     }
-    move picked
+    move outcome
 }
 
-priv fn peer_pool_put(
+priv fn peer_pool_release(
     shared_pool: Shared<Mutex<PeerConnPool>>,
+    move ticket_opt: Option<pool.KeyedTicket>,
     move conn: PooledPeerConn,
     now_ns: u64,
 ) needs { std.sys.Net } {
-    let overflow: Option<PooledPeerConn> =
+    let PooledPeerConn { key: _, fd, last_used_ns: _ } = move conn
+    let .Some(ticket) = move ticket_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let overflow: Option<std.os.Fd> = Shared.with_mutex(shared_pool, { mut p =>
+        p.inner.release(move ticket, move fd, now_ns)
+    })
+    if move overflow is .Some(excess_fd) {
+        std.sys.Net.close_quiet(move excess_fd)
+    }
+}
+
+priv fn peer_pool_discard(
+    shared_pool: Shared<Mutex<PeerConnPool>>,
+    move ticket_opt: Option<pool.KeyedTicket>,
+) {
+    if move ticket_opt is .Some(ticket) {
         Shared.with_mutex(shared_pool, { mut p =>
-            let PooledPeerConn { key, fd, last_used_ns: _ } = move conn
-            let count_for_key = 0u64
-            for i in 0u64..p.conns.len() {
-                if p.conns[i].key == key {
-                    count_for_key += 1u64
-                }
-            }
-            if count_for_key >= PEER_POOL_MAX_PER_KEY {
-                .Some(PooledPeerConn { key, fd: move fd, last_used_ns: now_ns })
-            } else {
-                p.conns.push_linear(PooledPeerConn { key, fd: move fd, last_used_ns: now_ns })
-                .None
-            }
+            p.inner.discard(move ticket)
         })
-    if move overflow is .Some(excess) {
-        excess.close()
     }
 }
 
@@ -383,80 +398,30 @@ priv fn find_header_end(buf: [u8]) -> Option<u64> {
     if idx < buf.len() { .Some(idx) } else { .None }
 }
 
-priv fn parse_http_response(raw: [u8], is_head: bool) -> Option<PeerHttpResponse> {
-    let hdr_end = match find_header_end(raw) {
-        .Some(pos) => pos,
-        .None => return .None,
-    }
-    let head_str = try {
-        std.bytes.to_str(raw[0u64..hdr_end])?
-    } catch {
-        std.Malformed { .. } => return .None,
-    }
-    let lines = head_str.split("\r\n")
-    if lines.is_empty() {
-        return .None
-    }
-    let status_parts = lines[0].split(" ")
-    if status_parts.len() < 2u64 {
-        return .None
-    }
-    let .Some(status_u64) = (try std.num.parse_u64(status_parts[1])).ok() else {
-        return .None
-    }
-    if status_u64 < 100u64 || status_u64 > 599u64 {
-        return .None
-    }
-
+priv fn parse_http_headers_map(header_lines: str) -> Map<str, str> {
     let headers: Map<str, str> = Map.new()
-    let i = 1u64
-    while i < lines.len() {
-        let line = lines[i]
-        let colon_opt: Option<u64> = try { .Some(line.find(":")?) } catch { NotFound { .. } => .None }
+    for line in header_lines.split("\r\n") {
+        let colon_opt: Option<u64> = (try line.find(":")).ok()
         if colon_opt is .Some(cpos) {
             let k = std.text.ascii_lower_str(line[0u64..cpos].trim())
             let v = line[cpos + 1u64..line.len()].trim()
             headers.insert(move k, move v)
         }
-        i += 1u64
     }
+    headers
+}
 
-    let body_start = hdr_end + 4u64
-    let has_no_body = is_head || status_u64 == 204u64 || status_u64 == 304u64 || body_start >= raw.len()
-    let body_vec = if has_no_body {
-        []
-    } else {
-        let body_slice: [u8] = raw[body_start..raw.len()]
-        if headers.lookup("content-length") is .Some(cl_str) {
-            let cl_opt: Option<u64> = try {
-                .Some(std.num.parse_u64(cl_str)?)
-            } catch {
-                std.Malformed { .. } => .None,
-                std.Overflow { .. } => .None,
-            }
-            if cl_opt is .Some(cl) {
-                if body_slice.len() < cl {
-                    return .None
-                }
-                let out = std.bytes.Bytes.with_capacity(cl)
-                out.push_bytes(body_slice[0u64..cl])
-                std.bytes.Bytes.into_vec(move out)
-            } else {
-                let out = std.bytes.Bytes.with_capacity(body_slice.len())
-                out.push_bytes(body_slice)
-                std.bytes.Bytes.into_vec(move out)
-            }
-        } else {
-            let out = std.bytes.Bytes.with_capacity(body_slice.len())
-            out.push_bytes(body_slice)
-            std.bytes.Bytes.into_vec(move out)
-        }
+priv fn parse_http_response(raw: [u8], is_head: bool) -> Option<PeerHttpResponse> {
+    let reply = try {
+        http.parse_reply_bounded(raw, is_head, MAX_PEER_RX_BYTES)?
+    } catch {
+        http.BadReply { .. } => return .None,
+        http.BodyTooLarge { .. } => return .None,
     }
-
     .Some(PeerHttpResponse {
-        status: status_u64.to_u16(),
-        headers: move headers,
-        body: move body_vec,
+        status: reply.status,
+        headers: parse_http_headers_map(reply.headers),
+        body: move reply.body,
     })
 }
 
@@ -641,55 +606,62 @@ priv fn has_custom_host_header(extra_headers: str) -> bool {
     false
 }
 
-@derive(Copy)
-priv enum ExpectedResponseLen {
+@derive(Copy, Eq, Show)
+priv enum ExpectedResponseFrame {
     Pending,
     Known(u64),
+    Chunked { body_start: u64 },
+    UntilClose,
     MalformedHeader,
 }
 
-priv fn parse_content_length_header(line: str) -> Option<u64> {
-    if !std.text.ascii_lower_str(line).starts_with("content-length:") {
-        return .None
+priv fn resolve_expected_response_frame(rx: [u8], is_head: bool) -> ExpectedResponseFrame {
+    if find_header_end(rx).is_none() {
+        return .Pending
     }
-    let val_s = line[15u64..line.len()].trim()
-    try {
-        .Some(std.num.parse_u64(val_s)?)
+    let head = try {
+        http.parse_reply_head(rx, is_head)?
     } catch {
-        std.Malformed { .. } => .None,
-        std.Overflow { .. } => .None,
+        http.BadReply { .. } => return .MalformedHeader,
+    }
+    match head.framing {
+        .Empty => .Known(head.body_start),
+        .Sized { len } => {
+            if len > MAX_PEER_RX_BYTES || head.body_start > MAX_PEER_RX_BYTES - len {
+                .MalformedHeader
+            } else {
+                .Known(head.body_start + len)
+            }
+        },
+        .Chunked => .Chunked { body_start: head.body_start },
+        .UntilClose => .UntilClose,
     }
 }
 
-priv fn resolve_expected_response_len(rx: [u8], is_head: bool) -> ExpectedResponseLen {
-    let .Some(hend) = find_header_end(rx) else {
-        return .Pending
+@derive(Copy, Eq, Show)
+priv enum ChunkedProgress {
+    NeedMore,
+    Complete,
+    Invalid,
+}
+
+priv fn advance_chunked_reply(
+    mut dec: http.ChunkedDecoder,
+    mut cursor: u64,
+    mut decoded_out: std.bytes.Bytes,
+    rx: [u8],
+) -> ChunkedProgress {
+    if cursor > rx.len() {
+        return .Invalid
     }
-    if is_head {
-        return .Known(hend + 4u64)
-    }
-    let hstr_opt: Option<str> = try {
-        .Some(std.bytes.to_str(rx[0u64..hend])?)
+    let fed = try {
+        dec.feed_bounded(rx[cursor..rx.len()], mut decoded_out, MAX_PEER_RX_BYTES)?
     } catch {
-        std.Malformed { .. } => .None,
+        http.BadReply { .. } => return .Invalid,
+        http.BodyTooLarge { .. } => return .Invalid,
     }
-    let .Some(hstr) = hstr_opt else {
-        return .MalformedHeader
-    }
-    let first_line = hstr.lines().get_cloned(0u64) ?? ""
-    if first_line.contains(" 204 ") || first_line.contains(" 304 ") {
-        return .Known(hend + 4u64)
-    }
-    let found: Option<u64> = .None
-    for line in hstr.split("\r\n") {
-        if parse_content_length_header(line) is .Some(cl) {
-            found = .Some(hend + 4u64 + cl)
-        }
-    }
-    match found {
-        .Some(tot) => .Known(tot),
-        .None => .Pending,
-    }
+    cursor += fed
+    if dec.is_done() { .Complete } else { .NeedMore }
 }
 
 priv fn peer_http_exchange_on_conn(
@@ -762,7 +734,10 @@ priv fn peer_http_exchange_on_conn(
 
     let is_head = request.method == http.Method.Head
     let rx = std.bytes.Bytes.with_capacity(1024u64)
-    let expected_total: Option<u64> = .None
+    let frame: ExpectedResponseFrame = .Pending
+    let chunk_dec = http.ChunkedDecoder.new()
+    let chunk_cursor = 0u64
+    let chunk_out = std.bytes.Bytes.new()
     let saw_eof = false
     loop {
         if is_shutdown(shutdown) || std.sys.Clock.now() >= total_deadline {
@@ -780,15 +755,26 @@ priv fn peer_http_exchange_on_conn(
                 break
             },
             .Ok(_) => {
-                if expected_total.is_none() {
-                    match resolve_expected_response_len(rx.view_of(), is_head) {
-                        .Pending => (),
-                        .Known(tot) => expected_total = .Some(tot),
-                        .MalformedHeader => break,
+                if frame is .Pending {
+                    frame = resolve_expected_response_frame(rx.view_of(), is_head)
+                    if frame is .Chunked { body_start } {
+                        chunk_cursor = body_start
                     }
                 }
-                if expected_total is .Some(tot) && rx.len() >= tot {
-                    break
+                match frame {
+                    .Pending | .UntilClose => (),
+                    .MalformedHeader => break,
+                    .Known(tot) => {
+                        if rx.len() >= tot {
+                            break
+                        }
+                    },
+                    .Chunked { .. } => {
+                        match advance_chunked_reply(mut chunk_dec, mut chunk_cursor, mut chunk_out, rx.view_of()) {
+                            .Complete | .Invalid => break,
+                            .NeedMore => (),
+                        }
+                    },
                 }
                 if rx.len() > MAX_PEER_RX_BYTES {
                     conn.close()
@@ -818,9 +804,10 @@ priv fn peer_http_exchange_on_conn(
     }
     let conn_header = std.text.ascii_lower_str(parsed.headers.lookup("connection") ?? "")
     let peer_wants_close = conn_header.contains("close")
-    let exact_len = match expected_total {
-        .Some(tot) => rx.len() == tot,
-        .None => false,
+    let exact_len = match frame {
+        .Known(tot) => rx.len() == tot,
+        .Chunked { .. } => false,
+        .Pending | .UntilClose | .MalformedHeader => false,
     }
     if keep_alive && !saw_eof && !peer_wants_close && exact_len {
         .Reusable(ReusablePeerExchange { response: move parsed, conn: move conn })
@@ -911,41 +898,50 @@ priv fn peer_http_exchange(
     let request_class = peer_http_request_class(request.method, request.target)
     let endpoint = HostPortRef { host: peer.host, port: peer.port }
 
-    let permit = match peer_pool_take(peer_pool, pool_key, request.target, start_ns) {
-        .Some(reused_conn) => {
-            let exchange = peer_http_exchange_on_conn(
-                move reused_conn,
-                endpoint,
-                request,
-                total_deadline,
-                true,
-                shutdown,
-            )
-            let (resp_opt, conn_opt, outcome) = exchange.into_parts()
-            if move conn_opt is .Some(conn) {
-                if !is_shutdown(shutdown) {
-                    peer_pool_put(peer_pool, move conn, std.sys.Clock.now())
-                } else {
-                    conn.close()
-                }
-            }
-            if move resp_opt is .Some(response) {
-                return .Some(move response)
-            }
-            match outcome {
-                .Received | .Unsent => mint_retry_permit_unsent(),
-                .Ambiguous => {
-                    let .Some(p) = mint_retry_permit_safe(request_class) else {
-                        return .None
+    let (permit, ticket_opt): (RetryPermit, Option<pool.KeyedTicket>) =
+        match peer_pool_acquire(peer_pool, pool_key, request.target, start_ns) {
+            .Reused { conn: reused_conn, ticket } => {
+                let exchange = peer_http_exchange_on_conn(
+                    move reused_conn,
+                    endpoint,
+                    request,
+                    total_deadline,
+                    true,
+                    shutdown,
+                )
+                let (resp_opt, conn_opt, outcome) = exchange.into_parts()
+                if move conn_opt is .Some(conn) {
+                    if !is_shutdown(shutdown) {
+                        peer_pool_release(peer_pool, .Some(move ticket), move conn, std.sys.Clock.now())
+                    } else {
+                        conn.close()
+                        peer_pool_discard(peer_pool, .Some(move ticket))
                     }
-                    move p
-                },
-            }
-        },
-        .None => mint_retry_permit_unsent(),
-    }
+                    if move resp_opt is .Some(response) {
+                        return .Some(move response)
+                    }
+                    return .None
+                }
+                if move resp_opt is .Some(response) {
+                    peer_pool_discard(peer_pool, .Some(move ticket))
+                    return .Some(move response)
+                }
+                match outcome {
+                    .Received | .Unsent => (mint_retry_permit_unsent(), .Some(move ticket)),
+                    .Ambiguous => {
+                        let .Some(p) = mint_retry_permit_safe(request_class) else {
+                            peer_pool_discard(peer_pool, .Some(move ticket))
+                            return .None
+                        }
+                        (move p, .Some(move ticket))
+                    },
+                }
+            },
+            .Fresh { ticket } => (mint_retry_permit_unsent(), move ticket),
+        }
     if is_shutdown(shutdown) || std.sys.Clock.now() >= total_deadline {
         consume_retry_permit(move permit)
+        peer_pool_discard(peer_pool, move ticket_opt)
         return .None
     }
     let ip = match peer.cached_ip {
@@ -954,6 +950,7 @@ priv fn peer_http_exchange(
             .Some(v) => v,
             .None => {
                 consume_retry_permit(move permit)
+                peer_pool_discard(peer_pool, move ticket_opt)
                 return .None
             },
         },
@@ -962,6 +959,7 @@ priv fn peer_http_exchange(
 
     let .Some(fd) = tcp_connect_with_deadline(addr, connect_deadline, total_deadline, shutdown) else {
         consume_retry_permit(move permit)
+        peer_pool_discard(peer_pool, move ticket_opt)
         return .None
     }
     let fresh_conn = PooledPeerConn { key: pool_key, fd: move fd, last_used_ns: start_ns }
@@ -977,10 +975,13 @@ priv fn peer_http_exchange(
     let (resp_opt, conn_opt, _) = exchange.into_parts()
     if move conn_opt is .Some(conn) {
         if !is_shutdown(shutdown) {
-            peer_pool_put(peer_pool, move conn, std.sys.Clock.now())
+            peer_pool_release(peer_pool, move ticket_opt, move conn, std.sys.Clock.now())
         } else {
             conn.close()
+            peer_pool_discard(peer_pool, move ticket_opt)
         }
+    } else {
+        peer_pool_discard(peer_pool, move ticket_opt)
     }
     move resp_opt
 }

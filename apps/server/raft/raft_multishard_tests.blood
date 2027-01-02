@@ -1,0 +1,2900 @@
+namespace sanguine.server
+
+priv fn local_bucket_rev(h: RaftHandle, group_id: u64, bucket: str) -> Option<u64> {
+    match h.local_bucket_shard_state(group_id, bucket) {
+        .Some(sh) => .Some(sh.config_revision),
+        .None => .None,
+    }
+}
+
+priv fn find_test_key_for_group(handle: RaftHandle, group_id: u64, bucket: str, prefix: str) -> str {
+    for i in 0u64..128u64 {
+        let cand = "$prefix-$i"
+        if handle.route_key(bucket, cand) == group_id {
+            return cand
+        }
+    }
+    ""
+}
+
+priv fn read_linearizable_applied_index_for_test(
+    h: RaftHandle,
+    gid: u64,
+) -> u64 needs { std.sys.Clock } {
+    match h.read_linearizable_for(gid, .GetShardAppliedIndex) {
+        .ShardAppliedIndex(v) => v,
+        other => {
+            S3ReadOutcome.release(move other)
+            0u64
+        },
+    }
+}
+
+test "multi-shard authoritative config sync and delete rollback sync, prevent resurrection, and restore cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-multishard-sync-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let node_cfg = sanguine.config.NodeConfig {
+            node_id: "sanguine-1",
+            port: 9000,
+            peers: [],
+            data_dir: tmp.path(),
+            data_dirs: [tmp.path()],
+        }
+        let sm = sanguine.raft.ShardMap.uniform(2u64)
+        let initial_config = sanguine.raft.Membership.single([1u64])
+        let (s0, r0): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) =
+            sanguine.store.raft.LocalStore.open_group_strict(tmp.path(), 0u64)?
+        let s1_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
+            .Ok(sanguine.store.raft.LocalStore.open_group_strict(tmp.path(), 1u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (s1, r1): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) = match move s1_res {
+            .Ok((s, r)) => (move s, move r),
+            .Err(e) => {
+                s0.close_quiet()
+                fail e
+            },
+        }
+        let pack_res: Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), sanguine.store.Error> = try {
+            .Ok(sanguine.store.blob.open_pack_store(std.path.join(tmp.path(), "blobs"), 1_048_576u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (raw_pack_idx, raw_pack_ws): (sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState) = match move pack_res {
+            .Ok((pi, pw)) => (move pi, move pw),
+            .Err(e) => {
+                s0.close_quiet()
+                s1.close_quiet()
+                fail e
+            },
+        }
+        raw_pack_ws.close()
+        let obs_res: Result<Metrics, metrics.Error> = try {
+            .Ok(Metrics.new(1u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let metrics = match move obs_res {
+            .Ok(o) => move o,
+            .Err(e) => {
+                s0.close_quiet()
+                s1.close_quiet()
+                raw_pack_idx.close()
+                fail e
+            },
+        }
+        let pins = sanguine.server.pins.PinStripes.new()
+        let shutdown = Shared.new_atomic(false)
+        let shard_maps = sanguine.server.shard_map.ShardMapCoordinator.new(sm.clone())
+        let dyn_ch = std.sync.Channel.new<DynamicEnvelope>(16u64)
+        let pack_ch = std.sync.Channel.new<PackWriterMessage>(8u64)
+        let pack_tx = pack_ch.sink()
+        let pack_idx = Shared.new_mutex(move raw_pack_idx)
+        let peer_pool = Shared.new_mutex(PeerConnPool.new())
+        let shared_meta = Shared.new_mutex(NodeInfo {
+                config: node_cfg,
+                blobs_dir: std.path.join(tmp.path(), "blobs"),
+                raft_id: 1u64,
+                peers: [],
+            })
+        let smeta_val = StaticNodeInfo {
+            raft_id: 1u64,
+            node_id: "sanguine-1",
+            blobs_dir: std.path.join(tmp.path(), "blobs"),
+            shard_map: sm.clone(),
+        }
+        let shared_static = Shared.new(smeta_val.clone())
+        let shared_has_peers = Shared.new_atomic(false)
+        let shared_sigv4: Shared<Mutex<Option<sanguine.protocol.SigV4CachedKey>>> =
+            Shared.new_mutex(.None)
+        let shared_bg = Shared.new_mutex(MaintenanceStats {})
+        let shared_seq = Shared.new_atomic(0u64)
+        let shared_d = Shared.new_atomic(0u64)
+        let shared_t = Shared.new_atomic(0u64)
+        let shared_f = Shared.new_atomic(0u64)
+        let dynamic_shards = Shared.new_mutex(DynamicShardRegistry.new(
+                64u64,
+                .None,
+                Vec.new_linear<PeerOutbound>(),
+                .Some(dyn_ch.sink()),
+            ))
+
+        let ch0 = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx0 = ch0.sink()
+        let st0 = Shared.new_mutex(init_raft_status_from_recovered(1u64, r0, initial_config))
+        let av0: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let eng0 = Shared.new_mutex(sanguine.meta.Engine.new())
+        let (lp0, lr0) = sanguine.raft.LeasePublisher.new_pair(0u64)
+
+        let ch1 = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx1 = ch1.sink()
+        let st1 = Shared.new_mutex(init_raft_status_from_recovered(1u64, r1, initial_config))
+        let av1: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let eng1 = Shared.new_mutex(sanguine.meta.Engine.new())
+        let (lp1, lr1) = sanguine.raft.LeasePublisher.new_pair(1u64)
+
+        Shared.with_mutex(dynamic_shards, { mut reg =>
+            reg.groups.push_linear(GroupHandle {
+                group_id: 0u64,
+                tx: tx0.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                meta_engine: eng0.share(),
+                lease_reader: lr0.share(),
+            })
+            reg.groups.push_linear(GroupHandle {
+                group_id: 1u64,
+                tx: tx1.share(),
+                status: st1.share(),
+                active_voters_box: av1.share(),
+                meta_engine: eng1.share(),
+                lease_reader: move lr1,
+            })
+        })
+
+        let sb0: Shared<Mutex<Option<RaftEngineStart>>> =
+            Shared.new_mutex(.Some(RaftEngineStart {
+                group_id: 0u64,
+                raft_id: 1u64,
+                initial_config: initial_config.clone(),
+                snapshot_threshold: 64u64,
+                store: move s0,
+                recovered: move r0,
+                inbox: move ch0,
+                peers_out: Vec.new_linear<PeerOutbound>(),
+                dynamic_out: dyn_ch.sink(),
+                meta: shared_meta.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                pins: pins.share(),
+                metrics: metrics.share(),
+                meta_engine: eng0.share(),
+                lease_publisher: move lp0,
+                shard_maps: shard_maps.share(),
+                dynamic_shards: dynamic_shards.share(),
+                shutdown: shutdown.share(),
+            }))
+        let sb1: Shared<Mutex<Option<RaftEngineStart>>> =
+            Shared.new_mutex(.Some(RaftEngineStart {
+                group_id: 1u64,
+                raft_id: 1u64,
+                initial_config: initial_config,
+                snapshot_threshold: 64u64,
+                store: move s1,
+                recovered: move r1,
+                inbox: move ch1,
+                peers_out: Vec.new_linear<PeerOutbound>(),
+                dynamic_out: dyn_ch.sink(),
+                meta: shared_meta.share(),
+                status: st1.share(),
+                active_voters_box: av1.share(),
+                pins: pins.share(),
+                metrics: metrics.share(),
+                meta_engine: eng1.share(),
+                lease_publisher: move lp1,
+                shard_maps: shard_maps.share(),
+                dynamic_shards: dynamic_shards.share(),
+                shutdown: shutdown.share(),
+            }))
+
+        let handle = RaftHandle {
+            meta: shared_meta.share(),
+            static_meta: shared_static.share(),
+            has_peers: shared_has_peers.share(),
+            sigv4_key_cache: shared_sigv4.share(),
+            group0: GroupHandle {
+                group_id: 0u64,
+                tx: tx0.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                meta_engine: eng0.share(),
+                lease_reader: move lr0,
+            },
+            maintenance_stats_shared: shared_bg.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            request_seq: shared_seq.share(),
+            shutdown: shutdown.share(),
+            shard_maps: shard_maps.share(),
+            dynamic_shards: dynamic_shards.share(),
+            direct_s3_inflight: shared_d.share(),
+            max_direct_s3: 4u64,
+            total_s3_inflight: shared_t.share(),
+            max_total_s3: 4u64,
+            forward_inflight: shared_f.share(),
+            max_forwards: 2u64,
+            pack: PackHandle { topology: .Standalone { index: pack_idx.share(), tx: pack_tx.share() } },
+            peer_pool: peer_pool.share(),
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+        }
+
+        scope {
+            let t0 = fork {
+                let b = sb0.share()
+                defer {
+                    Shared.release_mutex_with(move b, { move o =>
+                        if move o is .Some(s) { release_raft_engine_start(move s) }
+                    })
+                }
+                let sopt = Shared.with_mutex(b, { mut sl =>
+                        std.mem.replace(mut sl, .None)
+                    })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+            let t1 = fork {
+                let b = sb1.share()
+                defer {
+                    Shared.release_mutex_with(move b, { move o =>
+                        if move o is .Some(s) { release_raft_engine_start(move s) }
+                    })
+                }
+                let sopt = Shared.with_mutex(b, { mut sl =>
+                        std.mem.replace(mut sl, .None)
+                    })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+
+            let wf = std.sync.WaitFlag.new()
+            defer { wf.close() }
+            let both_leaders = false
+            for _ in 0u64..40u64 {
+                if handle.status_for(0u64).role == .Leader && handle.status_for(1u64).role == .Leader {
+                    both_leaders = true
+                    break
+                }
+                let _ = wf.wait_timeout(50_000_000u64)
+            }
+            assert both_leaders
+
+            let server = RuntimeRef { handle, static_info: smeta_val }
+            assert handle.propose(.CreateBucket { bucket: "sync-b", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "sync-b", .CreateIfMissing).is_ok()
+            let g1_c1 = match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) {
+                .BucketConfig(c) => move c,
+                other => { S3ReadOutcome.release(move other); assert false; return },
+            }
+            assert g1_c1.config_revision >= 1u64
+
+            assert handle.propose(.PutBucketVersioning { bucket: "sync-b", status: .Enabled, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "sync-b", .UpdateExisting).is_ok()
+            let g1_c2 = match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) {
+                .BucketConfig(c) => move c,
+                other => { S3ReadOutcome.release(move other); assert false; return },
+            }
+            assert g1_c2.protection == .Versioned
+            assert g1_c2.config_revision > g1_c1.config_revision
+
+            let .Some(r1_rng) = handle.shard_map().find_range(1u64) else { assert false; return }
+            let sync_del_rev = match handle.propose(.SetBucketDeleting { bucket: "sync-b", transition: .Begin {}, expected_range: .Unpinned }) {
+                .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                _ => 0u64,
+            }
+            assert sync_del_rev > g1_c2.config_revision
+            assert handle.propose_for(1u64, .SetBucketDeleting {
+                bucket: "sync-b",
+                transition: .Begin { max_config_revision: .Some(sync_del_rev) },
+                expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
+            }) is .Applied(.Ok(_))
+            assert handle.propose(.SetBucketDeleting {
+                bucket: "sync-b",
+                transition: .Rollback { del_rev: sync_del_rev },
+                expected_range: .Unpinned,
+            }) is .Applied(.Ok(_))
+            let g0_c3 = match handle.read_linearizable(.GetBucketConfig { bucket: "sync-b" }) {
+                .BucketConfig(c) => move c,
+                other => { S3ReadOutcome.release(move other); assert false; return },
+            }
+            assert restore_fenced_bucket_shards(server, "sync-b", [1u64], g0_c3, 1u64) == .Restored
+            let g1_restored = match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) {
+                .BucketConfig(c) => move c,
+                other => { S3ReadOutcome.release(move other); assert false; return },
+            }
+            assert g1_restored.protection == .Versioned
+            assert g1_restored.lifecycle_state == .Active
+            assert g1_restored.config_revision == g0_c3.config_revision
+
+            assert handle.propose_for(1u64, .DeleteBucket {
+                bucket: "sync-b",
+                expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
+            }) is .Applied(.Ok(_))
+            assert handle.propose(.DeleteBucket { bucket: "sync-b", expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_bucket_command_to_data_shards(server, BucketSyncCommand {
+                bucket: "sync-b",
+                config: g1_c2,
+                restore_mode: .UpdateExisting,
+            }) == .Err(.NoSuchBucket)
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "sync-b" }) {
+                .S3Error(.NoSuchBucket) => true,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+
+            assert handle.propose(.CreateBucket { bucket: "ep-b", owner: "sanguine" }) is .Applied(.Ok(_))
+            let real_sm = handle.shard_map()
+            let .Some(stale_sm) = sanguine.raft.ShardMap.from_ranges(2u64, [
+                real_sm.shards_view()[0u64],
+                sanguine.raft.ShardRange {
+                    group_id: 1u64,
+                    start_hash: r1_rng.start_hash,
+                    end_hash: r1_rng.end_hash - 1u64,
+                },
+                sanguine.raft.ShardRange {
+                    group_id: 99u64,
+                    start_hash: r1_rng.end_hash,
+                    end_hash: r1_rng.end_hash,
+                },
+            ]) else {
+                assert false
+                return
+            }
+            let .Some(refreshed_sm) = sanguine.raft.ShardMap.from_ranges(3u64, real_sm.shards()) else {
+                assert false
+                return
+            }
+            assert shard_maps.persist_and_publish_staged(tmp.path(), sanguine.server.shard_map.StagedMap.stage(stale_sm.clone()))
+            let sm_sync_box: Shared<Mutex<Option<sanguine.server.shard_map.ShardMapCoordinator>>> =
+                Shared.new_mutex(.Some(shard_maps.share()))
+            let sm_sync_dir = tmp.path()
+            let sm_for_sync = refreshed_sm
+            let gossip_sync_task = fork {
+                let b = sm_sync_box.share()
+                defer {
+                    Shared.release_mutex_with(move b, { move o =>
+                        if move o is .Some(c) { c.release() }
+                    })
+                }
+                let gw = std.sync.WaitFlag.new()
+                defer { gw.close() }
+                let _ = gw.wait_timeout(150_000_000u64)
+                let coord_opt = Shared.with_mutex(b, { mut sl => std.mem.replace(mut sl, .None) })
+                if move coord_opt is .Some(coord) {
+                    assert coord.persist_and_publish_staged(
+                        sm_sync_dir,
+                        sanguine.server.shard_map.StagedMap.stage(sm_for_sync.clone()),
+                    )
+                    coord.release()
+                }
+            }
+            assert sync_authoritative_bucket_config_to_data_shards(server, "ep-b", .CreateIfMissing).is_ok()
+            std.tasks.Task.join_ok(move gossip_sync_task)
+            Shared.release_mutex_with(move sm_sync_box, { move o =>
+                if move o is .Some(c) { c.release() }
+            })
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "ep-b" }) {
+                .BucketConfig(_) => true,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+
+            let ep_del_rev = match handle.propose(.SetBucketDeleting { bucket: "ep-b", transition: .Begin {}, expected_range: .Unpinned }) {
+                .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                _ => 0u64,
+            }
+            assert ep_del_rev > 0u64
+            assert handle.propose_for(1u64, .SetBucketDeleting {
+                bucket: "ep-b",
+                transition: .Begin { max_config_revision: .Some(ep_del_rev) },
+                expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
+            }) is .Applied(.Ok(_))
+            assert handle.propose(.SetBucketDeleting {
+                bucket: "ep-b",
+                transition: .Rollback { del_rev: ep_del_rev },
+                expected_range: .Unpinned,
+            }) is .Applied(.Ok(_))
+            let ep_active_cfg = match handle.read_linearizable(.GetBucketConfig { bucket: "ep-b" }) {
+                .BucketConfig(c) => move c,
+                other => { S3ReadOutcome.release(move other); assert false; return },
+            }
+            let .Some(stale_sm2) = sanguine.raft.ShardMap.from_ranges(4u64, stale_sm.shards()) else {
+                assert false
+                return
+            }
+            let .Some(refreshed_sm3) = sanguine.raft.ShardMap.from_ranges(5u64, real_sm.shards()) else {
+                assert false
+                return
+            }
+            assert shard_maps.persist_and_publish_staged(tmp.path(), sanguine.server.shard_map.StagedMap.stage(stale_sm2))
+            let sm_rb_box: Shared<Mutex<Option<sanguine.server.shard_map.ShardMapCoordinator>>> =
+                Shared.new_mutex(.Some(shard_maps.share()))
+            let sm_rb_dir = tmp.path()
+            let sm_for_rb = refreshed_sm3
+            let gossip_rb_task = fork {
+                let b = sm_rb_box.share()
+                defer {
+                    Shared.release_mutex_with(move b, { move o =>
+                        if move o is .Some(c) { c.release() }
+                    })
+                }
+                let gw = std.sync.WaitFlag.new()
+                defer { gw.close() }
+                let _ = gw.wait_timeout(150_000_000u64)
+                let coord_opt = Shared.with_mutex(b, { mut sl => std.mem.replace(mut sl, .None) })
+                if move coord_opt is .Some(coord) {
+                    assert coord.persist_and_publish_staged(
+                        sm_rb_dir,
+                        sanguine.server.shard_map.StagedMap.stage(sm_for_rb.clone()),
+                    )
+                    coord.release()
+                }
+            }
+            assert restore_fenced_bucket_shards(server, "ep-b", [1u64], ep_active_cfg, 4u64) == .Restored
+            std.tasks.Task.join_ok(move gossip_rb_task)
+            Shared.release_mutex_with(move sm_rb_box, { move o =>
+                if move o is .Some(c) { c.release() }
+            })
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "ep-b" }) {
+                .BucketConfig(c) => c.lifecycle_state == .Active && c.config_revision == ep_active_cfg.config_revision,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+
+            assert handle.propose(.CreateBucket { bucket: "fence-b", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "fence-b", .CreateIfMissing).is_ok()
+            let .Ok(allow_pol) = sanguine.auth.StoredBucketPolicy.parse(
+                "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"AllowAnon\",\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::fence-b/*\"}]}",
+                "fence-b",
+            ) else { assert false; return }
+            let .Ok(deny_pol) = sanguine.auth.StoredBucketPolicy.parse(
+                "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"AllowAnon\",\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::fence-b/*\"},{\"Sid\":\"DenyAll\",\"Effect\":\"Deny\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::fence-b/*\"}]}",
+                "fence-b",
+            ) else { assert false; return }
+            assert handle.propose(.PutBucketPolicy { bucket: "fence-b", policy: move allow_pol, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "fence-b", .UpdateExisting).is_ok()
+            assert handle.propose(.PutBucketPolicy { bucket: "fence-b", policy: move deny_pol, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let k_pol = find_test_key_for_group(handle, 1u64, "fence-b", "pol")
+            assert !k_pol.is_empty()
+            let auth_ctx = sanguine.auth.RequestContext { action: .GetObject, bucket: "fence-b", key: k_pol.clone() }
+            let .Ok((merged_access, auth_cfg_opt)) = read_bucket_access_info(
+                server,
+                .Anonymous,
+                auth_ctx,
+                sanguine.protocol.ObjectVersionRef { bucket: "fence-b", key: k_pol.clone() },
+                1u64,
+            ) else { assert false; return }
+            assert auth_cfg_opt.is_some()
+            assert sanguine.auth.authorize_request(.Anonymous, auth_ctx, merged_access) == .Err(.AccessDenied)
+
+            assert handle.propose(.PutBucketVersioning { bucket: "fence-b", status: .Enabled, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let k_ver1 = find_test_key_for_group(handle, 1u64, "fence-b", "ver-synced")
+            assert !k_ver1.is_empty()
+            let put_cmd1: sanguine.s3.Command = .PutObjectRef {
+                bucket: "fence-b",
+                key: k_ver1.clone(),
+                digest: sanguine.checksum.sha256_hex(b"hello-v1"),
+                size: 8u64,
+                etag: sanguine.checksum.etag_from_bytes(b"hello-v1"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }
+            let (gid_p1, out_p1) = propose_for_key_synced(
+                server,
+                sanguine.protocol.ObjectRef { bucket: "fence-b", key: k_ver1 },
+                1u64,
+                CatalogSyncHint {},
+                move put_cmd1,
+            )
+            assert gid_p1 == 1u64
+            assert match move out_p1 {
+                .Applied(.Ok(.Put { version_id: .Some(vid), .. })) => !vid.is_empty() && vid != "null",
+                _ => false,
+            }
+
+            assert handle.propose(.PutBucketVersioning { bucket: "fence-b", status: .Suspended, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let k_ver2 = find_test_key_for_group(handle, 1u64, "fence-b", "ver-leased")
+            assert !k_ver2.is_empty()
+            let leases = sanguine.server.lease.WriteLeases.new(1u64)
+            defer { leases.release(server.handle.pins, std.sys.Clock.now()) }
+            let d2 = sanguine.checksum.sha256_hex(b"hello-v2")
+            assert leases.pin_local(server.handle.pins, [d2.clone()], std.sys.Clock.now())
+            let put_cmd2: sanguine.s3.Command = .PutObjectRef {
+                bucket: "fence-b",
+                key: k_ver2.clone(),
+                digest: d2,
+                size: 8u64,
+                etag: sanguine.checksum.etag_from_bytes(b"hello-v2"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_001u64,
+                },
+            }
+            let (gid_p2, out_p2) = sanguine.server.lease.propose_leased(
+                server,
+                sanguine.protocol.ObjectRef { bucket: "fence-b", key: k_ver2.clone() },
+                mut leases,
+                move put_cmd2,
+                CatalogSyncHint {},
+            )
+            assert gid_p2 == 1u64
+            assert match move out_p2 {
+                .Applied(.Ok(.Put { version_id: .Some(vid), .. })) => vid == "null",
+                _ => false,
+            }
+
+            assert handle.propose(.PutBucketVersioning { bucket: "fence-b", status: .Enabled, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let k_ver3 = find_test_key_for_group(handle, 1u64, "fence-b", "ver-commit-leased")
+            assert !k_ver3.is_empty()
+            let leases3 = sanguine.server.lease.WriteLeases.new(1u64)
+            defer { leases3.release(server.handle.pins, std.sys.Clock.now()) }
+            let d3 = sanguine.checksum.sha256_hex(b"hello-v3")
+            assert leases3.pin_local(server.handle.pins, [d3.clone()], std.sys.Clock.now())
+            let put_cmd3: sanguine.s3.Command = .PutObjectRef {
+                bucket: "fence-b",
+                key: k_ver3.clone(),
+                digest: d3,
+                size: 8u64,
+                etag: sanguine.checksum.etag_from_bytes(b"hello-v3"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_002u64,
+                },
+            }
+            let out_p3 = sanguine.server.lease.commit_leased_to_shard(
+                server,
+                sanguine.protocol.ObjectRef { bucket: "fence-b", key: k_ver3 },
+                mut leases3,
+                move put_cmd3,
+                CatalogSyncHint {},
+            )
+            assert match move out_p3 {
+                .AppliedPut { version_id: .Some(vid), .. } => !vid.is_empty() && vid != "null",
+                _ => false,
+            }
+
+            assert handle.propose(.PutBucketVersioning { bucket: "fence-b", status: .Suspended, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let (gid_r, out_r) = read_linearizable_for_key_synced(
+                server,
+                sanguine.protocol.ObjectRef { bucket: "fence-b", key: k_ver2 },
+                1u64,
+                CatalogSyncHint {},
+                .GetObjectVersionEntry { bucket: "fence-b", key: k_ver2.clone(), version_id: .None },
+            )
+            assert gid_r == 1u64
+            let ver_flag = match move out_r {
+                .ObjectVersionEntry { read, bucket_versioned } => {
+                    read.release()
+                    bucket_versioned
+                },
+                other => {
+                    S3ReadOutcome.release(move other)
+                    false
+                },
+            }
+            assert ver_flag
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "fence-b" }) {
+                .BucketConfig(c) => c.protection == .Suspended,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+
+            let exp_rule = sanguine.protocol.LifecycleRule {
+                id: "exp-1d",
+                status: .Enabled,
+                filter: sanguine.protocol.LifecycleFilter { prefix: "" },
+                expiration: .Some(.AfterDays(1u64)),
+            }
+            assert handle.propose(.CreateBucket { bucket: "lc-del", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert handle.propose(.CreateBucket { bucket: "lc-ok", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert handle.propose(.CreateBucket { bucket: "z-lc-second", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-del", .CreateIfMissing).is_ok()
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-ok", .CreateIfMissing).is_ok()
+            assert sync_authoritative_bucket_config_to_data_shards(server, "z-lc-second", .CreateIfMissing).is_ok()
+            assert handle.propose(.PutBucketLifecycle { bucket: "lc-del", rules: [exp_rule.clone()], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert handle.propose(.PutBucketLifecycle { bucket: "lc-ok", rules: [exp_rule.clone()], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert handle.propose(.PutBucketLifecycle { bucket: "z-lc-second", rules: [exp_rule.clone()], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-del", .UpdateExisting).is_ok()
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-ok", .UpdateExisting).is_ok()
+            assert sync_authoritative_bucket_config_to_data_shards(server, "z-lc-second", .UpdateExisting).is_ok()
+
+            let k_lc_del = find_test_key_for_group(handle, 1u64, "lc-del", "keep")
+            let k_lc_ok = find_test_key_for_group(handle, 1u64, "lc-ok", "expire")
+            let k_lc_second = find_test_key_for_group(handle, 1u64, "z-lc-second", "untouched")
+            let k_lc_orphan = find_test_key_for_group(handle, 1u64, "a-lc-orphan", "orphan-obj")
+            assert !k_lc_del.is_empty() && !k_lc_ok.is_empty() && !k_lc_second.is_empty() && !k_lc_orphan.is_empty()
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "lc-del",
+                key: k_lc_del.clone(),
+                digest: sanguine.checksum.sha256_hex(b"keep-me"),
+                size: 7u64,
+                etag: sanguine.checksum.etag_from_bytes(b"keep-me"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "lc-ok",
+                key: k_lc_ok.clone(),
+                digest: sanguine.checksum.sha256_hex(b"expire-me"),
+                size: 9u64,
+                etag: sanguine.checksum.etag_from_bytes(b"expire-me"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "z-lc-second",
+                key: k_lc_second.clone(),
+                digest: sanguine.checksum.sha256_hex(b"second-due"),
+                size: 10u64,
+                etag: sanguine.checksum.etag_from_bytes(b"second-due"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            assert handle.propose_for(1u64, .RestoreBucketConfig {
+                bucket: "a-lc-orphan",
+                config: sanguine.s3.BucketConfig {
+                    owner: "sanguine",
+                    lifecycle: [exp_rule],
+                    config_revision: 1u64,
+                },
+                expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
+                restore_mode: .CreateIfMissing,
+            }) is .Applied(.Ok(_))
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "a-lc-orphan",
+                key: k_lc_orphan.clone(),
+                digest: sanguine.checksum.sha256_hex(b"orphan-data"),
+                size: 11u64,
+                etag: sanguine.checksum.etag_from_bytes(b"orphan-data"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+
+            assert handle.propose(.DeleteBucketLifecycle { bucket: "lc-del", expected_range: .Unpinned }) is .Applied(.Ok(_))
+
+            let two_days_later_ms = (1_000u64 + 2u64 * 86_400u64) * 1_000u64
+            let .Some(ms_before) = handle.get_maintenance_summary_for(1u64, sanguine.meta.MaintenanceScanRequest {
+                now_ms: two_days_later_ms,
+                lifecycle_day_ms: 86_400_000u64,
+            }) else { assert false; return }
+            assert ms_before.has_due_lifecycle
+            assert ms_before.due_lifecycle_buckets == ["a-lc-orphan", "lc-del", "lc-ok", "z-lc-second"]
+
+            assert match handle.propose_for(1u64, .ApplyLifecycleExpiration {
+                now_ms: two_days_later_ms,
+                day_ms: 86_400_000u64,
+                target_bucket: .Some("lc-ok"),
+                min_config_revision: 999_999u64,
+            }) {
+                .Applied(.Ok(.LifecycleApplied(lr))) => lr.expired_current == 0u64,
+                _ => false,
+            }
+            let swept = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["a-lc-orphan", "lc-del", "lc-ok"],
+            )
+            assert swept.expired == 1u64
+            assert swept.catalog_lookups == 3u64
+            let del_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "lc-del", key: k_lc_del, version_id: .None })
+            let del_present = del_check is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move del_check)
+            assert del_present
+            let ok_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "lc-ok", key: k_lc_ok, version_id: .None })
+            let ok_missing = ok_check is .S3Error(.NoSuchKey)
+            S3ReadOutcome.release(move ok_check)
+            assert ok_missing
+            let second_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "z-lc-second", key: k_lc_second.clone(), version_id: .None })
+            let second_present = second_check is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move second_check)
+            assert second_present
+            let orph_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "a-lc-orphan", key: k_lc_orphan.clone(), version_id: .None })
+            let orph_present = orph_check is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move orph_check)
+            assert orph_present
+
+            let .Some(ms_after) = handle.get_maintenance_summary_for(1u64, sanguine.meta.MaintenanceScanRequest {
+                now_ms: two_days_later_ms,
+                lifecycle_day_ms: 86_400_000u64,
+            }) else { assert false; return }
+            assert ms_after.due_lifecycle_buckets == ["a-lc-orphan", "z-lc-second"]
+            let idx_before_noop = read_linearizable_applied_index_for_test(handle, 1u64)
+            let noop_sweep = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["a-lc-orphan"],
+            )
+            assert noop_sweep.expired == 0u64
+            assert read_linearizable_applied_index_for_test(handle, 1u64) == idx_before_noop
+
+            assert handle.propose(.CreateBucket { bucket: "lc-stale", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-stale", .CreateIfMissing).is_ok()
+            let stale_rule = sanguine.protocol.LifecycleRule {
+                id: "exp-stale-1d",
+                status: .Enabled,
+                filter: sanguine.protocol.LifecycleFilter { prefix: "" },
+                expiration: .Some(.AfterDays(1u64)),
+            }
+            assert handle.propose(.PutBucketLifecycle { bucket: "lc-stale", rules: [stale_rule], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-stale", .UpdateExisting).is_ok()
+            let k_lc_stale = find_test_key_for_group(handle, 1u64, "lc-stale", "stale-exp")
+            assert !k_lc_stale.is_empty()
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "lc-stale",
+                key: k_lc_stale.clone(),
+                digest: sanguine.checksum.sha256_hex(b"stale-body"),
+                size: 10u64,
+                etag: sanguine.checksum.etag_from_bytes(b"stale-body"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            assert handle.propose(.PutBucketAcl { bucket: "lc-stale", acl: .PublicRead, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert handle.propose(.PutBucketAcl { bucket: "z-lc-second", acl: .Private, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "z-lc-second", .UpdateExisting).is_ok()
+
+            let stale_swept = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["lc-stale"],
+            )
+            assert stale_swept.expired == 1u64
+            let stale_obj_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "lc-stale", key: k_lc_stale, version_id: .None })
+            let stale_obj_gone = stale_obj_check is .S3Error(.NoSuchKey)
+            S3ReadOutcome.release(move stale_obj_check)
+            assert stale_obj_gone
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "lc-stale" }) {
+                .BucketConfig(c) => c.acl == .PublicRead,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            let second_after_stale = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "z-lc-second", key: k_lc_second.clone(), version_id: .None })
+            let second_survived_stale = second_after_stale is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move second_after_stale)
+            assert second_survived_stale
+
+            assert handle.propose(.CreateBucket { bucket: "lc-mpu", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-mpu", .CreateIfMissing).is_ok()
+            let mpu_rule = sanguine.protocol.LifecycleRule {
+                id: "abort-mpu-1d",
+                status: .Enabled,
+                filter: sanguine.protocol.LifecycleFilter { prefix: "" },
+                abort_incomplete_multipart_days: .Some(1u64),
+            }
+            assert handle.propose(.PutBucketLifecycle { bucket: "lc-mpu", rules: [mpu_rule], expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "lc-mpu", .UpdateExisting).is_ok()
+            let k_lc_mpu = find_test_key_for_group(handle, 1u64, "lc-mpu", "upload-key")
+            assert !k_lc_mpu.is_empty()
+            assert handle.propose_for(1u64, .CreateMultipartUpload {
+                bucket: "lc-mpu",
+                key: k_lc_mpu,
+                upload_id: "uid-stale-1",
+                attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                initiated_s: 1_000u64,
+            }) is .Applied(.Ok(_))
+            let .Some(ms_mpu) = handle.get_maintenance_summary_for(1u64, sanguine.meta.MaintenanceScanRequest {
+                now_ms: two_days_later_ms,
+                lifecycle_day_ms: 86_400_000u64,
+            }) else { assert false; return }
+            assert ms_mpu.due_lifecycle_buckets == ["a-lc-orphan", "lc-mpu", "z-lc-second"]
+            let mpu_swept = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["lc-mpu"],
+            )
+            assert mpu_swept.expired == 1u64
+
+            assert handle.propose_for(1u64, .RestoreBucketConfig {
+                bucket: "a-empty-orphan",
+                config: sanguine.s3.BucketConfig {
+                    owner: "sanguine",
+                    config_revision: 1u64,
+                },
+                expected_range: .Pinned { start_hash: r1_rng.start_hash, end_hash: r1_rng.end_hash },
+                restore_mode: .CreateIfMissing,
+            }) is .Applied(.Ok(_))
+            assert handle.propose(.PutBucketAcl { bucket: "lc-ok", acl: .PublicRead, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let bg_cur = 0u64
+            let rec_ok = reconcile_data_shard_bucket_configs(server, 1u64, 0u64, mut bg_cur)
+            assert rec_ok.all_synced
+            assert rec_ok.reaped_orphans == 1u64
+            assert local_bucket_rev(handle, 1u64, "a-empty-orphan") == .None
+            assert local_bucket_rev(handle, 1u64, "a-lc-orphan").is_some()
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "lc-ok" }) {
+                .BucketConfig(c) => c.acl == .PublicRead,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            let g1_idx_after_reap = read_linearizable_applied_index_for_test(handle, 1u64)
+            let rec_noop = reconcile_data_shard_bucket_configs(server, 1u64, 0u64, mut bg_cur)
+            assert rec_noop.all_synced && rec_noop.reaped_orphans == 0u64
+            assert read_linearizable_applied_index_for_test(handle, 1u64) == g1_idx_after_reap
+
+            assert handle.propose(.CreateBucket { bucket: "heal-ondemand", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert local_bucket_rev(handle, 1u64, "heal-ondemand") == .None
+            let k_heal = find_test_key_for_group(handle, 1u64, "heal-ondemand", "self-heal")
+            assert !k_heal.is_empty()
+            let (heal_gid, heal_put_out) = propose_for_key_synced(
+                server,
+                sanguine.protocol.ObjectRef { bucket: "heal-ondemand", key: k_heal.clone() },
+                1u64,
+                CatalogSyncHint {},
+                .PutObjectRef {
+                    bucket: "heal-ondemand",
+                    key: k_heal.clone(),
+                    digest: sanguine.checksum.sha256_hex(b"healed"),
+                    size: 6u64,
+                    etag: sanguine.checksum.etag_from_bytes(b"healed"),
+                    write: sanguine.protocol.ObjectWrite {
+                        attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                        last_modified_s: 1_500u64,
+                    },
+                },
+            )
+            assert heal_gid == 1u64
+            assert heal_put_out is .Applied(.Ok(_))
+            assert local_bucket_rev(handle, 1u64, "heal-ondemand").is_some()
+
+            assert handle.propose(.CreateBucket { bucket: "heal-bg", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert local_bucket_rev(handle, 1u64, "heal-bg") == .None
+            let g0_rec_cur = 0u64
+            let pending_del: Map<str, u64> = Map.new()
+            let cat_heal = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_rec_cur, mut pending_del)
+            assert cat_heal.all_converged
+            assert cat_heal.synced_shards >= 1u64
+            assert local_bucket_rev(handle, 1u64, "heal-bg").is_some()
+
+            assert match ensure_shard_bucket_config_synced(server, 1u64, "never-existed", CatalogSyncHint {}) {
+                .Err(.NoSuchBucket) => true,
+                _ => false,
+            }
+            assert local_bucket_rev(handle, 1u64, "never-existed") == .None
+
+            assert handle.propose(.CreateBucket { bucket: "del-finish", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "del-finish", .CreateIfMissing).is_ok()
+            assert handle.propose(.SetBucketDeleting {
+                bucket: "del-finish",
+                transition: .Begin {},
+                expected_range: .Unpinned,
+            }) is .Applied(.Ok(.BucketConfigRevision(_)))
+            assert handle.propose(.SetBucketDeleting {
+                bucket: "del-finish",
+                transition: .Begin {},
+                expected_range: .Unpinned,
+            }) is .Applied(.Err(.ServiceUnavailable))
+            assert handle.propose(.CreateBucket { bucket: "del-finish", owner: "sanguine" }) is .Applied(.Err(.ServiceUnavailable))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "del-finish", .CreateIfMissing) == .Err(.ServiceUnavailable)
+            assert match ensure_shard_bucket_config_synced(server, 1u64, "del-finish", CatalogSyncHint {}) {
+                .Err(.ServiceUnavailable) => true,
+                _ => false,
+            }
+            let del_c1 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_rec_cur, mut pending_del)
+            assert del_c1.all_converged && del_c1.completed_deletes == 0u64
+            assert local_bucket_rev(handle, 0u64, "del-finish").is_some()
+            let del_c2 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_rec_cur, mut pending_del)
+            assert del_c2.all_converged && del_c2.completed_deletes == 1u64
+            assert local_bucket_rev(handle, 0u64, "del-finish") == .None
+            assert local_bucket_rev(handle, 1u64, "del-finish") == .None
+
+            assert handle.propose(.CreateBucket { bucket: "del-rollback", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "del-rollback", .CreateIfMissing).is_ok()
+            let k_del_rb = find_test_key_for_group(handle, 1u64, "del-rollback", "keep-rb")
+            assert !k_del_rb.is_empty()
+            assert handle.propose_for(1u64, .PutObjectRef {
+                bucket: "del-rollback",
+                key: k_del_rb.clone(),
+                digest: sanguine.checksum.sha256_hex(b"rb-data"),
+                size: 7u64,
+                etag: sanguine.checksum.etag_from_bytes(b"rb-data"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_600u64,
+                },
+            }) is .Applied(.Ok(_))
+            assert handle.propose(.SetBucketDeleting {
+                bucket: "del-rollback",
+                transition: .Begin {},
+                expected_range: .Unpinned,
+            }) is .Applied(.Ok(.BucketConfigRevision(_)))
+            let rb_c1 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_rec_cur, mut pending_del)
+            assert rb_c1.all_converged && rb_c1.rolled_back_deletes == 0u64
+            let rb_c2 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_rec_cur, mut pending_del)
+            assert rb_c2.all_converged && rb_c2.rolled_back_deletes == 1u64
+            assert match handle.read_linearizable(.GetBucketConfig { bucket: "del-rollback" }) {
+                .BucketConfig(c) => c.lifecycle_state == .Active,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            let rb_obj_check = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "del-rollback", key: k_del_rb, version_id: .None })
+            let rb_obj_ok = rb_obj_check is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move rb_obj_check)
+            assert rb_obj_ok
+
+            assert handle.propose(.CreateBucket { bucket: "aba-bkt", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "aba-bkt", .CreateIfMissing).is_ok()
+            let .Some(aba_rev1) = local_bucket_rev(handle, 1u64, "aba-bkt") else { assert false; return }
+            assert handle.propose_for(1u64, .DeleteBucket { bucket: "aba-bkt", expected_range: .Unpinned, max_config_revision: .Some(aba_rev1) }) is .Applied(.Ok(_))
+            assert handle.propose(.DeleteBucket { bucket: "aba-bkt", expected_range: .Unpinned }) is .Applied(.Ok(_))
+            assert handle.propose(.CreateBucket { bucket: "aba-bkt", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "aba-bkt", .CreateIfMissing).is_ok()
+            let .Some(aba_rev2) = local_bucket_rev(handle, 1u64, "aba-bkt") else { assert false; return }
+            assert aba_rev2 > aba_rev1
+            assert handle.propose_for(1u64, .DeleteBucket {
+                bucket: "aba-bkt",
+                expected_range: .Unpinned,
+                max_config_revision: .Some(aba_rev1),
+            }) is .Applied(.Err(.ServiceUnavailable))
+            assert local_bucket_rev(handle, 1u64, "aba-bkt") == .Some(aba_rev2)
+
+            assert handle.propose_for(1u64, .DeleteBucket {
+                bucket: "fenced-miss",
+                expected_range: .Unpinned,
+                max_config_revision: .Some(100u64),
+            }) is .Applied(.Err(.NoSuchBucket))
+            assert handle.propose_for(1u64, .RestoreBucketConfig {
+                bucket: "fenced-miss",
+                config: sanguine.s3.BucketConfig { owner: "sanguine", config_revision: 50u64 },
+                expected_range: .Unpinned,
+                restore_mode: .CreateIfMissing,
+            }) is .Applied(.Err(.ServiceUnavailable))
+            assert local_bucket_rev(handle, 1u64, "fenced-miss") == .None
+            assert handle.propose_for(1u64, .RestoreBucketConfig {
+                bucket: "fenced-miss",
+                config: sanguine.s3.BucketConfig { owner: "sanguine", config_revision: 101u64 },
+                expected_range: .Unpinned,
+                restore_mode: .CreateIfMissing,
+            }) is .Applied(.Ok(_))
+            assert local_bucket_rev(handle, 1u64, "fenced-miss") == .Some(101u64)
+            assert handle.propose_for(1u64, .DeleteBucket {
+                bucket: "fenced-miss",
+                expected_range: .Unpinned,
+                max_config_revision: .Some(101u64),
+            }) is .Applied(.Ok(_))
+
+            let del_router_opt: Option<http.Router> = match try compile_sanguine_router() {
+                .Ok(r) => .Some(move r),
+                .Err(_) => .None,
+            }
+            assert del_router_opt.is_some()
+            if move del_router_opt is .Some(del_router) {
+                let pq_opt: Option<sanguine.server.authz.ParsedQuery> = match sanguine.server.authz.ParsedQuery.parse("") {
+                    .Ok(q) => .Some(move q),
+                    .Err(_) => .None,
+                }
+                assert pq_opt.is_some()
+                if move pq_opt is .Some(empty_pq) {
+                    let mk_del_ctx: fn(str, sanguine.server.authz.ParsedQuery) -> S3RequestContext = { bname: str, pq: sanguine.server.authz.ParsedQuery =>
+                        S3RequestContext {
+                            query_str: "",
+                            parsed_query: pq.clone(),
+                            original_host: "localhost",
+                            bucket: bname.clone(),
+                            key: "",
+                            resource: "/$bname",
+                            request_id: "req-del-$bname",
+                            group_id: 0u64,
+                            principal: .Root { access_key: "root" },
+                        }
+                    }
+
+                    assert handle.propose(.CreateBucket { bucket: "http-del-ok", owner: "sanguine" }) is .Applied(.Ok(_))
+                    assert sync_authoritative_bucket_config_to_data_shards(server, "http-del-ok", .CreateIfMissing).is_ok()
+                    let req_del_ok_opt = build_test_put_request(del_router, "DELETE /http-del-ok HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    assert req_del_ok_opt.is_some()
+                    if move req_del_ok_opt is .Some(req_del_ok) {
+                        let del_lock_ok: Option<u64> = .None
+                        match attempt_bucket_delete_once(server, req_del_ok, mk_del_ctx("http-del-ok", empty_pq.clone()), mut del_lock_ok) {
+                            .Done(resp) => assert resp.status == 204u16,
+                            _ => assert false,
+                        }
+                    }
+                    assert local_bucket_rev(handle, 0u64, "http-del-ok") == .None
+                    assert local_bucket_rev(handle, 1u64, "http-del-ok") == .None
+
+                    let g0_idx_before_409 = read_linearizable_applied_index_for_test(handle, 0u64)
+                    let req_del_rb_opt = build_test_put_request(del_router, "DELETE /del-rollback HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    assert req_del_rb_opt.is_some()
+                    if move req_del_rb_opt is .Some(req_del_rb) {
+                        let del_lock_rb: Option<u64> = .None
+                        match attempt_bucket_delete_once(server, req_del_rb, mk_del_ctx("del-rollback", empty_pq.clone()), mut del_lock_rb) {
+                            .Done(resp) => assert resp.status == 409u16,
+                            _ => assert false,
+                        }
+                    }
+                    assert read_linearizable_applied_index_for_test(handle, 0u64) == g0_idx_before_409
+                    assert match handle.read_linearizable(.GetBucketConfig { bucket: "del-rollback" }) {
+                        .BucketConfig(c) => c.lifecycle_state == .Active,
+                        other => { S3ReadOutcome.release(move other); false },
+                    }
+
+                    assert handle.propose(.CreateBucket { bucket: "http-del-busy", owner: "sanguine" }) is .Applied(.Ok(_))
+                    assert sync_authoritative_bucket_config_to_data_shards(server, "http-del-busy", .CreateIfMissing).is_ok()
+                    assert handle.propose(.SetBucketDeleting { bucket: "http-del-busy", transition: .Begin {}, expected_range: .Unpinned }) is .Applied(.Ok(.BucketConfigRevision(_)))
+                    let req_del_busy_opt = build_test_put_request(del_router, "DELETE /http-del-busy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    assert req_del_busy_opt.is_some()
+                    if move req_del_busy_opt is .Some(req_del_busy) {
+                        let del_lock_busy: Option<u64> = .None
+                        match attempt_bucket_delete_once(server, req_del_busy, mk_del_ctx("http-del-busy", empty_pq), mut del_lock_busy) {
+                            .Done(resp) => assert resp.status == 503u16,
+                            _ => assert false,
+                        }
+                    }
+                    assert match handle.read_linearizable(.GetBucketConfig { bucket: "http-del-busy" }) {
+                        .BucketConfig(c) => c.lifecycle_state == .Deleting,
+                        other => { S3ReadOutcome.release(move other); false },
+                    }
+                    let _ = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_rec_cur, mut pending_del)
+                    let clean_busy = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_rec_cur, mut pending_del)
+                    assert clean_busy.completed_deletes == 1u64
+                    assert local_bucket_rev(handle, 0u64, "http-del-busy") == .None
+                }
+            }
+
+            let closed_ch = std.sync.Channel.new<RaftEvent>(1u64)
+            let closed_tx = closed_ch.sink()
+            std.sync.Channel.close_drain(move closed_ch, { move ev => release_raft_event(move ev) })
+            Shared.with_mutex(dynamic_shards, { mut reg =>
+                for i in 0u64..reg.groups.len() {
+                    if reg.groups[i].group_id == 1u64 {
+                        let old_tx = std.mem.replace(mut reg.groups[i].tx, closed_tx.share())
+                        std.sync.Sink.release(move old_tx)
+                    }
+                }
+            })
+            let sweep_shard_down = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["lc-ok", "z-lc-second"],
+            )
+            assert sweep_shard_down.expired == 0u64
+            assert sweep_shard_down.catalog_lookups == 1u64
+
+            assert handle.propose(.PutBucketAcl { bucket: "lc-ok", acl: .Private, expected_range: .Unpinned }) is .Applied(.Ok(_))
+            let sweep_restore_down = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["lc-ok", "z-lc-second"],
+            )
+            assert sweep_restore_down.expired == 0u64
+            assert sweep_restore_down.catalog_lookups == 1u64
+
+            Shared.with_mutex(dynamic_shards, { mut reg =>
+                for i in 0u64..reg.groups.len() {
+                    if reg.groups[i].group_id == 1u64 {
+                        let old_tx = std.mem.replace(mut reg.groups[i].tx, tx1.share())
+                        std.sync.Sink.release(move old_tx)
+                    }
+                }
+            })
+            std.sync.Sink.release(move closed_tx)
+
+            assert handle.propose(.CreateBucket { bucket: "post-repair-unavail", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "post-repair-unavail", .CreateIfMissing).is_ok()
+            let .Some(pru_rev) = local_bucket_rev(handle, 1u64, "post-repair-unavail") else { assert false; return }
+            let k_pru = find_test_key_for_group(handle, 1u64, "post-repair-unavail", "mpu")
+            assert !k_pru.is_empty()
+            assert handle.propose_for(1u64, .CreateMultipartUpload {
+                bucket: "post-repair-unavail",
+                key: k_pru,
+                upload_id: "uid-pru-keep",
+                attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                initiated_s: 1_700u64,
+            }) is .Applied(.Ok(_))
+
+            let _ = try_send_raft_event(tx0, .Shutdown)
+            std.tasks.Task.join_ok(move t0)
+            let g1_idx_before_outage = read_linearizable_applied_index_for_test(handle, 1u64)
+
+            let auth_down_res = read_bucket_access_info(
+                server,
+                .Anonymous,
+                auth_ctx,
+                sanguine.protocol.ObjectVersionRef { bucket: "fence-b", key: k_pol.clone() },
+                1u64,
+            )
+            assert auth_down_res is .Err(.ServiceUnavailable)
+
+            let post_unavail_out = complete_post_repair_catalog_check(server, 1u64, "post-repair-unavail", pru_rev)
+            assert post_unavail_out is .Err(.ServiceUnavailable)
+            assert local_bucket_rev(handle, 1u64, "post-repair-unavail") == .Some(pru_rev)
+            let pru_up_out = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                bucket: "post-repair-unavail",
+                options: sanguine.protocol.ListMultipartUploadsOptions {},
+                expected_range: .Unpinned,
+            })
+            let pru_upload_survived = match move pru_up_out {
+                .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-pru-keep",
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            assert pru_upload_survived
+
+            let sweep_unavail = sweep_lifecycle_on_shard(
+                server,
+                1u64,
+                two_days_later_ms,
+                86_400_000u64,
+                ["a-lc-orphan", "z-lc-second"],
+            )
+            assert sweep_unavail.expired == 0u64
+            assert sweep_unavail.catalog_lookups == 1u64
+            assert read_linearizable_applied_index_for_test(handle, 1u64) == g1_idx_before_outage
+            let orphan_after_unavail = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "a-lc-orphan", key: k_lc_orphan, version_id: .None })
+            let orphan_still_present = orphan_after_unavail is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move orphan_after_unavail)
+            assert orphan_still_present
+            let second_after_unavail = handle.read_linearizable_for(1u64, .GetObjectVersionEntry { bucket: "z-lc-second", key: k_lc_second, version_id: .None })
+            let second_still_present = second_after_unavail is .ObjectVersionEntry { .. }
+            S3ReadOutcome.release(move second_after_unavail)
+            assert second_still_present
+
+            let bg_cur_unavail = 0u64
+            let rec_unavail = reconcile_data_shard_bucket_configs(server, 1u64, 0u64, mut bg_cur_unavail)
+            assert !rec_unavail.all_synced
+            assert rec_unavail.catalog_lookups == 1u64
+            assert read_linearizable_applied_index_for_test(handle, 1u64) == g1_idx_before_outage
+
+            let _ = try_send_raft_event(tx1, .Shutdown)
+            std.tasks.Task.join_ok(move t1)
+        }
+
+        handle.release()
+        Shared.release_mutex_with(move sb0, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        Shared.release_mutex_with(move sb1, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        std.sync.Sink.release(move tx0)
+        std.sync.Sink.release(move tx1)
+        Shared.release_mutex(move st0)
+        Shared.release_mutex(move st1)
+        Shared.release_mutex(move av0)
+        Shared.release_mutex(move av1)
+        Shared.release_mutex(move eng0)
+        Shared.release_mutex(move eng1)
+        Shared.release_mutex_with(move dynamic_shards, { move reg => reg.release() })
+        Shared.release_mutex(move shared_meta)
+        Shared.release(move shared_static)
+        Shared.release_atomic(move shared_has_peers)
+        Shared.release_mutex(move shared_sigv4)
+        Shared.release_mutex(move shared_bg)
+        pins.release()
+        metrics.release()
+        Shared.release_atomic(move shared_seq)
+        Shared.release_atomic(move shutdown)
+        shard_maps.release()
+        Shared.release_atomic(move shared_d)
+        Shared.release_atomic(move shared_t)
+        Shared.release_atomic(move shared_f)
+        Shared.release_mutex_with(move pack_idx, { move idx => idx.close() })
+        std.sync.Channel.close_drain(move pack_ch, { move m => release_pack_writer_message(move m) })
+        std.sync.Sink.release(move pack_tx)
+        Shared.release_mutex_with(move peer_pool, { move cp => cp.close() })
+        std.sync.Channel.release(move dyn_ch)
+    }
+}
+
+test "three-shard catalog reconciler preserves uploads on rollback and PartialBucketDelete.rollback restores shards" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-3shard-lifecycle-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let node_cfg = sanguine.config.NodeConfig {
+            node_id: "sanguine-1",
+            port: 9001,
+            peers: [],
+            data_dir: tmp.path(),
+            data_dirs: [tmp.path()],
+        }
+        let sm = sanguine.raft.ShardMap.uniform(3u64)
+        let initial_config = sanguine.raft.Membership.single([1u64])
+        let (s0, r0): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) =
+            sanguine.store.raft.LocalStore.open_group_strict(tmp.path(), 0u64)?
+        let s1_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
+            .Ok(sanguine.store.raft.LocalStore.open_group_strict(tmp.path(), 1u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (s1, r1): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) = match move s1_res {
+            .Ok((s, r)) => (move s, move r),
+            .Err(e) => {
+                s0.close_quiet()
+                fail e
+            },
+        }
+        let s2_res: Result<(sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState), sanguine.store.Error> = try {
+            .Ok(sanguine.store.raft.LocalStore.open_group_strict(tmp.path(), 2u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (s2, r2): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) = match move s2_res {
+            .Ok((s, r)) => (move s, move r),
+            .Err(e) => {
+                s0.close_quiet()
+                s1.close_quiet()
+                fail e
+            },
+        }
+        let pack_res: Result<(sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState), sanguine.store.Error> = try {
+            .Ok(sanguine.store.blob.open_pack_store(std.path.join(tmp.path(), "blobs"), 1_048_576u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let (raw_pack_idx, raw_pack_ws): (sanguine.store.blob.PackIndex, sanguine.store.blob.PackWriterState) = match move pack_res {
+            .Ok((pi, pw)) => (move pi, move pw),
+            .Err(e) => {
+                s0.close_quiet()
+                s1.close_quiet()
+                s2.close_quiet()
+                fail e
+            },
+        }
+        raw_pack_ws.close()
+        let obs_res: Result<Metrics, metrics.Error> = try {
+            .Ok(Metrics.new(1u64)?)
+        } catch {
+            err => .Err(err),
+        }
+        let metrics = match move obs_res {
+            .Ok(o) => move o,
+            .Err(e) => {
+                s0.close_quiet()
+                s1.close_quiet()
+                s2.close_quiet()
+                raw_pack_idx.close()
+                fail e
+            },
+        }
+        let pins = sanguine.server.pins.PinStripes.new()
+        let shutdown = Shared.new_atomic(false)
+        let shard_maps = sanguine.server.shard_map.ShardMapCoordinator.new(sm.clone())
+        let dyn_ch = std.sync.Channel.new<DynamicEnvelope>(16u64)
+        let pack_ch = std.sync.Channel.new<PackWriterMessage>(8u64)
+        let pack_tx = pack_ch.sink()
+        let pack_idx = Shared.new_mutex(move raw_pack_idx)
+        let peer_pool = Shared.new_mutex(PeerConnPool.new())
+        let shared_meta = Shared.new_mutex(NodeInfo {
+            config: node_cfg,
+            blobs_dir: std.path.join(tmp.path(), "blobs"),
+            raft_id: 1u64,
+            peers: [],
+        })
+        let smeta_val = StaticNodeInfo {
+            raft_id: 1u64,
+            node_id: "sanguine-1",
+            blobs_dir: std.path.join(tmp.path(), "blobs"),
+            shard_map: sm.clone(),
+        }
+        let shared_static = Shared.new(smeta_val.clone())
+        let shared_has_peers = Shared.new_atomic(false)
+        let shared_sigv4: Shared<Mutex<Option<sanguine.protocol.SigV4CachedKey>>> = Shared.new_mutex(.None)
+        let shared_bg = Shared.new_mutex(MaintenanceStats {})
+        let shared_seq = Shared.new_atomic(0u64)
+        let shared_d = Shared.new_atomic(0u64)
+        let shared_t = Shared.new_atomic(0u64)
+        let shared_f = Shared.new_atomic(0u64)
+        let dynamic_shards = Shared.new_mutex(DynamicShardRegistry.new(
+            64u64,
+            .None,
+            Vec.new_linear<PeerOutbound>(),
+            .Some(dyn_ch.sink()),
+        ))
+
+        let ch0 = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx0 = ch0.sink()
+        let st0 = Shared.new_mutex(init_raft_status_from_recovered(1u64, r0, initial_config))
+        let av0: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let eng0 = Shared.new_mutex(sanguine.meta.Engine.new())
+        let (lp0, lr0) = sanguine.raft.LeasePublisher.new_pair(0u64)
+
+        let ch1 = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx1 = ch1.sink()
+        let st1 = Shared.new_mutex(init_raft_status_from_recovered(1u64, r1, initial_config))
+        let av1: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let eng1 = Shared.new_mutex(sanguine.meta.Engine.new())
+        let (lp1, lr1) = sanguine.raft.LeasePublisher.new_pair(1u64)
+
+        let ch2 = std.sync.Channel.new<RaftEvent>(64u64)
+        let tx2 = ch2.sink()
+        let st2 = Shared.new_mutex(init_raft_status_from_recovered(1u64, r2, initial_config))
+        let av2: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let eng2 = Shared.new_mutex(sanguine.meta.Engine.new())
+        let (lp2, lr2) = sanguine.raft.LeasePublisher.new_pair(2u64)
+
+        Shared.with_mutex(dynamic_shards, { mut reg =>
+            reg.groups.push_linear(GroupHandle {
+                group_id: 0u64,
+                tx: tx0.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                meta_engine: eng0.share(),
+                lease_reader: lr0.share(),
+            })
+            reg.groups.push_linear(GroupHandle {
+                group_id: 1u64,
+                tx: tx1.share(),
+                status: st1.share(),
+                active_voters_box: av1.share(),
+                meta_engine: eng1.share(),
+                lease_reader: move lr1,
+            })
+            reg.groups.push_linear(GroupHandle {
+                group_id: 2u64,
+                tx: tx2.share(),
+                status: st2.share(),
+                active_voters_box: av2.share(),
+                meta_engine: eng2.share(),
+                lease_reader: move lr2,
+            })
+        })
+
+        let sb0: Shared<Mutex<Option<RaftEngineStart>>> = Shared.new_mutex(.Some(RaftEngineStart {
+            group_id: 0u64,
+            raft_id: 1u64,
+            initial_config: initial_config.clone(),
+            snapshot_threshold: 64u64,
+            store: move s0,
+            recovered: move r0,
+            inbox: move ch0,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            dynamic_out: dyn_ch.sink(),
+            meta: shared_meta.share(),
+            status: st0.share(),
+            active_voters_box: av0.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            meta_engine: eng0.share(),
+            lease_publisher: move lp0,
+            shard_maps: shard_maps.share(),
+            dynamic_shards: dynamic_shards.share(),
+            shutdown: shutdown.share(),
+        }))
+        let sb1: Shared<Mutex<Option<RaftEngineStart>>> = Shared.new_mutex(.Some(RaftEngineStart {
+            group_id: 1u64,
+            raft_id: 1u64,
+            initial_config: initial_config.clone(),
+            snapshot_threshold: 64u64,
+            store: move s1,
+            recovered: move r1,
+            inbox: move ch1,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            dynamic_out: dyn_ch.sink(),
+            meta: shared_meta.share(),
+            status: st1.share(),
+            active_voters_box: av1.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            meta_engine: eng1.share(),
+            lease_publisher: move lp1,
+            shard_maps: shard_maps.share(),
+            dynamic_shards: dynamic_shards.share(),
+            shutdown: shutdown.share(),
+        }))
+        let sb2: Shared<Mutex<Option<RaftEngineStart>>> = Shared.new_mutex(.Some(RaftEngineStart {
+            group_id: 2u64,
+            raft_id: 1u64,
+            initial_config: initial_config,
+            snapshot_threshold: 64u64,
+            store: move s2,
+            recovered: move r2,
+            inbox: move ch2,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            dynamic_out: dyn_ch.sink(),
+            meta: shared_meta.share(),
+            status: st2.share(),
+            active_voters_box: av2.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            meta_engine: eng2.share(),
+            lease_publisher: move lp2,
+            shard_maps: shard_maps.share(),
+            dynamic_shards: dynamic_shards.share(),
+            shutdown: shutdown.share(),
+        }))
+
+        let handle = RaftHandle {
+            meta: shared_meta.share(),
+            static_meta: shared_static.share(),
+            has_peers: shared_has_peers.share(),
+            sigv4_key_cache: shared_sigv4.share(),
+            group0: GroupHandle {
+                group_id: 0u64,
+                tx: tx0.share(),
+                status: st0.share(),
+                active_voters_box: av0.share(),
+                meta_engine: eng0.share(),
+                lease_reader: move lr0,
+            },
+            maintenance_stats_shared: shared_bg.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            request_seq: shared_seq.share(),
+            shutdown: shutdown.share(),
+            shard_maps: shard_maps.share(),
+            dynamic_shards: dynamic_shards.share(),
+            direct_s3_inflight: shared_d.share(),
+            max_direct_s3: 4u64,
+            total_s3_inflight: shared_t.share(),
+            max_total_s3: 4u64,
+            forward_inflight: shared_f.share(),
+            max_forwards: 2u64,
+            pack: PackHandle { topology: .Standalone { index: pack_idx.share(), tx: pack_tx.share() } },
+            peer_pool: peer_pool.share(),
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+        }
+
+        scope {
+            let t0 = fork {
+                let b = sb0.share()
+                defer { Shared.release_mutex_with(move b, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } }) }
+                let sopt = Shared.with_mutex(b, { mut sl => std.mem.replace(mut sl, .None) })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+            let t1 = fork {
+                let b = sb1.share()
+                defer { Shared.release_mutex_with(move b, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } }) }
+                let sopt = Shared.with_mutex(b, { mut sl => std.mem.replace(mut sl, .None) })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+            let t2 = fork {
+                let b = sb2.share()
+                defer { Shared.release_mutex_with(move b, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } }) }
+                let sopt = Shared.with_mutex(b, { mut sl => std.mem.replace(mut sl, .None) })
+                if move sopt is .Some(s) { run_raft_engine(move s) }
+            }
+
+            let wf = std.sync.WaitFlag.new()
+            defer { wf.close() }
+            for _ in 0u64..80u64 {
+                let s0_ok = handle.status_for(0u64).role == .Leader
+                let s1_ok = handle.status_for(1u64).role == .Leader
+                let s2_ok = handle.status_for(2u64).role == .Leader
+                if s0_ok && s1_ok && s2_ok {
+                    break
+                }
+                let _ = wf.wait_timeout(25_000_000u64)
+            }
+            assert handle.status_for(0u64).role == .Leader
+            assert handle.status_for(1u64).role == .Leader
+            assert handle.status_for(2u64).role == .Leader
+
+            let server = RuntimeRef { handle, static_info: smeta_val.clone() }
+
+            assert handle.propose(.CreateBucket { bucket: "reconcile-mpu-rb", owner: "sanguine" }) is .Applied(.Ok(_))
+            assert sync_authoritative_bucket_config_to_data_shards(server, "reconcile-mpu-rb", .CreateIfMissing).is_ok()
+            let k_g1_up = find_test_key_for_group(handle, 1u64, "reconcile-mpu-rb", "mpu")
+            let k_g2_obj = find_test_key_for_group(handle, 2u64, "reconcile-mpu-rb", "obj")
+            assert !k_g1_up.is_empty() && !k_g2_obj.is_empty()
+            assert handle.propose_for(1u64, .CreateMultipartUpload {
+                bucket: "reconcile-mpu-rb",
+                key: k_g1_up,
+                upload_id: "uid-g1-keep",
+                attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                initiated_s: 1_000u64,
+            }) is .Applied(.Ok(_))
+            assert handle.propose_for(2u64, .PutObjectRef {
+                bucket: "reconcile-mpu-rb",
+                key: k_g2_obj.clone(),
+                digest: sanguine.checksum.sha256_hex(b"g2-live"),
+                size: 7u64,
+                etag: sanguine.checksum.etag_from_bytes(b"g2-live"),
+                write: sanguine.protocol.ObjectWrite {
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                    last_modified_s: 1_000u64,
+                },
+            }) is .Applied(.Ok(_))
+            assert handle.propose(.SetBucketDeleting {
+                bucket: "reconcile-mpu-rb",
+                transition: .Begin {},
+                expected_range: .Unpinned,
+            }) is .Applied(.Ok(.BucketConfigRevision(_)))
+
+            let g0_cur = 0u64
+            let pending_del: Map<str, u64> = Map.new()
+            let c1 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_cur, mut pending_del)
+            assert c1.all_converged && c1.rolled_back_deletes == 0u64
+            let c2 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut g0_cur, mut pending_del)
+            assert c2.all_converged && c2.rolled_back_deletes == 1u64
+            assert match handle.read_linearizable(.GetBucketConfig { bucket: "reconcile-mpu-rb" }) {
+                .BucketConfig(c) => c.lifecycle_state == .Active,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "reconcile-mpu-rb" }) {
+                .BucketConfig(c) => c.lifecycle_state == .Active,
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            let up_out = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                bucket: "reconcile-mpu-rb",
+                options: sanguine.protocol.ListMultipartUploadsOptions {},
+                expected_range: .Unpinned,
+            })
+            let upload_survived = match move up_out {
+                .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-g1-keep",
+                other => { S3ReadOutcome.release(move other); false },
+            }
+            assert upload_survived
+
+            let pq_opt: Option<sanguine.server.authz.ParsedQuery> = match sanguine.server.authz.ParsedQuery.parse("") {
+                .Ok(q) => .Some(move q),
+                .Err(_) => .None,
+            }
+            assert pq_opt.is_some()
+            if move pq_opt is .Some(empty_pq) {
+                let rb_ctx = S3RequestContext {
+                    query_str: "",
+                    parsed_query: empty_pq,
+                    original_host: "localhost",
+                    bucket: "rb-partial",
+                    key: "",
+                    resource: "/rb-partial",
+                    request_id: "req-rb-partial",
+                    group_id: 0u64,
+                    principal: .Root { access_key: "root" },
+                }
+                assert handle.propose(.CreateBucket { bucket: "rb-partial", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "rb-partial", .CreateIfMissing).is_ok()
+                let del_rev = match handle.propose(.SetBucketDeleting { bucket: "rb-partial", transition: .Begin {}, expected_range: .Unpinned }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert del_rev > 0u64
+                assert handle.propose_for(1u64, .SetBucketDeleting {
+                    bucket: "rb-partial",
+                    transition: .Begin { max_config_revision: .Some(del_rev) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.local_bucket_is_deleting(1u64, "rb-partial")
+
+                let partial = partial_bucket_delete_begin("rb-partial", handle.shard_map_epoch(), del_rev)
+                partial_bucket_delete_record_fenced(mut partial, 1u64)
+                match rollback_partial_delete(move partial, server, .Done(rb_ctx.error_response(.BucketNotEmpty)), rb_ctx) {
+                    .Done(resp) => assert resp.status == 409u16,
+                    _ => assert false,
+                }
+                let restored_rev = match read_catalog_bucket_config(server, "rb-partial") {
+                    .Present(cfg) if cfg.lifecycle_state == .Active => cfg.config_revision,
+                    _ => 0u64,
+                }
+                assert restored_rev > del_rev
+                assert !handle.local_bucket_is_deleting(1u64, "rb-partial")
+                assert local_bucket_rev(handle, 1u64, "rb-partial") == .Some(restored_rev)
+
+                let del_rev2 = match handle.propose(.SetBucketDeleting { bucket: "rb-partial", transition: .Begin {}, expected_range: .Unpinned }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert del_rev2 > restored_rev
+                let partial_empty = partial_bucket_delete_begin("rb-partial", handle.shard_map_epoch(), del_rev2)
+                assert partial_bucket_delete_rollback(move partial_empty, server) == .Restored
+                assert match read_catalog_bucket_config(server, "rb-partial") {
+                    .Present(cfg) => cfg.lifecycle_state == .Active,
+                    _ => false,
+                }
+
+                assert handle.propose(.CreateBucket { bucket: "rb-superseded", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "rb-superseded", .CreateIfMissing).is_ok()
+                let del_rev3 = match handle.propose(.SetBucketDeleting { bucket: "rb-superseded", transition: .Begin {}, expected_range: .Unpinned }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert del_rev3 > 0u64
+                assert handle.propose(.DeleteBucket { bucket: "rb-superseded", expected_range: .Unpinned, max_config_revision: .Some(del_rev3) }) is .Applied(.Ok(_))
+                assert handle.propose_for(1u64, .DeleteBucket { bucket: "rb-superseded", expected_range: .Unpinned, max_config_revision: .Some(del_rev3) }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .DeleteBucket { bucket: "rb-superseded", expected_range: .Unpinned, max_config_revision: .Some(del_rev3) }) is .Applied(.Ok(_))
+                let partial_sup = partial_bucket_delete_begin("rb-superseded", handle.shard_map_epoch(), del_rev3)
+                partial_bucket_delete_record_fenced(mut partial_sup, 1u64)
+                assert partial_bucket_delete_rollback(move partial_sup, server) == .Superseded
+                assert local_bucket_rev(handle, 1u64, "rb-superseded") == .None
+                assert sync_authoritative_bucket_config_to_data_shards(server, "rb-superseded", .CreateIfMissing).is_ok()
+                assert local_bucket_rev(handle, 1u64, "rb-superseded") == .None
+
+                assert handle.propose(.CreateBucket { bucket: "del-interleave", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "del-interleave", .CreateIfMissing).is_ok()
+                let k_il_g1 = find_test_key_for_group(handle, 1u64, "del-interleave", "mpu")
+                let k_il_g2 = find_test_key_for_group(handle, 2u64, "del-interleave", "put")
+                assert !k_il_g1.is_empty() && !k_il_g2.is_empty()
+                assert handle.propose_for(1u64, .CreateMultipartUpload {
+                    bucket: "del-interleave",
+                    key: k_il_g1,
+                    upload_id: "uid-il-keep",
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    initiated_s: 1_800u64,
+                }) is .Applied(.Ok(_))
+                let il_del_rev = match handle.propose(.SetBucketDeleting {
+                    bucket: "del-interleave",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert il_del_rev > 0u64
+                let il_partial = partial_bucket_delete_begin("del-interleave", handle.shard_map_epoch(), il_del_rev)
+                assert handle.propose_for(1u64, .SetBucketDeleting {
+                    bucket: "del-interleave",
+                    transition: .Begin { max_config_revision: .Some(il_del_rev) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                partial_bucket_delete_record_fenced(mut il_partial, 1u64)
+                let paused_put_cmd: sanguine.s3.Command = .PutObjectRef {
+                    bucket: "del-interleave",
+                    key: k_il_g2.clone(),
+                    digest: sanguine.checksum.sha256_hex(b"paused-g2"),
+                    size: 9u64,
+                    etag: sanguine.checksum.etag_from_bytes(b"paused-g2"),
+                    write: sanguine.protocol.ObjectWrite {
+                        attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                        last_modified_s: 1_800u64,
+                    },
+                }
+                assert handle.propose_for(2u64, paused_put_cmd.clone()) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .SetBucketDeleting {
+                    bucket: "del-interleave",
+                    transition: .Begin { max_config_revision: .Some(il_del_rev) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Err(.BucketNotEmpty))
+                assert partial_bucket_delete_rollback(move il_partial, server) == .Restored
+                assert match handle.read_linearizable(.GetBucketConfig { bucket: "del-interleave" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "del-interleave" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                let il_up_out = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                    bucket: "del-interleave",
+                    options: sanguine.protocol.ListMultipartUploadsOptions {},
+                    expected_range: .Unpinned,
+                })
+                let il_upload_survived = match move il_up_out {
+                    .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-il-keep",
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert il_upload_survived
+
+                assert handle.propose_for(2u64, .DeleteObject { bucket: "del-interleave", key: k_il_g2 }) is .Applied(.Ok(_))
+                assert handle.propose(.PutBucketAcl {
+                    bucket: "del-interleave",
+                    acl: .PublicRead,
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                let stale_active_cfg = match read_catalog_bucket_config(server, "del-interleave") {
+                    .Present(c) => move c,
+                    _ => { assert false; return },
+                }
+                let il_del_rev2 = match handle.propose(.SetBucketDeleting {
+                    bucket: "del-interleave",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert il_del_rev2 > stale_active_cfg.config_revision
+                assert handle.propose_for(1u64, .SetBucketDeleting {
+                    bucket: "del-interleave",
+                    transition: .Begin { max_config_revision: .Some(il_del_rev2) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .SetBucketDeleting {
+                    bucket: "del-interleave",
+                    transition: .Begin { max_config_revision: .Some(il_del_rev2) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .RestoreBucketConfig {
+                    bucket: "del-interleave",
+                    config: move stale_active_cfg,
+                    expected_range: .Unpinned,
+                    restore_mode: .UpdateExisting,
+                }) is .Applied(.Err(.ServiceUnavailable))
+                assert match handle.read_linearizable_for(2u64, .GetBucketConfig { bucket: "del-interleave" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Deleting && c.config_revision == il_del_rev2,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert handle.propose_for(2u64, move paused_put_cmd) is .Applied(.Err(.ServiceUnavailable))
+                assert handle.propose(.DeleteBucket {
+                    bucket: "del-interleave",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(il_del_rev2),
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(1u64, .DeleteBucket {
+                    bucket: "del-interleave",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(il_del_rev2),
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .DeleteBucket {
+                    bucket: "del-interleave",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(il_del_rev2),
+                }) is .Applied(.Ok(_))
+
+                assert handle.propose_for(1u64, .SetBucketDeleting {
+                    bucket: "atomic-fence-miss",
+                    transition: .Begin { max_config_revision: .Some(200u64) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(.BucketConfigRevision(200u64)))
+                assert handle.propose_for(1u64, .RestoreBucketConfig {
+                    bucket: "atomic-fence-miss",
+                    config: sanguine.s3.BucketConfig { owner: "sanguine", config_revision: 150u64 },
+                    expected_range: .Unpinned,
+                    restore_mode: .CreateIfMissing,
+                }) is .Applied(.Err(.ServiceUnavailable))
+                assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "atomic-fence-miss" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Deleting && c.config_revision == 200u64,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert handle.propose_for(1u64, .DeleteBucket {
+                    bucket: "atomic-fence-miss",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(200u64),
+                }) is .Applied(.Ok(_))
+                assert local_bucket_rev(handle, 1u64, "atomic-fence-miss") == .None
+
+                assert handle.propose(.CreateBucket { bucket: "http-fence-rb", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "http-fence-rb", .CreateIfMissing).is_ok()
+                let k_hf_g1 = find_test_key_for_group(handle, 1u64, "http-fence-rb", "mpu")
+                let k_hf_g2 = find_test_key_for_group(handle, 2u64, "http-fence-rb", "obj")
+                assert !k_hf_g1.is_empty() && !k_hf_g2.is_empty()
+                assert handle.propose_for(1u64, .CreateMultipartUpload {
+                    bucket: "http-fence-rb",
+                    key: k_hf_g1,
+                    upload_id: "uid-http-keep",
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    initiated_s: 1_900u64,
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .PutObjectRef {
+                    bucket: "http-fence-rb",
+                    key: k_hf_g2,
+                    digest: sanguine.checksum.sha256_hex(b"http-g2-obj"),
+                    size: 11u64,
+                    etag: sanguine.checksum.etag_from_bytes(b"http-g2-obj"),
+                    write: sanguine.protocol.ObjectWrite {
+                        attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                        last_modified_s: 1_900u64,
+                    },
+                }) is .Applied(.Ok(_))
+                let hf_del_rev = match handle.propose(.SetBucketDeleting {
+                    bucket: "http-fence-rb",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert hf_del_rev > 0u64
+                let hf_router_opt: Option<http.Router> = match try compile_sanguine_router() {
+                    .Ok(r) => .Some(move r),
+                    .Err(_) => .None,
+                }
+                assert hf_router_opt.is_some()
+                if move hf_router_opt is .Some(hf_router) {
+                    let hf_req_opt = build_test_put_request(hf_router, "DELETE /http-fence-rb HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    assert hf_req_opt.is_some()
+                    if move hf_req_opt is .Some(hf_req) {
+                        let hf_ctx = S3RequestContext {
+                            query_str: "",
+                            parsed_query: rb_ctx.parsed_query.clone(),
+                            original_host: "localhost",
+                            bucket: "http-fence-rb",
+                            key: "",
+                            resource: "/http-fence-rb",
+                            request_id: "req-http-fence-rb",
+                            group_id: 0u64,
+                            principal: .Root { access_key: "root" },
+                        }
+                        let hf_sm = handle.shard_map()
+                        let hf_ep = hf_sm.epoch()
+                        let hf_partial = partial_bucket_delete_begin("http-fence-rb", hf_ep, hf_del_rev)
+                        match complete_fenced_bucket_delete(server, hf_req, hf_ctx, hf_sm, move hf_partial) {
+                            .Done(resp) => assert resp.status == 409u16,
+                            _ => assert false,
+                        }
+                    }
+                }
+                assert match handle.read_linearizable(.GetBucketConfig { bucket: "http-fence-rb" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "http-fence-rb" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                let hf_up_out = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                    bucket: "http-fence-rb",
+                    options: sanguine.protocol.ListMultipartUploadsOptions {},
+                    expected_range: .Unpinned,
+                })
+                let hf_upload_survived = match move hf_up_out {
+                    .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-http-keep",
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert hf_upload_survived
+
+                let (w0, w_total) = handle.local_bucket_revisions_window(0u64, 0u64, 16u64)
+                assert w_total >= 3u64 && w0.len() == w_total
+                for rot in 1u64..w_total {
+                    let (wr, wr_total) = handle.local_bucket_revisions_window(0u64, rot, 16u64)
+                    assert wr_total == w_total && wr.len() == w_total
+                    for idx in 0u64..w_total {
+                        assert wr[idx].name == w0[(rot + idx) % w_total].name
+                    }
+                }
+                let (wp, _) = handle.local_bucket_revisions_window(0u64, w_total - 1u64, 2u64)
+                assert wp.len() == 2u64
+                assert wp[0u64].name == w0[w_total - 1u64].name
+                assert wp[1u64].name == w0[0u64].name
+
+                assert handle.propose(.CreateBucket { bucket: "takeover-bkt", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "takeover-bkt", .CreateIfMissing).is_ok()
+                let k_tk_g1 = find_test_key_for_group(handle, 1u64, "takeover-bkt", "mpu")
+                assert !k_tk_g1.is_empty()
+                assert handle.propose_for(1u64, .CreateMultipartUpload {
+                    bucket: "takeover-bkt",
+                    key: k_tk_g1,
+                    upload_id: "uid-takeover-keep",
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    initiated_s: 1_950u64,
+                }) is .Applied(.Ok(_))
+                let tk_d1 = match handle.propose(.SetBucketDeleting {
+                    bucket: "takeover-bkt",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert tk_d1 > 0u64
+                let tk_pending: Map<str, u64> = Map.new()
+                let tk_cur = 0u64
+                let _ = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut tk_cur, mut tk_pending)
+                let tk_partial = partial_bucket_delete_begin("takeover-bkt", handle.shard_map_epoch(), tk_d1)
+                assert partial_bucket_delete_rollback(move tk_partial, server) == .Restored
+                assert handle.propose(.SetBucketDeleting {
+                    bucket: "takeover-bkt",
+                    transition: .Takeover { expected_del_rev: tk_d1 },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Err(.ServiceUnavailable))
+                let tk_up_out = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                    bucket: "takeover-bkt",
+                    options: sanguine.protocol.ListMultipartUploadsOptions {},
+                    expected_range: .Unpinned,
+                })
+                let tk_upload_survived = match move tk_up_out {
+                    .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-takeover-keep",
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert tk_upload_survived
+
+                let tk_d2 = match handle.propose(.SetBucketDeleting {
+                    bucket: "takeover-bkt",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert tk_d2 > tk_d1
+                let tk_d3 = match handle.propose(.SetBucketDeleting {
+                    bucket: "takeover-bkt",
+                    transition: .Takeover { expected_del_rev: tk_d2 },
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert tk_d3 > tk_d2
+                assert handle.propose(.SetBucketDeleting {
+                    bucket: "takeover-bkt",
+                    transition: .Takeover { expected_del_rev: tk_d2 },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Err(.ServiceUnavailable))
+                assert match handle.read_linearizable(.GetBucketConfig { bucket: "takeover-bkt" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Deleting && c.config_revision == tk_d3,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert handle.propose(.SetBucketDeleting {
+                    bucket: "takeover-bkt",
+                    transition: .Rollback { del_rev: tk_d2 },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Err(.ServiceUnavailable))
+                assert handle.propose(.DeleteBucket {
+                    bucket: "takeover-bkt",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(tk_d2),
+                }) is .Applied(.Err(.ServiceUnavailable))
+
+                let tk_rec_pending: Map<str, u64> = Map.new()
+                let tk_rec_cur = 0u64
+                let tk_rec_c1 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut tk_rec_cur, mut tk_rec_pending)
+                assert tk_rec_c1.all_converged
+                let closed_ch2 = std.sync.Channel.new<RaftEvent>(1u64)
+                let closed_tx2 = closed_ch2.sink()
+                std.sync.Channel.close_drain(move closed_ch2, { move ev => release_raft_event(move ev) })
+                Shared.with_mutex(dynamic_shards, { mut reg =>
+                    for i in 0u64..reg.groups.len() {
+                        if reg.groups[i].group_id == 2u64 {
+                            let old_tx = std.mem.replace(mut reg.groups[i].tx, closed_tx2.share())
+                            std.sync.Sink.release(move old_tx)
+                        }
+                    }
+                })
+                let tk_rec_c2 = reconcile_catalog_buckets_to_data_shards(server, 0u64, mut tk_rec_cur, mut tk_rec_pending)
+                assert !tk_rec_c2.all_converged
+                let tk_d4 = match read_catalog_bucket_config(server, "takeover-bkt") {
+                    .Present(c) if c.lifecycle_state == .Deleting => c.config_revision,
+                    _ => 0u64,
+                }
+                assert tk_d4 > tk_d3
+
+                Shared.with_mutex(dynamic_shards, { mut reg =>
+                    for i in 0u64..reg.groups.len() {
+                        if reg.groups[i].group_id == 2u64 {
+                            let old_tx = std.mem.replace(mut reg.groups[i].tx, tx2.share())
+                            std.sync.Sink.release(move old_tx)
+                        }
+                    }
+                })
+                assert handle.propose(.CreateBucket { bucket: "http-outage-rb", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "http-outage-rb", .CreateIfMissing).is_ok()
+                let k_out_g1 = find_test_key_for_group(handle, 1u64, "http-outage-rb", "mpu")
+                assert !k_out_g1.is_empty()
+                assert handle.propose_for(1u64, .CreateMultipartUpload {
+                    bucket: "http-outage-rb",
+                    key: k_out_g1,
+                    upload_id: "uid-outage-keep",
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    initiated_s: 1_960u64,
+                }) is .Applied(.Ok(_))
+                let out_del_rev = match handle.propose(.SetBucketDeleting {
+                    bucket: "http-outage-rb",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert out_del_rev > 0u64
+                Shared.with_mutex(dynamic_shards, { mut reg =>
+                    for i in 0u64..reg.groups.len() {
+                        if reg.groups[i].group_id == 2u64 {
+                            let old_tx = std.mem.replace(mut reg.groups[i].tx, closed_tx2.share())
+                            std.sync.Sink.release(move old_tx)
+                        }
+                    }
+                })
+                let out_router_opt: Option<http.Router> = match try compile_sanguine_router() {
+                    .Ok(r) => .Some(move r),
+                    .Err(_) => .None,
+                }
+                assert out_router_opt.is_some()
+                if move out_router_opt is .Some(out_router) {
+                    let out_req_opt = build_test_put_request(out_router, "DELETE /http-outage-rb HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    assert out_req_opt.is_some()
+                    if move out_req_opt is .Some(out_req) {
+                        let out_ctx = S3RequestContext {
+                            query_str: "",
+                            parsed_query: rb_ctx.parsed_query.clone(),
+                            original_host: "localhost",
+                            bucket: "http-outage-rb",
+                            key: "",
+                            resource: "/http-outage-rb",
+                            request_id: "req-http-outage-rb",
+                            group_id: 0u64,
+                            principal: .Root { access_key: "root" },
+                        }
+                        let out_sm = handle.shard_map()
+                        let out_partial = partial_bucket_delete_begin("http-outage-rb", out_sm.epoch(), out_del_rev)
+                        match complete_fenced_bucket_delete(server, out_req, out_ctx, out_sm, move out_partial) {
+                            .Done(resp) => assert resp.status == 503u16,
+                            _ => assert false,
+                        }
+                    }
+                }
+                Shared.with_mutex(dynamic_shards, { mut reg =>
+                    for i in 0u64..reg.groups.len() {
+                        if reg.groups[i].group_id == 2u64 {
+                            let old_tx = std.mem.replace(mut reg.groups[i].tx, tx2.share())
+                            std.sync.Sink.release(move old_tx)
+                        }
+                    }
+                })
+                std.sync.Sink.release(move closed_tx2)
+                assert match handle.read_linearizable(.GetBucketConfig { bucket: "http-outage-rb" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "http-outage-rb" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                let out_up_check = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                    bucket: "http-outage-rb",
+                    options: sanguine.protocol.ListMultipartUploadsOptions {},
+                    expected_range: .Unpinned,
+                })
+                let out_upload_survived = match move out_up_check {
+                    .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-outage-keep",
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert out_upload_survived
+
+                assert handle.propose(.CreateBucket { bucket: "order-http", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "order-http", .CreateIfMissing).is_ok()
+                let k_oh_g1 = find_test_key_for_group(handle, 1u64, "order-http", "mpu")
+                assert !k_oh_g1.is_empty()
+                assert handle.propose_for(1u64, .CreateMultipartUpload {
+                    bucket: "order-http",
+                    key: k_oh_g1,
+                    upload_id: "uid-order-http",
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    initiated_s: 1_970u64,
+                }) is .Applied(.Ok(_))
+                let oh_d1 = match handle.propose(.SetBucketDeleting {
+                    bucket: "order-http",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert oh_d1 > 0u64
+                let oh_d2 = match handle.propose(.SetBucketDeleting {
+                    bucket: "order-http",
+                    transition: .Takeover { expected_del_rev: oh_d1 },
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert oh_d2 > oh_d1
+                let oh_router_opt: Option<http.Router> = match try compile_sanguine_router() {
+                    .Ok(r) => .Some(move r),
+                    .Err(_) => .None,
+                }
+                assert oh_router_opt.is_some()
+                if move oh_router_opt is .Some(oh_router) {
+                    let oh_req_opt = build_test_put_request(oh_router, "DELETE /order-http HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    assert oh_req_opt.is_some()
+                    if move oh_req_opt is .Some(oh_req) {
+                        let oh_ctx = S3RequestContext {
+                            query_str: "",
+                            parsed_query: rb_ctx.parsed_query.clone(),
+                            original_host: "localhost",
+                            bucket: "order-http",
+                            key: "",
+                            resource: "/order-http",
+                            request_id: "req-order-http",
+                            group_id: 0u64,
+                            principal: .Root { access_key: "root" },
+                        }
+                        let oh_sm = handle.shard_map()
+                        let oh_partial = partial_bucket_delete_begin("order-http", oh_sm.epoch(), oh_d1)
+                        match complete_fenced_bucket_delete(server, oh_req, oh_ctx, oh_sm, move oh_partial) {
+                            .Done(resp) => assert resp.status == 503u16,
+                            _ => assert false,
+                        }
+                    }
+                }
+                let oh_up_check = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                    bucket: "order-http",
+                    options: sanguine.protocol.ListMultipartUploadsOptions {},
+                    expected_range: .Unpinned,
+                })
+                let oh_upload_survived = match move oh_up_check {
+                    .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-order-http",
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert oh_upload_survived
+
+                assert handle.propose(.CreateBucket { bucket: "order-rec", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "order-rec", .CreateIfMissing).is_ok()
+                let k_or_g1 = find_test_key_for_group(handle, 1u64, "order-rec", "mpu")
+                assert !k_or_g1.is_empty()
+                assert handle.propose_for(1u64, .CreateMultipartUpload {
+                    bucket: "order-rec",
+                    key: k_or_g1,
+                    upload_id: "uid-order-rec",
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    initiated_s: 1_971u64,
+                }) is .Applied(.Ok(_))
+                let or_d1 = match handle.propose(.SetBucketDeleting {
+                    bucket: "order-rec",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert or_d1 > 0u64
+                let or_d2 = match handle.propose(.SetBucketDeleting {
+                    bucket: "order-rec",
+                    transition: .Takeover { expected_del_rev: or_d1 },
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert or_d2 > or_d1
+                let or_pending: Map<str, u64> = Map.new()
+                or_pending.insert("order-rec", or_d1)
+                let or_out = CatalogReconcileOutcome {}
+                assert complete_reconciler_deleting_bucket(server, "order-rec", or_d1, mut or_pending, mut or_out) == .Continue
+                let or_up_check = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                    bucket: "order-rec",
+                    options: sanguine.protocol.ListMultipartUploadsOptions {},
+                    expected_range: .Unpinned,
+                })
+                let or_upload_survived = match move or_up_check {
+                    .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-order-rec",
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert or_upload_survived
+
+                assert handle.propose(.CreateBucket { bucket: "recreate-up", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "recreate-up", .CreateIfMissing).is_ok()
+                let k_rc_g1 = find_test_key_for_group(handle, 1u64, "recreate-up", "mpu-rc")
+                assert !k_rc_g1.is_empty()
+                assert handle.propose_for(1u64, .CreateMultipartUpload {
+                    bucket: "recreate-up",
+                    key: k_rc_g1.clone(),
+                    upload_id: "uid-old-incarn",
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    initiated_s: 1_980u64,
+                }) is .Applied(.Ok(_))
+                let rc_part_etag = sanguine.checksum.etag_from_bytes(b"old-incarnation-part")
+                assert handle.propose_for(1u64, .UploadPartRef {
+                    bucket: "recreate-up",
+                    key: k_rc_g1.clone(),
+                    upload_id: "uid-old-incarn",
+                    part_number: 1u32,
+                    digest: sanguine.checksum.sha256_hex(b"old-incarnation-part"),
+                    size: 20u64,
+                    etag: rc_part_etag.clone(),
+                }) is .Applied(.Ok(_))
+                let rc_del_rev = match handle.propose(.SetBucketDeleting {
+                    bucket: "recreate-up",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert rc_del_rev > 0u64
+                assert handle.propose_for(1u64, .SetBucketDeleting {
+                    bucket: "recreate-up",
+                    transition: .Begin { max_config_revision: .Some(rc_del_rev) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .SetBucketDeleting {
+                    bucket: "recreate-up",
+                    transition: .Begin { max_config_revision: .Some(rc_del_rev) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.propose(.DeleteBucket {
+                    bucket: "recreate-up",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(rc_del_rev),
+                }) is .Applied(.Ok(_))
+                assert handle.propose(.CreateBucket { bucket: "recreate-up", owner: "sanguine" }) is .Applied(.Ok(_))
+                let closed_rc_ch = std.sync.Channel.new<RaftEvent>(1u64)
+                let closed_rc_tx = closed_rc_ch.sink()
+                std.sync.Channel.close_drain(move closed_rc_ch, { move ev => release_raft_event(move ev) })
+                Shared.with_mutex(dynamic_shards, { mut reg =>
+                    for i in 0u64..reg.groups.len() {
+                        if reg.groups[i].group_id == 1u64 {
+                            let old_tx = std.mem.replace(mut reg.groups[i].tx, closed_rc_tx.share())
+                            std.sync.Sink.release(move old_tx)
+                        }
+                    }
+                })
+                assert scatter_read_all_shards(
+                    server,
+                    .ListMultipartUploads {
+                        bucket: "recreate-up",
+                        options: sanguine.protocol.ListMultipartUploadsOptions {},
+                        expected_range: .Unpinned,
+                    },
+                    .None,
+                ) is .Err(.ServiceUnavailable)
+                Shared.with_mutex(dynamic_shards, { mut reg =>
+                    for i in 0u64..reg.groups.len() {
+                        if reg.groups[i].group_id == 1u64 {
+                            let old_tx = std.mem.replace(mut reg.groups[i].tx, tx1.share())
+                            std.sync.Sink.release(move old_tx)
+                        }
+                    }
+                })
+                std.sync.Sink.release(move closed_rc_tx)
+                let scatter_up_res = scatter_read_all_shards(
+                    server,
+                    .ListMultipartUploads {
+                        bucket: "recreate-up",
+                        options: sanguine.protocol.ListMultipartUploadsOptions {},
+                        expected_range: .Unpinned,
+                    },
+                    .None,
+                )
+                let scatter_partials: Vec<sanguine.protocol.ListMultipartUploadsResult> = []
+                match move scatter_up_res {
+                    .Ok(reps) => {
+                        for rep in move reps {
+                            match move rep {
+                                .ListMultipartUploads(r) => scatter_partials.push(move r),
+                                _ => { assert false; return },
+                            }
+                        }
+                    },
+                    .Err(_) => { assert false; return },
+                }
+                let scatter_merged = sanguine.shard.merge_list_multipart_uploads(
+                    "recreate-up",
+                    sanguine.protocol.ListMultipartUploadsOptions {},
+                    scatter_partials,
+                )
+                assert scatter_merged.uploads.is_empty()
+                assert sync_authoritative_bucket_config_to_data_shards(server, "recreate-up", .CreateIfMissing).is_ok()
+                let rc_up_after = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                    bucket: "recreate-up",
+                    options: sanguine.protocol.ListMultipartUploadsOptions {},
+                    expected_range: .Unpinned,
+                })
+                let rc_uploads_empty = match move rc_up_after {
+                    .ListMultipartUploads(res) => res.uploads.is_empty(),
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert rc_uploads_empty
+                assert handle.propose_for(1u64, .CompleteMultipartUpload {
+                    bucket: "recreate-up",
+                    key: k_rc_g1,
+                    upload_id: "uid-old-incarn",
+                    parts: [sanguine.protocol.CompletePartInput { part_number: 1u32, etag: rc_part_etag }],
+                    last_modified_s: 1_981u64,
+                }) is .Applied(.Err(.NoSuchUpload))
+                cleanup_bucket_on_data_shards(server, "recreate-up", rc_del_rev)
+                assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "recreate-up" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active && c.created_revision > rc_del_rev,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+
+                assert handle.propose(.CreateBucket { bucket: "split-rb", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "split-rb", .CreateIfMissing).is_ok()
+                let sr_del_rev = match handle.propose(.SetBucketDeleting {
+                    bucket: "split-rb",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert sr_del_rev > 0u64
+                assert handle.propose_for(1u64, .SetBucketDeleting {
+                    bucket: "split-rb",
+                    transition: .Begin { max_config_revision: .Some(sr_del_rev) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .SetBucketDeleting {
+                    bucket: "split-rb",
+                    transition: .Begin { max_config_revision: .Some(sr_del_rev) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.propose(.SetBucketDeleting {
+                    bucket: "split-rb",
+                    transition: .Rollback { del_rev: sr_del_rev },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                let sr_active_cfg = match read_catalog_bucket_config(server, "split-rb") {
+                    .Present(c) => move c,
+                    _ => { assert false; return },
+                }
+                let sr_ep_before = handle.shard_map_epoch()
+                let sr_sm_next_opt = sanguine.raft.ShardMap.from_ranges(sr_ep_before + 1u64, handle.shard_map().shards())
+                assert sr_sm_next_opt.is_some()
+                if move sr_sm_next_opt is .Some(sr_sm_next) {
+                    assert shard_maps.persist_and_publish_staged(
+                        tmp.path(),
+                        sanguine.server.shard_map.StagedMap.stage(move sr_sm_next),
+                    )
+                }
+                assert restore_fenced_bucket_shards(server, "split-rb", [1u64], sr_active_cfg, sr_ep_before) == .Restored
+                assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "split-rb" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert match handle.read_linearizable_for(2u64, .GetBucketConfig { bucket: "split-rb" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+
+                assert handle.propose(.CreateBucket { bucket: "second-del-race", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "second-del-race", .CreateIfMissing).is_ok()
+                let k_sd_g1 = find_test_key_for_group(handle, 1u64, "second-del-race", "mpu-sd")
+                assert !k_sd_g1.is_empty()
+                assert handle.propose_for(1u64, .CreateMultipartUpload {
+                    bucket: "second-del-race",
+                    key: k_sd_g1,
+                    upload_id: "uid-2nd-del-old",
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    initiated_s: 1_990u64,
+                }) is .Applied(.Ok(_))
+                let sd_d1 = match handle.propose(.SetBucketDeleting {
+                    bucket: "second-del-race",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert sd_d1 > 0u64
+                assert scatter_read_all_shards(
+                    server,
+                    .ListMultipartUploads {
+                        bucket: "second-del-race",
+                        options: sanguine.protocol.ListMultipartUploadsOptions {},
+                        expected_range: .Unpinned,
+                    },
+                    .None,
+                ) is .Err(.ServiceUnavailable)
+                assert scatter_read_all_shards(
+                    server,
+                    .ListObjectsV2 {
+                        bucket: "second-del-race",
+                        options: sanguine.protocol.ListObjectsV2Options {},
+                        expected_range: .Unpinned,
+                    },
+                    .None,
+                ) is .Err(.ServiceUnavailable)
+                assert scatter_read_all_shards(
+                    server,
+                    .ListObjectVersions {
+                        bucket: "second-del-race",
+                        options: sanguine.protocol.ListObjectVersionsOptions {},
+                        expected_range: .Unpinned,
+                    },
+                    .None,
+                ) is .Err(.ServiceUnavailable)
+
+                assert handle.propose_for(1u64, .SetBucketDeleting {
+                    bucket: "second-del-race",
+                    transition: .Begin { max_config_revision: .Some(sd_d1) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .SetBucketDeleting {
+                    bucket: "second-del-race",
+                    transition: .Begin { max_config_revision: .Some(sd_d1) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.propose(.DeleteBucket {
+                    bucket: "second-del-race",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(sd_d1),
+                }) is .Applied(.Ok(_))
+                assert handle.propose(.CreateBucket { bucket: "second-del-race", owner: "sanguine" }) is .Applied(.Ok(_))
+                let sd_cfg_r2 = match read_catalog_bucket_config(server, "second-del-race") {
+                    .Present(c) => move c,
+                    _ => { assert false; return },
+                }
+                assert sd_cfg_r2.created_revision > sd_d1
+
+                let sd_sm = handle.shard_map()
+                assert scatter_read_cut_and_validate(
+                    server,
+                    sd_sm,
+                    .ListMultipartUploads {
+                        bucket: "second-del-race",
+                        options: sanguine.protocol.ListMultipartUploadsOptions {},
+                        expected_range: .Unpinned,
+                    },
+                    .Some("second-del-race"),
+                    sd_d1,
+                ) is .Err(.ServiceUnavailable)
+                assert scatter_read_cut_and_validate(
+                    server,
+                    sd_sm,
+                    .ListObjectsV2 {
+                        bucket: "second-del-race",
+                        options: sanguine.protocol.ListObjectsV2Options {},
+                        expected_range: .Unpinned,
+                    },
+                    .Some("second-del-race"),
+                    sd_d1,
+                ) is .Err(.ServiceUnavailable)
+                assert scatter_read_cut_and_validate(
+                    server,
+                    sd_sm,
+                    .ListObjectVersions {
+                        bucket: "second-del-race",
+                        options: sanguine.protocol.ListObjectVersionsOptions {},
+                        expected_range: .Unpinned,
+                    },
+                    .Some("second-del-race"),
+                    sd_d1,
+                ) is .Err(.ServiceUnavailable)
+
+                let sd_d2 = match handle.propose(.SetBucketDeleting {
+                    bucket: "second-del-race",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert sd_d2 > sd_cfg_r2.config_revision
+                assert handle.propose_for(1u64, .SetBucketDeleting {
+                    bucket: "second-del-race",
+                    transition: .Begin { max_config_revision: .Some(sd_d2) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert handle.propose(.SetBucketDeleting {
+                    bucket: "second-del-race",
+                    transition: .Rollback { del_rev: sd_d2 },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Ok(_))
+                assert ensure_shard_bucket_config_synced(
+                    server,
+                    1u64,
+                    "second-del-race",
+                    CatalogSyncHint.from_config(.Some(sd_cfg_r2.clone())),
+                ) is .Err(.ServiceUnavailable)
+                Shared.with_mutex(st1, { mut s => s.role = .Follower })
+                let non_leader_sync = ensure_shard_bucket_config_synced(
+                    server,
+                    1u64,
+                    "second-del-race",
+                    CatalogSyncHint.from_config(.Some(sd_cfg_r2.clone())),
+                )
+                Shared.with_mutex(st1, { mut s => s.role = .Leader })
+                assert non_leader_sync is .Err(.ServiceUnavailable)
+                let active_rec_out = CatalogReconcileOutcome {}
+                assert reconcile_catalog_active_bucket(
+                    server,
+                    LocalBucketConfigHeader {
+                        name: "second-del-race",
+                        config_revision: sd_cfg_r2.config_revision,
+                        created_revision: sd_cfg_r2.created_revision,
+                        has_enabled_lifecycle: false,
+                        lifecycle_state: .Active,
+                    },
+                    mut active_rec_out,
+                ) == .Continue
+                assert active_rec_out.synced_shards >= 1u64
+                assert match handle.read_linearizable_for(1u64, .GetBucketConfig { bucket: "second-del-race" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active && c.created_revision == sd_cfg_r2.created_revision,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                let sd_scatter_res = scatter_read_all_shards(
+                    server,
+                    .ListMultipartUploads {
+                        bucket: "second-del-race",
+                        options: sanguine.protocol.ListMultipartUploadsOptions {},
+                        expected_range: .Unpinned,
+                    },
+                    .None,
+                )
+                let sd_partials: Vec<sanguine.protocol.ListMultipartUploadsResult> = []
+                match move sd_scatter_res {
+                    .Ok(reps) => {
+                        for rep in move reps {
+                            match move rep {
+                                .ListMultipartUploads(r) => sd_partials.push(move r),
+                                _ => { assert false; return },
+                            }
+                        }
+                    },
+                    .Err(_) => { assert false; return },
+                }
+                let sd_merged = sanguine.shard.merge_list_multipart_uploads(
+                    "second-del-race",
+                    sanguine.protocol.ListMultipartUploadsOptions {},
+                    sd_partials,
+                )
+                assert sd_merged.uploads.is_empty()
+
+                assert handle.propose(.CreateBucket { bucket: "incarn-cross", owner: "alice" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "incarn-cross", .CreateIfMissing).is_ok()
+                let alice_req_ctx = sanguine.auth.RequestContext {
+                    action: .ListBucketMultipartUploads,
+                    bucket: "incarn-cross",
+                    key: "",
+                }
+                let (_, alice_cfg_opt) = match read_bucket_access_info(
+                    server,
+                    .Root { access_key: "alice" },
+                    alice_req_ctx,
+                    sanguine.protocol.ObjectVersionRef { bucket: "incarn-cross", key: "" },
+                    0u64,
+                ) {
+                    .Ok(pair) => move pair,
+                    .Err(_) => { assert false; return },
+                }
+                let .Some(alice_cfg) = move alice_cfg_opt else { assert false; return }
+                assert alice_cfg.created_revision > 0u64
+                assert handle.propose(.DeleteBucket { bucket: "incarn-cross", expected_range: .Unpinned }) is .Applied(.Ok(_))
+                assert handle.propose_for(1u64, .DeleteBucket { bucket: "incarn-cross", expected_range: .Unpinned }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .DeleteBucket { bucket: "incarn-cross", expected_range: .Unpinned }) is .Applied(.Ok(_))
+                assert handle.propose(.CreateBucket { bucket: "incarn-cross", owner: "bob" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "incarn-cross", .CreateIfMissing).is_ok()
+                assert scatter_read_all_shards(
+                    server,
+                    .ListMultipartUploads {
+                        bucket: "incarn-cross",
+                        options: sanguine.protocol.ListMultipartUploadsOptions {},
+                        expected_range: .Unpinned,
+                    },
+                    .Some(alice_cfg.created_revision),
+                ) is .Err(.ServiceUnavailable)
+                assert scatter_read_all_shards(
+                    server,
+                    .ListObjectsV2 {
+                        bucket: "incarn-cross",
+                        options: sanguine.protocol.ListObjectsV2Options {},
+                        expected_range: .Unpinned,
+                    },
+                    .Some(alice_cfg.created_revision),
+                ) is .Err(.ServiceUnavailable)
+                assert scatter_read_all_shards(
+                    server,
+                    .ListObjectVersions {
+                        bucket: "incarn-cross",
+                        options: sanguine.protocol.ListObjectVersionsOptions {},
+                        expected_range: .Unpinned,
+                    },
+                    .Some(alice_cfg.created_revision),
+                ) is .Err(.ServiceUnavailable)
+                let retry_lock: Option<u64> = .Some(alice_cfg.created_revision)
+                assert scatter_read_once(
+                    server,
+                    .ListObjectsV2 {
+                        bucket: "incarn-cross",
+                        options: sanguine.protocol.ListObjectsV2Options {},
+                        expected_range: .Unpinned,
+                    },
+                    mut retry_lock,
+                ) is .Err(.ServiceUnavailable)
+                assert ensure_shard_bucket_config_synced(
+                    server,
+                    1u64,
+                    "incarn-cross",
+                    CatalogSyncHint.from_config(.Some(alice_cfg.clone())),
+                ) is .Err(.ServiceUnavailable)
+                let k_ic_g1 = find_test_key_for_group(handle, 1u64, "incarn-cross", "alice-put")
+                let k_ic_g0 = find_test_key_for_group(handle, 0u64, "incarn-cross", "alice-put-g0")
+                assert !k_ic_g1.is_empty() && !k_ic_g0.is_empty()
+                let (_, alice_p1) = propose_for_key_synced(
+                    server,
+                    sanguine.protocol.ObjectRef { bucket: "incarn-cross", key: k_ic_g1.clone() },
+                    1u64,
+                    CatalogSyncHint.from_config(.Some(alice_cfg.clone())),
+                    .PutObjectRef {
+                        bucket: "incarn-cross",
+                        key: k_ic_g1.clone(),
+                        digest: sanguine.checksum.sha256_hex(b"stale-alice"),
+                        size: 11u64,
+                        etag: sanguine.checksum.etag_from_bytes(b"stale-alice"),
+                        write: sanguine.protocol.ObjectWrite {
+                            attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                            last_modified_s: 2_000u64,
+                        },
+                    },
+                )
+                assert alice_p1 is .Applied(.Err(.ServiceUnavailable))
+                let (_, alice_p2) = propose_for_key_synced(
+                    server,
+                    sanguine.protocol.ObjectRef { bucket: "incarn-cross", key: k_ic_g1.clone() },
+                    1u64,
+                    CatalogSyncHint.fresh_with_incarnation(.Some(alice_cfg.created_revision)),
+                    .PutObjectRef {
+                        bucket: "incarn-cross",
+                        key: k_ic_g1.clone(),
+                        digest: sanguine.checksum.sha256_hex(b"stream-alice"),
+                        size: 12u64,
+                        etag: sanguine.checksum.etag_from_bytes(b"stream-alice"),
+                        write: sanguine.protocol.ObjectWrite {
+                            attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                            last_modified_s: 2_001u64,
+                        },
+                    },
+                )
+                assert alice_p2 is .Applied(.Err(.ServiceUnavailable))
+                let (_, alice_p0) = propose_for_key_synced(
+                    server,
+                    sanguine.protocol.ObjectRef { bucket: "incarn-cross", key: k_ic_g0.clone() },
+                    0u64,
+                    CatalogSyncHint.fresh_with_incarnation(.Some(alice_cfg.created_revision)),
+                    .PutObjectRef {
+                        bucket: "incarn-cross",
+                        key: k_ic_g0.clone(),
+                        digest: sanguine.checksum.sha256_hex(b"g0-alice"),
+                        size: 8u64,
+                        etag: sanguine.checksum.etag_from_bytes(b"g0-alice"),
+                        write: sanguine.protocol.ObjectWrite {
+                            attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                            last_modified_s: 2_002u64,
+                        },
+                    },
+                )
+                assert alice_p0 is .Applied(.Err(.ServiceUnavailable))
+                let (_, alice_p0_cached) = propose_for_key_synced(
+                    server,
+                    sanguine.protocol.ObjectRef { bucket: "incarn-cross", key: k_ic_g0.clone() },
+                    0u64,
+                    CatalogSyncHint.from_config(.Some(alice_cfg.clone())),
+                    .PutObjectRef {
+                        bucket: "incarn-cross",
+                        key: k_ic_g0.clone(),
+                        digest: sanguine.checksum.sha256_hex(b"g0-cached-alice"),
+                        size: 15u64,
+                        etag: sanguine.checksum.etag_from_bytes(b"g0-cached-alice"),
+                        write: sanguine.protocol.ObjectWrite {
+                            attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                            last_modified_s: 2_003u64,
+                        },
+                    },
+                )
+                assert alice_p0_cached is .Applied(.Err(.ServiceUnavailable))
+                let ic_g1_empty_out = handle.read_linearizable_for(1u64, .IsBucketEmpty { bucket: "incarn-cross", expected_range: .Unpinned })
+                let ic_g1_empty = match move ic_g1_empty_out {
+                    .BucketEmpty(b) => b,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert ic_g1_empty
+                let ic_g0_empty_out = handle.read_linearizable(.IsBucketEmpty { bucket: "incarn-cross", expected_range: .Unpinned })
+                let ic_g0_empty = match move ic_g0_empty_out {
+                    .BucketEmpty(b) => b,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert ic_g0_empty
+
+                assert handle.propose_for(1u64, .PutObjectRef {
+                    bucket: "incarn-cross",
+                    key: k_ic_g1.clone(),
+                    digest: sanguine.checksum.sha256_hex(b"bob-private-obj"),
+                    size: 15u64,
+                    etag: sanguine.checksum.etag_from_bytes(b"bob-private-obj"),
+                    write: sanguine.protocol.ObjectWrite {
+                        attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "text/plain" },
+                        last_modified_s: 2_004u64,
+                    },
+                }) is .Applied(.Ok(_))
+                assert shard_read_source_object_meta(
+                    server,
+                    sanguine.protocol.ObjectVersionRef { bucket: "incarn-cross", key: k_ic_g1.clone() },
+                    CatalogSyncHint.from_config(.Some(alice_cfg.clone())),
+                ) is .S3Error(.ServiceUnavailable)
+                let del_batch_lock: Option<u64> = .Some(alice_cfg.created_revision)
+                assert attempt_multi_shard_delete_objects_once(
+                    server,
+                    "incarn-cross",
+                    sanguine.protocol.DeleteObjectsRequest {
+                        quiet: false,
+                        items: [sanguine.protocol.DeleteObjectItem { key: k_ic_g1.clone(), version_id: .None }],
+                    },
+                    2_005u64,
+                    [],
+                    mut del_batch_lock,
+                ) is .Err(.ServiceUnavailable)
+                assert handle.propose(.SetBucketDeleting {
+                    bucket: "incarn-cross",
+                    transition: .Begin { max_config_revision: .Some(alice_cfg.config_revision) },
+                    expected_range: .Unpinned,
+                }) is .Applied(.Err(.ServiceUnavailable))
+                let ic_router_opt: Option<http.Router> = match try compile_sanguine_router() {
+                    .Ok(r) => .Some(move r),
+                    .Err(_) => .None,
+                }
+                assert ic_router_opt.is_some()
+                if move ic_router_opt is .Some(ic_router) {
+                    let ic_ctx = S3RequestContext {
+                        query_str: "",
+                        parsed_query: rb_ctx.parsed_query.clone(),
+                        original_host: "localhost",
+                        bucket: "incarn-cross",
+                        key: "",
+                        resource: "/incarn-cross",
+                        request_id: "req-incarn-handlers",
+                        group_id: 0u64,
+                        principal: .Root { access_key: "alice" },
+                        catalog_config: .Some(alice_cfg.clone()),
+                    }
+                    let r_list_opt = build_test_put_request(ic_router, "GET /incarn-cross?list-type=2 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    let r_vers_opt = build_test_put_request(ic_router, "GET /incarn-cross?versions HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    let r_ups_opt = build_test_put_request(ic_router, "GET /incarn-cross?uploads HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    let del_xml = "<Delete><Object><Key>$k_ic_g1</Key></Object></Delete>"
+                    let r_del_opt = build_test_put_request(ic_router, "POST /incarn-cross?delete HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${del_xml.len()}\r\n\r\n$del_xml")
+                    assert r_list_opt.is_some() && r_vers_opt.is_some() && r_ups_opt.is_some() && r_del_opt.is_some()
+                    if move r_list_opt is .Some(r_list)
+                        && move r_vers_opt is .Some(r_vers)
+                        && move r_ups_opt is .Some(r_ups)
+                        && move r_del_opt is .Some(r_del)
+                    {
+                        assert handle_bucket_get(server, r_list, .List, ic_ctx, 3u64).status == 503u16
+                        assert handle_bucket_get(server, r_vers, .ListVersions, ic_ctx, 3u64).status == 503u16
+                        assert handle_bucket_get(server, r_ups, .ListUploads, ic_ctx, 3u64).status == 503u16
+                        assert handle_bucket_post(server, r_del, ic_ctx, 3u64, .Some(std.bytes.of_str(del_xml))).status == 503u16
+                    }
+                }
+                let bob_still_exists_out = handle.read_linearizable_for(1u64, .IsBucketEmpty { bucket: "incarn-cross", expected_range: .Unpinned })
+                let bob_still_nonempty = match move bob_still_exists_out {
+                    .BucketEmpty(b) => !b,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert bob_still_nonempty
+
+                assert handle.propose(.CreateBucket { bucket: "sup-del", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "sup-del", .CreateIfMissing).is_ok()
+                let sup_c1 = match read_catalog_bucket_config(server, "sup-del") {
+                    .Present(c) => c.created_revision,
+                    _ => 0u64,
+                }
+                assert sup_c1 > 0u64
+                let sup_sm_before = handle.shard_map()
+                let sup_ep_before = sup_sm_before.epoch()
+                let sup_d1 = match handle.propose(.SetBucketDeleting {
+                    bucket: "sup-del",
+                    transition: .Begin {},
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert sup_d1 > 0u64
+                let sup_d2 = match handle.propose(.SetBucketDeleting {
+                    bucket: "sup-del",
+                    transition: .Takeover { expected_del_rev: sup_d1 },
+                    expected_range: .Unpinned,
+                }) {
+                    .Applied(.Ok(.BucketConfigRevision(r))) => r,
+                    _ => 0u64,
+                }
+                assert sup_d2 > sup_d1
+                assert handle.propose(.DeleteBucket {
+                    bucket: "sup-del",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(sup_d2),
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(1u64, .DeleteBucket {
+                    bucket: "sup-del",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(sup_d2),
+                }) is .Applied(.Ok(_))
+                assert handle.propose_for(2u64, .DeleteBucket {
+                    bucket: "sup-del",
+                    expected_range: .Unpinned,
+                    max_config_revision: .Some(sup_d2),
+                }) is .Applied(.Ok(_))
+                assert handle.propose(.CreateBucket { bucket: "sup-del", owner: "sanguine" }) is .Applied(.Ok(_))
+                assert sync_authoritative_bucket_config_to_data_shards(server, "sup-del", .CreateIfMissing).is_ok()
+                let k_sup_g1 = find_test_key_for_group(handle, 1u64, "sup-del", "mpu-new")
+                assert !k_sup_g1.is_empty()
+                assert handle.propose_for(1u64, .CreateMultipartUpload {
+                    bucket: "sup-del",
+                    key: k_sup_g1,
+                    upload_id: "uid-sup-new-keep",
+                    attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" },
+                    initiated_s: 2_010u64,
+                }) is .Applied(.Ok(_))
+                let sup_sm_next_opt = sanguine.raft.ShardMap.from_ranges(sup_ep_before + 1u64, sup_sm_before.shards())
+                assert sup_sm_next_opt.is_some()
+                if move sup_sm_next_opt is .Some(sup_sm_next) {
+                    assert shard_maps.persist_and_publish_staged(
+                        tmp.path(),
+                        sanguine.server.shard_map.StagedMap.stage(move sup_sm_next),
+                    )
+                }
+                let sup_router_opt: Option<http.Router> = match try compile_sanguine_router() {
+                    .Ok(r) => .Some(move r),
+                    .Err(_) => .None,
+                }
+                assert sup_router_opt.is_some()
+                if move sup_router_opt is .Some(sup_router) {
+                    let sup_req1_opt = build_test_put_request(sup_router, "DELETE /sup-del HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    let sup_req2_opt = build_test_put_request(sup_router, "DELETE /sup-del HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    assert sup_req1_opt.is_some() && sup_req2_opt.is_some()
+                    if move sup_req1_opt is .Some(sup_req1) && move sup_req2_opt is .Some(sup_req2) {
+                        let sup_ctx = S3RequestContext {
+                            query_str: "",
+                            parsed_query: rb_ctx.parsed_query.clone(),
+                            original_host: "localhost",
+                            bucket: "sup-del",
+                            key: "",
+                            resource: "/sup-del",
+                            request_id: "req-sup-del",
+                            group_id: 0u64,
+                            principal: .Root { access_key: "root" },
+                        }
+                        let stalled_partial = partial_bucket_delete_begin("sup-del", sup_ep_before, sup_d1, sup_c1)
+                        match complete_fenced_bucket_delete(server, sup_req1, sup_ctx, sup_sm_before, move stalled_partial) {
+                            .Done(resp) => assert resp.status == 503u16,
+                            .RetryEpoch(_) => assert false,
+                        }
+                        let sup_lock: Option<u64> = .Some(sup_c1)
+                        match attempt_bucket_delete_once(server, sup_req2, sup_ctx, mut sup_lock) {
+                            .Done(resp) => assert resp.status == 503u16,
+                            .RetryEpoch(_) => assert false,
+                        }
+                    }
+                }
+                assert match handle.read_linearizable(.GetBucketConfig { bucket: "sup-del" }) {
+                    .BucketConfig(c) => c.lifecycle_state == .Active && c.created_revision > sup_c1,
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                let sup_up_out = handle.read_linearizable_for(1u64, .ListMultipartUploads {
+                    bucket: "sup-del",
+                    options: sanguine.protocol.ListMultipartUploadsOptions {},
+                    expected_range: .Unpinned,
+                })
+                let sup_upload_survived = match move sup_up_out {
+                    .ListMultipartUploads(res) => res.uploads.len() == 1u64 && res.uploads[0u64].upload_id == "uid-sup-new-keep",
+                    other => { S3ReadOutcome.release(move other); false },
+                }
+                assert sup_upload_survived
+            }
+
+            let _ = try_send_raft_event(tx0, .Shutdown)
+            let _ = try_send_raft_event(tx1, .Shutdown)
+            let _ = try_send_raft_event(tx2, .Shutdown)
+            std.tasks.Task.join_ok(move t0)
+            std.tasks.Task.join_ok(move t1)
+            std.tasks.Task.join_ok(move t2)
+        }
+
+        handle.release()
+        Shared.release_mutex_with(move sb0, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        Shared.release_mutex_with(move sb1, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        Shared.release_mutex_with(move sb2, { move o => if move o is .Some(s) { release_raft_engine_start(move s) } })
+        std.sync.Sink.release(move tx0)
+        std.sync.Sink.release(move tx1)
+        std.sync.Sink.release(move tx2)
+        Shared.release_mutex(move st0)
+        Shared.release_mutex(move st1)
+        Shared.release_mutex(move st2)
+        Shared.release_mutex(move av0)
+        Shared.release_mutex(move av1)
+        Shared.release_mutex(move av2)
+        Shared.release_mutex(move eng0)
+        Shared.release_mutex(move eng1)
+        Shared.release_mutex(move eng2)
+        Shared.release_mutex_with(move dynamic_shards, { move reg => reg.release() })
+        Shared.release_mutex(move shared_meta)
+        Shared.release(move shared_static)
+        Shared.release_atomic(move shared_has_peers)
+        Shared.release_mutex(move shared_sigv4)
+        Shared.release_mutex(move shared_bg)
+        pins.release()
+        metrics.release()
+        Shared.release_atomic(move shared_seq)
+        Shared.release_atomic(move shutdown)
+        shard_maps.release()
+        Shared.release_atomic(move shared_d)
+        Shared.release_atomic(move shared_t)
+        Shared.release_atomic(move shared_f)
+        Shared.release_mutex_with(move pack_idx, { move idx => idx.close() })
+        std.sync.Channel.close_drain(move pack_ch, { move m => release_pack_writer_message(move m) })
+        std.sync.Sink.release(move pack_tx)
+        Shared.release_mutex_with(move peer_pool, { move cp => cp.close() })
+        std.sync.Channel.release(move dyn_ch)
+    }
+}
+

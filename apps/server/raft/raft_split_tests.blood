@@ -1,0 +1,1682 @@
+namespace sanguine.server
+
+test "spawn_split_child defers published epoch until persist_and_publish_split and rolls back staged map on spawn failure" {
+    provide {
+        std.sim.SimDisk(),
+        std.sys.SimFs,
+        std.sys.Clock.Fixed,
+    } {
+        let data_dir = "/split_epoch_test"
+        let sm1 = sanguine.raft.ShardMap.uniform(3u64)
+        let .Ok(spec) = sm1.plan_split(0u64, .None) else { assert false; return }
+        let .Ok(sm2) = sm1.apply_split(spec) else { assert false; return }
+
+        let node_cfg = sanguine.config.build_config(sanguine.config.NodeConfigInput {
+            node_id: "sanguine-1",
+            port_raw: "",
+            peers_raw: "",
+            data_dir: data_dir.clone(),
+        })?
+        let metrics = Metrics.new(1u64)?
+        let meta = Shared.new_mutex(NodeInfo {
+                config: node_cfg,
+                blobs_dir: "/split_epoch_test/blobs",
+                raft_id: 1u64,
+                peers: [],
+            })
+        let pins = sanguine.server.pins.PinStripes.new()
+        let shutdown = Shared.new_atomic(false)
+        let shard_maps_fail = sanguine.server.shard_map.ShardMapCoordinator.new(sm1.clone())
+
+        let dyn_fail = test_empty_dynamic_registry()
+        let res_fail = spawn_split_child_for_test(
+            data_dir,
+            1u64,
+            sanguine.raft.Membership.single([1u64]),
+            spec,
+            meta,
+            pins,
+            metrics,
+            shard_maps_fail,
+            dyn_fail,
+            shutdown,
+        )
+        assert res_fail.is_none()
+        if move res_fail is .Some(s) { shard_maps_fail.rollback_seeded_split(move s) }
+        assert shard_maps_fail.epoch() == 1u64
+        assert shard_maps_fail.published_map().epoch() == 1u64
+        assert shard_maps_fail.boot_map().epoch() == 1u64
+        Shared.release_mutex_with(move dyn_fail) { move reg =>
+            reg.release()
+        }
+        shard_maps_fail.release()
+
+        let spawn_ch = std.sync.Channel.new<RaftEngineStart>(4u64)
+        let dyn_ch = std.sync.Channel.new<DynamicEnvelope>(4u64)
+        let shard_maps_ok = sanguine.server.shard_map.ShardMapCoordinator.new(sm1)
+        let dyn_ok = Shared.new_mutex(DynamicShardRegistry.new(
+                64u64,
+                .Some(spawn_ch.sink()),
+                Vec.new_linear<PeerOutbound>(),
+                .Some(dyn_ch.sink()),
+            ))
+        let res_ok = spawn_split_child_for_test(
+            data_dir,
+            1u64,
+            sanguine.raft.Membership.single([1u64]),
+            spec,
+            meta,
+            pins,
+            metrics,
+            shard_maps_ok,
+            dyn_ok,
+            shutdown,
+        )
+        let .Some(seeded) = move res_ok else { assert false; shard_maps_ok.release(); return }
+        assert shard_maps_ok.epoch() == 1u64
+        assert shard_maps_ok.boot_map() == sm2
+        assert shard_maps_ok.persist_and_publish_split(data_dir, move seeded)
+        assert shard_maps_ok.epoch() == 2u64
+        assert shard_maps_ok.published_map() == sm2
+
+        if spawn_ch.try_recv() is .Ok(start) {
+            release_raft_engine_start(move start)
+        }
+        Shared.release_mutex_with(move dyn_ok) { move reg =>
+            reg.release()
+        }
+        shard_maps_ok.release()
+        std.sync.Channel.close_drain(move spawn_ch, { move s =>
+            release_raft_engine_start(move s)
+        })
+        std.sync.Channel.release(move dyn_ch)
+        Shared.release_atomic(move shutdown)
+        pins.release()
+        metrics.release()
+        Shared.release_mutex(move meta)
+    }
+}
+
+priv layer ToggleShardMapWriteFs(fail_flag: Shared<Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let should_fail = Shared.with(fail_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if should_fail && to.to_str_lossy().contains("shard_map.") {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: to.to_str_lossy() }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "apply_synced_shard_map defers epoch publication until durable save, retries same epoch, and ignores staged higher epochs" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, savescum.Wire.Noop } {
+        let data_dir = "/shard-sync-durable"
+        let (store0, _) = sanguine.store.raft.LocalStore.open(data_dir)?
+        defer { store0.close_quiet() }
+        let blobs_dir = store0.blobs_dir.clone()
+        let sm1 = sanguine.raft.ShardMap.single()
+        let .Ok(spec) = sm1.plan_split(0u64) else { assert false; return }
+        let .Ok(sm2) = sm1.apply_split_committed(spec) else { assert false; return }
+        let .Ok(spec2) = sm2.plan_split(0u64) else { assert false; return }
+        let .Ok(sm3) = sm2.apply_split_committed(spec2) else { assert false; return }
+
+        let cfg = sanguine.config.NodeConfig {
+            node_id: "sanguine-1",
+            port: 9000u16,
+            data_dir: data_dir.clone(),
+            data_dirs: [data_dir.clone()],
+            peers: [],
+        }
+        let metrics = Metrics.new(10u64)?
+        defer { metrics.release() }
+        let (pidx, pwriter) = sanguine.store.blob.open_pack_store(blobs_dir)?
+        pwriter.close()
+        let meta_sh =
+            Shared.new_mutex(NodeInfo { config: cfg, raft_id: 1u64, blobs_dir: blobs_dir.clone(), peers: [] })
+        let static_sh = Shared.new(StaticNodeInfo {
+            node_id: "sanguine-1",
+            raft_id: 1u64,
+            blobs_dir: blobs_dir.clone(),
+            auth_enabled: false,
+        })
+        let has_peers_sh = Shared.new_atomic(false)
+        let sigv4_sh: Shared<Mutex<Option<sanguine.protocol.SigV4CachedKey>>> =
+            Shared.new_mutex(.None)
+        let bg_sh = Shared.new_mutex(MaintenanceStats {})
+        let peer_pool_sh = Shared.new_mutex(PeerConnPool.new())
+        let pins = sanguine.server.pins.PinStripes.new()
+        let shard_maps = sanguine.server.shard_map.ShardMapCoordinator.new(sm1.clone())
+        let shutdown = Shared.new_atomic(false)
+        let spawn_ch = std.sync.Channel.new<RaftEngineStart>(8u64)
+        let dyn_ch = std.sync.Channel.new<DynamicEnvelope>(8u64)
+        let dyn_sh = Shared.new_mutex(DynamicShardRegistry.new(
+                64u64,
+                .Some(spawn_ch.sink()),
+                Vec.new_linear<PeerOutbound>(),
+                .Some(dyn_ch.sink()),
+            ))
+        let fail_save = Shared.new_atomic(true)
+        let pack_ch = std.sync.Channel.new<PackWriterMessage>(4u64)
+        let pidx_sh = Shared.new_mutex(move pidx)
+        let g0_tx_ch = std.sync.Channel.new<RaftEvent>(4u64)
+        let g0_st = Shared.new_mutex(RaftStatus {
+            raft_id: 1u64,
+            role: .Follower,
+            term: 0u64,
+            commit_index: 0u64,
+            applied_index: 0u64,
+            leader_id: .None,
+        })
+        let g0_v: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let g0_me = Shared.new_mutex(sanguine.meta.Engine.new(16u64, 16u64))
+        let h = RaftHandle {
+            meta: meta_sh.share(),
+            static_meta: static_sh.share(),
+            has_peers: has_peers_sh.share(),
+            sigv4_key_cache: sigv4_sh.share(),
+            group0: GroupHandle {
+                group_id: 0u64,
+                tx: g0_tx_ch.sink(),
+                status: g0_st.share(),
+                active_voters_box: g0_v.share(),
+                meta_engine: g0_me.share(),
+                lease_reader: test_inactive_lease_reader(0u64),
+            },
+            maintenance_stats_shared: bg_sh.share(),
+            pins: pins.share(),
+            metrics: metrics.share(),
+            request_seq: Shared.new_atomic(1u64),
+            shutdown: shutdown.share(),
+            shard_maps: shard_maps.share(),
+            dynamic_shards: dyn_sh.share(),
+            direct_s3_inflight: Shared.new_atomic(0u64),
+            max_direct_s3: 8u64,
+            total_s3_inflight: Shared.new_atomic(0u64),
+            max_total_s3: 8u64,
+            forward_inflight: Shared.new_atomic(0u64),
+            max_forwards: 2u64,
+            pack: PackHandle { topology: .Standalone { index: pidx_sh.share(), tx: pack_ch.sink() } },
+            peer_pool: peer_pool_sh.share(),
+            upload_budget: UploadBudgets.new(DEFAULT_UPLOAD_INFLIGHT_BYTES),
+        }
+        defer {
+            h.release()
+            Shared.release(move static_sh)
+            Shared.release_atomic(move has_peers_sh)
+            Shared.release_mutex(move sigv4_sh)
+            Shared.release_mutex(move bg_sh)
+            Shared.release_mutex_with(move peer_pool_sh, { move cp => cp.close() })
+            std.sync.Channel.close_drain(move g0_tx_ch, { move e => release_raft_event(move e) })
+            Shared.release_mutex(move g0_st)
+            Shared.release_mutex(move g0_v)
+            Shared.release_mutex(move g0_me)
+            std.sync.Channel.close_drain(move pack_ch, { move m => release_pack_writer_message(move m) })
+            Shared.release_mutex_with(move pidx_sh, { move i => i.close() })
+            Shared.release_mutex_with(move dyn_sh, { move reg => reg.release() })
+            std.sync.Channel.close_drain(move spawn_ch, { move s => release_raft_engine_start(move s) })
+            std.sync.Channel.release(move dyn_ch)
+            shard_maps.release()
+            Shared.release_atomic(move shutdown)
+            Shared.release_atomic(move fail_save)
+            pins.release()
+            Shared.release_mutex(move meta_sh)
+        }
+
+        let ok1 = provide { ToggleShardMapWriteFs(fail_save) } {
+            apply_synced_shard_map(h, sm2, [], [1u64])
+        }
+        assert !ok1
+        assert h.shard_map_epoch() == 1u64
+        assert h.shard_map() == sm1
+
+        Shared.with(fail_save, { a => a.store(false, std.sync.Ordering.Release) })
+        let ok2 = provide { ToggleShardMapWriteFs(fail_save) } {
+            apply_synced_shard_map(h, sm2, [], [1u64])
+        }
+        assert ok2
+        assert h.shard_map_epoch() == 2u64
+        assert h.shard_map() == sm2
+        assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm2.clone())
+
+        Shared.with(fail_save, { a => a.store(true, std.sync.Ordering.Release) })
+        let ok3_fail = provide { ToggleShardMapWriteFs(fail_save) } {
+            apply_synced_shard_map(h, sm3, [], [1u64])
+        }
+        assert !ok3_fail
+        assert h.shard_map_epoch() == 2u64
+        assert h.shard_map() == sm2
+        assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm2.clone())
+
+        Shared.with(fail_save, { a => a.store(false, std.sync.Ordering.Release) })
+        let ok3 = provide { ToggleShardMapWriteFs(fail_save) } {
+            apply_synced_shard_map(h, sm3, [], [1u64])
+        }
+        assert ok3
+        assert h.shard_map_epoch() == 3u64
+        assert h.shard_map() == sm3
+        assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm3.clone())
+
+        assert shard_maps.persist_and_publish_staged(data_dir, sanguine.server.shard_map.StagedMap.stage(sm2))
+        assert h.shard_map_epoch() == 3u64
+        assert h.shard_map() == sm3
+        assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm3)
+        }
+    }
+}
+
+priv layer FailShardMapSlot1Fs(fail_flag: Shared<Atomic<bool>>): std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let should_fail = Shared.with(fail_flag, { a =>
+            a.load(std.sync.Ordering.Acquire)
+        })
+        if should_fail && to.to_str_lossy().contains("shard_map.slot1.bin") {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: to.to_str_lossy() }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "ShardMapCoordinator rejects conflicting equal-epoch maps and blocks stale overwrite after partial 3-slot save" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, savescum.Wire.Noop } {
+            let data_dir = "/shard-persist-interleave"
+            let (store0, _) = sanguine.store.raft.LocalStore.open(data_dir)?
+            defer { store0.close_quiet() }
+            let _ = store0
+            let sm1 = sanguine.raft.ShardMap.uniform(2u64)
+            let .Ok(spec_a) = sm1.plan_split(0u64) else { assert false; return }
+            let .Ok(spec_b) = sm1.plan_split(1u64) else { assert false; return }
+            let .Ok(sm2_a) = sm1.apply_split_committed(spec_a) else { assert false; return }
+            let .Ok(sm2_b) = sm1.apply_split_committed(spec_b) else { assert false; return }
+            assert sm2_a.epoch() == 2u64 && sm2_b.epoch() == 2u64 && sm2_a != sm2_b
+
+            let .Ok(spec3) = sm2_a.plan_split(0u64) else { assert false; return }
+            let .Ok(sm3) = sm2_a.apply_split_committed(spec3) else { assert false; return }
+            let .Ok(spec4) = sm3.plan_split(1u64) else { assert false; return }
+            let .Ok(sm4) = sm3.apply_split_committed(spec4) else { assert false; return }
+            let .Ok(spec4_alt) = sm3.plan_split(0u64) else { assert false; return }
+            let .Ok(sm4_alt) = sm3.apply_split_committed(spec4_alt) else { assert false; return }
+            assert sm3.epoch() == 3u64 && sm4.epoch() == 4u64 && sm4_alt.epoch() == 4u64 && sm4 != sm4_alt
+
+            let shard_maps = sanguine.server.shard_map.ShardMapCoordinator.new(sm1)
+            let fail_slot1 = Shared.new_atomic(true)
+            defer {
+                shard_maps.release()
+                Shared.release_atomic(move fail_slot1)
+            }
+
+            assert shard_maps.persist_and_publish_staged(data_dir, sanguine.server.shard_map.StagedMap.stage(sm2_a.clone()))
+            assert shard_maps.epoch() == 2u64
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm2_a.clone())
+
+            assert !shard_maps.persist_and_publish_staged(data_dir, sanguine.server.shard_map.StagedMap.stage(sm2_b))
+            assert shard_maps.published_map() == sm2_a
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm2_a.clone())
+
+            assert shard_maps.persist_and_publish_staged(data_dir, sanguine.server.shard_map.StagedMap.stage(sm2_a))
+
+            let partial_ok = provide { FailShardMapSlot1Fs(fail_slot1) } {
+                shard_maps.persist_and_publish_staged(data_dir, sanguine.server.shard_map.StagedMap.stage(sm4.clone()))
+            }
+            assert !partial_ok
+            assert shard_maps.epoch() == 2u64
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm4.clone())
+
+            Shared.with(fail_slot1, { a => a.store(false, std.sync.Ordering.Release) })
+            assert !shard_maps.persist_and_publish_staged(data_dir, sanguine.server.shard_map.StagedMap.stage(sm3))
+            assert !shard_maps.persist_and_publish_staged(data_dir, sanguine.server.shard_map.StagedMap.stage(sm4_alt))
+            assert shard_maps.epoch() == 2u64
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm4.clone())
+
+            assert shard_maps.persist_and_publish_staged(data_dir, sanguine.server.shard_map.StagedMap.stage(sm4.clone()))
+            assert shard_maps.epoch() == 4u64
+            assert shard_maps.published_map() == sm4
+            assert sanguine.store.raft.load_shard_map(data_dir) == .Present(sm4.clone())
+            let raft_dir = std.path.join(data_dir, "raft")
+            for fname in ["shard_map.bin", "shard_map.slot1.bin", "shard_map.slot2.bin"] {
+                let raw_slot = std.sys.Fs.read(std.path.join(raft_dir, fname))?
+                assert sanguine.raft.decode_shard_map(raw_slot.view_of())? == sm4
+            }
+        }
+    }
+}
+
+
+test "spawn_dynamic_group_inner fails closed on dropped/rejected SeedSnapshot and has_unspawned_split ignores unseeded passive children" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-split-seed")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let node_cfg = sanguine.config.NodeConfig {
+            node_id: "sanguine-1",
+            port: 9000,
+            peers: [],
+            data_dir: tmp.path(),
+            data_dirs: [tmp.path()],
+        }
+        let meta = Shared.new_mutex(NodeInfo {
+                config: node_cfg,
+                blobs_dir: std.path.join(tmp.path(), "blobs"),
+                raft_id: 1u64,
+                peers: [],
+            })
+        defer Shared.release_mutex(move meta)
+        let pins = sanguine.server.pins.PinStripes.new()
+        defer pins.release()
+        let metrics = Metrics.new(1u64)?
+        defer metrics.release()
+        let shutdown = Shared.new_atomic(false)
+        defer Shared.release_atomic(move shutdown)
+
+        let sm0 = sanguine.raft.ShardMap.uniform(1u64)
+        let mid = std.u64.MAX / 2u64
+        let spec = sanguine.raft.ShardSplitSpec {
+            expected_epoch: 1u64,
+            new_epoch: 2u64,
+            source_group_id: 0u64,
+            new_group_id: 1u64,
+            start_hash: 0u64,
+            split_hash: mid,
+            end_hash: std.u64.MAX,
+        }
+        let split_entry = sanguine.raft.LogEntry.app(
+            2u64,
+            1u64,
+            sanguine.codec.encode_s3_command(.SplitShard {
+                expected_epoch: spec.expected_epoch,
+                new_epoch: spec.new_epoch,
+                source_group_id: spec.source_group_id,
+                new_group_id: spec.new_group_id,
+                start_hash: spec.start_hash,
+                split_hash: spec.split_hash,
+                end_hash: spec.end_hash,
+            }),
+        )
+
+        let closed_ch = std.sync.Channel.new<RaftEvent>(4u64)
+        let closed_tx = closed_ch.sink()
+        std.sync.Channel.close_drain(move closed_ch, { move ev => release_raft_event(move ev) })
+
+        let passive_status = Shared.new_mutex(RaftStatus {
+                raft_id: 1u64,
+                role: .Follower,
+                term: 0u64,
+                commit_index: 0u64,
+                applied_index: 0u64,
+                leader_id: .None,
+                snapshot_index: 0u64,
+                snapshots_taken: 0u64,
+            })
+        let passive_voters = Shared.new_mutex([])
+        let passive_eng = Shared.new_mutex(sanguine.meta.Engine.new())
+
+        let shard_maps_a = sanguine.server.shard_map.ShardMapCoordinator.new(sm0.clone())
+        let dyn_a = test_empty_dynamic_registry()
+        Shared.with_mutex(dyn_a, { mut reg =>
+            reg.groups.push_linear(GroupHandle {
+                group_id: 1u64,
+                tx: move closed_tx,
+                status: passive_status.share(),
+                active_voters_box: passive_voters.share(),
+                meta_engine: passive_eng.share(),
+                lease_reader: test_inactive_lease_reader(1u64),
+            })
+        })
+
+        let (has_g, has_seeded): (bool, bool) =
+            Shared.with_mutex(dyn_a, { mut reg =>
+                (reg.has_group(1u64), reg.has_durable_seeded_group(1u64))
+            })
+        assert has_g
+        assert !has_seeded
+        let kv_mem = sanguine.meta.MemStore.new()
+        kv_mem.put(sanguine.meta.kv_key_meta_split_applied(2u64).view_of(), [1u8])
+        let kv_mem_box = Shared.new_mutex(move kv_mem)
+        defer { Shared.release_mutex(move kv_mem_box) }
+        provide { sanguine.meta.MemKvRead(kv_mem_box) } {
+            let r1: Result<bool, sanguine.meta.Error> =
+                try { .Ok(has_unspawned_split_at_or_before(0u64, [split_entry.clone()], 2u64, dyn_a)?) }
+                catch { err => .Err(err) }
+            assert r1 == .Ok(true)
+        }
+
+        let res_closed = spawn_split_child_for_test(
+            tmp.path(),
+            1u64,
+            sanguine.raft.Membership.single([1u64]),
+            spec,
+            meta,
+            pins,
+            metrics,
+            shard_maps_a,
+            dyn_a,
+            shutdown,
+        )
+        assert res_closed.is_none()
+        if move res_closed is .Some(s) { shard_maps_a.rollback_seeded_split(move s) }
+        assert shard_maps_a.epoch() == 1u64
+        assert shard_maps_a.published_map().epoch() == 1u64
+
+        Shared.with_mutex(passive_status, { mut st =>
+            st.snapshot_index = 1u64
+        })
+        provide { sanguine.meta.MemKvRead(kv_mem_box) } {
+            let r2: Result<bool, sanguine.meta.Error> =
+                try { .Ok(has_unspawned_split_at_or_before(0u64, [split_entry], 2u64, dyn_a)?) }
+                catch { err => .Err(err) }
+            assert r2 == .Ok(false)
+        }
+
+        Shared.release_mutex(move passive_status)
+        Shared.release_mutex(move passive_voters)
+        Shared.release_mutex(move passive_eng)
+        Shared.release_mutex_with(move dyn_a, { move reg => reg.release() })
+        shard_maps_a.release()
+
+        let live_ch = std.sync.Channel.new<RaftEvent>(4u64)
+        let live_tx = live_ch.sink()
+        let live_status = Shared.new_mutex(RaftStatus {
+                raft_id: 1u64,
+                role: .Follower,
+                term: 0u64,
+                commit_index: 0u64,
+                applied_index: 0u64,
+                leader_id: .None,
+                snapshot_index: 0u64,
+                snapshots_taken: 0u64,
+            })
+        let live_voters = Shared.new_mutex([])
+        let live_eng = Shared.new_mutex(sanguine.meta.Engine.new())
+        let shard_maps_b = sanguine.server.shard_map.ShardMapCoordinator.new(sm0)
+        let dyn_b = test_empty_dynamic_registry()
+        Shared.with_mutex(dyn_b, { mut reg =>
+            reg.groups.push_linear(GroupHandle {
+                group_id: 1u64,
+                tx: move live_tx,
+                status: live_status.share(),
+                active_voters_box: live_voters.share(),
+                meta_engine: live_eng.share(),
+                lease_reader: test_inactive_lease_reader(1u64),
+            })
+        })
+        let child_seed_dir = tmp.path()
+
+        scope {
+            let responder = fork {
+                if live_ch.recv_timeout(2_000_000_000u64) is .Ok(ev1) {
+                    match move ev1 {
+                        .SeedSnapshot { snapshot: _, reply } => {
+                            let _ = reply.try_send(.None)
+                            std.sync.Sink.release(move reply)
+                        },
+                        other => release_raft_event(move other),
+                    }
+                }
+                if live_ch.recv_timeout(2_000_000_000u64) is .Ok(ev2) {
+                    match move ev2 {
+                        .SeedSnapshot { snapshot, reply } => {
+                            let seed_res: Result<sanguine.server.shard_map.VerifiedGroupSeed, sanguine.store.Error> = try {
+                                let (cs, _) = sanguine.store.raft.LocalStore.open_group_strict(child_seed_dir, 1u64)?
+                                defer { cs.close_quiet() }
+                                .Ok(sanguine.server.shard_map.VerifiedGroupSeed.install(
+                                    mut cs,
+                                    sanguine.raft.HardState { current_term: snapshot.last_included_term, voted_for: .None },
+                                    move snapshot,
+                                )?)
+                            } catch {
+                                err => .Err(err),
+                            }
+                            let _ = reply.try_send(seed_res.ok())
+                            std.sync.Sink.release(move reply)
+                        },
+                        other => release_raft_event(move other),
+                    }
+                }
+            }
+
+            let res_reject = spawn_split_child_for_test(
+                tmp.path(),
+                1u64,
+                sanguine.raft.Membership.single([1u64]),
+                spec,
+                meta,
+                pins,
+                metrics,
+                shard_maps_b,
+                dyn_b,
+                shutdown,
+            )
+            assert res_reject.is_none()
+            if move res_reject is .Some(s) { shard_maps_b.rollback_seeded_split(move s) }
+            assert shard_maps_b.epoch() == 1u64
+
+            let res_ok = spawn_split_child_for_test(
+                tmp.path(),
+                1u64,
+                sanguine.raft.Membership.single([1u64]),
+                spec,
+                meta,
+                pins,
+                metrics,
+                shard_maps_b,
+                dyn_b,
+                shutdown,
+            )
+            let .Some(seeded_ok) = move res_ok else {
+                assert false
+                std.tasks.Task.join_ok(move responder)
+                shard_maps_b.release()
+                return
+            }
+            assert shard_maps_b.boot_map().epoch() == 2u64
+            assert shard_maps_b.epoch() == 1u64
+            assert shard_maps_b.persist_and_publish_split(tmp.path(), move seeded_ok)
+            assert shard_maps_b.epoch() == 2u64
+
+            std.tasks.Task.join_ok(move responder)
+        }
+        std.sync.Channel.close_drain(move live_ch, { move ev => release_raft_event(move ev) })
+        Shared.release_mutex(move live_status)
+        Shared.release_mutex(move live_voters)
+        Shared.release_mutex(move live_eng)
+        Shared.release_mutex_with(move dyn_b, { move reg => reg.release() })
+        shard_maps_b.release()
+    }
+}
+
+priv layer FailMetaKvRemoveFs: std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if path.contains("meta_kv") {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.remove(path)?
+    }
+
+    ..
+}
+
+priv const SPLIT_FLUSH_SYNC_CALL_COUNT: u64 = 2u64
+
+priv layer FailSyncOnSplitFlushFs(
+    sync_count: Shared<Atomic<u64>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let n = Shared.with(sync_count, { a =>
+            let cur = a.load(std.sync.Ordering.Acquire) + 1u64
+            a.store(cur, std.sync.Ordering.Release)
+            cur
+        })
+        if n == SPLIT_FLUSH_SYNC_CALL_COUNT {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: "meta_kv" }
+        }
+        std.sys.Fs.sync(fd, how)?
+    }
+
+    ..
+}
+
+priv layer FailShardMapWriteFs: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let to_s = to.to_str_lossy()
+        if to_s.contains("shard_map") {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: to_s }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+
+    ..
+}
+
+test "replaying old split 0->1 after child 1 already split to 2 succeeds and preserves epoch-3 map" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-split-replay-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let sm1 = sanguine.raft.ShardMap.uniform(1u64)
+        let .Ok(spec_0_1) = sm1.plan_split(0u64, .None) else { assert false; return }
+        let .Ok(sm2) = sm1.apply_split_committed(spec_0_1) else { assert false; return }
+        let .Ok(spec_1_2) = sm2.plan_split(1u64, .None) else { assert false; return }
+        let .Ok(sm3) = sm2.apply_split_committed(spec_1_2) else { assert false; return }
+        assert sm3.epoch() == 3u64
+        assert sm3.shard_count() == 3u64
+
+        let .Ok(replayed) = sm3.apply_split_committed(spec_0_1) else { assert false; return }
+        assert replayed == sm3
+
+        let bad_spec = spec_0_1
+        bad_spec.split_hash = spec_0_1.split_hash - 1u64
+        assert sm3.apply_split_committed(bad_spec) == .Err(.GroupIdAlreadyExists)
+
+        let node_cfg = sanguine.config.NodeConfig {
+            node_id: "sanguine-1",
+            port: 9000,
+            peers: [],
+            data_dir: tmp.path(),
+            data_dirs: [tmp.path()],
+        }
+        let meta = Shared.new_mutex(NodeInfo {
+                config: node_cfg,
+                blobs_dir: std.path.join(tmp.path(), "blobs"),
+                raft_id: 1u64,
+                peers: [],
+            })
+        defer Shared.release_mutex(move meta)
+        let pins = sanguine.server.pins.PinStripes.new()
+        defer pins.release()
+        let metrics = Metrics.new(1u64)?
+        defer metrics.release()
+        let shutdown = Shared.new_atomic(false)
+        defer Shared.release_atomic(move shutdown)
+        let shard_maps = sanguine.server.shard_map.ShardMapCoordinator.new(sm3.clone())
+        defer shard_maps.release()
+
+        let child1_ch = std.sync.Channel.new<RaftEvent>(4u64)
+        let child1_tx = child1_ch.sink()
+        let child1_st = Shared.new_mutex(RaftStatus {
+                raft_id: 1u64,
+                role: .Leader,
+                term: 1u64,
+                commit_index: 5u64,
+                applied_index: 5u64,
+                leader_id: .Some(1u64),
+                snapshot_index: 1u64,
+                snapshots_taken: 0u64,
+            })
+        let child1_voters: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let child1_eng = Shared.new_mutex(sanguine.meta.Engine.new())
+
+        let dynamic_shards = test_empty_dynamic_registry()
+        Shared.with_mutex(dynamic_shards, { mut reg =>
+            reg.groups.push_linear(GroupHandle {
+                group_id: 1u64,
+                tx: move child1_tx,
+                status: child1_st.share(),
+                active_voters_box: child1_voters.share(),
+                meta_engine: child1_eng.share(),
+                lease_reader: test_inactive_lease_reader(1u64),
+            })
+        })
+        let replay_seed_dir = tmp.path()
+
+        scope {
+            let child_task = fork {
+                if child1_ch.recv_timeout(2_000_000_000u64) is .Ok(ev) {
+                    match move ev {
+                        .SeedSnapshot { snapshot, reply } => {
+                            let seed_res: Result<sanguine.server.shard_map.VerifiedGroupSeed, sanguine.store.Error> = try {
+                                let (cs, _) = sanguine.store.raft.LocalStore.open_group_strict(replay_seed_dir, 1u64)?
+                                defer { cs.close_quiet() }
+                                .Ok(sanguine.server.shard_map.VerifiedGroupSeed.install(
+                                    mut cs,
+                                    sanguine.raft.HardState { current_term: snapshot.last_included_term, voted_for: .None },
+                                    move snapshot,
+                                )?)
+                            } catch {
+                                err => .Err(err),
+                            }
+                            let _ = reply.try_send(seed_res.ok())
+                            std.sync.Sink.release(move reply)
+                        },
+                        other => release_raft_event(move other),
+                    }
+                }
+            }
+            let replay_res = spawn_split_child_for_test(
+                tmp.path(),
+                1u64,
+                sanguine.raft.Membership.single([1u64]),
+                spec_0_1,
+                meta,
+                pins,
+                metrics,
+                shard_maps,
+                dynamic_shards,
+                shutdown,
+            )
+            let .Some(replayed_seeded) = move replay_res else {
+                assert false
+                std.tasks.Task.join_ok(move child_task)
+                return
+            }
+            assert shard_maps.persist_and_publish_split(tmp.path(), move replayed_seeded)
+            assert shard_maps.published_map() == sm3
+            assert shard_maps.epoch() == 3u64
+            std.tasks.Task.join_ok(move child_task)
+        }
+
+        std.sync.Channel.close_drain(move child1_ch, { move ev => release_raft_event(move ev) })
+        Shared.release_mutex(move child1_st)
+        Shared.release_mutex(move child1_voters)
+        Shared.release_mutex(move child1_eng)
+        Shared.release_mutex_with(move dynamic_shards, { move reg => reg.release() })
+    }
+}
+
+test "fail-closed split flush/save_shard_map, open_primary_meta reset_dir EIO, and real child SeedSnapshot handler" {
+    provide { std.sys.Host, std.tasks.PoolTasks, savescum.Wire.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-split-failclosed-")?
+        defer { let _ = try { tmp.close()?; true } catch { std.sys.IoError { .. } => false } }
+
+        let reset_dir_root = std.path.join(tmp.path(), "reset-eio")
+        let kv0_dir = sanguine.store.meta.meta_kv_dir_for_group(reset_dir_root, 0u64)
+        {
+            let ds = sanguine.store.meta.DiskMetaStore.open(kv0_dir)?
+            ds.flush_and_close_quiet()
+        }
+        let reset_maps = sanguine.server.shard_map.ShardMapCoordinator.new(sanguine.raft.ShardMap.uniform(1u64))
+        defer reset_maps.release()
+        let dyn_reset = test_empty_dynamic_registry()
+        defer Shared.release_mutex_with(move dyn_reset, { move reg => reg.release() })
+        let no_snap: Option<sanguine.raft.Snapshot> = .None
+        let empty_log: Vec<sanguine.raft.LogEntry> = []
+        let reset_res = provide { FailMetaKvRemoveFs } {
+            open_primary_meta_for_group(
+                MetaOpenInput {
+                    data_dir: reset_dir_root,
+                    group_id: 0u64,
+                    snapshot: no_snap,
+                    recovered_log: empty_log,
+                    shard_maps: reset_maps,
+                    force_reset: true,
+                },
+                dyn_reset,
+            )
+        }
+        assert reset_res.is_none()
+        if move reset_res is .Some((kb, _, _)) {
+            Shared.release_mutex_with(move kb, { move d => d.close_quiet() })
+        }
+
+        for fail_flush in [true, false] {
+            let sub = std.path.join(tmp.path(), if fail_flush { "split-flush-eio" } else { "split-map-eio" })
+            let (store, _rec): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) =
+                sanguine.store.raft.LocalStore.open_group_strict(sub, 0u64)?
+            let kv_path = sanguine.store.meta.meta_kv_dir_for_group(sub, 0u64)
+            let raw_meta_res: Result<sanguine.store.meta.DiskMetaStore, sanguine.meta.Error> = try {
+                .Ok(sanguine.store.meta.DiskMetaStore.open(kv_path)?)
+            } catch {
+                err => .Err(err),
+            }
+            let raw_meta_ds = match move raw_meta_res {
+                .Ok(d) => move d,
+                .Err(e) => {
+                    store.close_quiet()
+                    fail e
+                },
+            }
+            let obs_res: Result<Metrics, metrics.Error> = try {
+                .Ok(Metrics.new(1u64)?)
+            } catch {
+                err => .Err(err),
+            }
+            let metrics = match move obs_res {
+                .Ok(o) => move o,
+                .Err(e) => {
+                    store.close_quiet()
+                    raw_meta_ds.close_quiet()
+                    fail e
+                },
+            }
+            let initial_config = sanguine.raft.Membership.single([1u64])
+            let raft = sanguine.raft.Node.new(
+                sanguine.raft.group_config(make_raft_config(1u64), [1u64], 0u64),
+                [],
+                11u64,
+            )
+            let kv_box = Shared.new_mutex(move raw_meta_ds)
+            let eng0 = sanguine.meta.Engine.new(16u64, 8u64)
+            let seeded_eng0 = provide { sanguine.store.meta.MetaKv(kv_box) } {
+                try {
+                    assert eng0.apply(.CreateBucket { bucket: "sp-b", owner: "sanguine" }, 1u64)?.is_ok()
+                    assert eng0.apply(.PutObjectRef {
+                        bucket: "sp-b",
+                        key: "k1",
+                        digest: sanguine.checksum.sha256_hex([1u8, 2u8]),
+                        size: 2u64,
+                        etag: sanguine.checksum.etag_from_bytes([1u8, 2u8]),
+                        write: sanguine.protocol.ObjectWrite { attributes: sanguine.protocol.ObjectWriteAttributes { content_type: "application/octet-stream" } },
+                    }, 2u64)?.is_ok()
+                    true
+                } catch {
+                    err => {
+                        let _ = err
+                        false
+                    },
+                }
+            }
+            assert seeded_eng0
+            let dyn_ch = std.sync.Channel.new<DynamicEnvelope>(8u64)
+            let spawn_ch = std.sync.Channel.new<RaftEngineStart>(4u64)
+            let node_cfg = sanguine.config.NodeConfig {
+                node_id: "sanguine-1",
+                port: 9000,
+                peers: [],
+                data_dir: sub.clone(),
+                data_dirs: [sub.clone()],
+            }
+            let meta = Shared.new_mutex(NodeInfo {
+                    config: node_cfg,
+                    blobs_dir: store.blobs_dir.clone(),
+                    raft_id: 1u64,
+                    peers: [],
+                })
+            let status = Shared.new_mutex(RaftStatus {
+                    raft_id: 1u64,
+                    role: .Leader,
+                    term: 1u64,
+                    commit_index: 3u64,
+                    applied_index: 2u64,
+                    leader_id: .Some(1u64),
+                    snapshots_taken: 0u64,
+                })
+            let voters_box: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+            let meta_engine = Shared.new_mutex(move eng0)
+            let shard_maps = sanguine.server.shard_map.ShardMapCoordinator.new(sanguine.raft.ShardMap.uniform(1u64))
+            let dynamic_shards = Shared.new_mutex(DynamicShardRegistry.new(
+                    64u64,
+                    .Some(spawn_ch.sink()),
+                    Vec.new_linear<PeerOutbound>(),
+                    .Some(dyn_ch.sink()),
+                ))
+            let shutdown = Shared.new_atomic(false)
+            let pins = sanguine.server.pins.PinStripes.new()
+
+            let rt = RaftGroupRuntime {
+                group_id: 0u64,
+                phase: .Some(.Serving(ServingGroup {
+                    owned_range: .Some(sanguine.raft.ShardRange { group_id: 0u64, start_hash: 0u64, end_hash: std.u64.MAX }),
+                    raft: move raft,
+                    lease: sanguine.raft.LeaderLease.new(0u64),
+                    store: move store,
+                    meta_kv: move kv_box,
+                    backlog: sanguine.store.recovery.InlineBacklog.clean(),
+                    pack_durable_applied_index: 0u64,
+                    incarnation: 1u64,
+                })),
+                meta_engine: meta_engine.share(),
+                lease_publisher: test_unused_lease_publisher(0u64),
+                shard_maps: move shard_maps,
+                dynamic_shards: move dynamic_shards,
+                shutdown: move shutdown,
+                propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
+                initial_config,
+                peers_out: Vec.new_linear<PeerOutbound>(),
+                meta: move meta,
+                dynamic_out: dyn_ch.sink(),
+                status: move status,
+                active_voters_box: move voters_box,
+                pins: move pins,
+                metrics: move metrics,
+                snapshot_threshold: 0u64,
+                snapshots_taken: 0u64,
+                snapshots_installed: 0u64,
+                prev_joint_committed: 0u64,
+                pending_writes: Vec.new_linear<PendingWrite>(),
+                pending_configs: Vec.new_linear<PendingConfigChange>(),
+                pending_reads: Vec.new_linear<PendingRead>(),
+                rng_state: 1u64,
+                last_published_status: .None,
+                last_published_voters: [],
+            }
+
+            let split_spec = sanguine.raft.ShardSplitSpec {
+                expected_epoch: 1u64,
+                new_epoch: 2u64,
+                source_group_id: 0u64,
+                new_group_id: 1u64,
+                start_hash: 0u64,
+                split_hash: std.u64.MAX / 2u64,
+                end_hash: std.u64.MAX,
+            }
+            let sync_counter = Shared.new_atomic(0u64)
+            let out = if fail_flush {
+                provide { FailSyncOnSplitFlushFs(sync_counter) } { rt.apply_shard_split_entry(split_spec, 3u64) }
+            } else {
+                provide { FailShardMapWriteFs } { rt.apply_shard_split_entry(split_spec, 3u64) }
+            }
+            Shared.release_atomic(move sync_counter)
+            assert out.is_err()
+
+            rt.release()
+            Shared.release_mutex(move meta_engine)
+            std.sync.Channel.close_drain(move spawn_ch, { move s => release_raft_engine_start(move s) })
+            std.sync.Channel.release(move dyn_ch)
+        }
+
+        let valid_ss3k = {
+            let sdir = std.path.join(tmp.path(), "seed-src")
+            let kb = Shared.new_mutex(sanguine.store.meta.DiskMetaStore.open(sdir)?)
+            defer Shared.release_mutex_with(move kb, { move d => d.close_quiet() })
+            let eng = sanguine.meta.Engine.new(16u64, 8u64)
+            provide { sanguine.store.meta.MetaKv(kb), sanguine.meta.KvAsRead } {
+                assert eng.apply(.CreateBucket { bucket: "seeded-b", owner: "sanguine" }, 1u64)?.is_ok()
+                let .Exported(exp_seed) = sanguine.meta.export_full_snapshot_bounded(std.u64.MAX)? else { assert false; return }
+                move exp_seed
+            }
+        }
+
+        for want_valid in [false, true] {
+            let cdir = std.path.join(tmp.path(), if want_valid { "real-seed-ok" } else { "real-seed-bad" })
+            let (cstore, crecov): (sanguine.store.raft.LocalStore, sanguine.store.raft.RecoveredRaftState) =
+                sanguine.store.raft.LocalStore.open_group_strict(cdir, 1u64)?
+            let cobs_res: Result<Metrics, metrics.Error> = try { .Ok(Metrics.new(1u64)?) } catch { err => .Err(err) }
+            let cobs = match move cobs_res {
+                .Ok(o) => move o,
+                .Err(e) => {
+                    cstore.close_quiet()
+                    fail e
+                },
+            }
+            let passive_cfg = sanguine.raft.Membership.single([])
+            let cinbox = std.sync.Channel.new<RaftEvent>(32u64)
+            let context = cinbox.sink()
+            let cstatus = Shared.new_mutex(init_raft_status_from_recovered(1u64, crecov, passive_cfg))
+            let cvoters = Shared.new_mutex([])
+            let ceng = Shared.new_mutex(sanguine.meta.Engine.new())
+            let cshut = Shared.new_atomic(false)
+            let cpins = sanguine.server.pins.PinStripes.new()
+            let cdyn_ch = std.sync.Channel.new<DynamicEnvelope>(8u64)
+            let cnode_cfg = sanguine.config.NodeConfig {
+                node_id: "sanguine-1",
+                port: 9000,
+                peers: [],
+                data_dir: cdir.clone(),
+                data_dirs: [cdir.clone()],
+            }
+            let cmeta = Shared.new_mutex(NodeInfo {
+                    config: cnode_cfg,
+                    blobs_dir: cstore.blobs_dir.clone(),
+                    raft_id: 1u64,
+                    peers: [],
+                })
+            let sm2 = sanguine.raft.ShardMap.uniform(2u64)
+            let cmaps = sanguine.server.shard_map.ShardMapCoordinator.new(sm2)
+            let cdyn_shards = test_empty_dynamic_registry()
+            let start_box: Shared<Mutex<Option<RaftEngineStart>>> =
+                Shared.new_mutex(.Some(RaftEngineStart {
+                    group_id: 1u64,
+                    raft_id: 1u64,
+                    initial_config: passive_cfg,
+                    snapshot_threshold: 64u64,
+                    store: move cstore,
+                    recovered: move crecov,
+                    inbox: move cinbox,
+                    peers_out: Vec.new_linear<PeerOutbound>(),
+                    dynamic_out: cdyn_ch.sink(),
+                    meta: cmeta.share(),
+                    status: cstatus.share(),
+                    active_voters_box: cvoters.share(),
+                    pins: cpins.share(),
+                    metrics: cobs.share(),
+                    meta_engine: ceng.share(),
+                    lease_publisher: test_unused_lease_publisher(1u64),
+                    shard_maps: cmaps.share(),
+                    dynamic_shards: cdyn_shards.share(),
+                    shutdown: cshut.share(),
+                }))
+
+            scope {
+                let child_task = fork {
+                    let sb = start_box.share()
+                    defer {
+                        Shared.release_mutex_with(move sb, { move opt =>
+                            if move opt is .Some(s) { release_raft_engine_start(move s) }
+                        })
+                    }
+                    let sopt = Shared.with_mutex(sb, { mut slot =>
+                            std.mem.replace(mut slot, .None)
+                        })
+                    if move sopt is .Some(s) { run_raft_engine(move s) }
+                }
+
+                let snap = sanguine.raft.Snapshot {
+                    last_included_index: 1u64,
+                    last_included_term: 1u64,
+                    data: if want_valid { valid_ss3k.clone() } else { [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8] },
+                    config: sanguine.raft.Membership.single([1u64]),
+                }
+                let seed_opt = deliver_seed_snapshot_durable(context, move snap, cshut)
+                assert seed_opt.is_some() == want_valid
+                if want_valid {
+                    let sidx = Shared.with_mutex(cstatus, { mut st => st.snapshot_index })
+                    assert sidx == 1u64
+                    let has_b = Shared.with_mutex(ceng, { mut e =>
+                        e.with_ready({ re => re.state.buckets.contains("seeded-b") }) ?? false
+                    })
+                    assert has_b
+                }
+
+                let _ = try_send_raft_event(context, .Shutdown)
+                std.tasks.Task.join_ok(move child_task)
+            }
+
+            std.sync.Sink.release(move context)
+            Shared.release_mutex_with(move start_box, { move opt =>
+                if move opt is .Some(s) { release_raft_engine_start(move s) }
+            })
+            Shared.release_mutex(move cstatus)
+            Shared.release_mutex(move cvoters)
+            Shared.release_mutex(move ceng)
+            cmaps.release()
+            Shared.release_atomic(move cshut)
+            cpins.release()
+            cobs.release()
+            std.sync.Channel.release(move cdyn_ch)
+            Shared.release_mutex(move cmeta)
+            Shared.release_mutex_with(move cdyn_shards, { move reg => reg.release() })
+        }
+    }
+}
+
+
+test "MapPersistence Incomplete persists same-epoch map and never clobbers newer unreadable slot" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let dir1 = "/data-map-incomplete-write"
+        std.sys.Fs.make_dir_all(dir1)?
+        let sm1 = sanguine.raft.ShardMap.single()
+        let degraded = sanguine.server.shard_map.MapPersistence.new(sm1.clone(), false)
+        assert degraded is .Incomplete { .. }
+        let res1 = degraded.persist_candidate(dir1, sm1.clone())
+        assert res1 is .Durable(_)
+        assert degraded is .Clean(_)
+        assert sanguine.store.raft.load_shard_map_checked(dir1) == .Present { map: sm1.clone(), all_slots_synced: true }
+
+        let synced = sanguine.server.shard_map.MapPersistence.new(sm1.clone(), true)
+        assert synced is .Clean(_)
+
+        let dir2 = "/data-map-incomplete-eio"
+        std.sys.Fs.make_dir_all(dir2)?
+        let .Ok(spec) = sm1.plan_split(0u64) else { assert false; return }
+        let .Ok(sm2) = sm1.apply_split(spec) else { assert false; return }
+        sanguine.store.raft.save_shard_map(dir2, sm1)?
+        let slot2_p = std.path.join(std.path.join(dir2, "raft"), "shard_map.slot2.bin")
+        sanguine.store.write_durable_stable(slot2_p, sanguine.raft.encode_shard_map(sm2).view_of())?
+
+        let fail_flag = Shared.new_atomic(true)
+        defer { Shared.release_atomic(move fail_flag) }
+        let degraded2 = sanguine.server.shard_map.MapPersistence.new(sm1.clone(), false)
+        let res2 = provide { FailReadPathFs("shard_map.slot2.bin", fail_flag) } {
+                degraded2.persist_candidate(dir2, sm1.clone())
+            }
+        assert res2 == .WriteFailed
+        assert degraded2 is .Incomplete { .. }
+
+        Shared.with(fail_flag, { a => a.store(false, std.sync.Ordering.Release) })
+        assert degraded2.persist_candidate(dir2, sm1) == .RejectedConflict
+        assert sanguine.store.raft.load_shard_map_checked(dir2) == .Present { map: sm2, all_slots_synced: true }
+    }
+}
+
+priv layer FailReadPathFs(
+    target_substr: str,
+    fail_enabled: Shared<Atomic<bool>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let should_fail = Shared.with(
+            fail_enabled,
+            { a => a.load(std.sync.Ordering.Acquire) },
+        )
+        if should_fail && path.contains(target_substr) {
+            fail std.sys.IoError { kind: .Other { code: 5i32 }, path: path.clone() }
+        }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+
+test "StabilizedPack.split_and_flush_meta rejects mismatched source group and accepts matching group" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, savescum.Wire.Noop } {
+        let dir = "/split-flush-group-check"
+        std.sys.Fs.make_dir_all(dir)?
+        let kv_dir = std.path.join(dir, "meta_kv")
+        let kv_store = sanguine.store.meta.DiskMetaStore.open(kv_dir)?
+        let kv_box = Shared.new_mutex(move kv_store)
+        defer { Shared.release_mutex_with(move kv_box, { move ds => ds.close_quiet() }) }
+        let meta_engine = Shared.new_mutex(sanguine.meta.Engine.new())
+        defer { Shared.release_mutex(move meta_engine) }
+
+        let mismatched_spec = sanguine.raft.ShardSplitSpec {
+            expected_epoch: 1u64,
+            new_epoch: 2u64,
+            source_group_id: 1u64,
+            new_group_id: 2u64,
+            start_hash: 0u64,
+            split_hash: std.u64.MAX / 2u64,
+            end_hash: std.u64.MAX,
+        }
+        let .Ok(mismatched_valid) = sanguine.raft.ValidSplit.validate(mismatched_spec) else { assert false; return }
+        let .Some(pack_bad) = make_test_stabilized_pack(dir, 0u64, 1u64) else { assert false; return }
+        let bad_res: Result<sanguine.server.shard_map.FlushedSplit, sanguine.server.shard_map.SplitPrepareError> = try {
+            .Ok(pack_bad.split_and_flush_meta(
+                mismatched_valid,
+                meta_engine,
+                kv_box,
+                sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match move bad_res {
+            .Err(.GroupMismatch) => (),
+            .Err(_) => assert false,
+            .Ok(flushed) => {
+                flushed.abort()
+                assert false
+            },
+        }
+
+        let matching_spec = sanguine.raft.ShardSplitSpec {
+            expected_epoch: 1u64,
+            new_epoch: 2u64,
+            source_group_id: 0u64,
+            new_group_id: 1u64,
+            start_hash: 0u64,
+            split_hash: std.u64.MAX / 2u64,
+            end_hash: std.u64.MAX,
+        }
+        let .Ok(matching_valid) = sanguine.raft.ValidSplit.validate(matching_spec) else { assert false; return }
+        let .Some(pack_ok) = make_test_stabilized_pack(dir, 0u64, 1u64) else { assert false; return }
+        let ok_res: Result<sanguine.server.shard_map.FlushedSplit, sanguine.server.shard_map.SplitPrepareError> = try {
+            .Ok(pack_ok.split_and_flush_meta(
+                matching_valid,
+                meta_engine,
+                kv_box,
+                sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        match move ok_res {
+            .Ok(flushed) => {
+                assert !flushed.snapshot_bytes().is_empty()
+                flushed.abort()
+            },
+            .Err(_) => assert false,
+        }
+    }
+    }
+}
+
+test "ShardMapCoordinator.complete_seeded_split rejects wrong-group or colliding-split seeds and rollback restores prior stage" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, savescum.Wire.Noop } {
+        let dir = "/coord-seeded-split-proof"
+        std.sys.Fs.make_dir_all(dir)?
+        let kv_dir = std.path.join(dir, "meta_kv")
+        let kv_store = sanguine.store.meta.DiskMetaStore.open(kv_dir)?
+        let kv_box = Shared.new_mutex(move kv_store)
+        defer { Shared.release_mutex_with(move kv_box, { move ds => ds.close_quiet() }) }
+        let meta_engine = Shared.new_mutex(sanguine.meta.Engine.new())
+        defer { Shared.release_mutex(move meta_engine) }
+
+        let base_map = sanguine.raft.ShardMap.single()
+        let .Ok(split_spec) = base_map.plan_split(0u64) else { assert false; return }
+        let .Ok(valid_split) = sanguine.raft.ValidSplit.validate(split_spec) else { assert false; return }
+        let .Ok(epoch2_map) = base_map.apply_split(split_spec) else { assert false; return }
+        let .Ok(epoch3_spec) = epoch2_map.plan_split(0u64) else { assert false; return }
+        let .Ok(valid_epoch3) = sanguine.raft.ValidSplit.validate(epoch3_spec) else { assert false; return }
+        let .Ok(epoch3_map) = epoch2_map.apply_split(epoch3_spec) else { assert false; return }
+
+        let initial_config = sanguine.raft.Membership.single([1u64])
+        let hard_state = sanguine.raft.HardState { current_term: 1u64, voted_for: .None }
+
+        let .Some(pack_sample) = make_test_stabilized_pack(dir, 0u64, 1u64) else { assert false; return }
+        let flushed_sample = pack_sample.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let exact_child_snap = sanguine.raft.Snapshot {
+            last_included_index: 1u64,
+            last_included_term: 1u64,
+            data: flushed_sample.snapshot_bytes(),
+            config: initial_config.clone(),
+        }
+        flushed_sample.abort()
+
+        let (wrong_store, _) = sanguine.store.raft.LocalStore.open_group(dir, 2u64)?
+        defer { wrong_store.close_quiet() }
+        let wrong_seed = sanguine.server.shard_map.VerifiedGroupSeed.install(
+            mut wrong_store,
+            hard_state,
+            exact_child_snap.clone(),
+        )?
+        assert wrong_seed.group_id() == 2u64
+
+        let (right_store, _) = sanguine.store.raft.LocalStore.open_group(dir, 1u64)?
+        defer { right_store.close_quiet() }
+        let right_seed = sanguine.server.shard_map.VerifiedGroupSeed.install(
+            mut right_store,
+            hard_state,
+            exact_child_snap.clone(),
+        )?
+        assert right_seed.group_id() == 1u64
+
+        let shard_maps = sanguine.server.shard_map.ShardMapCoordinator.new(base_map.clone())
+        defer { shard_maps.release() }
+
+        let .Some(pack_wrong) = make_test_stabilized_pack(dir, 0u64, 1u64) else { assert false; return }
+        let flushed_wrong = pack_wrong.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let rejected = shard_maps.complete_seeded_split(move flushed_wrong, wrong_seed)
+        match move rejected {
+            .None => (),
+            .Some(unexpected) => {
+                shard_maps.rollback_seeded_split(move unexpected)
+                assert false
+            },
+        }
+        assert shard_maps.boot_map().epoch() == 1u64
+
+        let .Some(pack_ok) = make_test_stabilized_pack(dir, 0u64, 1u64) else { assert false; return }
+        let flushed_ok = pack_ok.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let accepted = shard_maps.complete_seeded_split(move flushed_ok, right_seed)
+        let .Some(seeded) = move accepted else { assert false; return }
+        assert shard_maps.boot_map().epoch() == 2u64
+        assert shard_maps.published_map().epoch() == 1u64
+
+        shard_maps.stage_gossip(sanguine.server.shard_map.StagedMap.stage(epoch3_map.clone()))
+        assert shard_maps.boot_map().epoch() == 3u64
+        shard_maps.rollback_seeded_split(move seeded)
+        assert shard_maps.boot_map().epoch() == 3u64
+
+        let shard_maps_equal = sanguine.server.shard_map.ShardMapCoordinator.new(base_map.clone())
+        defer { shard_maps_equal.release() }
+        shard_maps_equal.stage_gossip(sanguine.server.shard_map.StagedMap.stage(epoch2_map.clone()))
+        let .Some(pack_eq) = make_test_stabilized_pack(dir, 0u64, 1u64) else { assert false; return }
+        let flushed_eq = pack_eq.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let .Some(seeded_eq) = shard_maps_equal.complete_seeded_split(move flushed_eq, right_seed) else {
+            assert false
+            return
+        }
+        shard_maps_equal.rollback_seeded_split(move seeded_eq)
+        assert shard_maps_equal.boot_map() == epoch2_map
+
+        let shard_maps_restore = sanguine.server.shard_map.ShardMapCoordinator.new(base_map.clone())
+        defer { shard_maps_restore.release() }
+        shard_maps_restore.stage_gossip(sanguine.server.shard_map.StagedMap.stage(epoch2_map.clone()))
+        let (ep3_child_store, _) = sanguine.store.raft.LocalStore.open_group(dir, epoch3_spec.new_group_id)?
+        defer { ep3_child_store.close_quiet() }
+        let .Some(pack_ep3) = make_test_stabilized_pack(dir, 0u64, 1u64) else { assert false; return }
+        let flushed_ep3 = pack_ep3.split_and_flush_meta(
+            valid_epoch3,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let ep3_seed_res: Result<sanguine.server.shard_map.VerifiedGroupSeed, sanguine.store.Error> = try {
+            .Ok(sanguine.server.shard_map.VerifiedGroupSeed.install(
+                mut ep3_child_store,
+                hard_state,
+                sanguine.raft.Snapshot {
+                    last_included_index: 1u64,
+                    last_included_term: 1u64,
+                    data: flushed_ep3.snapshot_bytes(),
+                    config: initial_config.clone(),
+                },
+            )?)
+        } catch {
+            err => .Err(err),
+        }
+        let ep3_seed = match move ep3_seed_res {
+            .Ok(s) => s,
+            .Err(err) => {
+                flushed_ep3.abort()
+                fail err
+            },
+        }
+        let .Some(seeded_ep3) = shard_maps_restore.complete_seeded_split(move flushed_ep3, ep3_seed) else {
+            assert false
+            return
+        }
+        assert shard_maps_restore.boot_map() == epoch3_map
+        shard_maps_restore.rollback_seeded_split(move seeded_ep3)
+        assert shard_maps_restore.boot_map() == epoch2_map
+
+        let shard_maps_rb = sanguine.server.shard_map.ShardMapCoordinator.new(base_map)
+        defer { shard_maps_rb.release() }
+        let .Some(pack_rb) = make_test_stabilized_pack(dir, 0u64, 1u64) else { assert false; return }
+        let flushed_rb = pack_rb.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let .Some(seeded_rb) = shard_maps_rb.complete_seeded_split(move flushed_rb, right_seed) else {
+            assert false
+            return
+        }
+        assert shard_maps_rb.boot_map().epoch() == 2u64
+        shard_maps_rb.rollback_seeded_split(move seeded_rb)
+        assert shard_maps_rb.boot_map().epoch() == 1u64
+
+        let col_dir = "/coord-seeded-split-id-collision"
+        std.sys.Fs.make_dir_all(col_dir)?
+        let map6 = sanguine.raft.ShardMap.uniform(6u64)
+        let .Ok(spec_g3_c9) = map6.plan_split(3u64) else { assert false; return }
+        assert spec_g3_c9.new_group_id == 9u64
+        let .Ok(valid_g3_c9) = sanguine.raft.ValidSplit.validate(spec_g3_c9) else { assert false; return }
+
+        let .Ok(spec_g1_c7) = map6.plan_split(1u64) else { assert false; return }
+        assert spec_g1_c7.new_group_id == 7u64
+        let .Ok(map7) = map6.apply_split(spec_g1_c7) else { assert false; return }
+        let .Ok(spec_g1_c9) = map7.plan_split(1u64) else { assert false; return }
+        assert spec_g1_c9.new_group_id == 9u64
+        let .Ok(valid_g1_c9) = sanguine.raft.ValidSplit.validate(spec_g1_c9) else { assert false; return }
+
+        let .Some(pack_g3) = make_test_stabilized_pack(col_dir, 3u64, 1u64) else { assert false; return }
+        let flushed_g3 = pack_g3.split_and_flush_meta(
+            valid_g3_c9,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let g3_c9_bytes = flushed_g3.snapshot_bytes()
+        flushed_g3.abort()
+
+        let (colliding_store, _) = sanguine.store.raft.LocalStore.open_group(col_dir, 9u64)?
+        defer { colliding_store.close_quiet() }
+        let _g3_seed = sanguine.server.shard_map.VerifiedGroupSeed.install(
+            mut colliding_store,
+            hard_state,
+            sanguine.raft.Snapshot {
+                last_included_index: 1u64,
+                last_included_term: 1u64,
+                data: move g3_c9_bytes,
+                config: initial_config.clone(),
+            },
+        )?
+        let .Some(existing_g3_seed) = sanguine.server.shard_map.VerifiedGroupSeed.from_existing(colliding_store) else {
+            assert false
+            return
+        }
+        assert existing_g3_seed.group_id() == 9u64
+
+        let col_maps = sanguine.server.shard_map.ShardMapCoordinator.new(map7.clone())
+        defer { col_maps.release() }
+        let .Some(pack_g1) = make_test_stabilized_pack(col_dir, 1u64, 1u64) else { assert false; return }
+        let flushed_g1 = pack_g1.split_and_flush_meta(
+            valid_g1_c9,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let collision_res = col_maps.complete_seeded_split(move flushed_g1, existing_g3_seed)
+        match move collision_res {
+            .None => (),
+            .Some(unexpected) => {
+                col_maps.rollback_seeded_split(move unexpected)
+                assert false
+            },
+        }
+        assert col_maps.boot_map().find_range(9u64).is_none()
+
+        let adv_dir = "/coord-seeded-split-advanced-range"
+        std.sys.Fs.make_dir_all(adv_dir)?
+        let child_lo = split_spec.split_hash + 1u64
+        let child_hi = split_spec.end_hash
+        let child_mid = child_lo + (child_hi - child_lo) / 2u64
+
+        let (exact_adv_store, _) = sanguine.store.raft.LocalStore.open_group(adv_dir, 1u64)?
+        defer { exact_adv_store.close_quiet() }
+        let idx1_diff_bytes_seed = sanguine.server.shard_map.VerifiedGroupSeed.install(
+            mut exact_adv_store,
+            hard_state,
+            make_range_kv_snapshot(1u64, 1u64, initial_config, child_lo, child_hi),
+        )?
+        let adv_maps_unapplied = sanguine.server.shard_map.ShardMapCoordinator.new(sanguine.raft.ShardMap.single())
+        defer { adv_maps_unapplied.release() }
+        let .Some(pack_idx1_diff) = make_test_stabilized_pack(adv_dir, 0u64, 1u64) else { assert false; return }
+        let flushed_idx1_diff = pack_idx1_diff.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        match adv_maps_unapplied.complete_seeded_split(move flushed_idx1_diff, idx1_diff_bytes_seed) {
+            .None => (),
+            .Some(unexpected) => {
+                adv_maps_unapplied.rollback_seeded_split(move unexpected)
+                assert false
+            },
+        }
+
+        let exact_adv_seed = sanguine.server.shard_map.VerifiedGroupSeed.install(
+            mut exact_adv_store,
+            hard_state,
+            make_range_kv_snapshot(5u64, 1u64, initial_config, child_lo, child_hi),
+        )?
+        let .Some(pack_adv_exact) = make_test_stabilized_pack(adv_dir, 0u64, 1u64) else { assert false; return }
+        let flushed_adv_exact = pack_adv_exact.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let .Some(seeded_adv_exact) = adv_maps_unapplied.complete_seeded_split(move flushed_adv_exact, exact_adv_seed) else {
+            assert false
+            return
+        }
+        assert adv_maps_unapplied.boot_map() == epoch2_map
+        adv_maps_unapplied.rollback_seeded_split(move seeded_adv_exact)
+
+        let narrow_adv_seed = sanguine.server.shard_map.VerifiedGroupSeed.install(
+            mut exact_adv_store,
+            hard_state,
+            make_range_kv_snapshot(7u64, 1u64, initial_config, child_lo, child_mid),
+        )?
+        let .Some(pack_adv_narrow_rej) = make_test_stabilized_pack(adv_dir, 0u64, 1u64) else { assert false; return }
+        let flushed_adv_narrow_rej = pack_adv_narrow_rej.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        match adv_maps_unapplied.complete_seeded_split(move flushed_adv_narrow_rej, narrow_adv_seed) {
+            .None => (),
+            .Some(unexpected) => {
+                adv_maps_unapplied.rollback_seeded_split(move unexpected)
+                assert false
+            },
+        }
+
+        let .Ok(child1_split_spec) = epoch2_map.plan_split(1u64, .Some(child_mid)) else { assert false; return }
+        let .Ok(map_child1_split) = epoch2_map.apply_split(child1_split_spec) else { assert false; return }
+        let adv_maps_applied = sanguine.server.shard_map.ShardMapCoordinator.new(map_child1_split.clone())
+        defer { adv_maps_applied.release() }
+        let .Some(pack_adv_narrow_ok) = make_test_stabilized_pack(adv_dir, 0u64, 1u64) else { assert false; return }
+        let flushed_adv_narrow_ok = pack_adv_narrow_ok.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        let .Some(seeded_adv_narrow) = adv_maps_applied.complete_seeded_split(move flushed_adv_narrow_ok, narrow_adv_seed) else {
+            assert false
+            return
+        }
+        assert adv_maps_applied.boot_map() == map_child1_split
+        adv_maps_applied.rollback_seeded_split(move seeded_adv_narrow)
+
+        let compacted_g3_seed = sanguine.server.shard_map.VerifiedGroupSeed.install(
+            mut colliding_store,
+            hard_state,
+            make_range_kv_snapshot(
+                6u64,
+                1u64,
+                initial_config,
+                spec_g3_c9.split_hash + 1u64,
+                spec_g3_c9.end_hash,
+            ),
+        )?
+        let .Some(pack_g1_adv) = make_test_stabilized_pack(col_dir, 1u64, 1u64) else { assert false; return }
+        let flushed_g1_adv = pack_g1_adv.split_and_flush_meta(
+            valid_g1_c9,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        match col_maps.complete_seeded_split(move flushed_g1_adv, compacted_g3_seed) {
+            .None => (),
+            .Some(unexpected) => {
+                col_maps.rollback_seeded_split(move unexpected)
+                assert false
+            },
+        }
+        assert col_maps.boot_map().find_range(9u64).is_none()
+
+        let lo_mismatch_seed = sanguine.server.shard_map.VerifiedGroupSeed.install(
+            mut exact_adv_store,
+            hard_state,
+            make_range_kv_snapshot(8u64, 1u64, initial_config, child_lo + 1u64, child_hi),
+        )?
+        let .Some(pack_lo_mis) = make_test_stabilized_pack(adv_dir, 0u64, 1u64) else { assert false; return }
+        let flushed_lo_mis = pack_lo_mis.split_and_flush_meta(
+            valid_split,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        match adv_maps_unapplied.complete_seeded_split(move flushed_lo_mis, lo_mismatch_seed) {
+            .None => (),
+            .Some(unexpected) => {
+                adv_maps_unapplied.rollback_seeded_split(move unexpected)
+                assert false
+            },
+        }
+
+        assert spec_g1_c9.end_hash < std.u64.MAX
+        let .Ok(map8_applied) = map7.apply_split(spec_g1_c9) else { assert false; return }
+        let col_maps_applied = sanguine.server.shard_map.ShardMapCoordinator.new(map8_applied)
+        defer { col_maps_applied.release() }
+        let over_hi_seed = sanguine.server.shard_map.VerifiedGroupSeed.install(
+            mut colliding_store,
+            hard_state,
+            make_range_kv_snapshot(
+                8u64,
+                1u64,
+                initial_config,
+                spec_g1_c9.split_hash + 1u64,
+                spec_g1_c9.end_hash + 1u64,
+            ),
+        )?
+        let .Some(pack_over_hi) = make_test_stabilized_pack(col_dir, 1u64, 1u64) else { assert false; return }
+        let flushed_over_hi = pack_over_hi.split_and_flush_meta(
+            valid_g1_c9,
+            meta_engine,
+            kv_box,
+            sanguine.raft.DEFAULT_MAX_SNAPSHOT_BYTES,
+        )?
+        match col_maps_applied.complete_seeded_split(move flushed_over_hi, over_hi_seed) {
+            .None => (),
+            .Some(unexpected) => {
+                col_maps_applied.rollback_seeded_split(move unexpected)
+                assert false
+            },
+        }
+    }
+    }
+}
+
+
+test "RaftGroupRuntime.reopen resolves owned_range from staged split map before durable publication" {
+    provide { std.sys.Host } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, savescum.Wire.Noop } {
+        let dir = "/reopen-staged-range"
+        std.sys.Fs.make_dir_all(dir)?
+        let base_map = sanguine.raft.ShardMap.single()
+        let .Ok(split_spec) = base_map.plan_split(0u64) else { assert false; return }
+        let .Ok(split_map) = base_map.apply_split(split_spec) else { assert false; return }
+        let expected_range = split_map.find_range(1u64)
+        assert expected_range.is_some()
+
+        let (child_store, _) = sanguine.store.raft.LocalStore.open_group(dir, 1u64)?
+        let shard_maps = sanguine.server.shard_map.ShardMapCoordinator.new(base_map, 1u64)
+        shard_maps.stage_gossip(sanguine.server.shard_map.StagedMap.stage(split_map))
+        assert shard_maps.published_map().find_range(1u64).is_none()
+        assert shard_maps.boot_map().find_range(1u64) == expected_range
+        let metrics_res: Result<Metrics, metrics.Error> = try { .Ok(Metrics.new(1u64)?) } catch { err => .Err(err) }
+        let metrics = match move metrics_res {
+            .Ok(m) => move m,
+            .Err(err) => { child_store.close_quiet(); shard_maps.release(); fail err },
+        }
+        let initial_config = sanguine.raft.Membership.single([1u64])
+        let dyn_ch = std.sync.Channel.new<DynamicEnvelope>(4u64)
+        let meta = test_make_node_info(1u64, dir, child_store.blobs_dir)
+        let status = test_make_raft_status(1u64)
+        let voters_box: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([1u64])
+        let meta_engine = Shared.new_mutex(sanguine.meta.Engine.new())
+        let dynamic_shards = test_empty_dynamic_registry()
+        let shutdown = Shared.new_atomic(false)
+        let pins = sanguine.server.pins.PinStripes.new()
+
+        let rt = RaftGroupRuntime {
+            group_id: 1u64,
+            phase: .Some(.Recovering {
+                store: move child_store,
+                kv_mode: .FastPath,
+                incarnation: 1u64,
+                backlog: sanguine.store.recovery.InlineBacklog.clean(),
+            }),
+            meta_engine: meta_engine.share(),
+            lease_publisher: test_unused_lease_publisher(1u64),
+            shard_maps: move shard_maps,
+            dynamic_shards: move dynamic_shards,
+            shutdown: move shutdown,
+            propose_window: sanguine.s3.GroupCommitWindow.new(PROPOSE_GROUP_COMMIT_MAX_WAIT_NS),
+            initial_config,
+            peers_out: Vec.new_linear<PeerOutbound>(),
+            meta: move meta,
+            dynamic_out: dyn_ch.sink(),
+            status: move status,
+            active_voters_box: move voters_box,
+            pins: move pins,
+            metrics: move metrics,
+            snapshot_threshold: 0u64,
+            snapshots_taken: 0u64,
+            snapshots_installed: 0u64,
+            prev_joint_committed: 0u64,
+            pending_writes: Vec.new_linear<PendingWrite>(),
+            pending_configs: Vec.new_linear<PendingConfigChange>(),
+            pending_reads: Vec.new_linear<PendingRead>(),
+            rng_state: 1u64,
+            last_published_status: .None,
+            last_published_voters: [],
+        }
+
+        assert rt.reopen("staged-split-reopen")
+        assert rt.is_serving()
+        let reopened_range: Option<sanguine.raft.ShardRange> = match rt.phase {
+            .Some(.Serving(sg)) => sg.owned_range,
+            _ => .None,
+        }
+        assert reopened_range == expected_range
+
+        rt.release()
+        Shared.release_mutex(move meta_engine)
+        std.sync.Channel.release(move dyn_ch)
+    }
+    }
+}
+

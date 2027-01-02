@@ -482,16 +482,65 @@ static void bench_nvme(const char *dir) {
     free(buf);
 }
 
-typedef struct { char path[640]; size_t sz; int ops; sync_barrier_mode_t mode; } conc_sync_t;
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int arrived;
+    int target;
+    int go;
+} sync_start_gate_t;
+
+static void sync_gate_init(sync_start_gate_t *g, int target) {
+    if (pthread_mutex_init(&g->mu, NULL) != 0) die("pthread_mutex_init", errno);
+    if (pthread_cond_init(&g->cv, NULL) != 0) die("pthread_cond_init", errno);
+    g->arrived = 0;
+    g->target = target;
+    g->go = 0;
+}
+
+static void sync_gate_destroy(sync_start_gate_t *g) {
+    (void)pthread_cond_destroy(&g->cv);
+    (void)pthread_mutex_destroy(&g->mu);
+}
+
+static void sync_gate_wait_worker(sync_start_gate_t *g) {
+    if (pthread_mutex_lock(&g->mu) != 0) die("pthread_mutex_lock", errno);
+    g->arrived++;
+    if (g->arrived == g->target) {
+        if (pthread_cond_broadcast(&g->cv) != 0) die("pthread_cond_broadcast", errno);
+    }
+    while (!g->go) {
+        if (pthread_cond_wait(&g->cv, &g->mu) != 0) die("pthread_cond_wait", errno);
+    }
+    if (pthread_mutex_unlock(&g->mu) != 0) die("pthread_mutex_unlock", errno);
+}
+
+static uint64_t sync_gate_release_all(sync_start_gate_t *g) {
+    if (pthread_mutex_lock(&g->mu) != 0) die("pthread_mutex_lock", errno);
+    while (g->arrived < g->target) {
+        if (pthread_cond_wait(&g->cv, &g->mu) != 0) die("pthread_cond_wait", errno);
+    }
+    uint64_t t0 = now_ns();
+    g->go = 1;
+    if (pthread_cond_broadcast(&g->cv) != 0) die("pthread_cond_broadcast", errno);
+    if (pthread_mutex_unlock(&g->mu) != 0) die("pthread_mutex_unlock", errno);
+    return t0;
+}
+
+typedef struct { char path[640]; size_t sz; int ops; sync_barrier_mode_t mode; sync_start_gate_t *gate; } conc_sync_t;
 static void *conc_sync_w(void *p) {
     conc_sync_t *a = (conc_sync_t *)p;
     int fd = open(a->path, O_CREAT | O_RDWR | O_EXCL, 0644);
-    if (fd < 0) { fail_msg("open(conc)", errno); return NULL; }
+    if (fd < 0) { fail_msg("open(conc)", errno); sync_gate_wait_worker(a->gate); return NULL; }
     uint8_t *buf = malloc(a->sz);
-    if (!buf) { fail_msg("malloc", ENOMEM); close(fd); unlink(a->path); return NULL; }
+    if (!buf) { fail_msg("malloc", ENOMEM); close(fd); unlink(a->path); sync_gate_wait_worker(a->gate); return NULL; }
     fill_pattern(buf, a->sz);
-    for (int i = 0; i < a->ops; i++) {
-        if (write_exact(fd, buf, a->sz) != 0 || do_sync(fd, a->mode) != 0) break;
+    int warm_ok = (write_exact(fd, buf, a->sz) == 0 && do_sync(fd, a->mode) == 0);
+    sync_gate_wait_worker(a->gate);
+    if (warm_ok) {
+        for (int i = 0; i < a->ops; i++) {
+            if (write_exact(fd, buf, a->sz) != 0 || do_sync(fd, a->mode) != 0) break;
+        }
     }
     if (close(fd) != 0) fail_msg("close(conc)", errno);
     if (unlink(a->path) != 0) fail_msg("unlink(conc)", errno);
@@ -500,26 +549,39 @@ static void *conc_sync_w(void *p) {
 }
 
 static void bench_conc_sync(const char *dir, int nf, size_t sz, int ops, const char *label) {
-    pthread_t th[8]; conc_sync_t args[8];
+    if (nf < 1 || nf > 16) die("bench_conc_sync", EINVAL);
+    pthread_t th[16]; conc_sync_t args[16];
+    sync_start_gate_t gate;
+    sync_gate_init(&gate, nf);
     for (int i = 0; i < nf; i++) {
         int pn = snprintf(args[i].path, sizeof(args[i].path), "%s/cs_%s_%d.bin", dir, label, i);
         if (pn < 0 || (size_t)pn >= sizeof(args[i].path)) die("snprintf", ENAMETOOLONG);
-        args[i].sz = sz; args[i].ops = ops; args[i].mode = SYNC_BARRIER_STABLE;
+        args[i].sz = sz; args[i].ops = ops; args[i].mode = SYNC_BARRIER_STABLE; args[i].gate = &gate;
     }
-    uint64_t t0 = now_ns();
     for (int i = 0; i < nf; i++) {
         int rc = pthread_create(&th[i], NULL, conc_sync_w, &args[i]);
         if (rc != 0) die("pthread_create", rc);
     }
+    uint64_t t0 = sync_gate_release_all(&gate);
     for (int i = 0; i < nf; i++) {
         int rc = pthread_join(th[i], NULL);
         if (rc != 0) die("pthread_join", rc);
     }
-    if (atomic_load(&g_failed)) exit(1);
     double s = (double)(now_ns() - t0) / 1e9;
+    sync_gate_destroy(&gate);
+    if (atomic_load(&g_failed)) exit(1);
     double tot = (double)(nf * ops);
     printf("SYNC_CONC %-18s files=%d sz=%7zuB: %6.1f agg/s (%5.1f/file) | %7.1f MiB/s\n",
            label, nf, sz, tot / s, (tot / nf) / s, (tot * (double)sz / (1024.0 * 1024.0)) / s);
+}
+
+static void bench_sync_conc_sweep(const char *dir) {
+    bench_conc_sync(dir, 1, 65536, 60, "1f_64K");
+    bench_conc_sync(dir, 2, 65536, 60, "2f_64K");
+    bench_conc_sync(dir, 3, 65536, 60, "3f_64K");
+    bench_conc_sync(dir, 4, 65536, 60, "4f_64K");
+    bench_conc_sync(dir, 9, 65536, 60, "9f_64K");
+    bench_conc_sync(dir, 4, 1048576, 40, "4f_1M");
 }
 
 static void bench_sync_curve(const char *dir) {
@@ -595,9 +657,7 @@ static void bench_sync_curve(const char *dir) {
         if (unlink(path) != 0) die("unlink(sust)", errno);
         free(buf);
     }
-    bench_conc_sync(dir, 2, 65536, 60, "2f_64K");
-    bench_conc_sync(dir, 4, 65536, 60, "4f_64K");
-    bench_conc_sync(dir, 4, 1048576, 40, "4f_1M");
+    bench_sync_conc_sweep(dir);
 }
 
 static int rfull(int fd, uint8_t *b, size_t n) {
@@ -719,11 +779,26 @@ static void bench_rr_2proc(int conns, size_t req_sz, size_t resp_sz, int iters, 
 }
 
 int main(int argc, char **argv) {
-    const char *base_dir = argc > 1 ? argv[1] : "/tmp";
+    const char *base_dir = "/tmp";
+    int sync_conc_only = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--sync-conc-only") == 0) {
+            sync_conc_only = 1;
+        } else {
+            base_dir = argv[i];
+        }
+    }
     char work_dir[512];
     int n = snprintf(work_dir, sizeof(work_dir), "%s/sanguine_hw_probe.XXXXXX", base_dir);
     if (n < 0 || (size_t)n >= sizeof(work_dir)) die("snprintf", ENAMETOOLONG);
     if (!mkdtemp(work_dir)) die("mkdtemp", errno);
+
+    if (sync_conc_only) {
+        printf("=== SYNC_CONC SWEEP ===\n");
+        bench_sync_conc_sweep(work_dir);
+        if (rmdir(work_dir) != 0) die("rmdir", errno);
+        return atomic_load(&g_failed) ? 1 : 0;
+    }
 
     verify_neon_gf256();
     printf("=== 1. MEMORY BANDWIDTH ===\n");
